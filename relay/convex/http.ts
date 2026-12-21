@@ -8,7 +8,12 @@
 //
 //   POST /send  Authorization: Bearer <installId>.<installKey>
 //     { deviceToken, environment: "sandbox" | "production", threadId,
-//       encrypted?: base64 AES-GCM sealed box, or title?/body? }
+//       encrypted?: base64 AES-GCM sealed box }
+//     Without `encrypted` the phone shows the stand-in "A thread needs
+//     you". There's no way to send it words of the caller's in the clear
+//     (title/body were taken until 12 Dec 2026, though no backend ever sent
+//     them: any install that knew a phone's token could put text of its
+//     choosing on it under Threadbear's name; Codex Security finding 250).
 //     ->  { ok, status, reason?, gone? }  (gone: drop this device token)
 //     An Android phone sends platform: "android" and its Firebase token as
 //     deviceToken, with no environment, and only `encrypted` (fcm.ts).
@@ -64,7 +69,7 @@ http.route({
     const checked = await checkRegistration({
       mayRegister: () => ctx.runQuery(internal.relay.mayRegister, { deployment: site }),
       startCheck: () => ctx.runMutation(internal.relay.startCheck, { deployment: site }),
-      endCheck: (check, vouched) => ctx.runMutation(internal.relay.endCheck, { check, vouched }),
+      endCheck: (check) => ctx.runMutation(internal.relay.endCheck, { check }),
       vouches: () => deploymentVouches(site, nonce),
     }).catch(() => 'limited' as const);
     if (checked === 'full') return json({ error: 'too many new installs today' }, 429);
@@ -111,7 +116,7 @@ http.route({
           deviceToken,
           environment: environment!,
           threadId,
-          ...(encrypted ? { encrypted } : { ...(str(b.title, 200) ? { title: str(b.title, 200) } : {}), ...(str(b.body, 1000) ? { body: str(b.body, 1000) } : {}) }),
+          ...(encrypted ? { encrypted } : {}),
         })
     ).catch(() => ({ status: 0, reason: 'send threw' }) as { status: number; reason?: string });
     const ok = r.status === 200;

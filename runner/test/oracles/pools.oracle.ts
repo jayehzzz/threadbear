@@ -12,6 +12,8 @@
  * // → same-provider main → same-provider backup → other-provider main → other-provider backup → roomWait
  * blockedUntil(account, now, 'Quota resets in UTC. Your limit will reset in 2 hours!')
  * // → max future exhausted main-window reset, else now + 2h (order-independent over usage.windows)
+ * blockedUntil(claudeAccountWithAFullWeek, now, "You've hit your individual spend limit")
+ * // → now + 30m, not the weekly reset days away
  * backAt(blockedAccount, now, dryUntil)
  * // → never undefined and never < dryUntil when dryUntil > now and not signedOut/planEnded
  * toShared(fromShared(shared, accounts, runnerId), shared, accounts, runnerId)
@@ -47,7 +49,11 @@
  *    and `roomWait` fallback.
  * 2. For every account, clock `now`, optional `dryUntil`, and error message,
  *    `blockedUntil` and `backAt` are invariant to `usage.windows` order;
- *    `blockedUntil` uses the maximum future reset of exhausted main windows;
+ *    `blockedUntil` uses the maximum future reset of exhausted main windows,
+ *    else the duration the message names, else 30 minutes for a Claude login
+ *    whose message says "individual spend limit" (a cap no usage window
+ *    measures, so the weekly reset says nothing about it), else the tightest
+ *    main window's future reset, else 30 minutes;
  *    `backAt` on a blocked active account with `dryUntil > now` never returns
  *    `undefined` or `< dryUntil`; and `parseResetIn` accepts trailing `!` and
  *    non-duration `, ...` clauses and skips earlier non-duration `resets in`
@@ -946,7 +952,7 @@ type WindowSpec = {
 };
 
 type MessageSpec = {
-  prefixKind: 'none' | 'plain' | 'earlier_resets_in_utc' | 'earlier_resets_in_invalid_unit' | 'earlier_resets_in_zero';
+  prefixKind: 'none' | 'plain' | 'spend_limit' | 'earlier_resets_in_utc' | 'earlier_resets_in_invalid_unit' | 'earlier_resets_in_zero';
   verb: 'resets in' | 'reset in' | 'will reset in' | 'Will Resets In';
   durationKind:
     | 'none'
@@ -981,6 +987,8 @@ type MessageSpec = {
 };
 
 type WindowResetHistory = {
+  // The login's provider: the spend-limit rule is Claude's alone.
+  provider: 'claude' | 'codex';
   nowOffsetMins: number;
   signedOut: boolean;
   planEnded: boolean;
@@ -1012,6 +1020,7 @@ const messageSpecArb: fc.Arbitrary<MessageSpec> = fc.record({
   prefixKind: fc.constantFrom(
     'none' as const,
     'plain' as const,
+    'spend_limit' as const,
     'earlier_resets_in_utc' as const,
     'earlier_resets_in_invalid_unit' as const,
     'earlier_resets_in_zero' as const,
@@ -1052,6 +1061,7 @@ const messageSpecArb: fc.Arbitrary<MessageSpec> = fc.record({
 });
 
 const windowResetHistoryArb: fc.Arbitrary<WindowResetHistory> = fc.record({
+  provider: fc.constantFrom('claude' as const, 'codex' as const),
   nowOffsetMins: fc.integer({ min: 0, max: 10_000 }),
   signedOut: fc.boolean(),
   planEnded: fc.boolean(),
@@ -1068,7 +1078,9 @@ function buildMessageFromSpec(spec: MessageSpec): string {
       ? ''
       : spec.prefixKind === 'plain'
         ? 'Usage limit reached: Your limit '
-        : spec.prefixKind === 'earlier_resets_in_utc'
+        : spec.prefixKind === 'spend_limit'
+          ? "You've hit your individual spend limit. Your limit "
+          : spec.prefixKind === 'earlier_resets_in_utc'
           ? 'Quota resets in UTC. Your limit '
           : spec.prefixKind === 'earlier_resets_in_invalid_unit'
             ? 'Plan resets in 2 months. Your limit '
@@ -1240,7 +1252,7 @@ function resolveWindowReset(h: WindowResetHistory): WindowResetPlan {
 
   const makeAcct = (ws: UsageWindow[]): Account => ({
     id: 'acct-w',
-    provider: 'claude',
+    provider: h.provider,
     title: 'acct-w@example.com',
     configDir: '/tmp/acct-w',
     ...(h.signedOut ? { signedOut: true } : {}),
@@ -1288,6 +1300,13 @@ function modelBlockedUntil(plan: WindowResetPlan): number {
   const parsed = modelParseResetInFromSpec(plan.messageSpec);
   if (parsed !== undefined) return plan.now + parsed;
 
+  // Claude's individual spend limit is a cap no usage window measures, so a
+  // window with room left says nothing about when it lifts (Decision by Mike
+  // Cann (GitHub mikecann), 2026-12-11, taking PR 168).
+  if (plan.account.provider === 'claude' && /individual spend limit/i.test(plan.message)) {
+    return plan.now + MODEL_UNKNOWN_WAIT_MS;
+  }
+
   const tightestFuture = modelTightestFutureReset(plan.account, plan.now);
   if (tightestFuture !== undefined) return tightestFuture;
 
@@ -1310,9 +1329,9 @@ oracleProperty({
   owns: ['src/pools.ts#blockedUntil', 'src/pools.ts#backAt', 'src/pools.ts#parseResetIn'],
   law: {
     statement:
-      'For every account, clock now, optional dryUntil, and message: blockedUntil and backAt are invariant to usage.windows order; blockedUntil uses max future exhausted main-window reset, else now + parseResetIn(message), else tightest main-window future reset, else now + 30m; backAt on a blocked active account with dryUntil > now never returns undefined or < dryUntil; and parseResetIn handles trailing punctuation/clauses and skips earlier non-duration resets-in clauses while clamping positive durations to [1m, 7d].',
-    authority: `runner/src/pools.ts, runner/test/unit/pools.test.ts, and ${AUTHORITY}`,
-    limits: 'Does not cover locale-dependent prose formatting in limitWhy or roomWord.',
+      'For every account, clock now, optional dryUntil, and message: blockedUntil and backAt are invariant to usage.windows order; blockedUntil uses max future exhausted main-window reset, else now + parseResetIn(message), else now + 30m for a Claude login whose message says "individual spend limit", else tightest main-window future reset, else now + 30m; backAt on a blocked active account with dryUntil > now never returns undefined or < dryUntil; and parseResetIn handles trailing punctuation/clauses and skips earlier non-duration resets-in clauses while clamping positive durations to [1m, 7d].',
+    authority: `runner/src/pools.ts, runner/test/unit/pools.test.ts, ${AUTHORITY}, and for the spend-limit clause Decision by Mike Cann (GitHub mikecann), 2026-12-11 (docs/guide.md, "If Claude reports an individual spend limit")`,
+    limits: 'Does not cover locale-dependent prose formatting in limitWhy or roomWord, nor how long the runner waits after a second spend-limit refusal in a row (markRanDry).',
   },
   histories: {
     arbitrary: windowResetHistoryArb,
@@ -1332,6 +1351,8 @@ oracleProperty({
       'blocked-no-holding-fallback',
       'exact-boundaries',
       'pct-one-not-holding',
+      'spend-limit-with-room',
+      'spend-limit-other-provider',
     ],
     constructed: [
       {
@@ -1510,6 +1531,36 @@ oracleProperty({
           windows: [{ kind: 'five_hour', pctMode: 'one', pctVal: 1, resetKind: 'future', resetDeltaMins: 30 }],
         }),
       },
+      {
+        // A Claude login refused for its individual spend limit while its week is full: 30 minutes, not the weekly reset seven days off.
+        name: 'spend-limit-with-room',
+        enters: ['spend-limit-with-room'],
+        build: (base): WindowResetHistory => ({
+          ...base,
+          provider: 'claude',
+          signedOut: false,
+          planEnded: false,
+          blocked: false,
+          dryKind: 'none',
+          messageSpec: { ...DEFAULT_MSG_SPEC, prefixKind: 'spend_limit', durationKind: 'none' },
+          windows: [{ kind: 'weekly', pctMode: 'high', pctVal: 100, resetKind: 'future', resetDeltaMins: 10_080 }],
+        }),
+      },
+      {
+        // The same words from another provider's login are no rule of Claude's: the tightest window's reset stands.
+        name: 'spend-limit-other-provider',
+        enters: ['spend-limit-other-provider'],
+        build: (base): WindowResetHistory => ({
+          ...base,
+          provider: 'codex',
+          signedOut: false,
+          planEnded: false,
+          blocked: false,
+          dryKind: 'none',
+          messageSpec: { ...DEFAULT_MSG_SPEC, prefixKind: 'spend_limit', durationKind: 'none' },
+          windows: [{ kind: 'weekly', pctMode: 'high', pctVal: 100, resetKind: 'future', resetDeltaMins: 10_080 }],
+        }),
+      },
     ],
   },
   resolve: resolveWindowReset,
@@ -1583,6 +1634,14 @@ oracleProperty({
     ) {
       reached.add('pct-one-not-holding');
     }
+    // The spend-limit words with nothing ahead of them in the order (no
+    // exhausted window with a future reset, no duration named) and a window
+    // with a later reset to tell the two answers apart.
+    const exhaustedFuture = exhausted.some((w) => w.resetsAt !== undefined && Date.parse(w.resetsAt) > plan.now);
+    const laterReset = (modelTightestFutureReset(plan.account, plan.now) ?? 0) > plan.now + MODEL_UNKNOWN_WAIT_MS;
+    if (plan.messageSpec.prefixKind === 'spend_limit' && expected.parseResetIn === undefined && !exhaustedFuture && laterReset) {
+      reached.add(plan.account.provider === 'claude' ? 'spend-limit-with-room' : 'spend-limit-other-provider');
+    }
     return reached;
   },
   driver: (plan, observe) => {
@@ -1628,6 +1687,25 @@ oracleProperty({
       law: 'window order and reset parsing',
       history: { constructed: 'blocked-holding-without-reset-with-dry' },
       corrupt: (trace) => trace.map((obs) => (obs.checkpoint === 'backAt' ? { ...obs, value: undefined } : obs)),
+    },
+    {
+      // The defect PR 168 fixed: the week's reset taken as the spend limit's end.
+      name: 'rejects a week-long wait on a Claude spend limit',
+      law: 'window order and reset parsing',
+      history: { constructed: 'spend-limit-with-room' },
+      corrupt: (trace) =>
+        trace.map((obs) =>
+          obs.checkpoint === 'blockedUntil' && typeof obs.value === 'number' ? { ...obs, value: obs.value - MODEL_UNKNOWN_WAIT_MS + 10_080 * 60_000 } : obs,
+        ),
+    },
+    {
+      name: 'rejects the Claude spend-limit wait on another provider',
+      law: 'window order and reset parsing',
+      history: { constructed: 'spend-limit-other-provider' },
+      corrupt: (trace) =>
+        trace.map((obs) =>
+          obs.checkpoint === 'blockedUntil' && typeof obs.value === 'number' ? { ...obs, value: obs.value - 10_080 * 60_000 + MODEL_UNKNOWN_WAIT_MS } : obs,
+        ),
     },
   ],
 });

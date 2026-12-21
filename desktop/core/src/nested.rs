@@ -66,9 +66,7 @@ pub fn top_starter<'a>(
             return None;
         }
     }
-    // Quiet coordinators stay folded in Hibernating while threads they started
-    // take their own independent rows in Running or Inbox.
-    top.filter(|s| !s.is_archived() && !s.is_coordinator())
+    top.filter(|s| !s.is_archived())
 }
 
 /// Waits on Mike: the Inbox's reasons, less a thread that's just idle there
@@ -330,7 +328,7 @@ pub fn child_line(t: &ThreadSummary, now_ms: i64) -> (String, bool) {
             .iter()
             .flatten()
             .find(|a| a.ticked != Some(true) && !a.action.trim().is_empty())
-            .map(|a| a.action.trim().to_string());
+            .map(|a| a.preview_words().trim().to_string());
         let said = ask
             .or_else(|| first_line(&t.preview))
             .unwrap_or_else(|| "Needs you".into());
@@ -861,29 +859,5 @@ mod tests {
         assert_eq!(t.detached, Some(true));
         let t: ThreadSummary = serde_json::from_value(json!({ "id": "a" })).unwrap();
         assert_eq!(t.detached, None);
-    }
-
-    #[test]
-    fn threads_started_by_a_coordinator_stay_independent_rather_than_nesting() {
-        let all = [
-            thread(
-                "coord",
-                json!({ "title": "SF trip coordinator", "coordinatorProjectId": "p_sf", "waitState": "hibernating" }),
-            ),
-            child(
-                "c1",
-                "coord",
-                json!({ "status": "running", "waitState": "working" }),
-            ),
-            child(
-                "c2",
-                "coord",
-                json!({ "needsYou": true, "waitState": "needsYou" }),
-            ),
-        ];
-        let n = build(&all);
-        assert!(n.group("coord").is_none());
-        assert!(!n.is_nested("c1"));
-        assert!(!n.is_nested("c2"));
     }
 }

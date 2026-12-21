@@ -165,7 +165,7 @@ export class FolderCache {
 }
 
 // A .env is a few hundred bytes; convex dev's is under 1 KB.
-export const MAX_TEXT_BYTES = 64 * 1024;
+const MAX_TEXT_BYTES = 64 * 1024;
 
 // The file's text, or undefined when it can't be read or has more than
 // MAX_TEXT_BYTES. Reads one byte past the limit rather than trusting a

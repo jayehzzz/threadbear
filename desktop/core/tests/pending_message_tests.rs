@@ -59,12 +59,9 @@ fn testAPendingMessageIsTheLastRowUntilItsUserMessageArrives() {
         ),
     ]);
     assert!(model.pending().is_empty());
-    // The turn started before his message reached it, so it's one the agent
-    // woke up for, and the wait before it is marked.
-    assert_eq!(
-        ids(&model),
-        ["u:2", "a:m1", "f:t1", "gap:t2", "u:6", "w:t2"]
-    );
+    // The turn started before his message reached it (as a relay sends
+    // them), but his message is its first: no wait marked before it.
+    assert_eq!(ids(&model), ["u:2", "a:m1", "f:t1", "u:6", "w:t2"]);
     assert!(change.removed.contains(&3));
 }
 

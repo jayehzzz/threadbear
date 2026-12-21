@@ -6,11 +6,6 @@ import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { SHELL, shPath } from '../helpers/platform.ts';
 
-// Security review finding 3 (a), 9 Nov 2026, and Codex's review of it: the
-// bring-in thread works a release's merge out with scripts/merge-preview.sh
-// before the owner says go, and nothing configured anywhere runs on the
-// release's files while it does: not a merge driver an attribute names,
-// not merge.default, not one from .git/info/attributes.
 const SCRIPT = path.join(import.meta.dirname, '../../../scripts/merge-preview.sh');
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 const git = (cwd: string, ...args: string[]) => {
@@ -19,6 +14,52 @@ const git = (cwd: string, ...args: string[]) => {
   return r.stdout.trim();
 };
 
+// A file in place of the runner folder makes even a privileged test process
+// unable to create a config snapshot there, as in Claude Auto on the Mac.
+function createPreviewEnvironment(root: string) {
+  const home = path.join(root, 'unavailable');
+  fs.writeFileSync(home, '');
+  return { ...ENV, THREADBEAR_HOME: home, THREADBEAR_DATA_DIR: home };
+}
+
+test('a release preview verifies both trees without access to the runner folder', () => {
+  const repo = tmpDir('tb-preview-readonly-');
+  const env = createPreviewEnvironment(tmpDir());
+  git(repo, 'init', '-qb', 'main');
+  const note = path.join(repo, 'note');
+  fs.writeFileSync(note, 'first');
+  git(repo, 'add', 'note');
+  git(repo, 'commit', '-qm', 'start');
+  git(repo, 'checkout', '-qb', 'update');
+  fs.writeFileSync(note, 'later');
+  git(repo, 'commit', '-qam', 'update');
+  git(repo, 'checkout', '-q', 'main');
+
+  const runPreview = () => spawnSync(SHELL[0], [shPath(SCRIPT), 'update'], { cwd: repo, env, encoding: 'utf8' });
+  const result = runPreview();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /merges cleanly/);
+  assert.equal(fs.readFileSync(note, 'utf8'), 'first');
+
+  // A readable object in the wrong place must still fail verification.
+  function getBlobPath(branch: string) {
+    const id = git(repo, 'rev-parse', branch + ':note');
+    return path.join(repo, '.git', 'objects', id.slice(0, 2), id.slice(2));
+  }
+  const latest = getBlobPath('update');
+  fs.chmodSync(latest, 0o644); // Git leaves loose objects read-only on Windows.
+  fs.copyFileSync(getBlobPath('main'), latest);
+  const invalid = runPreview();
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /does not hash to its ID/);
+  assert.equal(invalid.stdout, '');
+});
+
+// Security review finding 3 (a), 9 Nov 2026, and Codex's review of it: the
+// bring-in thread works a release's merge out with scripts/merge-preview.sh
+// before the owner says go, and nothing configured anywhere runs on the
+// release's files while it does: not a merge driver an attribute names,
+// not merge.default, not one from .git/info/attributes.
 test('the merge preview shows clashes and changes, and runs no merge driver from any config or attributes', () => {
   const root = tmpDir('tb-preview-');
   const repo = path.join(root, 'r');
@@ -137,7 +178,8 @@ test('clashes settled before go go in with the merge', () => {
   const release = git(repo, 'rev-parse', 'HEAD');
   // The thread's branch, from main before its last commit.
   git(repo, 'checkout', '-q', 'thread');
-  const preview = (dir: string) => spawnSync(SHELL[0], [shPath(SCRIPT), '--prepare', shPath(dir), release], { cwd: repo, encoding: 'utf8', env: ENV });
+  const env = createPreviewEnvironment(root);
+  const preview = (dir: string) => spawnSync(SHELL[0], [shPath(SCRIPT), '--prepare', shPath(dir), release], { cwd: repo, encoding: 'utf8', env });
 
   const inside = preview(path.join(repo, 'prep'));
   assert.notEqual(inside.status, 0, 'a folder inside the checkout is refused');

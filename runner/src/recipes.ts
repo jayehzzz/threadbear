@@ -48,7 +48,7 @@ const MAX_RUNS = 60;
 const LOOK_MS = 30_000;
 // A habit goes to every thread, so it's kept short (runner/context-budget.json
 // is what the rest of the brief may cost).
-export const MAX_HABIT_BYTES = 800;
+const MAX_HABIT_BYTES = 800;
 const MAX_HABIT_NAME = 60;
 const HABIT_CONTEXT = 'threadbear-recipe-habit-v1\n';
 const HABITS_LEAD = "Habits from the recipes the user has switched on in Threadbear's Recipes view (the only place they change: writing a recipe's file does nothing). Keep them in mind the same way:";
@@ -89,12 +89,12 @@ export type RecipeFile = {
  * headline) and `Options:` (its answers, split on `|`); the rest is the
  * agent's reply, in Markdown.
  */
-export type RecipeExample = { title?: string; you?: string; reply: string; card?: { headline: string; options: string[] } };
+type RecipeExample = { title?: string; you?: string; reply: string; card?: { headline: string; options: string[] } };
 
-export type RecipeSetupKind = 'schedule' | 'folder' | 'reads' | 'habit' | 'feature' | 'safety' | 'info';
-export type RecipeSetupItem = { kind: RecipeSetupKind; title: string; detail?: string };
+type RecipeSetupKind = 'schedule' | 'folder' | 'reads' | 'habit' | 'feature' | 'safety' | 'info';
+type RecipeSetupItem = { kind: RecipeSetupKind; title: string; detail?: string };
 
-export type RecipeState = 'add' | 'settingUp' | 'on' | 'off';
+type RecipeState = 'add' | 'settingUp' | 'on' | 'off';
 
 export type RecipeSummary = {
   id: string;

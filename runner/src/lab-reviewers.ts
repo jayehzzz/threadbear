@@ -76,6 +76,6 @@ export function reviewerLists(reviewers: unknown, panel: unknown): { labReviewer
 
 // Two entries for the same reviewer: one provider, one model (no model is
 // the provider's default).
-export function sameReviewer(a: LabReviewer, b: LabReviewer): boolean {
+function sameReviewer(a: LabReviewer, b: LabReviewer): boolean {
   return a.provider === b.provider && (a.model ?? '') === (b.model ?? '');
 }

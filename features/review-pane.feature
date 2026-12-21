@@ -85,3 +85,16 @@ Feature: A design review beside its thread
     Then the agent's marks are hidden in the review beside the thread
     When I press the pen on the review's bar
     Then the agent's marks are showing in the review beside the thread
+
+  @review.tabs
+  Scenario: Two questions share a single review draft
+    When I press "Compare 4 images"
+    And I tick "B · One picker" in the review beside the thread
+    Then the message box holds the pick "B · Account · One picker"
+    When I press "Go to Fallback"
+    Then the review is beside the thread on option "C"
+    When I tick "C · Account pools" in the review beside the thread
+    Then the message box holds both "B · Account · One picker" and "C · Fallback · Account pools"
+    When I press "Send the answers with your message"
+    Then the transcript shows my message "Review: Account picker"
+    And the review beside the thread is closed

@@ -23,6 +23,7 @@ async function setup() {
   process.env.RUNNER_KEY = OWNER;
   delete process.env.RUNNER_KEY_NEXT;
   process.env.CONVEX_SITE_URL = 'https://site.example';
+  process.env.CONVEX_CLOUD_URL = 'https://test-123.convex.cloud';
   const b = memoryBackend();
   const now = Date.now();
   await b.ctx.db.insert('tokens', { hash: await sha256(TOKEN), name: 'browser', kind: 'browser', expiresAt: now + 30 * DAY, createdAt: now });
@@ -585,7 +586,19 @@ test('one source can\'t use up the deployment\'s allowance across many pages', a
   assert.equal((await visitor(b, slugs[5]!, { op: 'add', table: 'votes', data: {} }, undefined, '198.51.100.2')).ok, true, 'others still get in');
 });
 
+test('self-hosted pages share a source until the operator trusts a replacing proxy', () => {
+  const req = new Request('https://example.org/a/x/data', { headers: { 'x-forwarded-for': '203.0.113.7' } });
+  const local = { CONVEX_CLOUD_URL: 'https://backend.example.org' };
+  assert.equal(requestSource(req, {}), '');
+  assert.equal(requestSource(req, local), '');
+  assert.equal(requestSource(req, { CONVEX_CLOUD_URL: 'https://test-123.convex.cloud.example.org' }), '');
+  assert.equal(requestSource(req, { CONVEX_CLOUD_URL: 'https://test-123.ap-southeast-2.convex.cloud' }), '203.0.113.7');
+  assert.equal(requestSource(req, { ...local, ARTIFACT_TRUST_PROXY: '1' }), '203.0.113.7');
+  assert.equal(requestSource(req, { CONVEX_CLOUD_URL: 'https://test-123.convex.cloud' }), '203.0.113.7');
+});
+
 test('a request\'s source is its forwarded address, an IPv6 one by its /56', () => {
+  process.env.CONVEX_CLOUD_URL = 'https://test-123.convex.cloud';
   const req = (xff?: string) => new Request('https://site.example/a/x/data', { method: 'POST', ...(xff ? { headers: { 'x-forwarded-for': xff } } : {}) });
   assert.equal(requestSource(req('203.0.113.7, 10.0.0.1')), '203.0.113.7');
   assert.equal(requestSource(req(' , 203.0.113.7')), '203.0.113.7');
@@ -607,8 +620,38 @@ test('a request\'s source is its forwarded address, an IPv6 one by its /56', () 
 // Daybreak 244: reads through the data URL, and the owner's writes through a
 // page, have limits too. The route plays the real HTTP handler; reads are
 // counted one in READ_SAMPLE, so Math.random decides which.
-type DataRoute = { pathPrefix?: string; method: string; handler: (ctx: unknown, req: Request) => Promise<Response> };
+type DataRoute = { path?: string; pathPrefix?: string; method: string; handler: (ctx: unknown, req: Request) => Promise<Response> };
 const dataRoute = (load('http').__default as { routes: DataRoute[] }).routes.find((r) => r.pathPrefix === '/a/' && r.method === 'POST')!;
+test('self-hosted page loads, access requests and table reads share the same source policy', async () => {
+  const { slug } = await publish(await setup(), decl({ notes: {} }));
+  const auth = (load('http').__default as { routes: DataRoute[] }).routes.find((r) => r.path === '/a/auth' && r.method === 'POST')!;
+  const sources: string[] = [];
+  const recordSource = async (_fn: unknown, args: { source: string }) => {
+    sources.push(args.source);
+    return { ok: false, status: 429, retryAfterMs: 1000 };
+  };
+  const ctx = { runMutation: recordSource, runQuery: recordSource };
+  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer example', 'x-forwarded-for': '203.0.113.7' };
+  const post = (suffix: string, data: unknown) => new Request('https://site.example/a/' + suffix, { method: 'POST', headers, body: JSON.stringify(data) });
+  const cloud = process.env.CONVEX_CLOUD_URL!;
+  const proxy = process.env.ARTIFACT_TRUST_PROXY;
+  try {
+    process.env.CONVEX_CLOUD_URL = 'http://localhost:3210';
+    delete process.env.ARTIFACT_TRUST_PROXY;
+    await auth.handler(ctx, post('auth', { slug }));
+    await dataRoute.handler(ctx, post(slug + '/access-request', { name: 'Alex' }));
+    await dataRoute.handler(ctx, post(slug + '/data', { op: 'tables' }));
+    assert.deepEqual(sources, ['', '', '']);
+    process.env.ARTIFACT_TRUST_PROXY = '1';
+    await dataRoute.handler(ctx, post(slug + '/data', { op: 'tables' }));
+    assert.equal(sources[3], '203.0.113.7');
+  } finally {
+    process.env.CONVEX_CLOUD_URL = cloud;
+    if (proxy === undefined) delete process.env.ARTIFACT_TRUST_PROXY;
+    else process.env.ARTIFACT_TRUST_PROXY = proxy;
+  }
+});
+
 function viaRoute(b: ReturnType<typeof memoryBackend>) {
   const run = (fn: unknown, args: Record<string, unknown>) => call(b.ctx, sync[String(fn).split('.').at(-1)!], args);
   const ctx = { runQuery: run, runMutation: run };

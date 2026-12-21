@@ -57,6 +57,8 @@ function setup(remoteJson: unknown = { sync: { url: URL_, runnerId: 'cb921b2447e
       if (fn === 'sync:auditRemove') return 1;
       if (fn === 'sync:listRunnerKeys') return { keys: [], rotating };
       if (fn === 'sync:setRunnerLogins') return (args.logins as unknown[]).length;
+      if (fn === 'sync:setRunnerMemoryAccess') return args.access;
+      if (fn === 'sync:listRunnerMemoryAccess') return [{ runnerId: 'cb921b2447ea', name: 'mac-mini\u001b[2J', access: 'on' }, { runnerId: 'c10udc10udc1', name: 'cloud', access: 'unset' }, { runnerId: 'de5kde5kde5k', name: 'desk', access: 'off' }];
       if (fn === 'sync:runnerLogins') return [{ runnerId: 'cb921b2447ea', name: 'mac-mini\u001b[2J', live: true, shared: [{ provider: 'claude', email: 'alex@example.com' }], claimed: [{ provider: 'claude', email: 'alex@example.com' }, { provider: 'claude', email: 'guess@\u001b]0;x' }] }];
       return [];
     },
@@ -686,4 +688,31 @@ test("a Mac whose runner.json is JSON but not an object gets nothing written ove
     assert.deepEqual(minted(s), []);
     assert.match(s.printed.join('\n'), /not an object/);
   }
+});
+
+// 16 Dec 2026: which runners get this Mac's memory is its word, set here or
+// in Settings > Runners. Never chosen gets nothing; `off` also removes the
+// copy a runner has, which is how one that was never chosen is cleared.
+test("tb runner memory lists each keyed runner's switch and sets one on or off", async () => {
+  const s = setup();
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'on'], {}, s.deps), 0);
+  assert.deepEqual(s.calls.at(-1), { fn: 'sync:setRunnerMemoryAccess', args: { key: 'owner-key', runnerId: 'cb921b2447ea', access: 'on' } });
+  assert.match(s.printed.at(-1)!, /gets this Mac's memory now/);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'c10udc10udc1', 'off'], {}, s.deps), 0);
+  assert.deepEqual(s.calls.at(-1)?.args, { key: 'owner-key', runnerId: 'c10udc10udc1', access: 'off' });
+  assert.match(s.printed.at(-1)!, /removes the copy it has/);
+  // Neither on nor off, no word, or not a runner id: refused before asking.
+  const before = s.calls.length;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'cb921b2447ea', 'unset'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', 'any', 'on'], {}, s.deps), 1);
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory', s.cfg.sync.runnerId, 'on'], {}, s.deps), 1);
+  assert.equal(s.calls.length, before);
+  s.printed.length = 0;
+  assert.equal(await runnerKeysCommand(s.cfg, ['memory'], {}, s.deps), 0);
+  const out = s.printed.join('\n');
+  assert.match(out, /cb921b2447ea {2}mac-mini.* {2}on\n/);
+  assert.match(out, /c10udc10udc1 {2}cloud {2}not chosen \(gets nothing/);
+  assert.match(out, /de5kde5kde5k {2}desk {2}off\n/);
+  assert.equal(out.includes('\u001b'), false, 'what that Mac wrote prints with no escapes');
 });

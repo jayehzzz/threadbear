@@ -6,7 +6,7 @@ import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import { SAMPLE_THREADS, WELCOME_PATCH } from '../samples.ts';
 import type { Account, EffortLevel, ImageRef, MessageOrigin, PermissionMode, Provider, ThreadStartedBy, ThreadSummary } from '../protocol.ts';
-import { ErrorCode, LIMITS, RpcError } from '../protocol.ts';
+import { ErrorCode, LIMITS, PERSISTENT_EFFORT, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
@@ -38,7 +38,7 @@ export const BOX_THREAD_LOST_NOTE = "This thread's earlier messages are gone: it
 // mode, as for one another Mac's thread asked for (fromThread). A
 // schedule's: the mode it starts the thread at, as its maker was allowed
 // to set it. Mike's own and the runner's: none.
-export function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStartedBy; creatorMode?: PermissionMode; fromThread?: true }, mode: PermissionMode): { scheduleStartCeiling?: PermissionMode } {
+function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStartedBy; creatorMode?: PermissionMode; fromThread?: true }, mode: PermissionMode): { scheduleStartCeiling?: PermissionMode } {
   const own = ceilingMode(mode);
   if (params.creatorMode !== undefined) return { scheduleStartCeiling: higherMode(ceilingMode(params.creatorMode), own) };
   if (params.fromThread || params.origin === 'schedule' || params.startedBy?.kind === 'thread' || params.startedBy?.kind === 'schedule') return { scheduleStartCeiling: own };
@@ -47,6 +47,8 @@ export function startCeiling(params: { origin?: MessageOrigin; startedBy?: Threa
 
 export const newThreadsPart = {
   create(this: Runner, params: {
+    persistentOnce?: true;
+    fastOnce?: 'claude' | 'codex';
     text: string;
     images?: ImageRef[];
     videos?: PhoneVideoInput[];
@@ -116,8 +118,13 @@ export const newThreadsPart = {
     const starters = [by?.threadId ?? (by?.kind === 'schedule' ? by.scheduledBy : undefined), ...(by?.kind === 'schedule' ? (by.editedBy ?? []) : [])];
     const outside = params.outside ?? starters.map((id) => (id ? this.threads.get(id)?.rec.outside?.source : undefined)).find(Boolean);
     const turnId = this.sendTo(st, params.text ?? '', params.images ?? [], {
+      fastOnce: params.fastOnce, persistentOnce: params.persistentOnce,
       origin: params.origin, wakeReason: params.wakeReason, scheduleId: params.scheduleId,
       ceiling: st.rec.scheduleStartCeiling,
+      // Another Mac's thread's words, whatever line they start with (a
+      // "Started by thread" brief isn't sentByAgent): not Mike's writing.
+      // Only where its runner said a thread asked (sync.ts, create).
+      ...(params.fromThread && params.startedBy ? { notOwner: true as const } : {}),
       ...(outside ? { outside } : {}),
       ...(params.videos?.length ? { videos: params.videos } : {}),
     });
@@ -252,7 +259,6 @@ export const newThreadsPart = {
     creatorMode?: PermissionMode;
     fromThread?: true;
     detached?: boolean;
-    coordinatorHelperFor?: string;
     id?: string;
     keepPick?: boolean;
   }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
@@ -277,9 +283,8 @@ export const newThreadsPart = {
     const st: ThreadState = { rec, rt: newRuntime(this.clock.now()) };
     this.threads.set(rec.id, st);
     // What Mike picked last is what the next thread starts on, so a
-    // background thread (a schedule, coordinator helper or automatic
-    // review) or a restored box thread keeps the last pick.
-    if (params.keepPick || params.origin === 'schedule' || params.coordinatorHelperFor || params.startedBy?.label === 'Review') {
+    // automatic review, schedule, or restored box thread keeps the last pick.
+    if (params.keepPick || params.origin === 'schedule' || params.startedBy?.label === 'Review') {
       /* keep the last pick */
     } else if (!poolId) this.rememberAccount(account.id);
     else if (params.poolId !== undefined) this.rememberPool(poolId);
@@ -310,7 +315,6 @@ export const newThreadsPart = {
     creatorMode?: PermissionMode;
     fromThread?: true;
     detached?: boolean;
-    coordinatorHelperFor?: string;
     id?: string;
   }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
@@ -330,9 +334,11 @@ export const newThreadsPart = {
     let accountId = params.accountId;
     let model = params.model;
     let usesFallback = false;
-    const modelFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback && !accountId);
+    const strictModel = params.origin === 'schedule' && params.modelFallback === false;
+    const scheduleFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback === true && !accountId);
+    const allowFallback = Boolean(model && !accountId && !strictModel);
     if (accountId === undefined && (params.poolId !== undefined || !peekRunnerJson(this.cfg.home).defaults?.keepAccount)) {
-      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback, provider: params.provider, onlyProvider: params.onlyProvider, probed });
+      const picked = this.pickForNew({ poolId: params.poolId, cwd, model, modelFallback: allowFallback, scheduleFallback, provider: params.provider, onlyProvider: params.onlyProvider, probed });
       if (picked) {
         ({ poolId, accountId } = picked);
         usesFallback = picked.useDefaultModel === true;
@@ -353,7 +359,7 @@ export const newThreadsPart = {
     }
     accountId ??= this.defaultAccountId();
     const account = this.accounts.get(accountId);
-    if (!account) throw new RpcError(ErrorCode.accountNotFound, `No account called ${accountId}`);
+    if (!account) throw new RpcError(ErrorCode.accountNotFound, accountId === 'codex-main' ? this.formatLoginNotice(accountId, 'codex') : `No account called ${accountId}`);
     const fallbackModel = usesFallback ? this.scheduleFallbackModel(account, this.clock.now()) : undefined;
     if (usesFallback) model = fallbackModel ?? undefined;
     this.checkProvider(account);
@@ -372,7 +378,7 @@ export const newThreadsPart = {
       cwd,
       accountId,
       ...(poolId ? { poolId } : {}),
-      ...(poolId && modelFallback ? { modelFallback: true as const } : {}),
+      ...(poolId && scheduleFallback ? { modelFallback: true as const } : poolId && strictModel && params.model ? { modelFallback: false as const } : {}),
       ...startCeiling(params, permissionMode),
       provider: account.provider,
       // None named: runner.json's default (a new install's is auto), else full.
@@ -389,13 +395,13 @@ export const newThreadsPart = {
       lastTurnCompletedSeq: 0,
       queue: [],
       pendingApprovals: [],
-      ...(params.coordinatorHelperFor ? { coordinatorHelperFor: params.coordinatorHelperFor } : {}),
     };
     const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
     const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
     if (usesFallback && fallbackModel !== null) {
       const uses = checked.model ?? account.defaultModel;
-      checked.notes.unshift(`${params.model} is unavailable in the schedule's pool, so this run uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
+      const where = params.origin === 'schedule' ? "the schedule's pool" : 'the pool';
+      checked.notes.unshift(`${params.model} is unavailable in ${where}, so this ${params.origin === 'schedule' ? 'run' : 'thread'} uses ${uses ? modelTitle(account, uses) : "the account's default model"}.`);
     }
     if (checked.model) {
       rec.model = checked.model;
@@ -452,12 +458,20 @@ export const newThreadsPart = {
     if (effort) {
       const row = modelRow(account, model ?? account.defaultModel);
       const noUltra = providerInfo(provider).effort === 'claude';
+      // Until OpenCode checks this model, let the session's own options
+      // decide. A sibling's levels say nothing about an unchecked model.
+      const pending = row && this.pendingEfforts.get(account.id)?.has(row.id);
       const hasEffortList = Boolean(account.models?.some((m) => m.effortLevels?.length));
-      const offered = (e: EffortLevel) => !(noUltra && e === 'ultra') && (row?.effortLevels ? row.effortLevels.includes(e) : !(row && hasEffortList));
+      // Persistent mode only where the model's own list says so: it can
+      // run a turn for hours, so it's never assumed for a model whose list
+      // hasn't loaded or that lists no levels.
+      const offered = (e: EffortLevel) =>
+        e === PERSISTENT_EFFORT ? row?.effortLevels?.includes(e) === true : !(noUltra && e === 'ultra') && (pending || (row?.effortLevels ? row.effortLevels.includes(e) : !(row && hasEffortList)));
       if (!offered(effort)) {
         const fallback = this.defaultEffortFor(provider);
         const next = fallback && fallback !== effort && offered(fallback) ? fallback : undefined;
-        const why = noUltra && effort === 'ultra' ? `${effortTitle(effort)} effort is Codex only` : `${row ? row.title : 'This model'} doesn't offer ${effortTitle(effort)} effort`;
+        const what = effort === PERSISTENT_EFFORT ? 'Persistent mode' : `${effortTitle(effort)} effort`;
+        const why = noUltra && effort === 'ultra' ? `${what} is Codex only` : `${row ? row.title : 'This model'} doesn't offer ${what}`;
         notes.push(`${why}, so this thread uses ${next ? `${effortTitle(next)} effort` : "the model's own level"}.`);
         effort = next;
       }

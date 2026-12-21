@@ -128,3 +128,18 @@ test("a warm-started thread another thread asked for holds its first message to 
   const turn = h.runner.threads.get(thread.id)!.rt.turn!;
   assert.equal(turn.ceilings?.get(turn.turnId), 'auto');
 });
+
+test('the starting Claude session has its exact spare ID when it requests shared tools', () => {
+  const h = setup();
+  const start = h.adapter.start.bind(h.adapter);
+  let duringStart: string | undefined;
+  h.adapter.start = (opts, sink) => {
+    duringStart = h.runner.startingSpareId;
+    return start(opts, sink);
+  };
+  const { warmId } = h.runner.warm({ cwd: h.work, permissionMode: 'full' }, 1);
+  assert.ok(warmId);
+  assert.equal(duringStart, warmId);
+  assert.equal(h.runner.startingSpareId, undefined);
+  h.runner.dropSpare();
+});

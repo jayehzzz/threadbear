@@ -1,7 +1,7 @@
 # Year-long token… for one Claude login (docs/protocol.md, Accounts,
 # "Year-long tokens"). The app runs this in Terminal, the way Sign in… runs
-# `claude auth login`: argv is the claude binary and the login's token file,
-# threadbear-token.json in its own folder. It runs `claude setup-token` in a
+# `claude auth login`: argv is the claude binary and the login folder and
+# the runner's secrets folder. It runs `claude setup-token` in a
 # pseudo-terminal, so Mike sees and answers it as usual, and picks the
 # token out of what it prints. The file (0600) holds the token and when it
 # was made; the runner passes the token to that login's CLI as
@@ -10,6 +10,7 @@
 # Not settings.json's `env`: Mike's logins share one settings.json through
 # symlinks, so a token there would sign every login in as one. Not the
 # Keychain: those entries are Claude Code's own, never read or rewritten.
+import hashlib
 import datetime
 import fcntl
 import json
@@ -21,8 +22,15 @@ import struct
 import sys
 import termios
 import tty
+import unicodedata
 
-cli, target = sys.argv[1], sys.argv[2]
+cli, login, secrets = sys.argv[1:]
+# Match runner/src/year-token.ts. Bind to this folder before sign-in starts.
+os.makedirs(login, mode=0o700, exist_ok=True)
+st = os.stat(login)
+directory = unicodedata.normalize("NFC", os.path.realpath(login))
+key = hashlib.sha256(f"{directory}:{st.st_dev}:{st.st_ino}".encode()).hexdigest()
+target = os.path.join(secrets, f"claude-year-{key}.json")
 
 captured = bytearray()
 pid, fd = pty.fork()
@@ -65,9 +73,9 @@ if not found:
     sys.exit(1)
 
 made = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+os.makedirs(secrets, mode=0o700, exist_ok=True)
 tmp = f"{target}.{os.getpid()}"
-with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
     json.dump({"token": found[-1], "madeAt": made}, f)
     f.write("\n")
 os.replace(tmp, target)

@@ -33,7 +33,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath, removeWorktree, SPARE } from './worktrees.ts';
-import { readSlots, type SlotClaim } from './slot.ts';
+import { LANDING_MARKER, readSlots, type SlotClaim } from './slot.ts';
 import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrow-marks.ts';
 import { evaluateBorrowEligibility, initBorrowReclaim, moveBorrowReclaim, rollbackPlanOf, workingBranchMatchesBorrow, type BorrowReclaimState } from './borrow-machine.ts';
 export { BORROW_FILE };
@@ -41,7 +41,7 @@ export { BORROW_FILE };
 // How long a borrow nobody's said is still theirs sits unused before it
 // goes back. A day: a thread that borrowed and is still working commits,
 // rebases or lands well inside that.
-export const BORROW_IDLE_MS = 24 * 3_600_000;
+const BORROW_IDLE_MS = 24 * 3_600_000;
 // Git's own markers of something half done in a checkout.
 const HALF_DONE = ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'sequencer', 'BISECT_LOG'];
 
@@ -70,7 +70,7 @@ export type SweepOptions = {
   cwds?: () => Promise<string[] | undefined>;
 };
 
-export type Reclaimed = { path: string; branch?: string; to: 'spare' | 'removed'; why: string; thread?: string };
+type Reclaimed = { path: string; branch?: string; to: 'spare' | 'removed'; why: string; thread?: string };
 export type SweepResult = { reclaimed: Reclaimed[]; branches: string[]; skipped: { path: string; why: string }[] };
 
 // Tests' hooks into the moments a race would hit.
@@ -79,6 +79,7 @@ export type SweepHooks = {
   beforeDetach?: () => void;
   beforeFinalCheck?: () => void;
   beforeFinalize?: () => void;
+  beforeOrphanCheck?: () => void;
 };
 
 export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hooks: SweepHooks = {}): Promise<SweepResult> {
@@ -328,12 +329,54 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
 
   // Borrow branches left behind with no checkout (their folder was reused
   // or removed by hand), all on main.
-  const out = await listCheckouts(mainCheckout);
-  const checkedOut = new Set((out ?? []).map((c) => c.branch).filter(Boolean));
   const refs = await git(mainCheckout, ['for-each-ref', '--format=%(refname:short)', `refs/heads/${BORROW_PREFIX}*`]);
+  const out = await listCheckouts(mainCheckout);
   if (out && refs.ok) {
+    hooks.beforeOrphanCheck?.();
+    // During a group check HEAD points at the combined commits. On 15 Dec
+    // the hourly sweep deleted the branch tb land needed to switch back to.
+    // Check ownership after listing refs so a new borrow can't slip in.
+    const inUse = new Set(out.map((c) => c.branch).filter(Boolean));
+    // A worktree can move between the listing and this read. Its
+    // administrative directory stays put, including both records.
+    const dirs = await git(mainCheckout, ['rev-parse', '--git-path', 'worktrees']);
+    if (!dirs.ok || !dirs.stdout.trim()) return result;
+    const root = path.resolve(mainCheckout, dirs.stdout.trim());
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return result;
+      entries = []; // A repo with no linked worktrees.
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const admin = path.join(root, entry.name);
+      // A spare has been given back, even if an old marker remains.
+      if (readPlainFile(path.join(admin, 'locked'), 8192)?.trim() === SPARE) continue;
+      const branch = readBorrower(admin)?.branch;
+      if (branch) inUse.add(branch);
+      // Older borrows may have only the group check's marker. As in
+      // landTargetFromGit, it applies only while detached.
+      const head = readHead(admin);
+      if (head?.startsWith('ref: refs/heads/')) {
+        // Between retries it can be back on its branch just for this
+        // read, detached both at the listing and again at deletion.
+        inUse.add(head.slice('ref: refs/heads/'.length));
+        continue;
+      }
+      const text = readPlainFile(path.join(admin, LANDING_MARKER), 8192);
+      if (!text) continue;
+      try {
+        const marker = JSON.parse(text) as { branch?: unknown };
+        if (typeof marker?.branch === 'string') inUse.add(marker.branch);
+      } catch {
+        // A broken marker can't put a branch back. Its borrow record
+        // still counts, and other abandoned branches can still go.
+      }
+    }
     for (const b of refs.stdout.split('\n').map((l) => l.trim()).filter(Boolean)) {
-      if (checkedOut.has(b)) continue;
+      if (inUse.has(b)) continue;
       // Asked of main itself: -d alone goes by a branch's upstream when it
       // has one, and a pushed branch's work needn't be on main.
       if (!(await landed(mainCheckout, `refs/heads/${b}`))) continue;

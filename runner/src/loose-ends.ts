@@ -160,7 +160,20 @@ export async function editedLooseEnds(edited: string[], commits: string[], skip?
     if (unpushed > 0) out.push({ kind: 'unpushed', text: `${unpushed === 1 ? '1 commit' : `${unpushed} commits`} it made in ${name} ${unpushed === 1 ? "isn't" : "aren't"} pushed` });
     out.push(...(await unmergedLooseEnds(top, pushed, prs, budget)));
   }
-  return out;
+  return onePerUrl(out);
+}
+
+// Two checkouts of one GitHub repo (a clone and a worktree of it, folders
+// named anything) found the same PR, and the card showed it twice under two
+// folder names (17 Dec 2026). The first line for each PR stays.
+function onePerUrl(ends: LooseEnd[]): LooseEnd[] {
+  const urls = new Set<string>();
+  return ends.filter((e) => {
+    if (!e.url) return true;
+    if (urls.has(e.url)) return false;
+    urls.add(e.url);
+    return true;
+  });
 }
 
 // Pushed isn't finished. On 11 Nov 2026 the examples thread (0222c475) said
@@ -224,16 +237,20 @@ async function unmergedLooseEnds(top: string, pushed: string[], prs: PrLookup, b
     // and Codex's reviews, 1 Dec 2026).
     if (own && own.state !== 'OPEN' && atTip(own) && (own.state === 'MERGED' || !upstream)) continue;
     let pr = own;
+    let prRepo = repo;
     if (own?.state !== 'OPEN' && owner && upstream && budget.lookups++ < MAX_LOOKUPS) {
       const theirs = await prs(upstream, branch, owner);
       if (theirs?.state === 'MERGED' && atTip(theirs)) continue;
       // None found, or the lookup failed: the line stays, as nothing here says it's merged.
-      if (theirs) pr = theirs;
+      if (theirs) [pr, prRepo] = [theirs, upstream];
     }
-    out.push({
-      kind: 'unmerged',
-      text: pr?.state === 'OPEN' ? `PR #${pr.number} in ${name} ${pr.isDraft ? 'is still a draft' : "isn't merged"}` : `Work it pushed to ${branch} in ${name} isn't on ${into}`,
-    });
+    if (pr?.state === 'OPEN' && prRepo) {
+      // Named by the repo the PR is in, not this checkout's folder: a
+      // worktree's folder can be called anything (17 Dec 2026).
+      const repoName = prRepo.split('/')[1];
+      const after = pr.isDraft ? 'is still a draft' : "isn't merged";
+      out.push({ kind: 'unmerged', text: `PR #${pr.number} in ${repoName} ${after}`, url: `https://github.com/${prRepo}/pull/${pr.number}`, label: `${repoName} #${pr.number}`, after });
+    } else out.push({ kind: 'unmerged', text: `Work it pushed to ${branch} in ${name} isn't on ${into}` });
   }
   return out;
 }
@@ -255,7 +272,7 @@ export type PrLookup = (repo: string, branch: string, owner: string) => Promise<
 // itself included, as opening a thread checks again every few seconds.
 const PR_TTL_MS = 60_000;
 const prCache = new Map<string, { at: number; pr: Promise<Pr | undefined> }>();
-export const githubPr: PrLookup = (repo, branch, owner) => {
+const githubPr: PrLookup = (repo, branch, owner) => {
   const key = `${repo}#${owner}:${branch}`;
   const hit = prCache.get(key);
   if (hit && Date.now() - hit.at < PR_TTL_MS) return hit.pr;

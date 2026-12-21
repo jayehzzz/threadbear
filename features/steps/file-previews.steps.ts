@@ -6,7 +6,7 @@ import { sampleOffice } from '../support/office-document.ts';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { pane, previewLine } from '../support/pane.ts';
-import { okValue } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 
 const officeFolders = new WeakMap<ThreadbearWorld, string>();
 When('I open a sample Office document in the pane', async function (this: ThreadbearWorld) {
@@ -73,7 +73,7 @@ When('I pick {string} from the pane\'s Markdown menu', async function (this: Thr
 });
 
 When('I look for {string} in the pane\'s file', async function (this: ThreadbearWorld, words: string) {
-  await this.until('a text file in the pane', (d) => ['markdown', 'code', 'text'].includes(pane(d)?.previewKind ?? '') && pane(d)?.previewText);
+  await this.until('a text file in the pane', (d) => ['markdown', 'code', 'text', 'patch'].includes(pane(d)?.previewKind ?? '') && pane(d)?.previewText);
   await this.app.do({ cmd: 'preview', find: words });
 });
 
@@ -250,6 +250,45 @@ Then('the preview has a {word} link', async function (this: ThreadbearWorld, vis
 
 Then('the preview has no web link', async function (this: ThreadbearWorld) {
   await this.until('the preview to have no web link', (d) => pane(d)?.artifactReady === true && pane(d)?.artifactUrl === null);
+});
+
+When('a reply with the live page {string} at {string} streams in', async function (this: ThreadbearWorld, title: string, relative: string) {
+  const d = await this.until('the thread and its folder', (x) => x.selection?.id && (x.composer as unknown as { cwd?: string }).cwd && x);
+  const cwd = (d.composer as unknown as { cwd: string }).cwd.replace(/\/$/, '');
+  const text = `Here is the interactive preview.\n\n![${title}](${cwd}/${relative})\n\nClick to open it beside the thread.`;
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection!.id, text, hz: 60 } });
+  await this.until('the streamed reply with its live page bar', (x) =>
+    x.transcript.rows.some((r) => r.kind === 'assistant' && r.turn === 'turn_stream' && r.text.includes(relative)),
+  );
+});
+
+const LIVE_OPEN_TIP = 'Open in the side pane (runs sealed: no internet, no other files)';
+const LIVE_SHOWN_TIP = 'Showing in the side pane';
+
+async function waitForTip(world: ThreadbearWorld, tip: string, ms = 15_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  let lastLabels: { label: string }[] = [];
+  for (;;) {
+    lastLabels = JSON.parse(await world.app.do({ cmd: 'labels' })) as { label: string }[];
+    if (lastLabels.some((l) => l.label === tip)) return;
+    if (Date.now() > deadline) {
+      throw new Error(`Never saw label "${tip}" (saw: ${lastLabels.map((l) => l.label).join(', ')})`);
+    }
+    await sleep(120);
+  }
+}
+
+When('I click the live page bar', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_OPEN_TIP);
+  await this.app.do({ cmd: 'click', tip: LIVE_OPEN_TIP });
+});
+
+Then('the live page bar shows it is open in the side pane', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_SHOWN_TIP);
+});
+
+Then('the live page bar shows it can be opened in the side pane', async function (this: ThreadbearWorld) {
+  await waitForTip(this, LIVE_OPEN_TIP);
 });
 
 When('a visitor {string} requests access to the private page {string}', async function (this: ThreadbearWorld, requesterName: string, title: string) {

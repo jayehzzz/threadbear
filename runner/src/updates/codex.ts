@@ -16,12 +16,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteFileSync, readJsonSync } from '../fsutil.ts';
+import { fetchCodexPins, isStableCodexVersion, readCodexPins } from './codex-provenance.ts';
 import { installCodexArtifacts, codexProbeEnv, pinnedCodexVersion } from './codex-artifacts.ts';
 import { CODEX_PINS } from './codex-pins.ts';
 import { CodexIntegrity, recordTestInstall, testInstallIntact } from './codex-integrity.ts';
 import { VERSION_RE, compareVersions, type Exec } from './exec.ts';
 
-export const CODEX_PACKAGE = '@openai/codex';
+const CODEX_PACKAGE = '@openai/codex';
 export const NPM_LATEST = 'https://registry.npmjs.org/@openai/codex/latest';
 
 // A's resolver (adapters/codex/appserver.ts resolveCodexBinary): from an
@@ -66,6 +67,11 @@ export class CodexCopies {
   readonly dir: string;
   private o: CodexCopiesOptions;
   private integrity = new CodexIntegrity();
+  private verified = new Map<string, Record<string, string>>();
+
+  private get platform(): string {
+    return `${this.o.platform ?? process.platform}-${this.o.arch ?? process.arch}`;
+  }
 
   constructor(o: CodexCopiesOptions) {
     this.o = o;
@@ -127,34 +133,40 @@ export class CodexCopies {
     } catch {
       return;
     }
-    const looks = [...versions].filter((v): v is string => !!v && VERSION_RE.test(v) && this.supports(v));
-    await Promise.all(looks.map((v) => this.integrity.prepare(path.join(this.dir, v), this.artifactPins(v))));
+    await Promise.all([...versions].map(async (v) => {
+      if (!v || !isStableCodexVersion(v)) return;
+      const folder = path.join(this.dir, v);
+      await this.integrity.prepare(folder, this.artifactPins(v));
+    }));
   }
 
   stopPreparing(): void {
     this.integrity.stop();
   }
 
-  supports(version: string): boolean {
-    return this.o.installArtifacts !== undefined || pinnedCodexVersion(version);
-  }
-
-  selectVersion(latest: string): string | undefined {
-    if (this.o.installArtifacts) return latest;
-    return Object.keys(CODEX_PINS).filter((v) => this.supports(v) && compareVersions(v, latest) <= 0).sort(compareVersions).at(-1);
-  }
-
   has(version: string): boolean {
-    if (!VERSION_RE.test(version) || !this.supports(version)) return false;
+    if (!VERSION_RE.test(version)) return false;
     const folder = path.join(this.dir, version);
     const intact = this.o.installArtifacts ? testInstallIntact(folder) : this.integrity.check(folder, this.artifactPins(version));
     return intact && fs.existsSync(path.join(folder, 'node_modules', ...CODEX_PACKAGE.split('/'), 'package.json'));
   }
 
+  newestPin(): string | undefined {
+    return Object.keys(CODEX_PINS).filter((v) => pinnedCodexVersion(v, this.platform)).sort(compareVersions).at(-1);
+  }
+
   // The archives this platform's install is made from, and their pins.
   private artifactPins(version: string): Record<string, string> | undefined {
-    const platform = `${this.o.platform ?? process.platform}-${this.o.arch ?? process.arch}`;
-    const pins = Object.hasOwn(CODEX_PINS, version) ? CODEX_PINS[version] : undefined;
+    const platform = this.platform;
+    // Also covers a retained version outside the startup read-ahead set.
+    if (!Object.hasOwn(CODEX_PINS, version) && !this.verified.has(version) && isStableCodexVersion(version)) {
+      try {
+        this.verified.set(version, readCodexPins(path.join(this.dir, version), version, platform));
+      } catch {
+        return undefined;
+      }
+    }
+    const pins = Object.hasOwn(CODEX_PINS, version) ? CODEX_PINS[version] : this.verified.get(version);
     if (!pins?.launcher || !pins[platform]) return undefined;
     return { launcher: pins.launcher, [platform]: pins[platform]! };
   }
@@ -217,14 +229,22 @@ export class CodexCopies {
   // makes a version current.
   async install(version: string, opts: { force?: boolean } = {}): Promise<InstallOutcome> {
     if (!VERSION_RE.test(version)) return { kind: 'failed', message: `Not a version: ${version}`, output: '' };
-    if (!this.supports(version)) return { kind: 'failed', message: `Codex ${version} is not pinned in this runner release`, output: '' };
+    if (!this.o.installArtifacts && !isStableCodexVersion(version)) return { kind: 'failed', message: 'Expected a stable Codex release', output: '' };
     fs.mkdirSync(this.dir, { recursive: true });
     const partial = path.join(this.dir, `${version}.partial`);
     fs.rmSync(partial, { recursive: true, force: true });
     let output = '';
     try {
       if (this.o.installArtifacts) await this.o.installArtifacts(partial, version);
-      else await installCodexArtifacts(partial, version, this.o.exec);
+      else {
+        if (!Object.hasOwn(CODEX_PINS, version)) {
+          const pins = await fetchCodexPins(partial, version, this.platform);
+          this.verified.set(version, pins);
+        }
+        const pins = this.artifactPins(version);
+        if (!pins) throw new Error('Missing verified Codex archive digests');
+        await installCodexArtifacts(partial, version, this.o.exec, { platform: this.platform, pins: { [version]: pins } });
+      }
 
       // Nothing extracted runs until every file matches its pinned archive.
       if (!this.o.installArtifacts && !this.integrity.check(partial, this.artifactPins(version))) return this.fail(partial, "Codex's extracted files don't match its pinned archives", output);
@@ -317,6 +337,12 @@ export class CodexCopies {
     const v = await this.verify(path.join(this.dir, version), version);
     if (!v.binary) return undefined;
     return (await this.gate(v.binary)).result;
+  }
+
+  async checkKept(version: string): Promise<InstallOutcome> {
+    const gate = await this.regate(version);
+    if (!gate) return { kind: 'failed', message: `Could not check Codex ${version}`, output: '' };
+    return gate.missing.length ? { kind: 'held', ...gate, output: '' } : { kind: 'ready', added: gate.added, output: '' };
   }
 
   // Updates the hold in place (its missing list, its thread), if it's

@@ -17,6 +17,8 @@ export type UsageLine = {
   // API. Not spent: the login's room pays for it.
   accountId?: string;
   notionalUsd?: number;
+  // Answered by a CLI started ahead of the call (Models.warm).
+  ahead?: true;
   error?: string;
 };
 

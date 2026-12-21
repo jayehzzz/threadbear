@@ -8,9 +8,11 @@ use crate::app::Threadbear;
 use crate::composer::Composer;
 use crate::prefs::{self, Prefs};
 use crate::style::{self, size};
-use crate::{call, now_ms};
+use crate::{call, icons, now_ms};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -21,11 +23,19 @@ use serde_json::{json, Value};
 use threadbear_client::runner::RpcError;
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::RunnerLogins;
-use threadbear_core::new_thread::{self as draft_rules, Draft, NewThreadPicks, RoomCard, RoomLook};
+use threadbear_core::new_thread::{
+    self as draft_rules, Draft, NewThreadPicks, PoolRoomGroup, RoomCard,
+};
+use threadbear_core::new_thread_stats::NewThreadStatsPrefs;
 use threadbear_core::reducer::ImageRef;
+
+/// Below this pane width the pool list and chart controls each get one row.
+pub(crate) const FULL_PAGE_WIDTH: f32 = 900.;
 
 /// Everything about the new thread being written; the app holds one.
 pub(crate) struct NewThreadState {
+    /// Linked only once a staged task draft is successfully sent.
+    pub(crate) task: Option<(String, String)>,
     /// The page's message box, made the first time the page shows.
     pub(crate) composer: Option<Entity<Composer>>,
     pub(crate) picks: NewThreadPicks,
@@ -43,12 +53,19 @@ pub(crate) struct NewThreadState {
     /// `threads.create` while the box still has those settings.
     pub(crate) warm_asked: Option<Value>,
     pub(crate) warm: Option<(Value, String)>,
+    /// The whole pane in unzoomed points, even when the chart is closed.
+    pub(crate) pane_width: f32,
+    pub(crate) page_scroll: ScrollHandle,
+    /// Reveal on focus or edit, leaving manual page scrolling alone in between.
+    pub(crate) reveal_caret: bool,
+    pub(crate) stats: crate::new_thread_stats::NewThreadStatsState,
 }
 
 impl NewThreadState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(saved_stats: Option<NewThreadStatsPrefs>) -> Self {
         NewThreadState {
             composer: None,
+            task: None,
             picks: NewThreadPicks::default(),
             prefs: prefs::load(),
             creating: false,
@@ -57,7 +74,15 @@ impl NewThreadState {
             focus_pending: false,
             warm_asked: None,
             warm: None,
+            pane_width: style::MAX_CONTENT_WIDTH,
+            page_scroll: ScrollHandle::new(),
+            reveal_caret: false,
+            stats: crate::new_thread_stats::NewThreadStatsState::new(saved_stats),
         }
+    }
+
+    pub(crate) fn is_compact(&self) -> bool {
+        self.pane_width < FULL_PAGE_WIDTH
     }
 
     /// Saved when something that sticks changes (a model, a login used, the
@@ -171,13 +196,7 @@ impl Threadbear {
                     .last_models
                     .get(&provider)
                     .cloned(),
-                effort: self
-                    .new_thread
-                    .prefs
-                    .remembered
-                    .last_efforts
-                    .get(&provider)
-                    .cloned(),
+                effort: self.new_thread.prefs.remembered.effort_for(&provider),
                 permission_mode: d.permission(),
                 cwd: d.cwd(),
                 ..Default::default()
@@ -212,6 +231,7 @@ impl Threadbear {
         text: String,
         images: Vec<ImageRef>,
         stored: String,
+        send_once: Option<crate::composer_send::SendOnce>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -226,6 +246,16 @@ impl Threadbear {
             cx.notify();
             return;
         }
+        // A draft staged from a task links to it only while its chip is
+        // still in the words: taking the chip out unlinks it.
+        if self
+            .new_thread
+            .task
+            .as_ref()
+            .is_some_and(|(id, _)| !text.contains(&format!("(task:{id})")))
+        {
+            self.new_thread.task = None;
+        }
         let logins = self.draft_logins();
         let runner = self.new_thread.picks.runner.clone();
         let logins_known = runner.is_none()
@@ -237,6 +267,9 @@ impl Threadbear {
         let mut params = self.with_draft(&logins, |d| {
             d.create_params(&text, image_json, !logins_known)
         });
+        if let Some(choice) = send_once {
+            choice.apply_to(&mut params);
+        }
         if let Some(runner) = &runner {
             params["runnerId"] = json!(runner);
         }
@@ -345,6 +378,9 @@ impl Threadbear {
             cx.notify();
             return;
         };
+        if let Some((id, _)) = self.new_thread.task.take() {
+            self.link_sent_task(id, &thread.id, cx);
+        }
         // Only what was sent goes; the box was locked meanwhile.
         if let Some(composer) = self.new_thread.composer.clone() {
             composer.update(cx, |c, cx| c.clear_sent_draft(&stored, window, cx));
@@ -371,7 +407,7 @@ impl Threadbear {
         }
         // The folder and a picked login or pool were for this thread; the
         // next one starts from the defaults again. The model, effort and mode
-        // stick (Remembered).
+        // stick (Remembered). One-turn options only go on the outgoing message.
         let picks = &mut self.new_thread.picks;
         *picks = NewThreadPicks {
             runner: None,
@@ -427,12 +463,18 @@ impl Threadbear {
             self.new_thread.picks.cwd = Some(cwd.to_owned());
         }
         if let Some(account) = params["accountId"].as_str() {
+            self.new_thread.picks.pin_source = params["pinSource"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| self.with_draft(&logins, |d| d.pool_id()))
+                .or_else(|| self.new_thread.picks.pin_source.clone());
             self.new_thread.picks.account = Some(account.to_owned());
             self.new_thread.picks.pool = None;
             self.new_thread.picks.provider = None;
         }
         if let Some(pool) = params["poolId"].as_str() {
             let provider = params["provider"].as_str().map(str::to_owned);
+            self.new_thread.picks.pin_source = None;
             self.new_thread.picks.account = None;
             self.new_thread.picks.pool = Some(pool.to_owned());
             self.new_thread.picks.provider = provider.clone();
@@ -499,6 +541,7 @@ impl Threadbear {
             cx.notify();
             return;
         }
+        picks.pin_source = None;
         picks.runner = runner.clone();
         picks.cwd = None;
         picks.account = None;
@@ -917,12 +960,8 @@ impl Threadbear {
 
     // ---- Drawing ----
 
-    /// The page: the box about 40% of the way down, the heading above it and
-    /// the note under it (ComposerPlacement). One layout for any window: the
-    /// box's top is placed rather than its middle, so it grows downwards as
-    /// Mike types instead of creeping up the pane. Unlike ComposerPlacement
-    /// it doesn't measure the heading and note to stop them being cut off in a
-    /// very short window; the window's minimum height keeps them on screen.
+    /// The box grows down from its usual position until the cards reach
+    /// the chart. Then the space above the heading gives way first.
     pub(crate) fn render_new_page(
         &mut self,
         window: &mut Window,
@@ -930,6 +969,7 @@ impl Threadbear {
     ) -> AnyElement {
         let composer = self.ensure_new_composer(window, cx);
         if std::mem::take(&mut self.new_thread.focus_pending) {
+            self.new_thread.reveal_caret = true;
             // After the frame: focusing is for the next render, not this one.
             let target = composer.clone();
             window.defer(cx, move |window, cx| {
@@ -947,11 +987,11 @@ impl Threadbear {
             .as_deref()
             .map(|id| self.runner_name_of(id));
         let now = threadbear_core::sidebar::local_now();
-        let (note, note_tip, rooms) = self.with_draft(&logins, |d| {
+        let (note, note_tip, pool_groups) = self.with_draft(&logins, |d| {
             (
                 d.note(runner_name.as_deref(), logins_known),
                 d.note_tip(runner_name.as_deref()),
-                d.room_cards(&now),
+                d.pool_room_groups(&now),
             )
         });
         let project = self
@@ -988,48 +1028,106 @@ impl Threadbear {
                 s.child(div().text_size(px(size::LABEL)).text_color(danger).child(e))
             })
             .child(note_text)
-            .when(!rooms.is_empty(), |s| {
-                s.child(self.render_room_cards(rooms, cx))
+            .when(!pool_groups.is_empty(), |s| {
+                s.child(self.render_pool_room_groups(pool_groups, cx))
             });
-        // The composer's place: the box's top at 40% of the pane, less half
-        // an empty box (ComposerPlacementMath.composerTop). The heading sits
-        // 18 pt above the box and the note 2 pt below the box's frame.
-        // Coming up: a quick fade from a few points below (open_motion.rs).
-        // The box takes typing from the first frame.
         let (opacity, rise) = self
             .opening
             .page(cx.reduce_motion(), window)
             .unwrap_or((1., 0.));
         let box_marker = self.opening.box_marker();
-        div()
+        let composer_top = if self.new_thread.stats.prefs.open {
+            0.30
+        } else {
+            0.40
+        };
+        let stats_horizon = self.render_new_thread_stats(cx);
+        let app = cx.entity().downgrade();
+        let width = self.new_thread.pane_width;
+        // Keep the old box position (30% or 40% minus 56 points) when
+        // there's room. The heading stays in flow so it can wrap at high zoom.
+        let top_padding = 12.;
+        let heading_line = 30.;
+        let heading_gap = 18.;
+        let offset = 56. + top_padding + heading_line + heading_gap;
+        let reveal = std::mem::take(&mut self.new_thread.reveal_caret).then(|| {
+            (
+                composer.read(cx).input.clone(),
+                self.new_thread.page_scroll.clone(),
+            )
+        });
+        let page = v_flex()
+            .id("new-thread-page")
             .relative()
-            .size_full()
-            .overflow_hidden()
+            .overflow_x_hidden()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .child(
+                div()
+                    .h(relative(composer_top))
+                    .min_h(px(offset))
+                    .mb(px(-offset))
+                    .flex_shrink(1.),
+            )
             .child(
                 v_flex()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(relative(0.4))
-                    .mt(px(-56. + rise))
+                    .w_full()
+                    .flex_none()
+                    .pt(px(top_padding + rise))
                     .opacity(opacity)
-                    .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom_full()
-                                    .pb(px(18.))
-                                    .child(heading),
-                            )
-                            .child(composer)
-                            .child(box_marker),
-                    )
+                    .child(heading.pb(px(heading_gap)).line_height(px(heading_line)))
+                    .child(div().relative().w_full().child(composer).child(box_marker))
                     .child(notes),
+            )
+            .child(div().flex_1().min_h(px(16.)))
+            .child(stats_horizon);
+        crate::highlights::with_scroll_bar(page, &self.new_thread.page_scroll, "new-thread-bar")
+            .size_full()
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        // Read the caret after the textarea has laid out and
+                        // scrolled its own text. At high zoom even the box
+                        // itself can be taller than the page.
+                        if let Some((layout, scroll)) = reveal.and_then(|(input, scroll)| {
+                            Some((input.read(cx).prepaint_caret_geometry()?, scroll))
+                        }) {
+                            let caret = layout.cursor_bounds();
+                            let input = layout.input_bounds();
+                            let (top, bottom) = if input.size.height <= bounds.size.height {
+                                (input.top(), input.bottom())
+                            } else {
+                                // The field may itself have been scrolled away
+                                // from the caret. Keep the page on the field.
+                                let y = (caret.top() + layout.scroll_offset().y).clamp(
+                                    input.top(),
+                                    (input.bottom() - caret.size.height).max(input.top()),
+                                );
+                                (y, y + caret.size.height)
+                            };
+                            let dy = (bounds.top() - top).max(px(0.))
+                                + (bounds.bottom() - bottom).min(px(0.));
+                            if dy != px(0.) {
+                                scroll.set_offset(scroll.offset() + point(px(0.), dy));
+                                window.request_animation_frame();
+                            }
+                        }
+                        let next = f32::from(bounds.size.width) / style::zoom_scale();
+                        if (next - width).abs() > 0.5 {
+                            // Invalidate after prepaint, even with Reduce Motion.
+                            window.defer(cx, move |_, cx| {
+                                app.update(cx, |t, cx| {
+                                    t.new_thread.pane_width = next;
+                                    cx.notify();
+                                })
+                                .ok();
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
             )
             .into_any_element()
     }
@@ -1095,6 +1193,7 @@ impl Threadbear {
         match icon {
             Some(icon) if icon.image_path.is_some() => img(crate::fit_picture::icon_source(
                 icon.image_path.as_deref().unwrap_or_default(),
+                Some(side),
             ))
             .size(px(side))
             .rounded(px(4.))
@@ -1124,50 +1223,237 @@ impl Threadbear {
         }
     }
 
-    /// The logins' cards (`NewThreadNote`'s grid), adaptive like its
-    /// LazyVGrid: 140 wide at least, 200 at most, filling the row.
-    fn render_room_cards(
+    fn render_pool_room_groups(
         &mut self,
-        rooms: Vec<RoomCard>,
+        mut groups: Vec<PoolRoomGroup>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
+        let compact = self.new_thread.is_compact();
+        let show_labels = groups.iter().any(|g| !g.title.is_empty());
+        let inset = if compact { 16. } else { 24. };
+        let mut menu = None;
+        if compact && groups.len() > 1 {
+            // A pin clears the pool, so find the row that contains the login.
+            let source = self.new_thread.picks.pin_source.as_deref();
+            let index = groups
+                .iter()
+                .position(|g| g.active)
+                .or_else(|| {
+                    groups.iter().position(|g| {
+                        Some(g.id.as_str()) == source && g.cards.iter().any(|c| c.selected)
+                    })
+                })
+                .or_else(|| {
+                    groups
+                        .iter()
+                        .position(|g| g.cards.iter().any(|c| c.selected))
+                })
+                .unwrap_or_default();
+            let choices: Vec<_> = groups
+                .iter()
+                .map(|g| (g.id.clone(), g.title.clone(), g.active))
+                .collect();
+            let group = groups.remove(index);
+            let app = cx.entity().downgrade();
+            menu = Some(
+                crate::highlights::tipped_as(
+                    div().id("new-thread-pool"),
+                    "Choose a pool for this thread",
+                    Role::GenericContainer,
+                )
+                .child(crate::popup_host::dropdown_button(
+                    "new-thread-pools",
+                    Button::new("new-thread-pool-btn")
+                        .label(group.title.clone())
+                        .ghost()
+                        .compact()
+                        .xsmall()
+                        .max_w(px(78.))
+                        .dropdown_caret(true),
+                    px(170.),
+                    move |mut menu, _, _, _| {
+                        menu = menu.scrollable(true).max_h(px(360.));
+                        for (id, title, active) in &choices {
+                            let (app, id) = (app.clone(), id.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(title.clone()).checked(*active).on_click(
+                                    move |_, _, cx| {
+                                        app.update(cx, |t, cx| {
+                                            t.change_new_draft(&json!({"poolId": id}), cx)
+                                        })
+                                        .ok();
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    },
+                )),
+            );
+            groups = vec![group];
+        }
+        let label_width = if menu.is_some() { 88. } else { 58. };
+        let available = self.new_thread.pane_width.min(style::MAX_CONTENT_WIDTH)
+            - 2. * inset
+            - if show_labels { label_width + 10. } else { 0. };
+        let accent = style::accent(cx);
+        let secondary = style::secondary_text(cx);
+        let faint = style::faint_text(cx);
+        v_flex()
+            .id("new-thread-room-groups")
+            .test_support()
             .w_full()
             .max_w(px(style::MAX_CONTENT_WIDTH))
-            .px(px(24.))
-            .flex()
-            .flex_wrap()
+            .px(px(inset))
             .gap(px(8.))
-            .children(
-                rooms
-                    .into_iter()
-                    .map(|room| self.render_room_card(room, cx)),
-            )
+            .children(groups.into_iter().map(|mut group| {
+                let hidden = if compact {
+                    group.take_overflow(available)
+                } else {
+                    Vec::new()
+                };
+                let active = group.active;
+                let title = group.title;
+                let id = group.id;
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .when(show_labels, |row| {
+                        row.child(
+                            h_flex()
+                                .w(px(label_width))
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.))
+                                .when(active, |l| {
+                                    l.child(
+                                        div().flex_none().size(px(5.)).rounded_full().bg(accent),
+                                    )
+                                })
+                                .child(match menu.take() {
+                                    Some(selector) => selector.into_any_element(),
+                                    None => div()
+                                        .text_size(px(11.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if active { secondary } else { faint })
+                                        .truncate()
+                                        .child(title)
+                                        .into_any_element(),
+                                }),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .when(!compact, |row| row.flex_wrap())
+                            .gap(px(if compact { 6. } else { 7. }))
+                            .children(
+                                group
+                                    .cards
+                                    .into_iter()
+                                    .map(|room| self.render_room_card(room, id.clone(), cx)),
+                            )
+                            .when(!hidden.is_empty(), |row| {
+                                row.child(Self::render_more_logins(id, hidden, cx))
+                            }),
+                    )
+            }))
     }
 
-    /// `AccountRoomCard`: its name, a bar of the tighter window, and
-    /// "5h 89% · week 78% left". A click pins the draft to that login.
-    fn render_room_card(&mut self, room: RoomCard, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_more_logins(
+        source: String,
+        hidden: Vec<RoomCard>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let app = cx.entity().downgrade();
+        crate::popup_host::dropdown_button(
+            "more-logins",
+            Button::new("more-logins-btn")
+                .label(format!("+{}", hidden.len()))
+                .small()
+                .compact()
+                .ghost()
+                .tooltip("Show the remaining logins in this pool"),
+            px(230.),
+            move |mut menu, _, _, _| {
+                menu = menu.scrollable(true).max_h(px(360.));
+                for card in &hidden {
+                    let (app, id, source) = (app.clone(), card.id.clone(), source.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{} · {}", card.label, card.line))
+                            .icon(icons::provider_mark(&card.provider))
+                            .on_click(move |_, _, cx| {
+                                app.update(cx, |t, cx| t.pin_room_card(&id, &source, cx))
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            },
+        )
+    }
+
+    fn pin_room_card(&mut self, id: &str, source: &str, cx: &mut Context<Self>) {
+        self.new_thread.picks.pin_source = Some(source.to_owned());
+        self.new_thread.picks.pool = None;
+        self.new_thread.picks.provider = None;
+        self.new_thread.picks.account = Some(id.to_owned());
+        cx.notify();
+    }
+
+    /// Compact login pill: provider logo left of name, dual 5-hour + weekly
+    /// micro-bars (calm neutral grey when empty, never red), rich hover tip.
+    /// A click pins the draft to that login.
+    fn render_room_card(
+        &mut self,
+        room: RoomCard,
+        source: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let id = room.id.clone();
         let tip = room.tooltip.clone();
-        let (selected, fraction, look) = (room.selected, room.fraction, room.look);
-        let fill = match look {
-            RoomLook::Blocked => style::failed(cx),
-            RoomLook::Low => style::needs_you(cx),
-            RoomLook::Ample => style::primary_opacity(cx, 0.4),
-        };
-        let line_color = if look == RoomLook::Blocked {
-            style::failed(cx)
+        let selected = room.selected;
+        let five_hour = room.five_hour;
+        let weekly = room.weekly;
+        let fully_empty = weekly.is_some_and(|w| w < 0.01) && five_hour.is_none_or(|f| f < 0.01);
+
+        let bar_track = style::primary_opacity(cx, 0.09);
+        let bar_5h_track = style::primary_opacity(cx, 0.07);
+        let bar_fill = style::primary_opacity(cx, 0.50);
+        let bar_5h_fill = style::primary_opacity(cx, 0.80);
+        let unknown_track = style::primary_opacity(cx, 0.06);
+
+        let icon_color = if fully_empty {
+            style::primary_opacity(cx, 0.30)
         } else {
-            style::secondary_text(cx)
+            style::primary_opacity(cx, 0.68)
+        };
+        let name_color = if fully_empty {
+            style::primary_opacity(cx, 0.42)
+        } else {
+            cx.theme().foreground.opacity(0.88)
         };
         let (hover, background, edge) = (
-            style::primary_opacity(cx, 0.05),
-            style::primary_opacity(cx, if selected { 0.07 } else { 0.025 }),
+            style::primary_opacity(cx, 0.065),
             if selected {
-                style::accent(cx).opacity(0.7)
+                style::accent(cx).opacity(0.11)
+            } else if fully_empty {
+                style::primary_opacity(cx, 0.018)
             } else {
-                style::primary_opacity(cx, 0.06)
+                style::primary_opacity(cx, 0.032)
+            },
+            if selected {
+                style::accent(cx).opacity(0.65)
+            } else if fully_empty {
+                style::primary_opacity(cx, 0.045)
+            } else {
+                style::primary_opacity(cx, 0.068)
             },
         );
         v_flex()
@@ -1180,13 +1466,16 @@ impl Threadbear {
                 Toggled::False
             })
             .aria_label(tip.clone())
-            .flex_1()
-            .flex_basis(px(140.))
-            .max_w(px(200.))
+            .min_w(px(if self.new_thread.is_compact() {
+                76.
+            } else {
+                96.
+            }))
+            .max_w(px(160.))
             .gap(px(5.))
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(8.))
+            .px(px(9.))
+            .py(px(6.))
+            .rounded(px(9.))
             .bg(background)
             .when(!selected, |s| s.hover(move |s| s.bg(hover)))
             .border_1()
@@ -1194,60 +1483,73 @@ impl Threadbear {
             .cursor_pointer()
             .tip(tip)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                // Pins the draft to that login, like the picker's "Pin to a login".
-                this.new_thread.picks.pool = None;
-                this.new_thread.picks.provider = None;
-                this.new_thread.picks.account = Some(id.clone());
-                cx.notify();
+                this.pin_room_card(&id, &source, cx);
             }))
             .child(
                 h_flex()
-                    .items_baseline()
-                    .gap(px(6.))
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        icons::provider_mark(&room.provider)
+                            .with_size(px(11.))
+                            .text_color(icon_color),
+                    )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(cx.theme().foreground)
+                            .text_color(name_color)
                             .truncate()
                             .child(room.label),
-                    )
-                    .when_some(room.note, |s, note| {
-                        s.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(style::tertiary_label(cx))
-                                .truncate()
-                                .child(note),
-                        )
-                    }),
+                    ),
             )
             .child(
-                div()
-                    .relative()
+                v_flex()
                     .w_full()
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(style::primary_opacity(cx, 0.08))
-                    .when_some(fraction, |s, fraction| {
-                        s.child(
+                    .gap(px(2.5))
+                    .when_some(five_hour, |bars, frac| {
+                        bars.child(
                             div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .bottom_0()
-                                .w(relative(fraction as f32))
+                                .relative()
+                                .w_full()
+                                .h(px(2.))
                                 .rounded_full()
-                                .bg(fill),
+                                .bg(bar_5h_track)
+                                .when(frac > 0.005, |t| {
+                                    t.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .bottom_0()
+                                            .w(relative(frac as f32))
+                                            .rounded_full()
+                                            .bg(bar_5h_fill),
+                                    )
+                                }),
                         )
+                    })
+                    .child(match weekly {
+                        Some(frac) => div()
+                            .relative()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(bar_track)
+                            .when(frac > 0.005, |t| {
+                                t.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .bottom_0()
+                                        .w(relative(frac as f32))
+                                        .rounded_full()
+                                        .bg(bar_fill),
+                                )
+                            }),
+                        None => div().w_full().h(px(3.)).rounded_full().bg(unknown_track),
                     }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(line_color)
-                    .truncate()
-                    .child(room.line),
             )
     }
 }
@@ -1323,12 +1625,13 @@ pub(crate) fn automation(
                     t.new_thread.picks.cwd = Some(cwd.to_owned());
                 }
                 if let Some(account) = cmd["account"].as_str() {
-                    t.new_thread.picks.account = Some(account.to_owned());
+                    t.change_new_draft(&json!({"accountId": account}), cx);
                 }
                 // A pool picked for the draft (null: back to the folder's or
                 // the last one), and which of a mixed pool's providers. Both
                 // unpin it, as the Swift `options` does.
                 if let Some(pool) = cmd.get("pool") {
+                    t.new_thread.picks.pin_source = None;
                     t.new_thread.picks.pool = pool.as_str().map(str::to_owned);
                     t.new_thread.picks.account = None;
                 }
@@ -1380,9 +1683,7 @@ fn new_thread_dump_line(app: &Entity<Threadbear>, cx: &App) -> String {
             .new_thread
             .prefs
             .remembered
-            .last_efforts
-            .get(&provider)
-            .cloned()
+            .effort_for(&provider)
             .unwrap_or_else(|| "default".to_owned());
         let ask = d.permission() == "ask";
         format!(

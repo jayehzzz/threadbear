@@ -42,7 +42,7 @@ const fold = (p: string) => (FOLD ? p.toLowerCase() : p);
 
 // At most this many tracked files under node_modules are followed, and
 // submodules this deep; a repo that commits more can't be checked.
-export const MAX_TRACKED_PACKAGE_FILES = 100;
+const MAX_TRACKED_PACKAGE_FILES = 100;
 const MAX_SUBMODULE_DEPTH = 8;
 const MAX_SUBMODULES = 50;
 

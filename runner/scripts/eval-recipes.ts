@@ -4,11 +4,10 @@
 //   npm run eval:recipes -- show-a-few-options
 //   npm run eval:recipes -- show-a-few-options --case gpui-canvas-reframer
 //   npm run eval:recipes -- --provider gemini|claude|codex|opencode --model <id>
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileOptions } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { BUILTIN_RECIPES_DIR, readRecipes } from '../src/recipes.ts';
 import {
   buildEvalPrompt,
@@ -19,7 +18,15 @@ import {
   type RecipeEvalCase,
 } from '../src/recipe-evals.ts';
 
-const execFileAsync = promisify(execFile);
+function execFileAsync(file: string, args: string[], options: ExecFileOptions): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, options, (err, stdout, stderr) => {
+      if (err) reject(err);
+      else resolve({ stdout: String(stdout), stderr: String(stderr) });
+    });
+    child.stdin?.end();
+  });
+}
 
 type Provider = 'gemini' | 'claude' | 'codex' | 'opencode';
 

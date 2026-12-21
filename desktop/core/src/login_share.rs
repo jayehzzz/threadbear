@@ -1,4 +1,4 @@
-// Use this Mac's Claude logins on another runner, from the Runners panel
+// Use this Mac's Claude logins on another runner, from Settings > Runners
 // (docs/protocol/settings.md, Accounts, "This Mac's logins on another
 // runner"; `runners.sharedLogins` and `runners.shareLogins`). On, the main
 // Mac's runner sends its Claude logins that have year-long tokens to that

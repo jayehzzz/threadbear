@@ -100,7 +100,7 @@ public struct MessageHistory: Sendable, Equatable {
     /// knows, so it costs nothing per update.
     static func bytes(of m: PhoneMessage) -> Int {
         var n = 64 + m.text.utf8.count + (m.origin?.utf8.count ?? 0) + (m.toolKind?.utf8.count ?? 0) + (m.turn?.utf8.count ?? 0)
-        n += (m.buttons?.count ?? 0) * 256 + (m.wokeBy?.count ?? 0) * 256
+        n += (m.buttons?.count ?? 0) * 256 + (m.wokeBy?.count ?? 0) * 256 + (m.noteCard == nil ? 0 : 256)
         return n
     }
 

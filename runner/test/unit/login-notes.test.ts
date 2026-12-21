@@ -7,14 +7,30 @@
 // phone's search and a shared page never do.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { toMessageDoc } from '../../src/sync.ts';
+import { noteCard, type NoteCard } from '../../src/note-card.ts';
 import { archivedNote, hibernatedNote, scheduledNote, unarchivedNote, unscheduledNote, wokenNote } from '../../src/place-notes.ts';
 import { relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
-import { call, load } from '../helpers/convex-memory.ts';
+import { call, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
 import { threeWays } from '../helpers/routes.ts';
 
 const MOVED = 'Moved to alex@example.org: alex@example.net hit its 5-hour limit, back at 11:30 am.';
 const at = (s: number) => new Date(Date.parse('2026-11-13T02:00:00Z') + s * 1000).toISOString();
+
+test('the login notice survives a successful retry without sharing the CLI error', () => {
+  const loginNotice = 'Login unavailable on Cloud. Sign in to Codex there, then send your message again.';
+  const error = { type: 'error' as const, message: 'private detail', seq: 2, ts: at(2), threadId: 't', turnId: 'aaaa1111' };
+  assert.equal(toMessageDoc('t', error), undefined);
+  const row = toMessageDoc('t', { ...error, loginNotice })!;
+  assert.equal(row.text, loginNotice);
+  const events = relayEvents('t', [
+    { seq: 1, role: 'user', text: 'Start', turn: 'aaaa1111', at: at(1) },
+    row,
+    { seq: 3, role: 'user', text: 'Retry', turn: 'bbbb2222', at: at(3) },
+  ], { runnerId: 'cloud', status: 'idle' }, [], false, 'Cloud') as Record<string, unknown>[];
+  assert.deepEqual(events.filter((e) => e.type === 'turn.completed').map((e) => e.outcome), ['failed', 'completed']);
+});
 
 test('a move to or from Hibernating or the archive goes up as a note row too, as the Mac shows it', () => {
   const note = (text: string) => toMessageDoc('t1', { type: 'system.note', seq: 8, ts: at(0), threadId: 't1', text } as never);
@@ -25,13 +41,13 @@ test('a move to or from Hibernating or the archive goes up as a note row too, as
     unarchivedNote({ who: 'threadbear', now: Date.parse(at(0)), timeZone: 'UTC' }),
     scheduledNote({ now: Date.parse(at(0)), timeZone: 'UTC' }),
     unscheduledNote({ now: Date.parse(at(0)), timeZone: 'UTC' }),
-  ]) assert.deepEqual(note(text), { threadId: 't1', seq: 8, role: 'note', text, at: at(0) }, text);
+  ]) assert.deepEqual(note(text), { threadId: 't1', seq: 8, role: 'note', text, noteCard: noteCard(text), at: at(0) }, text);
   assert.equal(note('Resumed session'), undefined);
 });
 
 test("a login's note goes up as a note row, and no other note does", () => {
   const note = (fields: Record<string, unknown>) => toMessageDoc('t1', { type: 'system.note', seq: 7, ts: at(0), threadId: 't1', ...fields } as never, (t) => t.replace('sk-secret', '[key]'));
-  assert.deepEqual(note({ text: MOVED, login: true }), { threadId: 't1', seq: 7, role: 'note', text: MOVED, at: at(0) });
+  assert.deepEqual(note({ text: MOVED, login: true }), { threadId: 't1', seq: 7, role: 'note', text: MOVED, noteCard: noteCard(MOVED), at: at(0) });
   assert.equal(note({ text: 'Resumed session' }), undefined);
   assert.equal(note({ text: 'Background command stopped', wake: true }), undefined);
   // Scrubbed and cut, as every row is; its turn kept when it has one.
@@ -40,6 +56,27 @@ test("a login's note goes up as a note row, and no other note does", () => {
   assert.equal(long.text.length, 500);
   assert.equal(long.turn, 'abcdef12');
   assert.equal(note({ text: '  ', login: true }), undefined);
+  // Its card is read from the words as they go: scrubbed and cut.
+  assert.deepEqual(long.noteCard, noteCard(long.text));
+  assert.doesNotMatch(JSON.stringify(long.noteCard), /sk-secret/);
+});
+
+// What each note's pill shows on the phones and the website, case for case
+// with the desktop's note_view (desktop/core/src/reducer/note_view.rs).
+type CardCase = { name: string; input: string; expect: NoteCard; differs?: Record<string, string> };
+const cards = JSON.parse(fs.readFileSync(new URL('../../../shared/cases/note-cards.json', import.meta.url), 'utf8')) as { cases: CardCase[] };
+for (const c of cards.cases) {
+  if (c.differs?.runner) continue;
+  test(`note card: ${c.name}`, () => assert.deepEqual(noteCard(c.input), c.expect));
+}
+
+test('a note card is the same read from surrounding spaces, and a detail is never over 56 characters and its "…"', () => {
+  for (const c of cards.cases) {
+    assert.deepEqual(noteCard(`  ${c.input}\n`), noteCard(c.input), c.name);
+    const card = noteCard(c.input);
+    if (card.detail) assert.ok([...card.detail].length <= 57, c.name);
+    assert.ok(card.headline.trim(), c.name);
+  }
 });
 
 test('another Mac plays a note row as the note it was, between the turns', () => {
@@ -149,4 +186,41 @@ test('through the backend: the other Mac gets the note, the phone and the websit
   const shared = (await call(b.ctx, load('share').view, { slug: 'link1', limit: 30 })) as { messages: { role: string; text: string }[] };
   assert.ok(shared.messages.length > 0);
   assert.equal(shared.messages.some((m) => m.role === 'note' || m.text.includes('alex@example')), false);
+});
+
+// The backend keeps a card only on a note, with a kind the apps know ("other"
+// for one it doesn't, so a newer runner's batch isn't refused), its words
+// cut to fit, from the owner's key and a runner key's alike (convex/sync.ts
+// fitNoteCard).
+test("the backend keeps a note's card fitted, and only on a note", async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  delete process.env.RUNNER_KEY_NEXT;
+  const b = memoryBackend();
+  const sync = load('sync');
+  const phone = load('phone');
+  const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
+  await b.ctx.db.insert('tokens', { hash: await sha256('phone-token'), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
+  await call(b.ctx, sync.upsertThreads, { key: 'owner-key', threads: [{ threadId: 'A', runnerId: 'laptop000001', ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+  const card = noteCard(MOVED);
+  const many = Array.from({ length: 20 }, (_, i) => ({ label: `L${i}`, value: 'v'.repeat(2000) }));
+  await call(b.ctx, sync.appendMessages, {
+    key: 'owner-key',
+    messages: [
+      { threadId: 'A', seq: 1, role: 'note', text: MOVED, noteCard: card, at: at(1) },
+      { threadId: 'A', seq: 2, role: 'note', text: 'Something new.', noteCard: { kind: 'sparkles', headline: 'Something new', warning: false }, at: at(2) },
+      { threadId: 'A', seq: 3, role: 'user', text: 'Hi', noteCard: card, at: at(3) },
+      { threadId: 'A', seq: 4, role: 'note', text: 'Long.', noteCard: { kind: 'login', headline: 'h'.repeat(1000), detail: 'd'.repeat(1000), facts: [...many, { label: '', value: 'x' }] }, at: at(4) },
+      { threadId: 'A', seq: 5, role: 'note', text: 'Blank.', noteCard: { kind: 'login', headline: '  ' }, at: at(5) },
+    ],
+  });
+  const rows = (await call(b.ctx, phone.messages, { token: 'phone-token', threadId: 'A', notes: true })).messages as { seq: number; noteCard?: { headline: string; detail: string; facts: { value: string }[] } }[];
+  const bySeq = new Map(rows.map((r) => [r.seq, r.noteCard]));
+  assert.deepEqual(bySeq.get(1), card);
+  assert.deepEqual(bySeq.get(2), { kind: 'other', headline: 'Something new' });
+  assert.equal(bySeq.get(3), undefined);
+  const long = bySeq.get(4)!;
+  assert.ok(Buffer.byteLength(long.headline) <= 200 && Buffer.byteLength(long.detail) <= 300);
+  assert.equal(long.facts.length, 8);
+  assert.ok(long.facts.every((f) => Buffer.byteLength(f.value) <= 500));
+  assert.equal(bySeq.get(5), undefined);
 });

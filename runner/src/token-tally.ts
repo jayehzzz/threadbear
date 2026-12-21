@@ -2,8 +2,10 @@
 // charts (docs/protocol/settings.md, "Usage history"). Read from the CLIs' own
 // transcripts, so turns run outside Threadbear count too: Claude's
 // <configDir>/projects/**/*.jsonl, Codex's <configDir>/sessions and
-// archived_sessions, and OpenCode's $XDG_DATA_HOME/opencode/opencode.db
-// (read-only, assistant steps' tokens, model and estimated USD cost only).
+// archived_sessions, OpenCode's $XDG_DATA_HOME/opencode/opencode.db
+// (read-only, assistant steps' tokens, model and estimated USD cost only),
+// Grok's sessions' usage.json and Antigravity's conversation files
+// (token-tally-acp.ts).
 // Only what's new since the last look is read, and the hourly totals and
 // where it got to in each file are kept in <data dir>/token-tally.json, so a
 // restart doesn't read everything again. The Claude and Codex parsing follows
@@ -18,14 +20,17 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import crypto from 'node:crypto';
 import { readJsonSync } from './fsutil.ts';
+import { agyConversationFiles, grokUsageFiles, readAgyCalls, readGrokUsage, type Spent, type TallyFileStat } from './token-tally-acp.ts';
 
 export const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-// How far back a file nobody has read yet is worth reading.
-export const FIRST_READ_DAYS = 14;
-// Hours older than this are dropped.
-export const KEEP_DAYS = 15;
-export const PASS_INTERVAL_MS = 60_000;
+// How far back a file nobody has read yet is worth reading: the Usage
+// panel's longest range, 90 days.
+const FIRST_READ_DAYS = 91;
+// Hours older than this are dropped. Keep this fork's previous cursors and
+// cumulative totals so extending the chart cannot count old usage twice.
+const KEEP_DAYS = 92;
+const PASS_INTERVAL_MS = 60_000;
 const CHUNK = 4 * 1024 * 1024;
 const OPENCODE_BATCH = 200;
 const OPENCODE_PENDING_TTL_MS = 2 * HOUR_MS;
@@ -79,7 +84,9 @@ type Cursor = {
   account: string;
   size: number;
   mtimeMs: number;
-  offset: number; // the end of the last whole line read
+  // The end of the last whole line read. Grok: the last turn counted.
+  // Antigravity: the next row to read.
+  offset: number;
   // Claude: the newest message ids, with what each has counted so far, the
   // hour and model it went into.
   ids?: [string, number, string, ...Counts][];
@@ -91,6 +98,8 @@ type Cursor = {
 
 type TallyFile = {
   version: 2 | 3 | 4 | 5;
+  // KEEP_DAYS when it was written; absent means 15.
+  keepDays?: number;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
@@ -125,7 +134,7 @@ export class TokenTally {
   private accounts: () => TallyAccount[];
   private hours = new Map<string, Map<number, Counts>>();
   private modelHours = new Map<string, Map<string, Map<number, Counts>>>();
-  // Cumulative counts survive the 15-day hourly-history pruning window.
+  // Cumulative counts survive hourly-history pruning.
   private lifetime = new Map<string, Map<string, Counts>>();
   private trackedSince: number | null = null;
   private spend = new Map<string, Map<string, SpendBucket>>();
@@ -328,6 +337,15 @@ export class TokenTally {
     const keepFrom = now - KEEP_DAYS * DAY_MS;
     const seenRoots = new Set<string>();
     const seenFiles = new Set<string>();
+    // One conversation may have both a model-named transcript and a database
+    // with aggregate usage. Keep whichever source we already counted. A new
+    // conversation uses its transcript first when both files are present.
+    const agySources = new Map<string, string>();
+    for (const [file, cursor] of this.cursors) {
+      if (!cursor.offset) continue;
+      const id = agyConversationId(file);
+      if (id) agySources.set(id, file);
+    }
     for (const account of this.accounts()) {
       if (account.provider === 'opencode') {
         const dbPath = this.opencodeDb ?? defaultOpencodeDb();
@@ -343,7 +361,12 @@ export class TokenTally {
         if (this.stopped) return;
         continue;
       }
-      // Other ACP agents keep no transcripts in a form this can read.
+      if (account.provider === 'grok') {
+        await this.readAcpRoots(account, [path.join(account.configDir, 'sessions')], seenRoots, agySources, firstCutoff, keepFrom);
+        if (this.stopped) return;
+        continue;
+      }
+      // Cursor keeps no transcripts in a form this can read.
       if (account.provider !== 'claude' && account.provider !== 'codex' && account.provider !== 'antigravity') continue;
       const roots =
         account.provider === 'codex'
@@ -369,13 +392,23 @@ export class TokenTally {
           if (account.provider === 'antigravity' && path.basename(file.path) !== 'transcript.jsonl') continue;
           const key = fileKey(account.provider, file.path);
           if (seenFiles.has(key)) continue;
+          const conversation = account.provider === 'antigravity' ? agyConversationId(key) : undefined;
+          const source = conversation && agySources.get(conversation);
+          if (source && source !== key) continue;
           seenFiles.add(key);
           await this.readFile(account, key, file, this.rescanAntigravity && account.provider === 'antigravity' ? keepFrom : firstCutoff, keepFrom);
+          if (conversation && this.cursors.get(key)?.offset) agySources.set(conversation, key);
           // Keep v3 on disk until the rebuild is complete, so an interrupted
           // pass can safely start it over without losing older transcripts.
           if (this.dirty && !this.rescanAntigravity && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
           await new Promise((r) => setImmediate(r));
         }
+      }
+      if (account.provider === 'antigravity') {
+        const sibling = path.dirname(account.configDir);
+        const dbRoots = [account.configDir, path.join(sibling, 'antigravity-cli'), path.join(sibling, 'antigravity-acp')];
+        await this.readAcpRoots(account, dbRoots.map((dir) => path.join(dir, 'conversations')), seenRoots, agySources, firstCutoff, keepFrom);
+        if (this.stopped) return;
       }
     }
     // Forget files that have been quiet longer than anything kept.
@@ -431,6 +464,66 @@ export class TokenTally {
     cursor.size = file.size;
     cursor.mtimeMs = file.mtimeMs;
     this.cursors.set(key, cursor);
+    this.dirty = true;
+  }
+
+  private async readAcpRoots(
+    account: TallyAccount,
+    roots: string[],
+    seenRoots: Set<string>,
+    agySources: Map<string, string>,
+    firstCutoff: number,
+    keepFrom: number,
+  ): Promise<void> {
+    for (const root of roots) {
+      let real: string;
+      try {
+        real = await fs.promises.realpath(root);
+      } catch {
+        continue; // not there
+      }
+      if (seenRoots.has(real)) continue;
+      seenRoots.add(real);
+      const files = account.provider === 'grok' ? grokUsageFiles(real) : agyConversationFiles(real);
+      for await (const file of files) {
+        if (this.stopped) return;
+        const id = account.provider === 'antigravity' ? path.basename(file.path, '.db') : undefined;
+        const source = id && agySources.get(id);
+        if (source && source !== file.path) continue;
+        await this.readAcpFile(account, file, firstCutoff, keepFrom);
+        if (id && this.cursors.get(file.path)?.offset) agySources.set(id, file.path);
+        if (this.dirty && !this.rescanAntigravity && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
+      }
+    }
+  }
+
+  // A Grok session's usage.json or an Antigravity conversation: what its
+  // turns spent since the last look.
+  private async readAcpFile(account: TallyAccount, file: TallyFileStat, firstCutoff: number, keepFrom: number): Promise<void> {
+    let c = this.cursors.get(file.path);
+    if (c && c.size === file.size && c.mtimeMs === file.mtimeMs) return;
+    if (!c && file.mtimeMs < firstCutoff) return;
+    if (!c || c.account !== account.id) c = { account: account.id, size: 0, mtimeMs: 0, offset: 0 };
+    let spent: Spent[];
+    if (account.provider === 'grok') {
+      const read = readGrokUsage(file.path, c.offset);
+      if (!read) return; // half written: next time
+      spent = read.turns;
+      c.offset = read.upTo;
+    } else {
+      // Against the wall clock, as mtimes are.
+      const read = await readAgyCalls(file.path, c.offset, Date.now() - file.mtimeMs > IDS_QUIET_MS, file.wal);
+      // Not a conversation, or damaged: left alone until it changes.
+      spent = read?.calls ?? [];
+      if (read) c.offset = read.next;
+    }
+    for (const s of spent) {
+      if (s.at < keepFrom) continue;
+      this.addTo(account.id, Math.floor(s.at / HOUR_MS) * HOUR_MS, s.counts, account.provider === 'antigravity' ? 'antigravity' : UNKNOWN_MODEL);
+    }
+    c.size = file.size;
+    c.mtimeMs = file.mtimeMs;
+    this.cursors.set(file.path, c);
     this.dirty = true;
   }
 
@@ -692,6 +785,7 @@ export class TokenTally {
     );
     const doc: TallyFile = {
       version: 5,
+      keepDays: KEEP_DAYS,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
       models: Object.fromEntries(
@@ -775,7 +869,7 @@ async function* walkJsonl(dir: string, seen = new Set<string>()): AsyncGenerator
 // Reads `file` from `offset` to `size`, calling `onLine` for each whole line
 // with any of `markers` in it. Returns the offset after the last whole line,
 // so a line still being written is read next time.
-export async function readLines(file: string, offset: number, size: number, markers: Buffer[], onLine: (line: Buffer) => void): Promise<number> {
+async function readLines(file: string, offset: number, size: number, markers: Buffer[], onLine: (line: Buffer) => void): Promise<number> {
   if (offset >= size) return offset;
   const fh = await fs.promises.open(file, 'r');
   try {
@@ -908,6 +1002,14 @@ function normalizeAntigravityModel(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .toLowerCase();
   return slug || 'antigravity';
+}
+
+function agyConversationId(file: string): string | undefined {
+  const parts = file.split(path.sep);
+  const name = parts.at(-1);
+  if (parts.at(-2) === 'conversations' && name?.endsWith('.db')) return name.slice(0, -3);
+  if (name === 'transcript.jsonl' && parts.at(-5) === 'brain') return parts.at(-4);
+  return undefined;
 }
 
 // Keep counting transcripts across Antigravity's profile folders (the `agy`

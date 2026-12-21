@@ -172,8 +172,9 @@ pub(crate) fn serve_if_asked() {
     if args.next().as_deref() != Some(ARG) {
         return;
     }
-    let scale = args
-        .next()
+    let mode = args.next();
+    let scale = mode
+        .as_deref()
         .and_then(|s| s.parse::<f32>().ok())
         .filter(|s| s.is_finite() && *s > 0. && *s <= 4.)
         .unwrap_or(1.);
@@ -197,7 +198,12 @@ pub(crate) fn serve_if_asked() {
         .and_then(|cap| cap.parse().ok())
         .unwrap_or(room);
     CAP.store(room.min(isize::MAX as u64) as isize, Ordering::Relaxed);
-    let answer = gpui_kit::SvgRenderer::new(Arc::new(())).picture_answer(&bytes, scale);
+    let renderer = gpui_kit::SvgRenderer::new(Arc::new(()));
+    let answer = if mode.as_deref() == Some("preview") {
+        preview_png(&renderer, &bytes).unwrap_or_default()
+    } else {
+        renderer.picture_answer(&bytes, scale)
+    };
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(&answer);
     let _ = out.flush();
@@ -205,10 +211,49 @@ pub(crate) fn serve_if_asked() {
     end_now(0);
 }
 
+// Run inside the same limited process as other SVG pictures. Draw even a
+// small icon at a useful size for the agent. GPUI gives us straight BGRA.
+fn preview_png(renderer: &gpui_kit::SvgRenderer, bytes: &[u8]) -> Option<Vec<u8>> {
+    use gpui_kit::DevicePixels;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder as _;
+    let tree = renderer.parse_svg(bytes).ok()?;
+    let size = tree.fitted_size(DevicePixels(1200));
+    let rendered = renderer.render_parsed(&tree, size).ok()?;
+    let size = rendered.size(0);
+    let mut rgba = image::RgbaImage::from_raw(
+        size.width.0 as u32,
+        size.height.0 as u32,
+        rendered.as_bytes(0)?.to_vec(),
+    )?;
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(
+            &rgba,
+            rgba.width(),
+            rgba.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .ok()?;
+    Some(png)
+}
+
+pub(crate) fn preview(bytes: &[u8]) -> Option<Vec<u8>> {
+    let png = run_worker(bytes, "preview")?;
+    png.starts_with(b"\x89PNG\r\n\x1a\n").then_some(png)
+}
+
 /// Draws a picture's SVG in the drawing process (`gpui_kit::PictureDrawer`):
 /// its answer, `PICTURE_TRY_LATER` when it couldn't start, or None when it
 /// ran out of room or time.
 pub(crate) fn draw(bytes: &[u8], scale: f32) -> Option<Vec<u8>> {
+    run_worker(bytes, &scale.to_string())
+}
+
+fn run_worker(bytes: &[u8], mode: &str) -> Option<Vec<u8>> {
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // One that couldn't start (the binary moved, out of processes) says to
     // try again later, rather than that the picture is too big.
@@ -219,7 +264,7 @@ pub(crate) fn draw(bytes: &[u8], scale: f32) -> Option<Vec<u8>> {
     let mut command = std::process::Command::new(exe);
     command
         .arg(ARG)
-        .arg(scale.to_string())
+        .arg(mode)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());

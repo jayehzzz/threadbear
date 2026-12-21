@@ -12,6 +12,7 @@ import { expandHome } from '../config.ts';
 import type { QueuedSend } from '../store.ts';
 import { claudeOptions, claudeSettingsWithoutCommands } from '../claude-trust.ts';
 import { CODEX_CLEARED_NOTE, commandList, parseCommand, planCommand, type CommandPlan, type SlashCommand } from '../slash-commands.ts';
+import { isCouncilNotice } from '../council.ts';
 
 // A folder's command list (its skills, its .claude/commands) changes
 // rarely, and asking a CLI for it takes a second or two.
@@ -25,7 +26,7 @@ export const commandsPart = {
     const cmd = parseCommand(text);
     if (!cmd) return undefined;
     const listed = [...this.commandCache.entries()].find(([k]) => k.startsWith(`${st.rec.accountId}\0${st.rec.cwd}\0`))?.[1].commands ?? [];
-    return planCommand(st.rec.provider, cmd, new Set(listed.filter((c) => c.source === 'skill').map((c) => c.name)));
+    return planCommand(st.rec.provider, cmd, new Set(listed.filter((c) => c.source === 'skill').map((c) => c.name)), { council: this.councilOn() });
   },
 
   // Runs a command the runner answers itself, as the turn the message
@@ -33,10 +34,18 @@ export const commandsPart = {
   // Synchronous but for the one case that has to look something up, so a
   // message that isn't a command reaches the CLI in the same tick as ever.
   runLocalCommand(this: Runner, st: ThreadState, msg: QueuedSend): boolean | Promise<boolean> {
+    // The runner's own message for a council's answer: it writes the
+    // answer as this turn's reply (runner/council.ts).
+    if (this.isCouncilAnswer(msg)) return this.councilAnswerTurn(st, msg);
+    // The user's words while a council works are a fact for it, not a
+    // message for this thread's agent (runner/council.ts).
+    if (this.councilTakesMessage(st, msg)) return this.councilFactTurn(st, msg);
     const plan = this.commandPlan(st, msg.text);
     if (!plan) return false;
     const { rec, rt } = st;
     const turn = rt.turn!;
+    // Asking makes copies of the folder first, so its turn ends later.
+    if (plan.kind === 'council') return this.councilCommand(st, plan.args);
     // One of Codex's terminal-only names: unless one of its skills has that
     // name, which only the folder's list can say.
     if (plan.kind === 'note' && rec.provider === 'codex') {
@@ -57,6 +66,8 @@ export const commandsPart = {
     const name = msg.text.trim().split(/\s/)[0];
     if (plan.kind === 'cli' && rec.handoff) {
       plan = { kind: 'note', text: `This thread has just moved to ${this.modelLabel(rec)}, and the agent catches up on the conversation with your next message. Send one first, then ${name} again.` };
+    } else if (plan.kind === 'cli' && !rt.session && !this.leavesRemovedWorktree(rec) && typeof rec.agentNotice === 'string' && isCouncilNotice(rec.agentNotice)) {
+      plan = { kind: 'note', text: `The agent hears the council's answer with your next message. Send one first, then ${name} again.` };
     } else if (plan.kind === 'cli' && !rt.session && (this.leavesRemovedWorktree(rec) || typeof rec.agentNotice === 'string')) {
       plan = { kind: 'note', text: `This thread's worktree has gone, so it carries on in a fresh one and the agent hears about the move with your next message. Send one first, then ${name} again.` };
     } else if (plan.kind === 'cli' && !rt.session && this.missingFolderMove(rec)) {
@@ -132,6 +143,9 @@ export const commandsPart = {
         case 'status':
           say(statusText(this, st, account));
           break;
+        case 'council':
+          // Run by runLocalCommand before it gets here.
+          break;
       }
     } catch (e) {
       this.emit(st, { type: 'error', message: e instanceof Error ? e.message : String(e) }, turn.turnId);
@@ -190,7 +204,7 @@ export const commandsPart = {
         this.log.warn('could not list commands', { accountId, cwd, error: String(e) });
       }
     }
-    return { commands: commandList(provider, cli) };
+    return { commands: commandList(provider, cli, { council: this.councilOn() }) };
   },
 };
 

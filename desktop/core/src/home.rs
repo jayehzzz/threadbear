@@ -37,6 +37,16 @@ impl PokeLines {
         "Haiku, mostly. It's cheaper.",
         "I've read all your threads. No comment.",
     ];
+    pub const LIVE_PAGES: &'static [&'static str] = &[
+        "Next slide, please.",
+        "Hang on, I blinked.",
+        "Any questions?",
+    ];
+    pub const TASKS: &'static [&'static str] = &[
+        "Tick.",
+        "It's on the list.",
+        "I put \"make a list\" on the list.",
+    ];
     pub const SCHEDULED: &'static [&'static str] = &[
         "Not yet.",
         "Five more minutes.",

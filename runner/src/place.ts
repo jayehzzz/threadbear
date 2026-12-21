@@ -74,9 +74,9 @@ export type PlaceFields = Pick<ThreadRecord, PlaceField>;
 // The fields that make up a sleep, which every end of one clears.
 const SLEEP_FIELDS = ['snoozedUntil', 'snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent', 'wakeOnEmptyInbox'] as const;
 type SleepDetail = Pick<ThreadRecord, 'snoozedUntilRestart' | 'untilRelease' | 'wakeWhen' | 'waitingOn' | 'hibernatedForApp' | 'waitingOnRuns' | 'snoozedByAgent' | 'wakeOnEmptyInbox'>;
-export type Wait = NonNullable<ThreadRecord['waitingOn']>[number];
+type Wait = NonNullable<ThreadRecord['waitingOn']>[number];
 
-export type SleepFor =
+type SleepFor =
   // `by`: its agent hibernated it (end_turn's snooze, update_thread), not Mike.
   // `orInboxEmpty`: Mike's "or if inbox empties", so the Inbox emptying wakes
   // it too, whichever comes first (inbox-empty.ts). Mike's alone, never with `by`.
@@ -92,10 +92,10 @@ export type SleepFor =
   | { kind: 'odd'; fields: SleepDetail };
 
 // `until`: snoozedUntil, an ISO time (FAR_OFF for a restart or words alone).
-export type Sleep = { until: string; for: SleepFor };
+type Sleep = { until: string; for: SleepFor };
 
 // What outlives a move between places.
-export type Marks = {
+type Marks = {
   snoozedAt?: string; // when it last went away; stale once awake, till it next does
   woke?: ThreadRecord['woke']; // woke by itself and not looked at yet
   wakeChecked?: ThreadRecord['wakeChecked'];

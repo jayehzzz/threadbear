@@ -371,11 +371,11 @@ test('looseEnds: work pushed to a branch that main lacks is open until its PR is
   // one (squashed, so the commit never reaches main) isn't open.
   sh(repo, `git remote set-url origin https://github.com/convex/website.git && git config remote.origin.pushurl ${remote}`);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'OPEN', isDraft: true }) }), [
-    { kind: 'unmerged', text: 'PR #1092 in website is still a draft' },
+    { kind: 'unmerged', text: 'PR #1092 in website is still a draft', url: 'https://github.com/convex/website/pull/1092', label: 'website #1092', after: 'is still a draft' },
   ]);
   assert.deepEqual(asked, ['convex/website alex/examples convex']);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'OPEN', isDraft: false }) }), [
-    { kind: 'unmerged', text: "PR #1092 in website isn't merged" },
+    { kind: 'unmerged', text: "PR #1092 in website isn't merged", url: 'https://github.com/convex/website/pull/1092', label: 'website #1092', after: "isn't merged" },
   ]);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'MERGED', isDraft: false, headRefOid: sh(repo, 'git rev-parse origin/alex/examples') }) }), []);
   assert.deepEqual(await editedLooseEnds([a], [], undefined, { pushed: [sha], prs: lookup({ number: 1092, state: 'CLOSED', isDraft: false, headRefOid: sh(repo, 'git rev-parse origin/alex/examples') }) }), []);
@@ -424,7 +424,9 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
   };
   const pr = (state: Pr['state'], headRefOid = sha): Pr => ({ number: 136, state, isDraft: false, headRefOid });
   const notOnMain = [{ kind: 'unmerged', text: "Work it pushed to feat/x in app isn't on main" }];
-  const openPr = [{ kind: 'unmerged', text: "PR #136 in app isn't merged" }];
+  // Named and linked by the repo the PR is in: upstream's, unless the fork has its own open one.
+  const openPr = [{ kind: 'unmerged', text: "PR #136 in app isn't merged", url: 'https://github.com/mike/app/pull/136', label: 'app #136', after: "isn't merged" }];
+  const ownOpenPr = [{ ...openPr[0], url: 'https://github.com/fan/app/pull/136' }];
   // Merged upstream at the tip: done. Each repo is asked for a PR from the fork owner's branch.
   assert.deepEqual(await ends({ 'mike/app': pr('MERGED') }), []);
   assert.deepEqual(asked, ['fan/app feat/x fan', 'mike/app feat/x fan']);
@@ -436,7 +438,7 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
   // The fork's own PR answers first; an old merged one there doesn't hide upstream's.
   assert.deepEqual(await ends({ 'fan/app': pr('MERGED') }), []);
   assert.deepEqual(asked, ['fan/app feat/x fan']);
-  assert.deepEqual(await ends({ 'fan/app': pr('OPEN'), 'mike/app': pr('MERGED') }), openPr);
+  assert.deepEqual(await ends({ 'fan/app': pr('OPEN'), 'mike/app': pr('MERGED') }), ownOpenPr);
   assert.deepEqual(await ends({ 'fan/app': pr('MERGED', 'f'.repeat(40)), 'mike/app': pr('MERGED') }), []);
   // One closed on the fork itself doesn't hide upstream's, and with none found upstream
   // (or a lookup that failed) the line stays.
@@ -450,6 +452,33 @@ test("looseEnds: a fork's branch is done once the upstream repo merged its PR at
     assert.deepEqual(await ends({ 'mike/app': pr('MERGED') }), notOnMain);
     assert.deepEqual(asked, ['fan/app feat/x fan']);
   }
+});
+
+// 17 Dec 2026: one PR showed twice on a done card, as "PR #59 in
+// csd-readme-images" and "PR #59 in components-submissions-directory": a
+// worktree and a clone of the same GitHub repo, each named by its folder.
+test('looseEnds: two checkouts of one GitHub repo give one line for its PR, named by the repo', async () => {
+  const root = fs.realpathSync(tmpDir('tb-loose-dup-'));
+  const remote = path.join(root, 'remote.git');
+  sh(root, `git init -q --bare -b main ${remote}`);
+  const clone = path.join(root, 'components-submissions-directory');
+  fs.mkdirSync(clone);
+  sh(clone, `git init -q -b main && git remote add origin ${remote} && echo one > a.txt && git add -A && git commit -qm init && git push -q -u origin main && git remote set-head origin main`);
+  sh(clone, 'git checkout -q -b readme-images && echo two > a.txt && git commit -qam images && git push -q -u origin readme-images && git checkout -q main');
+  const sha = sh(clone, 'git rev-parse readme-images');
+  // A worktree of it in a folder of another name, on the pushed branch.
+  const other = path.join(root, 'csd-readme-images');
+  sh(clone, `git worktree add -q ${other} readme-images`);
+  sh(clone, `git remote set-url origin https://github.com/mike/components-submissions-directory.git && git config remote.origin.pushurl ${remote}`);
+  const prs: PrLookup = async () => ({ number: 59, state: 'OPEN', isDraft: false });
+  const ends = await editedLooseEnds([path.join(other, 'a.txt'), path.join(clone, 'a.txt')], [], undefined, { pushed: [sha], prs });
+  assert.deepEqual(ends, [{
+    kind: 'unmerged',
+    text: "PR #59 in components-submissions-directory isn't merged",
+    url: 'https://github.com/mike/components-submissions-directory/pull/59',
+    label: 'components-submissions-directory #59',
+    after: "isn't merged",
+  }]);
 });
 
 test("looseEnds: a PR is read from GitHub's pulls list, merged when it was closed with merged_at", () => {

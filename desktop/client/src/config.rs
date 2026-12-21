@@ -154,7 +154,8 @@ fn expand_home(p: &str) -> PathBuf {
 
 fn port_from_runner_json(home: &Path) -> Option<u16> {
     let text = std::fs::read_to_string(home.join("runner.json")).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let v: Value = serde_json::from_str(text).ok()?;
     v.get("port")?
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
@@ -213,6 +214,8 @@ mod tests {
         assert_eq!(port_from_runner_json(&dir), None);
         std::fs::write(dir.join("runner.json"), r#"{"port": 9123, "other": true}"#).unwrap();
         assert_eq!(port_from_runner_json(&dir), Some(9123));
+        std::fs::write(dir.join("runner.json"), "\u{feff}{\"port\": 4321}").unwrap();
+        assert_eq!(port_from_runner_json(&dir), Some(4321));
         std::fs::write(dir.join("runner.json"), r#"{"port": 0}"#).unwrap();
         assert_eq!(port_from_runner_json(&dir), None);
         std::fs::remove_dir_all(&dir).unwrap();

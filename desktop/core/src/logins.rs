@@ -2,7 +2,9 @@
 // pickers: a port of RunnerLogins, Account, ModelChoice and Pool, and of what
 // ThreadSettings, ModelPicker and Pools work out from them. Lenient, as the
 // protocol's readers are: an unknown or missing field never fails.
-use crate::composer::{effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS};
+use crate::composer::{
+    effort_title, model_title, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, PERSISTENT_EFFORT,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -20,6 +22,8 @@ pub struct ModelChoice {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub effort_levels: Vec<String>,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub supports_fast_mode: bool,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub default_effort: Option<String>,
 }
@@ -1342,6 +1346,22 @@ impl<'a> ChipSettings<'a> {
             &self.provider,
         )
     }
+
+    /// Persistent belongs to the Send menu, outside the ordinary effort bar.
+    pub fn effort_bar_levels(&self) -> Vec<String> {
+        let mut levels = self.effort_levels();
+        levels.retain(|l| l != PERSISTENT_EFFORT);
+        levels
+    }
+
+    /// The model lists Persistent mode (Codex's model/list says which do).
+    pub fn offers_persistent(&self) -> bool {
+        self.effort_levels().iter().any(|l| l == PERSISTENT_EFFORT)
+    }
+
+    pub fn persistent_on(&self) -> bool {
+        self.effective_effort().as_deref() == Some(PERSISTENT_EFFORT)
+    }
 }
 
 /// How a mode reads on the chip (PermissionMode.composerTitle).
@@ -1413,20 +1433,29 @@ pub fn outside_full_help(outside: &crate::inbox::OutsideMark) -> &'static str {
 }
 
 /// Confirmation prompt shown when lifting an outside hold while a turn is
-/// still running or waiting on a card.
+/// still running or waiting on a card. Waiting, Full access also allows
+/// what the cards ask that it wouldn't have asked (the runner's update).
 pub fn outside_lift_confirm_copy(
     outside: &crate::inbox::OutsideMark,
+    waiting: bool,
 ) -> (&'static str, &'static str) {
-    if outside.source == "email" {
-        (
+    match (outside.source == "email", waiting) {
+        (true, false) => (
             "Lift the email hold now?",
             "An email started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
-        )
-    } else {
-        (
+        ),
+        (true, true) => (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
+        (false, false) => (
             "Lift the hold now?",
             "Outside content started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
-        )
+        ),
+        (false, true) => (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is waiting on you. Switching to Full access lifts the hold for this turn too, and allows what only the hold was asking.",
+        ),
     }
 }
 
@@ -1656,6 +1685,59 @@ mod tests {
             cwd: "/x".into(),
             is_new: false,
         }
+    }
+
+    fn astra_logins() -> RunnerLogins {
+        RunnerLogins::from_hello(&json!({
+            "providers": [{ "id": "codex", "name": "Codex", "effort": "codex" }],
+            "accounts": [
+                { "id": "codex-main", "provider": "codex", "title": "Codex", "defaultModel": "gpt-6.3-astra", "models": [
+                    { "id": "gpt-6.3-astra", "title": "GPT-6.3-Astra", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "defaultEffort": "medium" },
+                    { "id": "gpt-6.1-sol", "title": "GPT-6.1-Sol", "effortLevels": ["low", "medium", "high", "xhigh", "max", "ultra"], "defaultEffort": "low" }
+                ]}
+            ]
+        }))
+    }
+
+    fn astra_settings<'a>(
+        l: &'a RunnerLogins,
+        model: &str,
+        effort: Option<&str>,
+    ) -> ChipSettings<'a> {
+        ChipSettings {
+            account: "codex-main".into(),
+            provider: "codex".into(),
+            pool_id: None,
+            model: Some(model.into()),
+            effort: effort.map(str::to_owned),
+            ..settings(l)
+        }
+    }
+
+    #[test]
+    fn persistent_is_available_only_for_a_model_that_lists_it() {
+        let l = astra_logins();
+        let off = astra_settings(&l, "gpt-6.3-astra", None);
+        assert!(off.offers_persistent());
+        assert!(!off.persistent_on());
+        assert_eq!(
+            off.effort_bar_levels(),
+            vec!["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        let on = astra_settings(&l, "gpt-6.3-astra", Some("persistent"));
+        assert!(on.persistent_on());
+        assert_eq!(on.model_chip_title(), "GPT-6.3-Astra · Persistent");
+        // The CLI's last level showing through still reads as on.
+        let ran = ChipSettings {
+            effort_in_use: Some("persistent".into()),
+            ..astra_settings(&l, "gpt-6.3-astra", None)
+        };
+        assert!(ran.persistent_on());
+        let sol = astra_settings(&l, "gpt-6.1-sol", None);
+        assert!(!sol.offers_persistent());
+        // A Codex model whose list isn't known never gets it.
+        let unknown = astra_settings(&l, "gpt-9", None);
+        assert!(!unknown.offers_persistent());
     }
 
     #[test]

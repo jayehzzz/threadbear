@@ -12,9 +12,17 @@ Feature: Section headings in the sidebar
     And the "Archived" heading says "3"
 
   @sidebar.sections
-  Scenario: An open heading doesn't count its threads
+  Scenario: The Inbox heading keeps its count when open or folded
     Then the "Inbox" section isn't folded
-    And the "Inbox" heading says nothing
+    And the Inbox heading matches the Threads badge
+    When I click the "Inbox" heading
+    Then the "Inbox" section is folded
+    And the Inbox heading matches the Threads badge
+
+  @sidebar.sections
+  Scenario: Other open headings still omit the count
+    When I click the "Archived" heading
+    Then the "Archived" heading says nothing
 
   @sidebar.sections
   Scenario: Clicking a heading folds it, and clicking again unfolds it
@@ -30,6 +38,39 @@ Feature: Section headings in the sidebar
     Then the Archived section draws 20 of its 33 threads
     When I ask for more of the Archived section
     Then the Archived section draws 33 of its 33 threads
+    When I click the "Archived" heading
+    And I click the "Archived" heading
+    Then the Archived section draws 20 of its 33 threads
+
+  @sidebar.archived.paging
+  Scenario: Opening an old archived thread does not dump hundreds of rows into Archived
+    Given there are 40 more archived threads
+    When I open the thread "Archived thread 35"
+    And the "archived" section is unfolded
+    Then the Archived section draws 20 of its 43 threads
+
+  @sidebar.sections
+  Scenario: Scrolling deep into Archived pins its header, lets you fold back to top, or jump to top
+    Given there are 40 more archived threads
+    And the "archived" section is unfolded
+    And I ask for more of the Archived section
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click the sticky header scroll-to-top button
+    Then the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
+    And the "Archived" section isn't folded
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click "Threads" in the activity bar
+    Then the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
+    When I scroll the sidebar to the bottom
+    Then the sidebar pins the "Archived" sticky header
+    When I click the sticky header to fold "Archived"
+    Then the "Archived" section is folded
+    And the sidebar is scrolled back to the top
+    And the sidebar has no sticky header
 
   @sidebar.sort
   Scenario: The Inbox can be sorted oldest first
@@ -51,6 +92,29 @@ Feature: Section headings in the sidebar
     Then the Inbox is sorted oldest first
     And "Stop Keep Awake asking for my password" comes before "Add dark mode to the dashboard" in the "Inbox" section
     And "Add dark mode to the dashboard" comes before "Compare SQLite and plain files for the runner" in the "Inbox" section
+
+  # Mike, 18 Dec (#144): the Inbox ordered by what matters, from the task
+  # linked to each thread, with that task as a small pill on its row. Only
+  # with the Tasks page on. Low and untasked threads keep the Needs you
+  # first order, so the thread that only needs me drops below.
+  @projects.tasks @task-workspace @sidebar.sort
+  Scenario: Priority first puts a thread with a high-priority task above one that only needs me
+    Given the Inbox is sorted by what needs me first
+    And "Ship the beta to TestFlight" comes before "Compare SQLite and plain files for the runner" in the "Inbox" section
+    When I choose "Priority > High" on the row "Compare SQLite and plain files for the runner"
+    Then the thread has 1 task control named "Open #6 Compare SQLite and plain files · High priority · Due today"
+    When I sort the Inbox by priority
+    Then the Inbox is sorted by priority
+    And "Compare SQLite and plain files for the runner" comes before "Ship the beta to TestFlight" in the "Inbox" section
+
+  # A thread with no task offers one, so the order has something to go by;
+  # Mike makes it himself in New task (no task is made for him).
+  @projects.tasks @task-workspace @sidebar.sort
+  Scenario: Track as Task… on a thread with no task saves one linked to it
+    When I choose "Track as Task…" on the row "Add dark mode to the dashboard"
+    Then the thread has 1 task control named "Choose projects for this task"
+    When I click Save task in the New task dialog
+    Then the task "Add dark mode to the dashboard" is todo with 1 linked thread
 
   # A tick beside the order it's in, in its own column beside the line's
   # icon, as a macOS menu has it (Mike, 12 Nov: the GPUI app's had none).
@@ -113,14 +177,6 @@ Feature: Section headings in the sidebar
     And the row "Add dark mode to the dashboard" says "Waiting for the app update" on the right
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has these.
-  @sidebar.sections @coordinators
-  Scenario: Starred appears above Inbox and quiet idle coordinators rest under Hibernating
-    When I hover the row "Morning brief"
-    And I press the row button "Star: keep at the top"
-    Then the "Starred" section lists "Morning brief"
-    And the "Starred" section comes before the "Inbox" section
-    And the "Inbox" section comes before the "Hibernating" section
-
   @sidebar.sections
   Scenario: Dragging a section heading folds open sections, reorders them live, and remembers the order
     When I hover the row "Morning brief"

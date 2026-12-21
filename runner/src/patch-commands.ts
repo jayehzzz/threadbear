@@ -47,7 +47,7 @@ export const VALUE = '${__threadbear_value}';
 // The same as the follower words it in a problem, to say it plainly.
 const VALUE_SAID = /`?\$\{?__threadbear_value\}?`?/g;
 
-export type PatchCommand = { text: string; line: number; worktree?: boolean };
+type PatchCommand = { text: string; line: number; worktree?: boolean };
 // `hard`: what it runs can't be known from the file at all (its default
 // export's commands come from elsewhere), so no reading of it vouches for it.
 export type PatchCommands = { commands: PatchCommand[] } | { unknown: { line: number; why: string; hard?: boolean } };

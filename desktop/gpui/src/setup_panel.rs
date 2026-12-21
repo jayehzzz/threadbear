@@ -199,6 +199,7 @@ impl Threadbear {
                     .into_any_element(),
             );
         }
+        children.extend(self.shared_offer(cx));
         let column = panel_column("setup-panel", 14., children);
         div()
             .size_full()

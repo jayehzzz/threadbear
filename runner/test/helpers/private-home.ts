@@ -114,11 +114,17 @@ function isAgyPluginShim(resolved: string, canonical: string): boolean {
   if (agyShimDirs.has(resolved) || agyShimDirs.has(canonical)) return true;
   return /^agy-plugin-cli-[A-Za-z0-9_-]+$/.test(path.basename(canonical));
 }
+// check-remote.sh puts its Cargo cache on PATH for desktop builds. On
+// Tinker Desk, reading that folder can block on macOS asking for access to
+// removable storage. Drop that entry before resolving or reading it.
+const hostCargoBins = process.env.THREADBEAR_CHECK_SHARED_TARGET === '1'
+  ? new Set([...homes].map((home) => path.resolve(home, '.cache/threadbear-check/gpui/cargo/bin'))) : undefined;
 // A thread inherits the installed release's bin directory. Probing every
 // PATH entry must not probe that release or accidentally invoke its tb.
 process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => {
   if (!p) return true;
   const resolved = path.resolve(p);
+  if (hostCargoBins?.has(resolved)) return false;
   const dir = canonicalPath(resolved);
   return !forbidden(resolved) && !forbidden(dir) && !isAgyPluginShim(resolved, dir) && !linksIntoAccounts(dir);
 }).join(path.delimiter);
@@ -171,8 +177,11 @@ for (const target of [fs, fs.promises]) {
         // in the folder it reads and takes a moment to exit after it has
         // answered. Every recursive removal retries for a few seconds there,
         // as Node's own option does (panel-buttons' "a folder gone by the
-        // press" failed on EPERM from 20 Nov).
-        if (name === 'rm' && process.platform === 'win32') {
+        // press" failed on EPERM from 20 Nov). Elsewhere a fake agent killed
+        // a moment before can still be writing its log into the folder, and
+        // the removal fails ENOTEMPTY (acp-grok on Ubuntu, 15 Dec), which
+        // Node's retries cover too.
+        if (name === 'rm') {
           const opts = args[0] as fs.RmOptions | undefined;
           if (opts && typeof opts === 'object' && opts.recursive && opts.maxRetries === undefined) args[0] = { ...opts, maxRetries: 10, retryDelay: 100 };
         }

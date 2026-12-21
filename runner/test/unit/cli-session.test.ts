@@ -516,10 +516,10 @@ test('only cli-session.ts writes a thread`s CLI', () => {
     'slot.ts': ['out'], // a worktree slot's spare, as the record's fields
     'folder-cache.ts': ['this'],
     'projects.ts': ['out'],
-    'coordinators.ts': ['row'], // a coordinator's project task records
     'handover.ts': ['this'],
     'adapters/codex/appserver.ts': ['this'],
     'adapters/acp/connection.ts': ['this'],
+    'connector-engine/src/upstreams.ts': ['this'], // UpstreamConnection.generation tracks reconnects on one service
     'runner-stats.ts': ['this'],
     'adapters/codex/adapter.ts': ['this'],
     'adapters/acp/adapter.ts': ['this'],

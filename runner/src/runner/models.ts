@@ -132,7 +132,7 @@ export function exhaustedModelWindow(account: Account, model: string, now: numbe
   }
   if (account.provider !== 'claude') return undefined;
   const id = stripModelSuffix(modelRow(account, model)?.model ?? model).toLowerCase();
-  const family = /^(?:claude-)?(fable|opus|sonnet)(?:$|-)/.exec(id)?.[1];
+  const family = /^(?:claude-)?(fable|opus|sonnet|haiku|mythos)(?:$|-)/.exec(id)?.[1];
   if (!family) return undefined;
   return account.usage?.windows.find((w) => w.title.toLowerCase() === `weekly ${family}` && isExhaustedModelWindow(w, now));
 }
@@ -147,7 +147,7 @@ export function modelTitle(account: Account, model: string): string {
   return modelRow(account, model)?.title ?? model;
 }
 
-const EFFORT_TITLES: Record<EffortLevel, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' };
+const EFFORT_TITLES: Record<EffortLevel, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' };
 
 export function effortTitle(e: EffortLevel): string {
   return EFFORT_TITLES[e] ?? e;

@@ -50,9 +50,11 @@ Built 28 Oct 2026 (thread 66935d23).
   Nov; `web/src/new-thread-choices.ts`, a port of the iPhone's
   `NewThreadChoices`) listing the models its runner has logins for. And a
   thread whose finished turns fold to "Worked for 4m 12s" and the reply
-  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), a schedule's
-  or another thread's message folded to one line until it's clicked
-  (`web/src/folded-message.ts`, a port of the Mac's `UserMessage::gist`), with the
+  (`web/src/turns.ts`, a port of the iPhone's `Turns.fold`), another
+  thread's message folded to one line until it's clicked
+  (`web/src/folded-message.ts`, a port of the Mac's `UserMessage::gist`), a
+  schedule's message a blue "Scheduled message" pill that opens into a
+  note's box holding the message (`scheduleView` in `web/src/note-card.ts`), with the
   pending approval, the end_turn card of asks or the done card's
   follow-ups joined to the composer. Return sends; Shift-Return is a new
   line. The header's Share button and ... menu (Copy link, Star,
@@ -61,14 +63,24 @@ Built 28 Oct 2026 (thread 66935d23).
 - It's a client of the phone's API (`convex/phone.ts`, docs/convex-backend.md
   section 6) and nothing else, so it sees exactly what the phone sees: the
   text messages and one line per tool call, with no tool output, and only
-  the images an agent showed Mike or a shared thread's. Everything
-  it does is a `commands` row the runner applies.
+  the images an agent showed Mike or a shared thread's. Thread actions
+  go through a `commands` row the runner applies.
 - Hosted by `@convex-dev/static-hosting` on the same Convex deployment.
   Since 3 Nov the app owns HTTP routing (`convex/http.ts`) rather than
   mounting the component's routes at `/`: `registerStaticRoutes` serves
   the site, and one route of our own, `/s/`, serves a shared thread's
   page (below). Unknown paths fall back to `index.html`, so `/t/<id>`
   works cold.
+- When a runner opts in to the Tasks experiment (API 141), the signed-in
+  rail adds **Tasks** at `/tasks`. It lists that runner's work as the Mac's
+  Tasks page does (`web/src/task-view.ts`, a port of
+  `desktop/core/src/task_view.rs`): newest added first, done and dropped
+  hidden, subtasks folded under their parent with a count. Three menus
+  beside the add box sort it, group it and pick what shows, kept in the
+  browser's storage. Filter by project or tag, save a task
+  to Backlog with optional projects and tags, or select a row for its
+  history and comments. These go directly to Convex even if the runner
+  is asleep. Saving or commenting leaves threads alone.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
   from `runner.status`'s `sync.site` (configured in runner.json), falling
   back to `sync.url` (`.convex.cloud` → `.convex.site`), so
@@ -92,6 +104,14 @@ and title to Convex through the signed-in Convex CLI. Opening or editing the
 local file leaves the published version alone. Update keeps the link, and
 unpublish takes it down. The slug is the last part of the published URL.
 
+When you paste a public Live page link into chat, Threadbear offers the
+page title, a short description and a 1200 × 630 image. Give the page a
+`<title>` and a `<meta name="description">` to choose the wording. Open Graph
+tags take priority. Otherwise Threadbear looks for the first heading and a
+paragraph in the uploaded HTML. It never runs the page or reads its tables
+to make the card. Updates replace the card and making a page private takes
+it down. Chat apps may keep copies they already fetched.
+
 Hosted artifacts take one UTF-8 HTML file up to 10 MB, stored in Convex file
 storage (`_storage`). Opening a local HTML preview in the desktop app uploads
 it automatically as **Private** (viewable only when signed in to Threadbear in
@@ -110,6 +130,14 @@ and gate send `Cross-Origin-Opener-Policy: same-origin`, so a page opened from
 another site has no opener to post to.
 `runner/test/unit/artifact-sandbox-browser.test.ts` tries all of it in
 Chromium, WebKit and Firefox when playwright-core is around.
+The page cannot download directly. The iframe sandbox omits
+`allow-downloads`, while the response CSP keeps it for the outer viewer's
+**Save** button. The frame sends a blob and a suggested name for each local
+export. The viewer checks the size, file type and name before showing it in
+the bottom tray. Each file needs a separate click. These checks don't verify
+the contents. See `findDownloadName` in `convex/artifactPage.ts` for supported
+formats. The tray holds eight files up to 32 MiB each and 64 MiB in total.
+
 An external link appears in the viewer for a separate **Open link** click, so an
 app interaction cannot send the browser elsewhere by itself. A `#section` in
 the link scrolls the page there, and in-page `#links` move the address bar's
@@ -156,9 +184,12 @@ Daybreak 233). Only writes that go through count. The rates are counted in
 the component's `writeLimits` table, pruned hourly. Convex's cloud edge sets
 `X-Forwarded-For` to the caller's address itself, so a visitor can't make up
 sources; an IPv6 caller counts by its /56, and a source also has a limit
-across all pages. A self-hosted backend needs a proxy in front that does the
-same: without one a client's header passes through, and with no forwarded
-address at all every visitor counts as one source.
+across all pages. Self-hosted deployments count all visitors as one source
+by default. Set `ARTIFACT_TRUST_PROXY=1` only if every request passes
+through a proxy that replaces `X-Forwarded-For` with the caller's address.
+A missing address always counts against the shared limit. This also
+applies to signed-in page loads and access requests. Visitors sharing
+an address share one pending request per private page.
 
 ## Sharing
 
@@ -181,14 +212,14 @@ started, the model, the messages (with origin, summary and turn, so the
 page folds each turn as the apps do), the tool lines and the thread's
 pictures, and nothing else; or `gone` for a link that isn't shared.
 
-Whoever opens a shared link usually isn't using Threadbear, so the page
-reads as a short write-up rather than a chat: a big title, a byline
-(model, date, turns, time worked), then each turn as the ask set as a
-quote, its work folded to one "Worked for" line, and the answer, with the
-pictures from the work shown large after it. On a wide screen an outline
-of the asks sits on the left and marks the one you're reading; on a
-narrow one it's the "3 turns" menu in the top bar. Copy link is top
-right, and "Made with Threadbear" links to the landing page.
+Both private threads (`/t/<id>`, `web/src/App.tsx`) and public shared links
+(`/s/<slug>`, `web/src/share.tsx`) draw through the same Desktop-matched
+transcript component (`web/src/transcript-rows.tsx`), using the Mac app's Allo
+font, `#1e1e1e` / `#ffffff` surfaces, right-aligned accent-tinted 18 px user
+bubbles, folded hammer work lines (including tool-only turns), left-aligned
+schedule and other-thread cards, and slim 38 px header bar. Public shared pages
+add the model and date in the header, a light/dark toggle, Copy link top right,
+and a quiet "Made with Threadbear" footer at the end.
 
 **Link previews.** Slack, X and Messages read a page's meta tags without
 running its script, so `/s/<slug>` is served by `convex/http.ts`: the
@@ -322,6 +353,8 @@ TXT records shown there, then wait for verification and test HTTPS before
 changing any links. Override `CONVEX_SITE_URL` on that page and set `sync.site`
 in each runner's runner.json to `https://<your-domain>`. Runners read that
 configuration at startup. `npm run web:sign-in` uses `sync.site` too.
+Push registration still uses the deployment's original `.convex.site`
+address, which Threadbear gets from `CONVEX_CLOUD_URL` on Convex Cloud.
 
 The iPhone and Android apps get the website address from `phone:me.site`,
 which reads `CONVEX_SITE_URL`. Their Convex API address, and each runner's

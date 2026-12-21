@@ -9,14 +9,13 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { decodeProposalTarget, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mainCheckoutPath, MemoryVault, memoryVaultMethods, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
+import { clipIndex, clipProse, decodeProposalTarget, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mainCheckoutPath, MemoryVault, memoryVaultMethods, normalizeVaultPath, repoFolderForCwd, rewriteLegacyMemoryLinks } from '../../src/memory-vault.ts';
 import { MEMORY_PATH, MemorySync, slugOf, type MemoryBackend, type MemoryOffer, type MemoryPut, type MemoryRow } from '../../src/memory-sync.ts';
 import { notesIndex, Projects } from '../../src/projects.ts';
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
 import { Librarian } from '../../src/librarian.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 import { FakeClock } from '../../src/clock.ts';
-import { Coordinators } from '../../src/coordinators.ts';
 import { nullLogger } from '../../src/log.ts';
 import { runnerVaultHooks, VAULT_VIEW_ACTIVE_MS } from '../../src/memory-vault.ts';
 import { makeHarness, tick, tmpDir, type Harness } from '../helpers/fakes.ts';
@@ -212,7 +211,7 @@ test('applyInWorktree commits dreamer updates cleanly, signs them, and still pro
   assert.equal(fs.readdirSync(dataDir).some((n) => n.startsWith('.memory-vault-wt-')), false);
 });
 
-test('briefFor enforces coordinator isolation and clean-room opt-out modes', () => {
+test('briefFor gives no session a leftover COORDINATOR.md, and keeps the clean-room opt-out modes', () => {
   const root = tmp();
   const home = path.join(root, 'Users', 'alex');
   const repo = path.join(home, 'dev', 'me', 'app');
@@ -227,28 +226,15 @@ test('briefFor enforces coordinator isolation and clean-room opt-out modes', () 
   const folder = repoFolderForCwd(repo, home)!;
   vault.write(`repos/${folder}/MEMORY.md`, '- Local repo gotcha: run pnpm.');
 
-  // Normal thread & helper get global + CREW + project MEMORY + repo MEMORY, NEVER COORDINATOR.md.
-  for (const role of ['normal', 'helper'] as const) {
-    const brief = vault.briefFor({ cwd: repo, home, projectIds: ['p_app'], role })!;
-    assert.match(brief, /Never use eyebrows/);
-    assert.match(brief, /Always open draft PRs/);
-    assert.match(brief, /Fly Machines/);
-    assert.match(brief, /run pnpm/);
-    assert.doesNotMatch(brief, /SECRET_COORD_RETRY_2/);
-  }
-
-  // Coordinator gets its private COORDINATOR.md too, for the project it
-  // coordinates only: one it's also in keeps its own coordinator's notes.
-  vault.writeUserRule('projects/p_other/COORDINATOR.md', '- OTHER_PROJECTS_COORD_NOTE');
-  vault.writeUserRule('projects/p_other/CREW.md', '- Other crew rule.');
-  const coord = vault.sessionBrief({ cwd: repo, home, projectIds: ['p_app', 'p_other'], role: 'coordinator', coordinates: 'p_app' })!;
-  assert.match(coord.text, /SECRET_COORD_RETRY_2/);
-  assert.match(coord.text, /Always open draft PRs/);
-  assert.match(coord.text, /Other crew rule/);
-  assert.doesNotMatch(coord.text, /OTHER_PROJECTS_COORD_NOTE/);
-  assert.equal(fs.existsSync(path.join(vault.viewsDir, coord.view!, 'projects', 'p_other', 'COORDINATOR.md')), false);
-  assert.ok(fs.existsSync(path.join(vault.viewsDir, coord.view!, 'projects', 'p_app', 'COORDINATOR.md')));
-  assert.doesNotMatch(vault.briefFor({ cwd: repo, home, projectIds: ['p_app'], role: 'coordinator' })!, /SECRET_COORD_RETRY_2/, 'not without saying which');
+  // A thread gets global + CREW + project MEMORY + repo MEMORY, never a
+  // COORDINATOR.md left from before project coordinators were removed.
+  const brief = vault.sessionBrief({ cwd: repo, home, projectIds: ['p_app'] })!;
+  assert.match(brief.text, /Never use eyebrows/);
+  assert.match(brief.text, /Always open draft PRs/);
+  assert.match(brief.text, /Fly Machines/);
+  assert.match(brief.text, /run pnpm/);
+  assert.doesNotMatch(brief.text, /SECRET_COORD_RETRY_2/);
+  assert.equal(fs.existsSync(path.join(vault.viewsDir, brief.view!, 'projects', 'p_app', 'COORDINATOR.md')), false);
 
   // Clean-room subagents can opt out completely or keep rules only.
   assert.equal(vault.briefFor({ cwd: repo, home, projectIds: ['p_app'], memoryMode: 'none' }), undefined);
@@ -901,7 +887,8 @@ test('Librarian Dreamer loop extracts lessons, proposes Tier-1 rules, prunes sta
   const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
   const folder = repoFolderForCwd(repo, home)!;
   vault.write(`repos/${folder}/MEMORY.md`, `- \`topics/obsolete.md\` — old hack\n`);
-  vault.write(`repos/${folder}/topics/obsolete.md`, '# Obsolete\n- old hack\n');
+  // The Dreamer's own note: the only kind it may prune.
+  vault.write(`repos/${folder}/topics/obsolete.md`, '---\ntype: fact\nsource: dreamer\n---\n# Obsolete\n- old hack\n');
 
   const clock = new FakeClock(Date.parse('2026-11-30T10:00:00Z'));
   const log = { info() {}, warn() {}, error() {}, debug() {} };
@@ -1039,7 +1026,7 @@ test("the Dreamer adds to an index longer than it was shown, rather than cutting
   const folder = repoFolderForCwd(repo, home)!;
   const old = Array.from({ length: 40 }, (_, i) => `- \`topics/old-${i}.md\` — an older memory about part ${i} of the app, kept for later`);
   vault.write(`repos/${folder}/MEMORY.md`, `${old.join('\n')}\n- \`topics/newest.md\` — the newest memory, past what the Dreamer is shown\n`);
-  for (let i = 0; i < 5; i++) vault.write(`repos/${folder}/topics/old-${i}.md`, '# Old\n- stale\n');
+  for (let i = 0; i < 5; i++) vault.write(`repos/${folder}/topics/old-${i}.md`, '---\nsource: dreamer\n---\n# Old\n- stale\n');
   assert.ok(vault.read(`repos/${folder}/MEMORY.md`)!.length > 2500);
   const clock = new FakeClock(Date.parse('2026-11-30T10:00:00Z'));
   const log = { info() {}, warn() {}, error() {}, debug() {} };
@@ -1199,7 +1186,7 @@ test('a linked worktree reads its main checkout\'s repo memory; a forged .git fi
 
 // ------------------------------------------------- through the runner
 // A runner wired to a vault as main.ts wires it (runnerVaultHooks and
-// viewsInUse), with projects and coordinators.
+// viewsInUse), with projects.
 function vaultRunner() {
   const root = tmp('tb-vault-runner-');
   const userHome = path.join(root, 'Users', 'alex');
@@ -1213,9 +1200,6 @@ function vaultRunner() {
   const h = makeHarness(home, {}, { projects, ...runnerVaultHooks(vault, { on: () => true, home: userHome }) });
   runner = h;
   projects.start(h.runner);
-  const c = new Coordinators({ home, host: h.runner, projects, clock: h.clock, enabled: () => true, log: nullLogger });
-  h.runner.coordinators = c;
-  c.start();
   const finish = async (threadId: string) => {
     const s = h.adapter.sessions.filter((x) => x.opts.threadId === threadId).at(-1)!;
     s.init();
@@ -1225,7 +1209,7 @@ function vaultRunner() {
   const create = (text: string) => h.runner.create({ text, cwd: repo, accountId: 'claude-3' }).thread.id;
   const viewOf = (text: string | undefined) => /lives in (.+?)\. Indexes below/.exec(text ?? '')?.[1];
   const views = (threadId: string) => h.runner.threads.get(threadId)!.rec.vaultViews;
-  return { h, vault, projects, c, repo, userHome, finish, create, viewOf, views };
+  return { h, vault, projects, repo, userHome, finish, create, viewOf, views };
 }
 
 // Made or last reused this long ago, as a view folder's time says.
@@ -1393,32 +1377,6 @@ test('runner: a project joined after the session started brings its vault memory
   assert.doesNotMatch(next, /Always open draft PRs/);
 });
 
-test("runner: a coordinator's helper gets its project's CREW.md and memory, never COORDINATOR.md", async () => {
-  const { h, vault, projects, c } = vaultRunner();
-  const p = projects.create({ title: 'Pantry', goals: 'Keep food fresh', by: 'mike' });
-  vault.writeUserRule(`projects/${p.id}/CREW.md`, '- Always open draft PRs.');
-  vault.writeUserRule(`projects/${p.id}/COORDINATOR.md`, '- SECRET_COORD_NOTE');
-  vault.write(`projects/${p.id}/MEMORY.md`, '- Decided Fly Machines over E2B.');
-  const { coordinator } = c.create({ projectId: p.id });
-  await tick();
-  const coordCli = h.adapter.sessions.find((s) => s.opts.threadId === coordinator.threadId)!;
-  assert.match(coordCli.opts.instructions ?? '', /SECRET_COORD_NOTE/);
-  assert.match(coordCli.opts.instructions ?? '', /Always open draft PRs/);
-  coordCli.init();
-  coordCli.result('completed');
-  await tick();
-  const { helperId } = c.startHelper(p.id, { brief: 'Check pantry stock' });
-  await tick();
-  const helper = h.runner.threads.get(helperId)!.rec;
-  assert.equal(helper.projects, undefined, 'the helper is in no project itself');
-  const helperCli = h.adapter.sessions.find((s) => s.opts.threadId === helperId)!;
-  assert.match(helperCli.opts.instructions ?? '', /Always open draft PRs/);
-  assert.match(helperCli.opts.instructions ?? '', /Fly Machines/);
-  assert.doesNotMatch(helperCli.opts.instructions ?? '', /SECRET_COORD_NOTE/);
-  assert.deepEqual(helper.vaultTold, [p.id]);
-  c.stop();
-});
-
 // ------------------------------------------------- review of 1 Dec (Codex, Neon)
 
 test('a view another runner has just published is kept, not removed and written again', () => {
@@ -1445,6 +1403,158 @@ test('a view another runner has just published is kept, not removed and written 
   assert.equal(b.sessionBrief({ cwd: repo, home, projectIds: [] })!.view, view);
   assert.equal(fs.statSync(dir).ino, ino, "A's folder was never replaced");
   assert.deepEqual(fs.readdirSync(a.viewsDir), [view], 'no copy left behind');
+});
+
+// A follower the main Mac switched off (memory-sync.ts removeCopy): unlike the
+// clean-up below, every view goes, whoever names it.
+test('removeViews clears every view at once, one a live thread names included, and never through a link', () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const named: string[] = [];
+  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false, viewsInUse: () => ({ views: named, complete: true }) });
+  assert.equal(vault.hasViews(), false, 'no folder yet');
+  assert.equal(vault.removeViews(), true);
+  vault.write('global/MEMORY.md', '- shared memory');
+  const view = vault.sessionBrief({ cwd: repo, home, projectIds: [] })!.view!;
+  named.push(view);
+  fs.mkdirSync(path.join(vault.viewsDir, '.tmp-left-half-made'));
+  fs.writeFileSync(path.join(vault.viewsDir, 'stray.txt'), 'x');
+  assert.equal(vault.hasViews(), true);
+  assert.equal(vault.removeViews(), true);
+  assert.deepEqual(fs.readdirSync(vault.viewsDir), []);
+  assert.deepEqual([vault.hasViews(), vault.hasView(view)], [false, false]);
+  assert.equal(vault.read('global/MEMORY.md'), '- shared memory', 'the vault itself is not touched');
+
+  // The folder swapped for a link: the link goes, and what it points at isn't the vault's to clear.
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'theirs.md'), 'not ours');
+  fs.rmdirSync(vault.viewsDir);
+  fs.symlinkSync(outside, vault.viewsDir);
+  assert.equal(vault.hasViews(), true, 'something is there');
+  assert.equal(vault.removeViews(), true);
+  assert.equal(fs.readFileSync(path.join(outside, 'theirs.md'), 'utf8'), 'not ours');
+  assert.equal(fs.existsSync(vault.viewsDir), false);
+  assert.equal(vault.hasViews(), false);
+});
+
+// Codex's second review, 16 Dec 2026: a folder that can't be listed isn't an
+// empty one. A thread that already has its view's path can still read it.
+test("removeViews doesn't call a folder it can't list empty", { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false });
+  vault.write('global/MEMORY.md', '- shared memory');
+  const view = vault.sessionBrief({ cwd: repo, home, projectIds: [] })!.view!;
+  // Searchable, not readable: files in it open by path, but it can't be listed.
+  fs.chmodSync(vault.viewsDir, 0o300);
+  try {
+    assert.equal(fs.readFileSync(path.join(vault.viewsDir, view, 'global', 'MEMORY.md'), 'utf8'), '- shared memory');
+    assert.equal(vault.removeViews(), false);
+    assert.equal(vault.hasViews(), true);
+  } finally {
+    fs.chmodSync(vault.viewsDir, 0o700);
+  }
+  assert.equal(vault.removeViews(), true);
+  assert.equal(vault.hasViews(), false);
+});
+
+// A follower switched off (memory-sync.ts removeCopy): a project's mirror
+// commits its whole folder, so the history held notes the main Mac sent.
+test('dropHistory leaves none of the old commits and a vault that still commits, restores and takes worktree writes', () => {
+  const root = tmp();
+  const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok' });
+  const git = (...args: string[]) => execFileSync('git', ['-C', vault.dir, ...args], { encoding: 'utf8' });
+  assert.equal(vault.dropHistory(), true, 'no vault yet: nothing to drop');
+  assert.equal(fs.existsSync(vault.dir), false, 'and none is made');
+  vault.write('global/MEMORY.md', '- own index');
+  assert.equal(vault.applySynced('vault/projects/p_x/MEMORY.md', '- SENT BY THE MAIN MAC\n'), true);
+  vault.syncProject({ id: 'p_x', title: 'X', goals: 'ship it', state: '', notes: '', archived: false });
+  assert.match(git('log', '--all', '-p'), /SENT BY THE MAIN MAC/);
+  assert.equal(vault.applySynced('vault/projects/p_x/MEMORY.md', undefined), true);
+  assert.match(git('log', '--all', '-p'), /SENT BY THE MAIN MAC/, 'deleting the file leaves it in the history');
+
+  assert.equal(vault.dropHistory(), true);
+  assert.doesNotMatch(git('log', '--all', '-p'), /SENT BY THE MAIN MAC/);
+  assert.equal(git('rev-list', '--count', 'HEAD').trim(), '1');
+  assert.deepEqual(git('ls-files').trim().split('\n').sort(), ['.gitignore', 'global/MEMORY.md', 'projects/p_x/GOALS.md']);
+  assert.equal(git('status', '--porcelain').trim(), '');
+  // Everything it did with git before still works.
+  assert.equal(vault.write('global/topics/after.md', '- written after').outcome, 'written');
+  assert.equal(git('rev-list', '--count', 'HEAD').trim(), '2');
+  const applied = vault.applyInWorktree({ 'global/topics/dream.md': '- from a worktree\n' });
+  assert.deepEqual([applied.ok, applied.committed], [true, true]);
+  assert.equal(vault.read('global/topics/dream.md'), '- from a worktree\n');
+  fs.rmSync(path.join(vault.dir, 'global', 'MEMORY.md'));
+  assert.equal(vault.heal('global/MEMORY.md'), '- own index', 'a file deleted outside the vault comes back from the new HEAD');
+
+  // A vault kept without git has no history to drop, and gets none.
+  const plain = new MemoryVault({ dataDir: path.join(root, 'plain'), token: 'tok', git: false });
+  plain.write('global/MEMORY.md', '- no git here');
+  assert.equal(plain.dropHistory(), true);
+  assert.equal(fs.existsSync(path.join(plain.dir, '.git')), false);
+});
+
+// Through the real runner: Runner.vaultNews is what gives a thread its brief
+// again when its snapshot has gone.
+test("runner: switched off by the main Mac, a thread's snapshot goes and its next message brings a brief of what is still here", async () => {
+  const { h, vault, repo, userHome, create, finish, viewOf, views } = vaultRunner();
+  const dataDir = path.dirname(vault.dir);
+  const sha = (text: string) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+  const access: { now: 'on' | 'off' } = { now: 'on' };
+  const sent: MemoryRow[] = [{ path: 'vault/global/MEMORY.md', hash: sha('- SENT BY THE MAIN MAC\n'), text: '- SENT BY THE MAIN MAC\n', seq: 1 }];
+  const follower = new MemorySync({
+    home: userHome,
+    dataDir,
+    on: () => false,
+    vault: { on: () => true, dir: vault.dir, scan: () => vault.scanForSync(), scanLocal: () => vault.scanLocalForOffers(), isVerified: (p) => vault.isVerified(p), apply: (p, t) => vault.applySynced(p, t), hasViews: () => vault.hasViews(), removeViews: () => vault.removeViews(), dropHistory: () => vault.dropHistory() },
+    sign: (t) => crypto.createHmac('sha256', 'tok').update(t, 'utf8').digest('hex'),
+    claudeDirs: () => [],
+    codexDirs: () => [],
+    scrub: (t) => t,
+    log: { info() {}, warn() {}, debug() {} },
+    setTimer: () => ({}),
+  });
+  follower.attach({
+    owner: false,
+    vaultSync: true,
+    put: async () => 0,
+    since: async (after) => (access.now === 'on' ? { rows: sent.filter((r) => r.seq > after), more: false, seq: 1, access: 'on' } : { rows: [], more: false, seq: 0, access: 'off' }),
+    offer: async () => {},
+    offers: async () => [],
+    take: async () => {},
+  });
+  await follower.tick();
+  vault.write(`repos/${repoFolderForCwd(repo, userHome)}/MEMORY.md`, '- learned on this runner');
+  const thread = create('start');
+  await tick();
+  const first = viewOf(h.adapter.last.opts.instructions)!;
+  assert.match(h.adapter.last.opts.instructions ?? '', /SENT BY THE MAIN MAC/);
+  assert.equal(fs.readFileSync(path.join(first, 'global', 'MEMORY.md'), 'utf8'), '- SENT BY THE MAIN MAC\n');
+  await finish(thread);
+
+  access.now = 'off';
+  await follower.tick();
+  assert.equal(fs.existsSync(first), false, 'the snapshot the thread names is gone');
+  assert.equal(vault.read('global/MEMORY.md'), undefined);
+
+  h.runner.send(thread, 'still there?');
+  await tick();
+  const text = h.adapter.sessions.filter((x) => x.opts.threadId === thread).at(-1)!.sent.at(-1)!.text;
+  assert.match(text, /^Note from Threadbear: the memory snapshot folder this session was given has since been cleared/);
+  assert.doesNotMatch(text, /SENT BY THE MAIN MAC/);
+  assert.match(text, /learned on this runner/);
+  const fresh = viewOf(text)!;
+  assert.deepEqual(views(thread), [path.basename(fresh)]);
+  assert.equal(fs.existsSync(path.join(fresh, 'global', 'MEMORY.md')), false, 'the new one holds none of what was sent');
+  // The off has been carried out: the new snapshot outlasts later passes.
+  await follower.tick();
+  await follower.tick();
+  assert.equal(fs.existsSync(fresh), true);
 });
 
 test('view clean-up: a handover keeps every view a thread here names, at most VIEW_GC_MAX a pass, paced, never through a link', () => {
@@ -1513,29 +1623,6 @@ test('view clean-up: a handover keeps every view a thread here names, at most VI
   fs.symlinkSync(outside, vault.viewsDir);
   vault.pruneSessionViews();
   assert.ok(fs.existsSync(path.join(outside, 'a'.repeat(32))));
-});
-
-test('runner: a coordinator also in another project never gets that project\'s COORDINATOR.md', async () => {
-  const { h, vault, projects, c } = vaultRunner();
-  const p = projects.create({ title: 'Pantry', by: 'mike' });
-  const q = projects.create({ title: 'Garden', by: 'mike' });
-  vault.writeUserRule(`projects/${p.id}/COORDINATOR.md`, '- PANTRY_COORD_NOTE');
-  vault.writeUserRule(`projects/${q.id}/COORDINATOR.md`, '- GARDEN_COORD_NOTE');
-  vault.writeUserRule(`projects/${q.id}/CREW.md`, '- Water at dawn.');
-  const { coordinator } = c.create({ projectId: p.id });
-  await tick();
-  const cli = h.adapter.sessions.find((s) => s.opts.threadId === coordinator.threadId)!;
-  assert.match(cli.opts.instructions ?? '', /PANTRY_COORD_NOTE/);
-  cli.init();
-  cli.result('completed');
-  await tick();
-  projects.changeMembership(coordinator.threadId, { add: [q.id], by: 'mike' });
-  h.runner.send(coordinator.threadId, 'and the garden');
-  await tick();
-  const sent = cli.sent.at(-1)!.text;
-  assert.match(sent, /Water at dawn/);
-  assert.doesNotMatch(sent, /GARDEN_COORD_NOTE/);
-  c.stop();
 });
 
 test('runner: however many projects a session joins, every folder it was given stays named', async () => {
@@ -1723,17 +1810,18 @@ test('runnerVaultHooks, as main.ts gives them, pass every field of a request on'
   vault.writeUserRule('projects/p_app/COORDINATOR.md', '- SECRET_COORD_NOTE');
   vault.writeUserRule('projects/p_app/CREW.md', '- Crew rule.');
   vault.write('global/MEMORY.md', '- GLOBAL_MEMORY');
-  assert.equal(hooks.memoryBrief({ cwd: repo }, { role: 'coordinator', projectIds: ['p_app'], coordinates: 'p_app' }), undefined, 'off');
+  assert.equal(hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_app'] }), undefined, 'off');
   assert.equal(prepared, 0);
   on = true;
-  const coord = hooks.memoryBrief({ cwd: repo }, { role: 'coordinator', projectIds: ['p_app'], coordinates: 'p_app' })!;
-  assert.match(coord.text!, /SECRET_COORD_NOTE/);
+  const whole = hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_app'] })!;
+  assert.match(whole.text!, /Crew rule/);
+  assert.doesNotMatch(whole.text!, /SECRET_COORD_NOTE/);
   assert.equal(prepared, 1);
-  const joined = hooks.memoryBrief({ cwd: repo }, { role: 'normal', projectIds: ['p_app'], projectsOnly: true })!;
+  const joined = hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_app'], projectsOnly: true })!;
   assert.match(joined.text!, /Crew rule/);
   assert.doesNotMatch(joined.text!, /GLOBAL_MEMORY|SECRET_COORD_NOTE/);
-  assert.deepEqual(hooks.memoryBrief({ cwd: repo }, { role: 'normal', projectIds: ['p_none'], projectsOnly: true }), {}, 'on, nothing to say');
-  assert.equal(hooks.memoryViewInUse(coord.view!), true);
+  assert.deepEqual(hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_none'], projectsOnly: true }), {}, 'on, nothing to say');
+  assert.equal(hooks.memoryViewInUse(whole.view!), true);
   assert.equal(hooks.memoryViewInUse('0'.repeat(32)), false);
 });
 
@@ -1789,34 +1877,221 @@ test('a repair racing another runner ends with a good view and no folder left as
   assert.deepEqual(fs.readdirSync(a.viewsDir), [view], 'nothing left aside');
 });
 
-test("runner: a coordinator's helper whose vault news a crash cut off gets the whole brief again", async () => {
-  const { h, vault, projects, c } = vaultRunner();
-  const p = projects.create({ title: 'Pantry', by: 'mike' });
-  const q = projects.create({ title: 'Garden', by: 'mike' });
-  vault.writeUserRule(`projects/${p.id}/CREW.md`, '- Always open draft PRs.');
-  vault.writeUserRule(`projects/${q.id}/CREW.md`, '- Water at dawn.');
-  const { coordinator } = c.create({ projectId: p.id });
-  await tick();
-  const coordCli = h.adapter.sessions.find((s) => s.opts.threadId === coordinator.threadId)!;
-  coordCli.init();
-  coordCli.result('completed');
-  await tick();
-  const { helperId } = c.startHelper(p.id, { brief: 'Check pantry stock' });
-  await tick();
-  const helperCli = h.adapter.sessions.find((s) => s.opts.threadId === helperId)!;
-  helperCli.init();
-  // Filed into another project mid-turn, and told with a message into it.
-  projects.changeMembership(helperId, { add: [q.id], by: 'mike' });
-  h.runner.send(helperId, 'and the garden');
-  await tick();
-  assert.match(helperCli.sent.at(-1)!.text, /Water at dawn/);
-  assert.equal(h.runner.threads.get(helperId)!.rec.vaultInFlight, true);
-  h.runner.flush();
-  c.stop();
-  // The runner dies mid-turn; the next one loads the same data dir.
-  const h2 = h.restart();
-  const rec = h2.runner.threads.get(helperId)!.rec;
-  assert.equal(rec.status, 'stopped');
-  assert.equal(rec.vaultInFlight, undefined);
-  assert.equal(rec.vaultTold, undefined, 'its next message gets the whole brief');
+// A long index in a brief. Until 10 Dec 2026 it was cut at a size with
+// nothing to say so, and new entries go at the end: ~/dev/me/misc showed 43
+// of its 253, the newest never.
+const indexOf = (n: number): string => `# Memory\n\n${Array.from({ length: n }, (_, i) => `- [Topic ${i}](topics/topic-${i}.md) — what was learned about thing ${i}, in a line about as long as a real one is`).join('\n')}\n`;
+
+test('brief index: one that fits goes whole, as written', () => {
+  const idx = indexOf(20);
+  assert.equal(clipIndex(idx, 6_000, 'global/MEMORY.md'), idx.trim());
+});
+
+const namesOf = (out: string): string[] => {
+  const line = out.split('\n').find((l) => / by name only \(/.test(l));
+  return line ? line.slice(line.indexOf('): ') + 3).split(', ') : [];
+};
+
+test('brief index: a long one shows its newest entries whole, the older by name, and says so', () => {
+  const out = clipIndex(indexOf(250), 6_000, 'repos/x/MEMORY.md');
+  const lines = out.split('\n');
+  assert.equal(lines[0], '# Memory');
+  // Newest first, each whole: no entry is cut part-way.
+  const whole = lines.filter((l) => l.startsWith('- ['));
+  assert.ok(whole.length > 30, `${whole.length} whole entries`);
+  assert.equal(lines[2], `(Too long to show whole: 250 entries. The newest ${whole.length} are below, newest first. The full list is repos/x/MEMORY.md.)`);
+  whole.forEach((l, i) => assert.match(l, new RegExp(`topic-${249 - i}\\.md\\) — .* real one is$`)));
+  // Every older one is still named, the newest of them first.
+  const listed = namesOf(out);
+  assert.equal(listed.length, 250 - whole.length);
+  assert.equal(listed[0], `topic-${249 - whole.length}`);
+  assert.equal(listed.at(-1), 'topic-0');
+  assert.match(out, /^Older entries, by name only \(a plain name is topics\/<name>\.md beside this index, one ending \.md a path from it; repos\/x\/MEMORY\.md says what each is about\): /m);
+  assert.doesNotMatch(out, /more entr(y is|ies are) /);
+  assert.equal(clipIndex(indexOf(250), 6_000, 'repos/x/MEMORY.md'), out, 'the same index gives the same brief');
+});
+
+test('brief index: names stop where they stop fitting, and the rest are counted', () => {
+  // A long name part-way down: nothing older is named past it, so the names stay the newest.
+  const idx = `${indexOf(100)}- [Long](topics/${'n'.repeat(300)}.md) — an older entry with a long name\n${indexOf(100).split('\n').slice(2).join('\n')}`;
+  const out = clipIndex(idx, 6_000, 'global/MEMORY.md', 500);
+  const whole = out.split('\n').filter((l) => l.startsWith('- [')).length;
+  const listed = namesOf(out);
+  assert.ok(listed.join(', ').length <= 500);
+  listed.forEach((n, i) => assert.equal(n, `topic-${99 - whole - i}`));
+  const more = Number(/^\((\d+) more entries are only in global\/MEMORY\.md\.\)$/m.exec(out)![1]);
+  assert.equal(whole + listed.length + more, 201);
+});
+
+test('brief index: one runaway entry is shown cut, and takes no room from the others', () => {
+  const idx = `${indexOf(250)}- [Runaway](topics/runaway.md) — ${'y'.repeat(9_000)}\n\nA closing paragraph, after a blank line.\n`;
+  const out = clipIndex(idx, 6_000, 'global/MEMORY.md');
+  const lines = out.split('\n');
+  assert.equal(lines[3], 'A closing paragraph, after a blank line.', 'an item of its own, not part of the entry above it');
+  assert.match(lines[4]!, /^- \[Runaway\]\(topics\/runaway\.md\) — y{500,580}… \(cut for length: the rest is in global\/MEMORY\.md\)$/);
+  assert.match(lines[5]!, /topic-249\.md/);
+  assert.ok(lines.filter((l) => l.startsWith('- [Topic')).length > 25);
+  // Nothing fits whole: it says so, and doesn't call the newest "older".
+  const tiny = clipIndex(indexOf(30), 200, 'global/MEMORY.md');
+  assert.match(tiny, /^# Memory\n\n\(Too long to show whole: 30 entries\. The full list is global\/MEMORY\.md\.\)\nEntries, newest first, by name only \(.*\): topic-29, topic-28, /);
+});
+
+test('brief index: every file an entry links to is named, and only plain paths', () => {
+  const old = ['- [Both](../../global/topics/setup.md) and [local](topics/local-setup.md) — two links', '- [Legacy](old-note.md) — beside the index', '- [Odd](a,b%20x.md) — not a plain path', '- [Bare](notes) — not a file', '- a note with no link'].join('\n');
+  const out = clipIndex(`# Memory\n\n${old}\n${indexOf(250).split('\n').slice(2).join('\n')}`, 6_000, 'projects/p/MEMORY.md');
+  assert.deepEqual(namesOf(out).slice(-3), ['old-note.md', '../../global/topics/setup.md', 'local-setup']);
+  assert.match(out, /^\(3 more entries are only in projects\/p\/MEMORY\.md\.\)$/m);
+
+  // Another scope's topic is a path, never a name here; nor is the tail of a URL or of a path in plain words.
+  const others = ['- [Repo](../../repos/~-dev-me-app/topics/setup.md) and [local](topics/local.md)', '- [Docs](https://example.com/topics/setup.md) — a web page', '- See ../../global/topics/setup.md for it', '- Plain words naming topics/worded.md here'].join('\n');
+  const named = namesOf(clipIndex(`# Memory\n\n${others}\n${indexOf(250).split('\n').slice(2).join('\n')}`, 6_000, 'projects/p/MEMORY.md'));
+  assert.deepEqual(named.slice(-3), ['worded', '../../repos/~-dev-me-app/topics/setup.md', 'local']);
+});
+
+test('brief index: an indented list, nested bullets and loose spacing', () => {
+  // Indented by a space: still one list, newest first.
+  const indented = indexOf(250)
+    .split('\n')
+    .map((l) => (l.startsWith('- ') ? ` ${l}` : l))
+    .join('\n');
+  const out = clipIndex(indented, 6_000, 'global/MEMORY.md');
+  assert.match(out.split('\n')[3]!, /^ - \[Topic 249\]/);
+  assert.equal(namesOf(out).at(-1), 'topic-0');
+  // The same with no heading: its first line's indent isn't lost.
+  const bare = clipIndex(indented.split('\n').slice(2).join('\n'), 6_000, 'global/MEMORY.md');
+  assert.match(bare.split('\n')[1]!, /^ - \[Topic 249\]/);
+  assert.equal(namesOf(bare).at(-1), 'topic-0');
+
+  // A nested bullet and a continuation line stay with their entry, and its topic is named with it.
+  const nested = `${indexOf(100)}- [Parent](topics/parent.md) — first line\n  and its second line\n  - [Child](topics/child.md) — nested\n`;
+  assert.match(clipIndex(nested, 6_000, 'global/MEMORY.md'), /- \[Parent\]\(topics\/parent\.md\) — first line\n {2}and its second line\n {2}- \[Child\]\(topics\/child\.md\) — nested\n- \[Topic 99\]/);
+  assert.deepEqual(namesOf(clipIndex(`${nested}${indexOf(100).split('\n').slice(2).join('\n')}`, 6_000, 'global/MEMORY.md')).filter((n) => /parent|child/.test(n)), ['parent', 'child']);
+
+  // Only its blank lines put it over: shown whole, in its own order, with no note.
+  const loose = `# Memory\n\n${Array.from({ length: 40 }, (_, i) => `- [T${i}](topics/t-${i}.md) — short`).join(`\n${'\n'.repeat(200)}`)}`;
+  assert.ok(loose.length > 6_000);
+  assert.equal(clipIndex(loose, 6_000, 'global/MEMORY.md'), `# Memory\n\n${Array.from({ length: 40 }, (_, i) => `- [T${i}](topics/t-${i}.md) — short`).join('\n')}`);
+});
+
+test('brief index: one in sections, or prose, is cut at a line end and says how much is left', () => {
+  const sectioned = `# Memory\n\n## Old\n${indexOf(60).split('\n').slice(2).join('\n')}## New\n${indexOf(60).split('\n').slice(2).join('\n')}`;
+  const out = clipIndex(sectioned, 6_000, 'global/MEMORY.md');
+  assert.ok(out.startsWith('# Memory\n\n## Old\n- [Topic 0]'));
+  const last = out.split('\n').at(-1)!;
+  assert.match(last, /^\(Cut here for length: \d+ more lines in global\/MEMORY\.md\.\)$/);
+  assert.match(out.split('\n').at(-2)!, /real one is$/, 'the line before the cut is whole');
+
+  const notes = Array.from({ length: 200 }, (_, i) => `- Decision ${i}: something agreed, with its reason, about so long.`).join('\n');
+  const cut = clipProse(notes, 6_000, 'projects/p/NOTES.md');
+  assert.ok(cut.length <= 6_100);
+  const shown = cut.split('\n').filter((l) => l.startsWith('- Decision')).length;
+  assert.match(cut, new RegExp(`\\(Cut here for length: ${200 - shown} more lines in projects/p/NOTES\\.md\\.\\)$`));
+  assert.equal(clipProse('short', 6_000, 'projects/p/NOTES.md'), 'short');
+  // A rule that is one long line: most of it, not just the heading above it.
+  const para = clipProse(`# Crew\n${'word '.repeat(1_400)}`, 6_000);
+  assert.ok(para.length > 5_900 && para.length < 6_100);
+  assert.match(para, /^# Crew\nword word .*…\n\(Cut here for length\.\)$/);
+});
+
+test('memoryVault.dream starts the Dreamer pass and returns immediately with running status', async () => {
+  const vault = new MemoryVault({ dataDir: tmp(), token: 'tok', git: false });
+  let running = false;
+  let started = 0;
+  let release: () => void = () => {};
+  let finished: () => void = () => {};
+  const done = new Promise<void>((resolve) => {
+    finished = resolve;
+  });
+  const errors: unknown[] = [];
+  const methods = memoryVaultMethods({
+    vault,
+    on: () => true,
+    ensureImported: () => {},
+    dreamStatus: () => ({ running, pendingThreads: 0 }),
+    dreamNow: () => {
+      started++;
+      running = true;
+      return new Promise<void>((resolve) => {
+        release = resolve;
+      }).finally(() => {
+        running = false;
+        finished();
+      });
+    },
+    onDreamError: (e) => errors.push(e),
+    publish: () => {},
+  });
+
+  const reply = await Promise.race([
+    Promise.resolve(methods['memoryVault.dream']!({})),
+    new Promise<string>((resolve) => setImmediate(() => resolve('not-immediate'))),
+  ]);
+  assert.notEqual(reply, 'not-immediate', 'memoryVault.dream must not block on the full Dreamer pass');
+  assert.equal(started, 1);
+  assert.deepEqual((reply as { memoryVault: { dreamer?: { running: boolean; pendingThreads: number } } }).memoryVault.dreamer, {
+    running: true,
+    pendingThreads: 0,
+  });
+  release();
+  await done;
+  assert.equal(running, false);
+  assert.equal(errors.length, 0);
+
+  // A rejected pass reports through onDreamError instead of an unhandled rejection.
+  let gotError: (e: unknown) => void = () => {};
+  const errorReported = new Promise<unknown>((resolve) => {
+    gotError = resolve;
+  });
+  const failing = memoryVaultMethods({
+    vault,
+    on: () => true,
+    ensureImported: () => {},
+    dreamStatus: () => ({ running: false, pendingThreads: 0 }),
+    dreamNow: () => Promise.reject(new Error('boom')),
+    onDreamError: (e) => {
+      errors.push(e);
+      gotError(e);
+    },
+    publish: () => {},
+  });
+  failing['memoryVault.dream']!({});
+  const reported = await errorReported;
+  assert.equal(errors.length, 1);
+  assert.match(String(reported), /boom/);
+});
+
+test('brief index: with no snapshot to read, a cut names no file', () => {
+  assert.match(clipProse(Array.from({ length: 300 }, (_, i) => `- Rule ${i}: something to keep to.`).join('\n'), 6_000), /\n\(Cut here for length: \d+ more lines, not shown\.\)$/);
+  const out = clipIndex(indexOf(250), 6_000, undefined, 200);
+  assert.match(out, /^\(Too long to show whole: 250 entries\. The newest \d+ are below, newest first\.\)$/m);
+  assert.match(out, /^Older entries, by name only \(their files could not be made available\): /m);
+  assert.match(out, /^\(\d+ more entries are not shown\.\)$/m);
+  assert.doesNotMatch(out, /MEMORY\.md/);
+
+  // A rules-only session has no snapshot: its crew rules, cut, point nowhere.
+  const dataDir = tmp();
+  const home = tmp('tb-home-');
+  const vault = new MemoryVault({ dataDir, token: 'test-startup-token' });
+  vault.writeUserRule('projects/p_app/CREW.md', `# Crew\n${Array.from({ length: 300 }, (_, i) => `- Rule ${i}: something to keep to.`).join('\n')}\n`);
+  const brief = vault.sessionBrief({ cwd: home, home, projectIds: ['p_app'], memoryMode: 'rules-only' })!;
+  assert.equal(brief.view, undefined);
+  assert.match(brief.text, /\n\(Cut here for length: \d+ more lines, not shown\.\)$/);
+  assert.doesNotMatch(brief.text, /CREW\.md/);
+});
+
+test('brief index: a session in a folder with a long memory list is shown a memory saved last', () => {
+  const dataDir = tmp();
+  const home = tmp('tb-home-');
+  const repo = path.join(home, 'dev', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const vault = new MemoryVault({ dataDir, token: 'test-startup-token' });
+  const folder = repoFolderForCwd(repo, home)!;
+  assert.equal(vault.write(`repos/${folder}/MEMORY.md`, `${indexOf(250)}- [Sure guesses](topics/sure-guesses-need-no-card.md) — a sure match needs no card\n`).outcome, 'written');
+  assert.equal(vault.write('global/MEMORY.md', `${indexOf(120)}- [Say less](topics/ui-say-less.md) — no repeated captions\n`).outcome, 'written');
+  const brief = vault.sessionBrief({ cwd: repo, home, projectIds: [] })!.text;
+  assert.match(brief, /^- \[Sure guesses\]\(topics\/sure-guesses-need-no-card\.md\) — a sure match needs no card$/m);
+  assert.match(brief, /^- \[Say less\]\(topics\/ui-say-less\.md\) — no repeated captions$/m);
+  assert.match(brief, new RegExp(`251 entries\\. .* The full list is repos/${folder}/MEMORY\\.md\\.`));
+  assert.match(brief, /Older entries, by name only .*\btopic-0\b/);
+  assert.equal(vault.sessionBrief({ cwd: repo, home, projectIds: [] })!.text, brief);
 });

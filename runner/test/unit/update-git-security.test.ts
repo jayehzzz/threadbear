@@ -135,14 +135,14 @@ test('followCheckoutDenies protects the whole checkout from other repos and prot
   const wtSub = path.join(wt, 'runner', 'src');
 
   // Unrelated repo: entire followCheckout is write-denied.
-  const otherDenies = followCheckoutDenies('darwin', otherRepo, f.source);
+  const otherDenies = followCheckoutDenies(otherRepo, f.source);
   assert.ok(otherDenies.includes(fs.realpathSync(f.source)));
   assert.equal(inProtectedFollowTarget(path.join(f.source, 'runner/src/main.ts'), otherRepo, f.source), true);
 
   // Worktree AND worktree subfolder: refs/heads/main, refs/remotes/origin/main, packed-refs, commondir are denied; worktree files and .git/objects stay writable.
   const realSrc = fs.realpathSync(f.source);
   for (const dir of [wt, wtSub]) {
-    const wtDenies = followCheckoutDenies('darwin', dir, f.source);
+    const wtDenies = followCheckoutDenies(dir, f.source);
     assert.ok(wtDenies.includes(path.join(realSrc, '.git', 'refs', 'heads', 'main')));
     assert.ok(wtDenies.includes(path.join(realSrc, '.git', 'refs', 'remotes', 'origin', 'main')));
     assert.ok(wtDenies.includes(path.join(realSrc, '.git', 'packed-refs')));

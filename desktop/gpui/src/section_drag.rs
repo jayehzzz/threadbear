@@ -1,5 +1,6 @@
-// Drag-to-reorder for the Threads sidebar's section headings (Option A: fold
-// open sections on pickup + live-sliding headings):
+// Drag-to-reorder for a sidebar's section headings (Option A: fold
+// open sections on pickup + live-sliding headings). The Threads sidebar's
+// sections (`DragSurface`):
 // - A short click on a heading folds or unfolds it as before.
 // - Dragging past DRAG_THRESHOLD folds open sections temporarily into a
 //   compact stack with counts, lifts a floating heading pill under the
@@ -8,6 +9,8 @@
 // - Dropping commits the new section order, saves it in desktop-settings.json,
 //   and unfolds the previously-open sections in their new order.
 // - Escape or losing window focus cancels the drag and restores everything.
+// The Tasks sidebar had its Projects and Tags here until Tags became saved
+// views (task_views.rs), leaving it one section.
 use crate::app::Threadbear;
 use crate::now_ms;
 use crate::sidebar::{icon, Palette};
@@ -21,21 +24,32 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use threadbear_core::section_drag::{SlotTracker, DRAG_THRESHOLD};
 
+/// Which sidebar a heading drag reorders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragSurface {
+    Threads,
+}
+
+/// A draggable heading: its sidebar, section key, and what its lifted pill
+/// shows.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadingDrag {
+    pub(crate) surface: DragSurface,
+    pub(crate) key: &'static str,
+    pub(crate) title: &'static str,
+    pub(crate) symbol: &'static str,
+    pub(crate) count: usize,
+}
+
 /// A left mouse press on a sidebar heading before it crosses DRAG_THRESHOLD.
 struct PendingPress {
-    key: &'static str,
-    title: &'static str,
-    symbol: &'static str,
-    count: usize,
+    heading: HeadingDrag,
     start: Point<Pixels>,
 }
 
 /// An active drag of a sidebar section heading.
 struct ActiveDrag {
-    key: &'static str,
-    title: &'static str,
-    symbol: &'static str,
-    count: usize,
+    heading: HeadingDrag,
     tracker: SlotTracker,
     /// Full section order before pickup, restored if cancelled.
     original_order: Vec<&'static str>,
@@ -74,14 +88,23 @@ impl SectionDragState {
         self.active.is_some()
     }
 
-    pub(crate) fn dragged_key(&self) -> Option<&'static str> {
-        self.active.as_ref().map(|d| d.key)
+    /// Whether a heading of `surface`'s sidebar is being dragged.
+    pub(crate) fn active_on(&self, surface: DragSurface) -> bool {
+        self.dragged_key(surface).is_some()
     }
 
-    /// Live preview order while dragging, or None when idle.
-    pub(crate) fn preview_order(&self) -> Option<Vec<&'static str>> {
+    pub(crate) fn dragged_key(&self, surface: DragSurface) -> Option<&'static str> {
         self.active
             .as_ref()
+            .filter(|d| d.heading.surface == surface)
+            .map(|d| d.heading.key)
+    }
+
+    /// Live preview order while dragging on `surface`, or None.
+    pub(crate) fn preview_order(&self, surface: DragSurface) -> Option<Vec<&'static str>> {
+        self.active
+            .as_ref()
+            .filter(|d| d.heading.surface == surface)
             .map(|d| d.tracker.preview_order(&d.original_order))
     }
 
@@ -138,28 +161,45 @@ impl SectionDragState {
 }
 
 impl Threadbear {
+    /// The sections a drag on `surface` moves among: those drawn, in order.
+    pub(crate) fn section_drag_visible(&self, surface: DragSurface, cx: &App) -> Vec<&'static str> {
+        match surface {
+            DragSurface::Threads => self
+                .shown_sections(cx, now_ms())
+                .iter()
+                .filter(|s| !s.rows.is_empty() || s.key == "inbox")
+                .map(|s| s.key)
+                .collect(),
+        }
+    }
+
+    /// The full saved section order of `surface`'s sidebar.
+    fn section_order_on(&self, surface: DragSurface) -> Vec<&'static str> {
+        match surface {
+            DragSurface::Threads => self.sidebar.section_order.clone(),
+        }
+    }
+
+    /// Whether a drag on `surface` can't start: the Threads sidebar's
+    /// sections don't move while it's filtered by a search.
+    fn section_drag_blocked(&self, surface: DragSurface, cx: &App) -> bool {
+        surface == DragSurface::Threads && !self.search.read(cx).value().trim().is_empty()
+    }
+
     /// Notes a left mouse press on a draggable sidebar heading.
     pub(crate) fn section_heading_pressed(
         &mut self,
-        key: &'static str,
-        title: &'static str,
-        symbol: &'static str,
-        count: usize,
+        heading: HeadingDrag,
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let searching = !self.search.read(cx).value().trim().is_empty();
-        if searching || self.sidebar.section_drag.active.is_some() {
+        if self.section_drag_blocked(heading.surface, cx)
+            || self.sidebar.section_drag.active.is_some()
+        {
             return;
         }
         self.sidebar.section_drag.suppress_click = false;
-        self.sidebar.section_drag.press = Some(PendingPress {
-            key,
-            title,
-            symbol,
-            count,
-            start: at,
-        });
+        self.sidebar.section_drag.press = Some(PendingPress { heading, start: at });
     }
 
     /// Capture-phase mouse move while the left button is held. Returns `true`
@@ -203,27 +243,25 @@ impl Threadbear {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.search.read(cx).value().trim().is_empty() {
+        let surface = press.heading.surface;
+        if self.section_drag_blocked(surface, cx) {
             return false;
         }
-        let now = now_ms();
-        let sections = self.shown_sections(cx, now);
-        let visible: Vec<&'static str> = sections
-            .iter()
-            .filter(|s| !s.rows.is_empty() || s.key == "inbox")
-            .map(|s| s.key)
-            .collect();
-        if visible.len() <= 1 || !visible.contains(&press.key) {
+        let visible = self.section_drag_visible(surface, cx);
+        if visible.len() <= 1 || !visible.contains(&press.heading.key) {
             return false;
         }
+        let threads = surface == DragSurface::Threads;
+        // Only the Threads sidebar animates its folds; the Tasks sidebar's
+        // sections just draw folded while the drag lasts.
         let temporarily_folded: Vec<&'static str> = visible
             .iter()
             .copied()
-            .filter(|k| !self.folded.contains(k))
+            .filter(|k| threads && !self.folded.contains(k))
             .collect();
         let saved_scroll_y = self.sidebar.scroll.offset().y;
         let scroll_offset = self.sidebar.scroll.offset();
-        if scroll_offset.y < gpui_kit::px(0.) {
+        if threads && scroll_offset.y < gpui_kit::px(0.) {
             self.sidebar
                 .scroll
                 .set_offset(point(scroll_offset.x, gpui_kit::px(0.)));
@@ -235,7 +273,7 @@ impl Threadbear {
             .section_drag
             .heading_bounds
             .borrow()
-            .get(press.key)
+            .get(press.heading.key)
             .copied()
             .unwrap_or_else(|| {
                 let vp = self.sidebar.section_drag.list_viewport.get();
@@ -249,18 +287,21 @@ impl Threadbear {
         let grab_offset_y =
             (f32::from(press.start.y) - visual_top).clamp(pill_h * 0.2, pill_h * 0.8);
         let start_center_y = f32::from(press.start.y) - grab_offset_y + pill_h * 0.5;
-        let mut tracker = SlotTracker::new(press.key, visible, start_center_y, stack_top, slot_h);
+        let mut tracker = SlotTracker::new(
+            press.heading.key,
+            visible,
+            start_center_y,
+            stack_top,
+            slot_h,
+        );
         let cur_center_y = f32::from(at.y) - grab_offset_y + pill_h * 0.5;
         tracker.move_to(cur_center_y, stack_top, slot_h);
         let pill_left = f32::from(bounds.origin.x) + f32::from(px(6.));
         let pill_width = (f32::from(bounds.size.width) - f32::from(px(12.))).max(160.);
         self.sidebar.section_drag.active = Some(ActiveDrag {
-            key: press.key,
-            title: press.title,
-            symbol: press.symbol,
-            count: press.count,
+            heading: press.heading,
             tracker,
-            original_order: self.sidebar.section_order.clone(),
+            original_order: self.section_order_on(surface),
             temporarily_folded: temporarily_folded.clone(),
             saved_scroll_y,
             start: press.start,
@@ -300,11 +341,15 @@ impl Threadbear {
             return false;
         };
         let new_order = active.tracker.preview_order(&active.original_order);
-        let changed = new_order != self.sidebar.section_order;
+        let changed = new_order != active.original_order;
         if changed {
-            self.sidebar.section_order = new_order;
-            self.sidebar_settings_changed(cx);
-        } else {
+            match active.heading.surface {
+                DragSurface::Threads => {
+                    self.sidebar.section_order = new_order;
+                    self.sidebar_settings_changed(cx);
+                }
+            }
+        } else if active.heading.surface == DragSurface::Threads {
             let offset = self.sidebar.scroll.offset();
             self.sidebar
                 .scroll
@@ -328,10 +373,12 @@ impl Threadbear {
         let Some(active) = self.sidebar.section_drag.active.take() else {
             return false;
         };
-        let offset = self.sidebar.scroll.offset();
-        self.sidebar
-            .scroll
-            .set_offset(point(offset.x, active.saved_scroll_y));
+        if active.heading.surface == DragSurface::Threads {
+            let offset = self.sidebar.scroll.offset();
+            self.sidebar
+                .scroll
+                .set_offset(point(offset.x, active.saved_scroll_y));
+        }
         if !cx.reduce_motion() {
             for k in active.temporarily_folded {
                 self.start_fold(k, true, cx);
@@ -428,7 +475,7 @@ impl Threadbear {
         let dx = (f32::from(active.pointer.x - active.start.x) * 0.22).clamp(-24., 24.);
         let pill_x = active.pill_left + dx;
         let pill_y = f32::from(active.pointer.y) - active.grab_offset_y;
-        let count_text = (active.count > 0).then(|| active.count.to_string());
+        let count_text = (active.heading.count > 0).then(|| active.heading.count.to_string());
         let pill = h_flex()
             .absolute()
             .left(gpui_kit::px(pill_x))
@@ -444,7 +491,7 @@ impl Threadbear {
             .border_color(border)
             .shadow_lg()
             .child(div().absolute().inset_0().rounded(px(7.)).bg(lift))
-            .child(icon(active.symbol, 11., p.accent).flex_none())
+            .child(icon(active.heading.symbol, 11., p.accent).flex_none())
             .child(
                 div()
                     .flex_1()
@@ -452,7 +499,7 @@ impl Threadbear {
                     .text_size(px(style::size::SIDEBAR_HEADING))
                     .font_semibold()
                     .text_color(p.fg)
-                    .child(active.title),
+                    .child(active.heading.title),
             )
             .when_some(count_text, |s, count| {
                 s.child(
@@ -530,8 +577,11 @@ pub(crate) async fn section_drag_command(
     let from_raw = cmd["from"]
         .as_str()
         .ok_or("from must name a sidebar section")?;
-    let from_key = threadbear_core::section_drag::section_key_by_name(from_raw)
-        .ok_or_else(|| format!("unknown section {from_raw:?}"))?;
+    let (surface, key_by_name): (DragSurface, fn(&str) -> Option<&'static str>) = (
+        DragSurface::Threads,
+        threadbear_core::section_drag::section_key_by_name,
+    );
+    let from_key = key_by_name(from_raw).ok_or_else(|| format!("unknown section {from_raw:?}"))?;
 
     cx.update_window(window, |_, window, cx| window.render_frame(cx))
         .map_err(|e| e.to_string())?;
@@ -544,15 +594,9 @@ pub(crate) async fn section_drag_command(
             .borrow()
             .get(from_key)
             .copied();
-        let visible: Vec<&'static str> = t
-            .shown_sections(cx, now_ms())
-            .iter()
-            .filter(|s| !s.rows.is_empty() || s.key == "inbox")
-            .map(|s| s.key)
-            .collect();
-        (bounds, visible)
+        (bounds, t.section_drag_visible(surface, cx))
     });
-    if let Some(bounds) = from_bounds {
+    if let (DragSurface::Threads, Some(bounds)) = (surface, from_bounds) {
         let (scroll, viewport) = app.read_with(cx, |t, _| {
             (
                 t.sidebar.scroll.clone(),
@@ -582,8 +626,8 @@ pub(crate) async fn section_drag_command(
         .ok_or_else(|| format!("heading {from_key:?} isn't on screen"))?;
 
     let target_idx = if let Some(to_raw) = cmd["to"].as_str() {
-        let to_key = threadbear_core::section_drag::section_key_by_name(to_raw)
-            .ok_or_else(|| format!("unknown target section {to_raw:?}"))?;
+        let to_key =
+            key_by_name(to_raw).ok_or_else(|| format!("unknown target section {to_raw:?}"))?;
         visible
             .iter()
             .position(|k| *k == to_key)

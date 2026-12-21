@@ -32,14 +32,14 @@ function checkout(webTest = 'true') {
   copy('scripts/limit-step.mjs');
   copy('runner/test/helpers/failed-files-reporter.mjs');
   put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-  put('runner/node_modules/.keep', '');
+  put('runner/node_modules/.package-lock.json', '{}');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', PASSES);
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
-  put('node_modules/.keep', '');
+  put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
   put('scripts/unused-exports.mjs', '');
-  put('mock-runner/node_modules/.keep', '');
+  put('mock-runner/node_modules/.package-lock.json', '{}');
   put('desktop/.keep', '');
   // swift and cargo that pass at once.
   put('bin/swift', '#!/bin/bash\n', 0o755);
@@ -101,7 +101,17 @@ test('a failed run ends with the --only that runs what failed again, and that ru
   const c = checkout('false');
   try {
     c.put('runner/test/unit/bad.test.ts', FAILS);
-    const r = run(c.root, ['--quick']);
+    // A grouped landing should isolate the cheap failure first. A full
+    // check still reports both, and --only must run everything requested.
+    const quick = run(c.root, ['--quick']);
+    assert.equal(quick.status, 1, quick.out);
+    assert.equal(onlyFailed(quick.out), 'web tests', quick.out);
+    assert.equal(step(quick.out, 'runner unit tests'), undefined, quick.out);
+    assert.equal(step(quick.out, 'desktop core tests'), undefined, quick.out);
+    const fresh = run(c.root, ['--quick', '--fresh']);
+    assert.equal(fresh.status, 1, fresh.out);
+    assert.match(step(fresh.out, 'runner unit tests') ?? '', /^FAIL/, fresh.out);
+    const r = run(c.root, []);
     assert.equal(r.status, 1, r.out);
     const only = onlyFailed(r.out);
     assert.equal(only, 'web tests;runner unit tests=test/unit/bad.test.ts', r.out);
@@ -250,6 +260,33 @@ test('check.sh strips Antigravity plugin-shim PATH, proxy, and proxy_cert_*.pem 
     });
     assert.equal(r.status, 0, r.out);
     assert.match(step(r.out, 'runner unit tests') ?? '', /^ok/, r.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('an interrupted package install is retried before the next check', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'runner/node_modules/.package-lock.json'), { force: true });
+    c.put('runner/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    const result = run(c.root, ['--quick', '--only', 'runner packages']);
+    assert.equal(result.status, 0, result.out);
+    assert.ok(fs.existsSync(path.join(c.root, 'runner/node_modules/.package-lock.json')), result.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
+test('a clean checkout installs the root packages before typechecking runner tests that import Convex code', { skip: process.platform === 'win32' }, () => {
+  const c = checkout();
+  try {
+    fs.rmSync(path.join(c.root, 'node_modules/.package-lock.json'));
+    c.put('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    c.put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'test -f ../node_modules/.package-lock.json' } }));
+    const result = run(c.root, ['--quick', '--only', 'runner typecheck']);
+    assert.equal(result.status, 0, result.out);
+    assert.match(step(result.out, 'runner typecheck') ?? '', /^ok/, result.out);
   } finally {
     fs.rmSync(c.root, { recursive: true, force: true });
   }

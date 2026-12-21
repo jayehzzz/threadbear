@@ -201,7 +201,7 @@ const NOW = Date.parse('2026-12-04T10:00:00Z');
 const FUTURE = new Date(NOW + 3_600_000).toISOString();
 const PAST = new Date(NOW - 3_600_000).toISOString();
 
-type Opts = { now: number; scheduled: boolean; helpers?: number; queued?: boolean; coordinator?: boolean };
+type Opts = { now: number; scheduled: boolean; queued?: boolean };
 type Case = { t: WaitInputs; o: Opts; starred: boolean };
 
 const opt = <T,>(g: Gen<T>): Gen<T | undefined> => frequency<T | undefined>([1, constant(undefined)], [1, g]);
@@ -231,7 +231,7 @@ const inputs: Gen<WaitInputs> = map(
 
 const waitCase: Gen<Case> = record<Case>({
   t: inputs,
-  o: map(record({ scheduled: bool, helpers: opt(int(0, 2)), queued: opt(bool), coordinator: opt(bool) }), (o) => drop({ now: NOW, ...o }) as Opts),
+  o: map(record({ scheduled: bool, queued: opt(bool) }), (o) => drop({ now: NOW, ...o }) as Opts),
   starred: bool,
 });
 
@@ -262,8 +262,8 @@ test('wait state: a snooze still to run is put away (never the Inbox), and which
           ? 'landing'
           : 'hibernating';
     assert.equal(s, want);
-    // A queued message, a helper or a schedule doesn't wake it early (75d9e3778, 36b0dcbc4).
-    assert.equal(waitStateOf(t, { ...o, queued: true, helpers: 2, scheduled: true }), want);
+    // A queued message or a schedule doesn't wake it early (75d9e3778, 36b0dcbc4).
+    assert.equal(waitStateOf(t, { ...o, queued: true, scheduled: true }), want);
   }, { runs: 300 });
 });
 
@@ -290,7 +290,7 @@ test('wait state: awake, a card goes first, then a queued message of Mike\'s (un
   }, { runs: 300 });
 });
 
-test('wait state: idle with nothing running, an unread reply or an open ask is the Inbox, and nothing for Mike goes by schedule, usage, coordinator', async () => {
+test('wait state: idle with nothing running, an unread reply or an open ask is the Inbox, and nothing for Mike goes by schedule, usage', async () => {
   await check('idle precedence', waitCase, ({ t, o }) => {
     if (t.archivedAt || snoozedNow(t) || t.status === 'waiting' || turnRunning(t) || t.background?.length) return;
     if (o.queued && !t.waitingForRoom) return;
@@ -298,10 +298,8 @@ test('wait state: idle with nothing running, an unread reply or an open ask is t
     if ((t.pendingReviews ?? 0) > 0) return assert.equal(s, 'review');
     const asksOpen = t.needs === 'you' && ((t.asks ?? []).length === 0 || t.asks!.some((a) => a.ticked !== true));
     if (t.needsYou || asksOpen) return assert.equal(s, 'needsYou');
-    if ((o.helpers ?? 0) > 0) return assert.equal(s, 'job', 'a helper at work beats a booked schedule');
     if (t.status === 'idle' && t.needs !== 'you' && !t.waitingForRoom && o.scheduled) return assert.equal(s, 'scheduled');
     if (t.waitingForRoom) return assert.equal(s, 'limit');
-    if (t.status === 'idle' && t.needs !== 'you' && o.coordinator) return assert.equal(s, 'hibernating');
     assert.equal(s, 'done');
   }, { runs: 300 });
 });

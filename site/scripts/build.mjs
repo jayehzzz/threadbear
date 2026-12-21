@@ -321,34 +321,123 @@ function faq() {
   return `<div class="faq-list">\n${items.join("\n")}\n      </div>`;
 }
 
-/** Schema.org data for the home page, including the site's preferred name in search. */
-function structuredData() {
+/** Search-oriented page <title> overrides for key docs pages (sidebar and <h1> stay short). */
+const DOC_SEO_TITLES = {
+  threads: "Manage Parallel Claude Code & Codex Threads · Threadbear Docs",
+  accounts: "Pool Multiple Claude Code & Codex Accounts & Limits · Threadbear Docs",
+  "phone-and-browser": "Approve Claude Code & Codex from iPhone, Android & Web · Threadbear Docs",
+  "self-hosting": "Self-Host Threadbear with Open-Source Convex · Threadbear Docs",
+  patches: "Custom Panels & Buttons with TypeScript Patches · Threadbear Docs",
+  schedules: "Schedule Recurring Claude Code & Codex Runs · Threadbear Docs",
+  privacy: "Privacy & Local-First Sync in Threadbear · Threadbear Docs",
+  projects: "Organise Coding Agent Threads into Projects · Threadbear Docs",
+  librarian: "Auto-File Coding Agent Threads with the Librarian · Threadbear Docs",
+  recipes: "Reusable Coding Agent Workflows with Recipes · Threadbear Docs",
+  "agent-plugins": "Agent Plugins & MCP Tools in Threadbear · Threadbear Docs",
+  "full-access": "Permission Modes & Command Approvals · Threadbear Docs",
+  "changing-threadbear": "Fork & Customise Threadbear with Your Own Agent · Threadbear Docs",
+};
+
+/** Last git commit date (YYYY-MM-DD) for repo-relative paths, or empty in --check mode (no .git). */
+function lastModified(...repoPaths) {
+  if (CHECK) return "";
+  try {
+    const out = execFileSync("git", ["-C", join(root, ".."), "log", "-1", "--format=%cs", "--", ...repoPaths], { encoding: "utf8" }).trim();
+    return out || new Date().toISOString().slice(0, 10);
+  } catch {
+    return "";
+  }
+}
+
+/** Schema.org data per page: site-wide WebSite name, app + video + FAQ on /, articles & breadcrumbs on docs/guides. */
+function structuredDataFor(name, page, lastmod) {
+  if (!page.path) return "";
+  const url = SITE_URL + page.path;
+  const author = { "@type": "Person", name: "Mike Cann", url: "https://mikecann.app" };
   const website = {
     "@context": "https://schema.org",
     "@type": "WebSite",
     name: "Threadbear",
+    alternateName: ["Threadbear app", "Threadbear AI"],
     url: `${SITE_URL}/`,
   };
-  const app = {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    name: "Threadbear",
-    description: "A desktop app for Mac, Windows and Linux that Mike Cann made for running Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own subscriptions, with iPhone and Android apps, a link per thread and patches your agents can write.",
-    operatingSystem: "macOS 26 or later (Apple silicon), Windows, Linux",
-    applicationCategory: "DeveloperApplication",
-    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
-    url: `${SITE_URL}/`,
-    image: `${SITE_URL}/img/icon-512.png`,
-    screenshot: Object.keys(MAC).map((name) => `${SITE_URL}/screens/${name}.webp`),
-    author: { "@type": "Person", name: "Mike Cann", url: "https://mikecann.app" },
-    ...(GITHUB_PUBLIC ? { codeRepository: GITHUB_URL } : {}),
-  };
-  const faqPage = {
-    "@context": "https://schema.org",
-    "@type": "FAQPage",
-    mainEntity: FAQ.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a.replace(/<[^>]+>/g, "") } })),
-  };
-  const json = JSON.stringify([website, app, faqPage]).replace(/</g, "\\u003c");
+  const blocks = [website];
+  if (name === "index") {
+    const sameAs = [
+      ...(GITHUB_PUBLIC ? [GITHUB_URL] : []),
+      ...(APP_STORE_LIVE ? [APP_STORE_URL] : []),
+      "https://stack.convex.dev/threadbear",
+      ...(LAUNCH_VIDEO_ID ? [`https://www.youtube.com/watch?v=${LAUNCH_VIDEO_ID}`] : []),
+    ];
+    blocks.push({
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      name: "Threadbear",
+      description: "An open-source desktop app for Mac, Windows and Linux for running Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own subscriptions, with iPhone and Android apps, a link per thread and TypeScript patches your agents can write.",
+      operatingSystem: "macOS 26 or later (Apple silicon), Windows, Linux",
+      applicationCategory: "DeveloperApplication",
+      license: "https://opensource.org/licenses/MIT",
+      offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      url: `${SITE_URL}/`,
+      image: `${SITE_URL}/img/icon-512.png`,
+      screenshot: Object.keys(MAC).map((shot) => `${SITE_URL}/screens/${shot}.webp`),
+      featureList: [
+        "Run Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads in one desktop inbox",
+        "Native Rust and GPUI desktop app for Mac, Windows and Linux",
+        "Background runner keeps agents working when the app closes",
+        "Approve commands and answer decision cards from iPhone, Android and web",
+        "Pool multiple Claude Code and Codex accounts with automatic limit failover",
+        "Sync privately through a Convex deployment in your own account",
+      ],
+      author,
+      ...(sameAs.length ? { sameAs } : {}),
+      ...(GITHUB_PUBLIC ? { codeRepository: GITHUB_URL, downloadUrl: GITHUB_URL } : {}),
+    });
+    if (LAUNCH_VIDEO_ID) {
+      blocks.push({
+        "@context": "https://schema.org",
+        "@type": "VideoObject",
+        name: "I built a better Claude Code and Codex app (Threadbear walkthrough)",
+        description: "A 25-minute walkthrough of Threadbear, an open-source desktop and mobile app for running Claude Code, Codex and other coding agent threads on your own logins.",
+        thumbnailUrl: [`https://i.ytimg.com/vi/${LAUNCH_VIDEO_ID}/hqdefault.jpg`],
+        uploadDate: "2026-11-05T00:00:00Z",
+        duration: "PT25M",
+        contentUrl: `https://www.youtube.com/watch?v=${LAUNCH_VIDEO_ID}`,
+        embedUrl: `https://www.youtube-nocookie.com/embed/${LAUNCH_VIDEO_ID}`,
+      });
+    }
+    blocks.push({
+      "@context": "https://schema.org",
+      "@type": "FAQPage",
+      mainEntity: FAQ.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a.replace(/<[^>]+>/g, "") } })),
+    });
+  } else if (name === "docs" || name.startsWith("docs/") || name === "guides" || name.startsWith("guides/")) {
+    const section = name.startsWith("docs") ? { name: "Docs", url: `${SITE_URL}/docs` } : { name: "Guides", url: `${SITE_URL}/guides` };
+    const crumbs = [
+      { "@type": "ListItem", position: 1, name: "Home", item: `${SITE_URL}/` },
+      { "@type": "ListItem", position: 2, name: section.name, item: section.url },
+    ];
+    if (name.includes("/")) {
+      crumbs.push({ "@type": "ListItem", position: 3, name: page.heading || page.title.replace(/\s*·.*$/, ""), item: url });
+      blocks.push({
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        headline: page.heading || page.title.replace(/\s*·.*$/, ""),
+        description: page.description,
+        url,
+        image: `${SITE_URL}/img/og.jpg`,
+        author,
+        publisher: { "@type": "Organization", name: "Threadbear", url: `${SITE_URL}/`, logo: { "@type": "ImageObject", url: `${SITE_URL}/img/icon-512.png` } },
+        ...(lastmod ? { dateModified: lastmod } : {}),
+      });
+    }
+    blocks.push({
+      "@context": "https://schema.org",
+      "@type": "BreadcrumbList",
+      itemListElement: crumbs,
+    });
+  }
+  const json = JSON.stringify(blocks).replace(/</g, "\\u003c");
   return `<script type="application/ld+json">${json}</script>`;
 }
 
@@ -405,12 +494,13 @@ const shared = {
 
 /**
  * Wraps a page's content in the layout, checks it and writes it to dist/<name>.html. `page` is
- * its { title, description, path }; `name` is its address without the slash ("docs/threads").
+ * its { title, description, path, lastmod?, heading? }; `name` is its address without the slash ("docs/threads").
  */
 const built = new Map();
 function writePage(name, page, content, label = `${name}.html`) {
   const url = page.path && SITE_URL + page.path;
   const inDocs = name === "docs" || name.startsWith("docs/");
+  const inGuides = name === "guides" || name.startsWith("guides/");
   const out = fill(layout, {
     ...shared,
     title: escape(page.title), description: escape(page.description), page: name.replace(/\//g, "-"),
@@ -420,10 +510,11 @@ function writePage(name, page, content, label = `${name}.html`) {
     privacyCurrent: name === "privacy" ? ' aria-current="page"' : "",
     supportCurrent: name === "support" ? ' aria-current="page"' : "",
     changelogCurrent: name === "changelog" ? ' aria-current="page"' : "",
+    guidesCurrent: inGuides ? ' aria-current="page"' : "",
     // Every docs page is under Docs in the nav, so it's marked there too (the index only in
     // the docs list, where it's the page itself).
     docsCurrent: inDocs ? ' aria-current="page"' : "",
-    structuredData: name === "index" ? structuredData() : "",
+    structuredData: structuredDataFor(name, page, page.lastmod || ""),
     // The docs pages also get their search box's script (src/docs-search.js), a module.
     script: `<script src="${siteScript}" defer></script>${name === "index" ? `\n  <script src="${liveInboxScript}" defer></script>` : ""}${inDocs ? `\n  <script type="module" src="${docsSearchScript}"></script>` : ""}`,
     content,
@@ -441,12 +532,29 @@ function writePage(name, page, content, label = `${name}.html`) {
   built.set(name, { page, html: shipped });
 }
 
-const pages = readdirSync(src).filter((f) => f.endsWith(".html") && f !== "layout.html");
+function listHtml(dir, prefix = "") {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) out.push(...listHtml(join(dir, entry.name), rel));
+    else if (entry.name.endsWith(".html") && rel !== "layout.html") out.push(rel);
+  }
+  return out.sort();
+}
+
+const pages = listHtml(src);
+const guidePages = [];
 for (const file of pages) {
   const html = readFileSync(join(src, file), "utf8");
   const match = html.match(/^<!--page (\{.*?\}) -->\n/);
   if (!match) throw new Error(`${file} needs a <!--page {...} --> line first`);
-  writePage(file.replace(/\.html$/, ""), JSON.parse(match[1]), fill(html.slice(match[0].length), shared).trimEnd(), file);
+  const meta = JSON.parse(match[1]);
+  const name = file.replace(/\.html$/, "");
+  const lastmod = name === "index"
+    ? (shared.latestRelease || lastModified("site/src/index.html", "site/scripts/build.mjs"))
+    : lastModified(`site/src/${file}`);
+  writePage(name, { ...meta, lastmod }, fill(html.slice(match[0].length), shared).trimEnd(), file);
+  if (name.startsWith("guides/")) guidePages.push({ path: meta.path, title: meta.title.replace(/\s*·.*$/, ""), description: meta.description });
 }
 
 /**
@@ -457,6 +565,7 @@ for (const file of pages) {
 const appDocSlugs = JSON.parse(readFileSync(join(root, "app-doc-slugs.json"), "utf8"));
 const guide = readGuide(join(root, ".."), appDocSlugs);
 const docSlugs = new Set(guide.sections.map((s) => s.slug));
+const docsLastmod = lastModified("docs/guide.md", "docs/experiments.md");
 // Each docs page's icon (docs-icons.json, a slug to a Phosphor icon in src/icons): beside its name
 // in the list and on its title. A section added to the guide without one stops the build.
 const docIcons = JSON.parse(readFileSync(join(root, "docs-icons.json"), "utf8"));
@@ -482,9 +591,10 @@ ${items.join("\n")}
       </nav>`;
 }
 writePage("docs", {
-  title: `${guide.title} · Threadbear`,
-  description: "How to use Threadbear: threads, panels, Highlights, patches, your phone and the rest, one page a part.",
+  title: "Threadbear Docs | Desktop App Guide for Claude Code, Codex & More",
+  description: "How to use Threadbear on Mac, Windows, Linux, iPhone and Android: threads, account pools, Highlights, patches, schedules and self-hosting.",
   path: "/docs",
+  lastmod: docsLastmod,
 }, `    <div class="docs">
 ${docsNav(null)}
       <article class="legal doc">
@@ -495,11 +605,21 @@ ${markdown(guide.intro, docSlugs)}
         <ol class="doc-index">
 ${guide.sections.map(({ slug, title }) => `          <li><a href="/docs/${slug}">${docIcon(slug)}<span>${escape(title)}</span></a></li>`).join("\n")}
         </ol>
+        <h2>Popular guides</h2>
+        <ul class="guide-cards">
+${guidePages.map((g) => `          <li><a href="${g.path}"><b>${escape(g.title)}</b><span>${escape(g.description)}</span></a></li>`).join("\n")}
+        </ul>
       </article>
     </div>`);
 guide.sections.forEach(({ slug, title, body }, index) => {
   const next = guide.sections[index + 1];
-  writePage(`docs/${slug}`, { title: `${title} · Threadbear docs`, description: summary(body) || `${title}, from the Threadbear guide.`, path: `/docs/${slug}` }, `    <div class="docs">
+  writePage(`docs/${slug}`, {
+    title: DOC_SEO_TITLES[slug] || `${title} · Threadbear Docs`,
+    heading: title,
+    description: summary(body) || `${title}, from the Threadbear guide.`,
+    path: `/docs/${slug}`,
+    lastmod: docsLastmod,
+  }, `    <div class="docs">
 ${docsNav(slug)}
       <article class="legal doc">
         <h1 class="doc-title"><span class="doc-title-icon">${docIcon(slug)}</span>${escape(title)}</h1>
@@ -510,13 +630,15 @@ ${markdown(body, docSlugs)}
 });
 
 // The changelog (scripts/changelog.mjs): a section per release from site/changelog/.
+const releases = readReleases(join(root, "changelog"));
 writePage("changelog", {
   title: "What's new · Threadbear",
-  description: "What's new in Threadbear, a release at a time, with a look at the biggest changes.",
+  description: "Daily releases and updates in Threadbear for Mac, Windows, Linux, iPhone and Android.",
   path: "/changelog",
-}, changelogPage({ releases: readReleases(join(root, "changelog")), githubUrl: GITHUB_URL, people: readPeople(join(root, "changelog")) }));
+  lastmod: releases[0]?.release || lastModified("site/changelog"),
+}, changelogPage({ releases, githubUrl: GITHUB_URL, people: readPeople(join(root, "changelog")) }));
 // The same releases as data, for a fork's Updates panel (changelogFeed says what's in it).
-writeFileSync(join(dist, "changelog.json"), JSON.stringify(changelogFeed(readReleases(join(root, "changelog")))));
+writeFileSync(join(dist, "changelog.json"), JSON.stringify(changelogFeed(releases)));
 
 // Every link and image that stays on the site has to land somewhere: a page, a file, and the
 // #anchor on it if there is one.
@@ -534,9 +656,41 @@ for (const [name, { html }] of built) {
   }
 }
 
-const urls = [...built.values()].map(({ page }) => page.path).filter(Boolean).sort()
-  .map((p) => `  <url><loc>${SITE_URL}${p}</loc></url>`).join("\n");
+const urls = [...built.values()]
+  .filter(({ page }) => page.path)
+  .sort((a, b) => a.page.path.localeCompare(b.page.path))
+  .map(({ page }) => `  <url><loc>${SITE_URL}${page.path}</loc>${page.lastmod ? `<lastmod>${page.lastmod}</lastmod>` : ""}</url>`)
+  .join("\n");
 writeFileSync(join(dist, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`);
+
+// Plain-Markdown site summary for AI search crawlers and coding assistants (llms.txt).
+const llms = [
+  "# Threadbear",
+  "",
+  "> Open-source (MIT) desktop app for Mac, Windows and Linux to run Claude Code, Codex, Grok, Cursor, OpenCode and Gemini threads on your own CLI subscriptions, with iPhone and Android companion apps and self-owned Convex sync.",
+  "",
+  `- Website: ${SITE_URL}/`,
+  ...(GITHUB_PUBLIC ? [`- Source code (MIT): ${GITHUB_URL}`] : []),
+  ...(APP_STORE_LIVE ? [`- iPhone app (App Store): ${APP_STORE_URL}`] : []),
+  `- Android app (APK): ${SITE_URL}/docs/phone-and-browser#on-android`,
+  `- Changelog: ${SITE_URL}/changelog`,
+  "",
+  "## Install prompt (for Claude Code or Codex)",
+  "",
+  INSTALL_PROMPT,
+  "",
+  "## Guides",
+  "",
+  ...guidePages.map((g) => `- [${g.title}](${SITE_URL}${g.path}): ${g.description}`),
+  "",
+  "## Documentation",
+  "",
+  `- [Using Threadbear (Docs Index)](${SITE_URL}/docs): Overview of Threadbear and all guide sections.`,
+  ...guide.sections.map((s) => `- [${s.title}](${SITE_URL}/docs/${s.slug}): ${summary(s.body) || `${s.title}, from the Threadbear guide.`}`),
+  "",
+].join("\n");
+writeFileSync(join(dist, "llms.txt"), llms);
+
 console.log(CHECK
   ? `Checked ${pages.length} pages, ${guide.sections.length + 1} docs pages and the changelog: they build.`
   : `Built ${pages.length} pages and ${guide.sections.length + 1} docs pages into site/dist (${commits} commits since ${firstDay}).`);

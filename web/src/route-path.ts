@@ -1,7 +1,7 @@
 // Which page an address is (route.ts). Apart from the browser, so a test
 // can run it.
 
-export type RailView = 'scheduled' | 'projects' | 'runners' | 'usage';
+export type RailView = 'tasks' | 'scheduled' | 'projects' | 'runners' | 'usage';
 // A project's page names its runner too (/projects/<runnerId>/<id>): a
 // project id is only its runner's own, and another runner can use the same
 // one (Daybreak finding 141). An address with the id alone, from before,
@@ -32,6 +32,7 @@ export function parsePath(pathname: string): Route {
   }
   if (/^\/new\/?$/.test(pathname)) return { page: 'new' };
   if (/^\/machines\/?$/.test(pathname)) return { page: 'machines' };
+  if (/^\/tasks\/?$/.test(pathname)) return { page: 'tasks' };
   const p = pathname.match(/^\/projects\/([^/]+)\/([^/]+)\/?$/);
   if (p) {
     const runnerId = decode(p[1]);

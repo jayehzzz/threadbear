@@ -11,8 +11,8 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 
-export const HISTORY_KINDS = ['five_hour', 'weekly'] as const;
-export type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model' | 'model_five_hour' | 'model_weekly';
+const HISTORY_KINDS = ['five_hour', 'weekly'] as const;
+type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model' | 'model_five_hour' | 'model_weekly';
 // A model's own week ("Weekly Fable") is kept too, so the Usage panel can
 // chart it like the main week. There can be several (Opus, Sonnet, Fable),
 // so each is kept under "weekly_model:<title>" and goes out with its title.
@@ -29,8 +29,8 @@ function kindOf(key: Key): { kind: HistoryKind; title?: string } {
 export type HistoryRow = { accountId: string; kind: HistoryKind; title?: string; samples: Sample[] };
 export type Sample = [number, number]; // [atMs, remainingPercent]
 
-export const HISTORY_DAYS = 8;
-export const MIN_MOVE = 0.5;
+const HISTORY_DAYS = 8;
+const MIN_MOVE = 0.5;
 export const MAX_GAP_MS = 30 * 60_000;
 // Samples come in bursts (every reading of a busy thread); the file is
 // written once they settle.

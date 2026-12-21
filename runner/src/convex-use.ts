@@ -16,15 +16,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DAY_MS = 24 * 60 * 60_000;
-export const WINDOW_DAYS = 30;
+const WINDOW_DAYS = 30;
 // Convex's Free plan (docs.convex.dev/production/state/limits).
 export const FREE_IO_BYTES = 1_000_000_000;
 export const FREE_STORAGE_BYTES = 500_000_000;
 // Warn early: the limits are the team's, and this sees one runner.
 export const WARN_AT = 0.7;
 // All I/O for each byte a runner writes (1.7 measured), rounded up.
-export const IO_PER_SENT_BYTE = 2;
-export const STORAGE_PER_BODY_BYTE = 1.3;
+const IO_PER_SENT_BYTE = 2;
+const STORAGE_PER_BODY_BYTE = 1.3;
 // How often the counts are written to disk at most.
 const SAVE_MS = 60_000;
 
@@ -144,7 +144,7 @@ export function estimate(c: { sent: number; bodies: number; since: string; days:
   return out;
 }
 
-export function warningText(io: number, storage: number, ioOver: boolean, storageOver: boolean, fullSync: boolean): string {
+function warningText(io: number, storage: number, ioOver: boolean, storageOver: boolean, fullSync: boolean): string {
   const what = [ioOver ? `about ${mb(io)} of database I/O a month` : '', storageOver ? `about ${mb(storage)} of stored tool output` : ''].filter(Boolean).join(' and ');
   return (
     `Convex: this runner looks to be heading for ${what}, near the Free plan's limits (1 GB of I/O a month, 0.5 GB stored). ` +

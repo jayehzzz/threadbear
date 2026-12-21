@@ -867,6 +867,7 @@ impl Threadbear {
                 CatchUp => "catch-up",
                 Asked => "asked",
                 Notes => "notes",
+                Tasks => "tasks",
             }
         };
         let outcome = |o: Outcome| -> &'static str {

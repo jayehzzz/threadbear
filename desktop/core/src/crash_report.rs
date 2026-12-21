@@ -444,7 +444,7 @@ pub fn is_panic(crash: &NativeCrash) -> bool {
 }
 
 /// Whether a crash report's program is `exe`. macOS writes a path in the home
-/// folder anonymised, "/Users/USER/*/Threadbear GPUI.app/Contents/MacOS/
+/// folder anonymised, "/Users/USER/*/Threadbear.app/Contents/MacOS/
 /// threadbear-gpui", keeping only the bundle and what's inside it, so one of
 /// those matches an `exe` in `home` on that tail. Comparing whole paths
 /// dropped every native crash of the installed app (the CEF one of 17 Nov).

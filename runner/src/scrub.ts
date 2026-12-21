@@ -28,17 +28,18 @@ export class Scrubber {
 
   // `folders: false` leaves thread folders alone: the shape rules and whatever
   // else it's told, for a sync with no scrubber of its own, which is a test's.
-  constructor(opts: { secretsDir?: string; env?: NodeJS.ProcessEnv; home?: string; log?: Logger; now?: () => number; folders?: boolean } = {}) {
+  constructor(opts: { secretsDir?: string; answersDir?: string; env?: NodeJS.ProcessEnv; home?: string; log?: Logger; now?: () => number; folders?: boolean } = {}) {
     this.log = opts.log;
     this.known = new KnownValues({
       secretsDir: opts.secretsDir,
+      answersDir: opts.answersDir,
       env: opts.env,
       home: opts.home,
       now: opts.now,
       folders: opts.folders,
       onError: (what) => this.log?.debug('secret check could not read a file', { what }),
     });
-    if (opts.secretsDir) void this.known.refresh();
+    if (opts.secretsDir || opts.answersDir) void this.known.refresh();
   }
 
   // One string. May throw: `doc` catches it, and so must any other caller

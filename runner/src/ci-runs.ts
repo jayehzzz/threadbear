@@ -21,7 +21,7 @@ export type CiRun = {
 };
 
 // One thing that sets off runs: a pushed commit, or a `gh workflow run`.
-export type CiWatch = {
+type CiWatch = {
   key: string; // "commit:<short sha>" or "dispatch:<seq>"
   sha?: string; // short, as the commit line printed it
   full?: string; // the full sha, once looked up
@@ -44,7 +44,7 @@ export type CiRunsState = {
 };
 
 // What is shown: the newest this many. Watches past WATCHES_KEPT are let go.
-export const RUNS_KEPT = 30;
+const RUNS_KEPT = 30;
 const WATCHES_KEPT = 20;
 // Waits between checks: 15 s, doubling while nothing changes, at most 2 min.
 export const FIRST_DELAY_MS = 15_000;
@@ -55,8 +55,13 @@ const NO_RUNS_MS = 3 * 60_000;
 const GIVE_UP_MS = 2 * 60 * 60_000;
 // Runs come a few seconds after a push: all done before this may have more.
 const SETTLE_MS = 30_000;
-// A named run gh can't see this many looks in a row is let go.
+// A named run gh says isn't there this many looks in a row is let go.
 const NAMED_FAILS = 3;
+// gh's answer for a run or repo that isn't there. Anything else (no network
+// after the Mac sleeps, a timeout, rate limits) is tried again until
+// GIVE_UP_MS: a real run waited on through a nap was reported missing after
+// three such looks (15 Dec 2026).
+const NOT_FOUND = /HTTP 404|could not find|not found/i;
 
 export function emptyCiRuns(): CiRunsState {
   return { watches: [], runs: [], quiet: 0 };
@@ -112,7 +117,7 @@ export type Gh = (args: string[], dir?: string) => Promise<string>;
 // repos). Its full sha, and the repo's folder when not the thread's.
 export type FindCommit = (sha: string, dir?: string) => Promise<{ full: string; dir?: string } | undefined>;
 
-export const RUN_FIELDS = 'databaseId,status,conclusion,workflowName,headSha,headBranch,url,event,createdAt';
+const RUN_FIELDS = 'databaseId,status,conclusion,workflowName,headSha,headBranch,url,event,createdAt';
 
 type GhRun = { databaseId: number; status: string; conclusion: string; workflowName: string; headSha: string; headBranch?: string; url: string; event?: string; createdAt: string };
 
@@ -124,7 +129,7 @@ export function statusOf(status: string, conclusion: string): CiRunStatus {
   return 'failed';
 }
 
-export function toRun(g: GhRun): CiRun | undefined {
+function toRun(g: GhRun): CiRun | undefined {
   if (typeof g?.databaseId !== 'number' || typeof g.url !== 'string' || !/^https:\/\//.test(g.url)) return undefined;
   const run: CiRun = {
     id: `run:${g.databaseId}`,
@@ -165,8 +170,9 @@ export async function check(state: CiRunsState, gh: Gh, findCommit: FindCommit, 
       // asking again won't find it (a thread in a folder of repos was asked
       // about for two hours, 14 Nov 2026). A named run gh can't see (a
       // wrong id or repo) after a few tries likewise.
-      w.fails = (w.fails ?? 0) + 1;
-      if (age > GIVE_UP_MS || e === NOWHERE || (w.named && w.fails >= NAMED_FAILS)) w.done = true;
+      const missing = e instanceof Error && NOT_FOUND.test(e.message);
+      if (!w.named || missing) w.fails = (w.fails ?? 0) + 1;
+      if (age > GIVE_UP_MS || e === NOWHERE || (w.named && (w.fails ?? 0) >= NAMED_FAILS)) w.done = true;
       continue;
     }
     delete w.fails;
@@ -317,7 +323,7 @@ export function waitResult(state: CiRunsState, keys: string[]): WaitResult {
 const SAID: Record<CiRunStatus, string> = { queued: 'still queued', running: 'still running', passed: 'passed', failed: 'failed', cancelled: 'cancelled', skipped: 'skipped' };
 
 // "CI (main, abc1234): failed https://github.com/…"
-export function runLine(r: CiRun): string {
+function runLine(r: CiRun): string {
   const at = [r.branch, r.sha].filter(Boolean).join(', ');
   return `- ${r.workflow}${at ? ` (${at})` : ''}: ${SAID[r.status]} ${r.url}`;
 }

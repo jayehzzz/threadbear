@@ -2,6 +2,9 @@ package com.mikerosoft.threadbear.android.ui
 
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.mikerosoft.threadbear.kit.NoteButton
+import com.mikerosoft.threadbear.kit.NoteView
+import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.ThreadPictures
 
 // What the open thread hands down to its rows, as the iPhone's environment
@@ -31,3 +34,12 @@ val LocalLitStep = compositionLocalOf<Int?> { null }
  * message there stays open where later ones fold to a line.
  */
 val LocalOpeningMessage = compositionLocalOf<Int?> { null }
+
+/**
+ * A note's buttons in the open thread (NoteButton.of, with the thread as
+ * this phone shows it) and what pressing one does. Null outside a thread,
+ * where notes have none.
+ */
+class NoteActions(val buttons: (PhoneMessage, NoteView) -> List<NoteButton>, val press: (NoteButton) -> Unit)
+
+val LocalNoteActions = compositionLocalOf<NoteActions?> { null }

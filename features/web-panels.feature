@@ -40,6 +40,20 @@ Feature: Web pages in a thread's panels
     When I press Escape
     Then the panel shows the page "Panel home"
 
+  @panel.web @tour.intros @web-runtime
+  Scenario: A page's intro card comes up over the panel's page, not behind it
+    Given the web runtime is installed
+    And the pages' intros are on
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread's url panel shows the page server
+    And I show the "mock.page" section of the pane
+    Then the panel shows the page "Panel home"
+    When I switch to the Scheduled view
+    Then the tour shows "Scheduled" as a single card
+    And the panel's page is out of sight under the card
+    When I go on in the tour
+    Then the panel shows the page "Panel home"
+
   # Chromium sizes the layer it draws a page in by adding each change of the
   # view's size to what it had, so half points left over built up: on 16 Nov
   # Mike's YouTube panel was drawn 12 points or more above where its clicks
@@ -383,6 +397,29 @@ Feature: Web pages in a thread's panels
     And the panel shows the page "Credentials for busy-bear-456 with a key"
     When I press the control "Open busy-bear-456 in browser"
     Then "https://dashboard.convex.dev/d/busy-bear-456" opened in the browser
+
+  # Mike's Threadbear folder was on a local deployment (11 Dec 2026): the
+  # panel loaded Convex's own dashboard, whose sign-in went to Chrome and
+  # failed there.
+  @panel.convex @web-runtime
+  Scenario: A project on a local deployment gets its dashboard with a key too, beside its cloud ones
+    Given the web runtime is installed
+    When I open the thread "Add dark mode to the dashboard"
+    And the thread has the Convex panel for a local deployment, with a deploy key
+    And I show the "convex.dashboard" section of the pane
+    Then the Convex panel is for the project "walkies", showing "Local · local-alex-walkies"
+    And the Convex panel's menu offers "Local · local-alex-walkies | Development · happy-otter-123 | Production · busy-bear-456"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    And the panel's page may reach this Mac
+    # Its key is the Convex CLI's own, so there's none to make; Reload asks
+    # the runner again, which looks at whether it's still running.
+    And the panel's bar has no "Make a new deploy key for local-alex-walkies, if the old one was revoked"
+    When I press the control "Reload panel"
+    Then the runner was asked for a new deploy key for "local-alex-walkies"
+    And the panel shows the page "Credentials for local-alex-walkies with a key"
+    When I choose the deployment "happy-otter-123" in the Convex panel
+    Then the panel shows the page "Credentials for happy-otter-123 with a key"
+    And the panel's page can't reach this Mac
 
   @panel.convex @web-runtime
   Scenario: Signed out of Convex, the panel signs the runner in and then shows the dashboard

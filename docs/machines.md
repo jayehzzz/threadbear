@@ -47,6 +47,7 @@ late answer still settles it.
   [*] --> pending : QUEUE (sender) / queue
   pending --> taken : TAKE(attempt?) (runner) / take
   pending --> failed : CANCEL (phone) / cancel
+  pending --> failed : WAKE_FAILED (server) / failed
   pending --> failed : THREAD_ELSEWHERE (runner) / elsewhere
   pending --> failed : SENDER_GONE (runner) / senderGone
   pending --> failed : EXPIRED after 14 days / expire
@@ -71,6 +72,7 @@ From `pending`:
 - The clock sends `EXPIRED` after 14 days. Two weeks have passed and its runner never took it.
 - `TAKE(attempt?) (runner)` → `taken`. Its runner takes it, once: any other take is refused.
 - `CANCEL (phone)` → `failed`. The phone takes the message back before its runner has it.
+- `WAKE_FAILED (server)` → `failed`. The personal cloud runner could not be reached before it took this command.
 - `THREAD_ELSEWHERE (runner)` → `failed`. Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.
 - `SENDER_GONE (runner)` → `failed`. The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.
 - `EXPIRED after 14 days` → `failed`. Nobody took it in two weeks.

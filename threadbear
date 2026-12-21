@@ -18,7 +18,11 @@ set -euo pipefail
 for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREADBARE_}"; [ -n "${!n+x}" ] || export "$n=${!v}"; done
 # Through a link (~/.local/bin/threadbear, say), still find this clone.
 ROOT="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.realpath(sys.argv[1])))' "${BASH_SOURCE[0]}")"
+# The desktop app: Threadbear.app, or Threadbear GPUI.app, its name until 11
+# Dec 2026, where it hasn't renamed itself yet. The old Swift app had the plain
+# name, so where both are, the desktop one is still the GPUI one.
 APP="$HOME/Applications/Threadbear GPUI.app"
+[[ -d "$APP" ]] || APP="$HOME/Applications/Threadbear.app"
 SWIFT_APP="${THREADBEAR_APP_DIR:-$HOME/Applications/Threadbear.app}"
 
 setup() {

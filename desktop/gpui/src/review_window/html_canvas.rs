@@ -1448,6 +1448,9 @@ fn pane_payload(
         "options": options,
         "draft": { "notes": {} },
     });
+    if review.options.iter().any(|o| o.question.is_some()) {
+        review_obj["tabbed"] = json!(true);
+    }
     if let Some(note) = &review.note {
         review_obj["note"] = json!(note);
     }
@@ -1687,5 +1690,32 @@ mod tests {
             })
         ));
         assert!(parse_event(&json!({"type": "unknown"})).is_none());
+    }
+
+    // Mike, 16 Dec 2026: the old comparison board injected
+    // `overscroll-behavior: contain !important` into card iframes, which
+    // trapped mouse-wheel and trackpad scrolling inside any overflowing HTML
+    // option in the review pane. Keep card iframes chaining scroll to the pane.
+    #[test]
+    fn card_iframe_guard_chains_overscroll_to_review_pane() {
+        let webkit = include_str!("../../native/canvas_webkit.m");
+        let start = webkit
+            .find("static NSString *const TBSubframeClientGuard =")
+            .expect("TBSubframeClientGuard");
+        let end = webkit[start..]
+            .find("static NSString *const TBSubframePageGuard =")
+            .expect("TBSubframePageGuard");
+        let guard = &webkit[start..start + end];
+        assert!(
+            !guard.contains("overscroll-behavior:contain"),
+            "card guard must not trap overscroll inside review-pane iframes"
+        );
+        assert!(
+            guard.contains("ensureCardStyles();")
+                && guard.contains("if (isDirectCard) {")
+                && guard.contains("html,body{overscroll-behavior:auto!important;}")
+                && guard.contains("host.appendChild(s);"),
+            "card guard should install overscroll chaining at the direct card boundary"
+        );
     }
 }

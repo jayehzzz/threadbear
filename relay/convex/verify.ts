@@ -33,7 +33,7 @@ export function convexSite(raw: string | undefined): string | null {
   return `https://${u.hostname}`;
 }
 
-export const VERIFY_TIMEOUT_MS = 5_000;
+const VERIFY_TIMEOUT_MS = 5_000;
 // A yes is `{"ok":true}`; anything much longer isn't one.
 
 
@@ -58,13 +58,14 @@ export async function deploymentVouches(site: string, nonce: string, fetcher: ty
 // What /register (http.ts) does before it registers: the read-only check
 // that a registration could succeed, then a call-back charged to the
 // relay's budget first (relay.ts startCheck, which says why) and released
-// once answered (endCheck, which also holds off a deployment that said no).
-// Nothing is called back that wasn't charged. 'full': the deployment's or
-// the day's registrations are used up; 'limited': the call-back budget is.
+// once answered (endCheck). Nothing is called back that wasn't charged,
+// and whatever the answer, nothing is kept about it. 'full': the
+// deployment's or the day's registrations are used up; 'limited': the
+// call-back budget is.
 export type CheckDeps<Check> = {
   mayRegister: () => Promise<boolean>;
   startCheck: () => Promise<{ check: Check } | 'limited'>;
-  endCheck: (check: Check, vouched: boolean) => Promise<unknown>;
+  endCheck: (check: Check) => Promise<unknown>;
   vouches: () => Promise<boolean>;
 };
 export async function checkRegistration<Check>(deps: CheckDeps<Check>): Promise<'full' | 'limited' | 'no' | 'yes'> {
@@ -76,7 +77,7 @@ export async function checkRegistration<Check>(deps: CheckDeps<Check>): Promise<
     vouched = await deps.vouches();
   } finally {
     // If this fails, the check stops counting after CHECK_LEASE_MS anyway.
-    await deps.endCheck(started.check, vouched).catch(() => {});
+    await deps.endCheck(started.check).catch(() => {});
   }
   return vouched ? 'yes' : 'no';
 }

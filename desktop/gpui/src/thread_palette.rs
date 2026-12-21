@@ -1,11 +1,5 @@
-// The # thread picker over the message box: type # at the start of a word and
-// the other threads are listed, latest first, narrowed by what's typed after
-// it (threadbear_core::thread_mentions). Up and Down move, Return, Tab or a
-// click puts the thread in as its chip (the link `[title](thread:<id>)`, as a
-// pasted id goes in), and Esc closes it. It only shows while something
-// matches, so a # in other words ("issue #12") doesn't get in the way, and
-// the slash palette goes first. Drawn as the slash palette's layer is
-// (slash_palette.rs), with the keys reaching it from the box the same way.
+// The # menu shares arrow navigation and selection between tasks and threads.
+// Return or Tab puts the highlighted one in; Esc then Return sends a plain #27.
 use crate::composer::Composer;
 use crate::style::{self, size};
 use crate::tips::Tip as _;
@@ -17,17 +11,32 @@ use gpui_kit::*;
 use crate::style::px;
 #[cfg(feature = "automation")]
 use serde_json::{json, Value};
-use std::sync::Arc;
-use threadbear_core::inbox::{folder_name, ThreadSummary};
+use threadbear_core::inbox::folder_name;
 use threadbear_core::inline_chips::draft_pieces;
+use threadbear_core::project_tasks::Status;
 use threadbear_core::slash::PaletteKey;
 use threadbear_core::thread_mentions::{self as mentions, Typed};
 
+#[derive(Clone)]
+struct Choice {
+    id: String,
+    title: String,
+    place: String,
+    link: String,
+    status: Option<Status>,
+}
+
+impl mentions::PickerItem for Choice {
+    fn picker_id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl Composer {
-    /// The "#word" before the cursor and the threads it matches, while the
+    /// The "#word" before the cursor and the references it matches, while the
     /// picker is open: not with a selection, not once Esc closed it at this
     /// text, and not with nothing to list.
-    fn thread_picker_open(&self, cx: &App) -> Option<(Typed, Vec<Arc<ThreadSummary>>)> {
+    fn thread_picker_open(&self, cx: &App) -> Option<(Typed, Vec<Choice>)> {
         let state = self.input.read(cx);
         if !state.selected_range().is_empty() {
             return None;
@@ -38,8 +47,88 @@ impl Composer {
         }
         let typed = mentions::typed(&text, state.cursor())?;
         let app = self.app.upgrade()?;
-        let all: Vec<Arc<ThreadSummary>> = app.read(cx).threads.values().cloned().collect();
-        let found = mentions::matches(&all, &typed.query, self.thread_id.as_deref());
+        let app = app.read(cx);
+        let current = self.thread_id.as_deref();
+        let all = app.threads.values().cloned().collect::<Vec<_>>();
+        let mut found = mentions::matches(&all, &typed.query, current)
+            .iter()
+            .map(|thread| {
+                let folder = folder_name(&thread.cwd);
+                Choice {
+                    id: thread.id.clone(),
+                    title: mentions::shown_title(thread),
+                    place: if thread.archived_at.is_some() {
+                        format!("{folder}, archived")
+                    } else {
+                        folder
+                    },
+                    link: mentions::reference(thread),
+                    status: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        if app.task_workspace_on() {
+            let query = mentions::task_query(&text, &typed)?.to_lowercase();
+            let projects = current
+                .and_then(|id| app.threads.get(id))
+                .and_then(|t| t.projects.as_deref())
+                .unwrap_or_default();
+            let mut tasks = app
+                .tasks
+                .by_project
+                .values()
+                .flatten()
+                .filter_map(|task| {
+                    let linked = current.is_some_and(|id| task.thread_ids.iter().any(|t| t == id));
+                    let local = projects.iter().any(|p| task.memberships().contains(&p.id));
+                    let rank =
+                        mentions::task_rank(&query, task.number, &task.title, linked, local)?;
+                    let closed = task.state.closed();
+                    if query.is_empty() && closed {
+                        return None;
+                    }
+                    Some((
+                        (rank, closed, std::cmp::Reverse(&task.updated_at), &task.id),
+                        task,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            tasks.sort_unstable_by_key(|(rank, _)| *rank);
+            // Keep recent threads first for a bare #. Otherwise show two
+            // matching tasks, then a thread. Never split exact number matches.
+            let count = if query.is_empty() {
+                0
+            } else {
+                2.max(
+                    tasks
+                        .iter()
+                        .take_while(|(_, t)| t.number.to_string() == query)
+                        .count(),
+                )
+            };
+            for (i, (_, task)) in tasks.into_iter().take(mentions::MAX_ROWS).enumerate() {
+                let status = app.task_status(task);
+                let index = if i < count { i } else { i + (i - count) + 1 };
+                found.insert(
+                    index.min(found.len()),
+                    Choice {
+                        id: task.id.clone(),
+                        title: format!("#{}  {}", task.number, task.title),
+                        place: format!("{} · {}", app.task_projects_label(task), status.heading()),
+                        link: format!(
+                            "{} ",
+                            threadbear_core::inline_chips::task_reference(
+                                &task.id,
+                                task.number.into(),
+                                &task.title
+                            )
+                        ),
+                        status: Some(status),
+                    },
+                );
+            }
+            found.truncate(mentions::MAX_ROWS);
+        }
         (!found.is_empty()).then_some((typed, found))
     }
 
@@ -73,7 +162,7 @@ impl Composer {
         };
         let text = self.input.read(cx).value().to_string();
         if let Some(thread) = mentions::handle_key(key, &found, &mut self.thread_picker, &text) {
-            self.pick_thread(&thread, window, cx);
+            self.pick_reference(&thread, window, cx);
         }
         // Keep the pick in sight as the arrows move it.
         if matches!(key, PaletteKey::Up | PaletteKey::Down) {
@@ -88,9 +177,9 @@ impl Composer {
         true
     }
 
-    /// Puts the thread's chip where the #word was, with a space after it to
+    /// Puts the chosen chip where the #word was, with a space after it to
     /// carry on typing.
-    fn pick_thread(&mut self, thread: &ThreadSummary, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_reference(&mut self, thread: &Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some((typed, _)) = self.thread_picker_open(cx) else {
             return;
         };
@@ -98,12 +187,7 @@ impl Composer {
         let cursor = self.input.read(cx).cursor();
         self.input
             .update(cx, |s, cx| s.set_selected_range(typed.start..cursor, cx));
-        self.insert_pieces(
-            draft_pieces(&mentions::reference(thread), 0),
-            &[],
-            window,
-            cx,
-        );
+        self.insert_pieces(draft_pieces(&thread.link, 0), &[], window, cx);
     }
 
     /// The picker's layer over the box, or None while it's closed.
@@ -171,24 +255,23 @@ impl Composer {
 
     fn render_thread_picker_row(
         &mut self,
-        thread: &Arc<ThreadSummary>,
+        thread: &Choice,
         on: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let title = mentions::shown_title(thread);
-        let folder = folder_name(&thread.cwd);
-        let place = if thread.archived_at.is_some() {
-            format!("{folder}, archived")
-        } else {
-            folder
-        };
+        let title = thread.title.clone();
+        let place = thread.place.clone();
         let (fg, accent, hover) = (
             cx.theme().foreground,
             style::accent(cx).opacity(0.75),
             style::primary_opacity(cx, 0.05),
         );
         let text = if on { style::on_accent_text(cx) } else { fg };
-        let tip: SharedString = format!("Put a link to \"{title}\" in the message (Return)").into();
+        let tip: SharedString = if thread.status.is_some() {
+            format!("Insert task {title} (Return)").into()
+        } else {
+            format!("Put a link to \"{title}\" in the message (Return)").into()
+        };
         let picked = thread.clone();
         h_flex()
             .id(SharedString::from(format!(
@@ -208,15 +291,21 @@ impl Composer {
             .when(!on, |s| s.hover(move |s| s.bg(hover)))
             .tip(tip)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pick_thread(&picked, window, cx);
+                this.pick_reference(&picked, window, cx);
             }))
-            .child(
-                div().flex_none().opacity(0.6).child(
-                    crate::icons::symbol("bubble.left")
-                        .size(px(14.))
-                        .text_color(text),
-                ),
-            )
+            .child(if let Some(status) = thread.status {
+                crate::project_tasks::status_icon(status, cx)
+            } else {
+                div()
+                    .flex_none()
+                    .opacity(0.6)
+                    .child(
+                        crate::icons::symbol("bubble.left")
+                            .size(px(14.))
+                            .text_color(text),
+                    )
+                    .into_any_element()
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -249,8 +338,8 @@ impl Composer {
             "query": typed.query,
             "threads": found.iter().map(|t| json!({
                 "id": t.id,
-                "title": mentions::shown_title(t),
-                "folder": folder_name(&t.cwd),
+                "title": t.title,
+                "folder": t.place,
             })).collect::<Vec<_>>(),
             "picked": picked,
         })

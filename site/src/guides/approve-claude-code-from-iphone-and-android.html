@@ -1,0 +1,52 @@
+<!--page {"title": "Approve Claude Code and Codex from your iPhone or Android phone · Threadbear", "description": "Reply to coding agents, approve commands and answer decision cards from your iPhone, Android phone or browser, synced through your own Convex deployment.", "path": "/guides/approve-claude-code-from-iphone-and-android", "article": true} -->
+    <article class="legal doc">
+      <nav class="guide-crumb" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/guides">Guides</a><span>/</span><span aria-current="page">iPhone, Android &amp; web</span></nav>
+      <h1>Approve Claude Code and Codex from your iPhone or Android phone</h1>
+      <p class="lede">Kick off a long task on your computer, step away from your desk, and approve commands, answer questions or start new threads from your iPhone, Android phone or any browser.</p>
+
+      <div class="guide-phones">
+        {{phone inbox}}
+        {{phone approval}}
+        {{phone question}}
+      </div>
+
+      <h2>What you can do from your phone</h2>
+      <p>The mobile apps mirror the same Inbox, Running, Hibernating and Archived sections as the desktop app. When a Claude Code, Codex, OpenCode, Cursor, Grok or Gemini thread pauses for input, you can handle it right on your phone:</p>
+      <ul>
+        <li><strong>Approve or deny commands:</strong> tap Allow, Always or Deny when an agent wants to run a shell command or edit files.</li>
+        <li><strong>Answer structured decisions:</strong> pick from clickable option buttons or type extra details without writing a long reply on a phone keyboard.</li>
+        <li><strong>Dictate, attach photos or send clips:</strong> use voice dictation or attach screenshots and videos straight into a thread.</li>
+        <li><strong>Start and manage threads:</strong> kick off a new thread in any folder, pick its runner and model, star it, hibernate it or archive it (with Undo if you swipe by mistake).</li>
+        <li><strong>Open any thread in a browser:</strong> every thread has its own private web URL, and you can also generate a read-only public link when you want to share a write-up.</li>
+      </ul>
+
+      <h2>Notifications only when you are away from your desk</h2>
+      <p>By default, Threadbear watches whether you have used your computer's keyboard or mouse in the last two minutes. While you are actively working at your desk, your phone stays quiet. Once you step away or lock the screen, push notifications arrive only for threads that actually need a decision, and clear themselves once you answer on either device.</p>
+
+      <h2>What happens when your laptop goes to sleep</h2>
+      <p>Because your threads sync through your own <a href="https://convex.dev">Convex</a> deployment, you can always read your threads and queue replies from your phone even while your laptop is closed. Anything you send waits cleanly (with a Cancel option) and runs as soon as your computer wakes up. If you want agents running while your laptop is shut, you can add an always-on spare Mac, Windows PC or Linux server as a second runner and pick it when starting threads from your phone.</p>
+
+      <h2>Private sync through your own Convex account</h2>
+      <p>Pairing takes a few seconds: open <strong>Settings &gt; Phone &amp; browser &gt; Show the code</strong> on your computer, then scan the single-use QR code inside the iPhone or Android app. Your phone talks directly to the Convex deployment in your own account, never to a shared backend. Full transcripts and <code>.env</code> files stay on your computer unless you opt in to full tool-output sync. You can revoke any paired phone or browser from Settings at any time. See the <a href="/docs/phone-and-browser">Phone and browser docs</a> and <a href="/docs/privacy">Privacy docs</a> for the full breakdown.</p>
+
+      <h2>Related guides and docs</h2>
+      <ul class="guide-links">
+        <li><a href="/guides/open-source-claude-code-desktop-app">Open-source desktop app for Claude Code, Codex, OpenCode &amp; Gemini</a></li>
+        <li><a href="/guides/pool-multiple-claude-code-and-codex-accounts">Pool multiple Claude Code and Codex accounts without hitting limits</a></li>
+        <li><a href="/docs/phone-and-browser">Phone and browser reference docs</a></li>
+        <li><a href="/docs/schedules">Running scheduled threads on always-on machines</a></li>
+      </ul>
+
+      <section class="guide-cta" aria-labelledby="phone-install-heading">
+        <h2 id="phone-install-heading">Get Threadbear on desktop and mobile</h2>
+        <p>Install the desktop app first with the prompt below, then grab the free iPhone app from the App Store or the Android APK from GitHub releases (both include sample threads so you can try the mobile UI before pairing).</p>
+        <div class="store-badges">{{appStoreBadge}}{{androidBadge}}</div>
+        <figure class="prompt-card">
+          <figcaption>{{icon terminal-window}}Install the desktop app via Claude Code or Codex</figcaption>
+          <pre class="prompt-box" id="prompt"><code>{{prompt}}</code></pre>
+          <div class="prompt-actions">
+            {{copyButton}}
+          </div>
+        </figure>
+      </section>
+    </article>

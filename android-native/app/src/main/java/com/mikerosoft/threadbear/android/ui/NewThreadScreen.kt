@@ -94,13 +94,17 @@ fun NewThreadScreen(close: () -> Unit) {
     val box = rememberPhotoBox()
     val dictation = rememberDictation()
     val scope = rememberCoroutineScope()
-    val runners by model.runners.collectAsStateWithLifecycle()
+    val liveRunners by model.runners.collectAsStateWithLifecycle()
+    val cached by model.shell.cachedTargets.collectAsStateWithLifecycle()
+    val connected by model.connected.collectAsStateWithLifecycle()
+    val runners = if (liveRunners.isEmpty() && !connected) cached else liveRunners
     val accounts by model.accounts.collectAsStateWithLifecycle()
     val identity by model.identity.collectAsStateWithLifecycle()
     val api = identity?.apiVersion ?: 0
     val now = rememberNow(5000)
     val photosOn = api >= BackendApi.PHOTOS
-    val canChooseRunner = runners.size > 1 && api >= BackendApi.RUNNER_ORDER
+    val canQueue = api >= 142 || (api == 0 && cached.isNotEmpty())
+    val canChooseRunner = runners.size > 1 && (api >= BackendApi.RUNNER_ORDER || canQueue)
     val canChoosePoolAndLogin = api >= BackendApi.MOBILE_PICKER
 
     var runnerId by rememberSaveable { mutableStateOf(retry?.runnerId) }
@@ -118,6 +122,13 @@ fun NewThreadScreen(close: () -> Unit) {
     val chosenRunner = runners.firstOrNull { it.runnerId == runnerId }
     val offline = if (canChooseRunner && chosenRunner != null) NewThreadChoices.offlineText(chosenRunner, now)
         else NewThreadChoices.offlineText(runners, now)
+
+    val queueHint = when {
+        !connected && box.photos.isNotEmpty() -> "Photos and videos need a connection."
+        !connected && canQueue -> "Queue saves this on your phone. Threadbear will send it when the app reconnects."
+        connected && offline != null -> "This thread will start when ${chosenRunner?.name ?: runners.singleOrNull()?.name ?: "your runner"} comes online. You can close the app once it’s queued."
+        else -> null
+    }
 
     val draftSettings = NewThreadSettings(
         model = modelId,
@@ -180,7 +191,7 @@ fun NewThreadScreen(close: () -> Unit) {
                 val draft = NewThreadDraft(
                     text = typed,
                     photos = photos,
-                    runnerId = if (canChooseRunner) runnerId else null,
+                    runnerId = if (canChooseRunner) runnerId else if (canQueue && photos.isEmpty()) runners.singleOrNull()?.runnerId else null,
                     modelId = resolved.model,
                     effort = resolved.effort,
                     poolId = if (canChoosePoolAndLogin) resolved.poolId else null,
@@ -188,6 +199,12 @@ fun NewThreadScreen(close: () -> Unit) {
                     provider = if (canChoosePoolAndLogin) resolved.provider else null,
                 )
                 val live = model.liveBackend(pairingEpoch) ?: throw com.mikerosoft.threadbear.kit.TransportError.Server("Not connected.")
+                if (canQueue && photos.isEmpty()) {
+                    model.shell.queueText(message, draft)
+                    box.clear()
+                    close()
+                    return@launch
+                }
                 val commandId = live.create(message, draft.runnerId, null, uploaded.images, draft.settings, uploaded.videos)
                 if (model.currentPairingEpoch != pairingEpoch) return@launch
                 // Keep local video files until ShellModel drops the draft (succeeded or dismissed) so failed starts can retry.
@@ -205,7 +222,7 @@ fun NewThreadScreen(close: () -> Unit) {
         }
     }
 
-    val canStart = (box.message.isNotEmpty() || box.photos.isNotEmpty()) && box.photosUp && !dictation.holdsWords
+    val canStart = (box.message.isNotEmpty() || box.photos.isNotEmpty()) && box.photosUp && !dictation.holdsWords && (connected || box.photos.isEmpty())
     val busy = starting != null
     val mic = rememberMicStart(dictation) { dictation.start(box.text) }
 
@@ -221,7 +238,7 @@ fun NewThreadScreen(close: () -> Unit) {
                     if (busy) {
                         CircularProgressIndicator(Modifier.padding(end = 20.dp).size(20.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
                     } else {
-                        TextButton(onClick = ::start, enabled = canStart) { Text("Start", style = MaterialTheme.typography.titleMedium) }
+                        TextButton(onClick = ::start, enabled = canStart) { Text(if (queueHint != null && (connected || box.photos.isEmpty())) "Queue" else "Start", style = MaterialTheme.typography.titleMedium) }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
@@ -261,7 +278,7 @@ fun NewThreadScreen(close: () -> Unit) {
                 ) {
                     if (canChooseRunner) {
                         val options = (if (runnerId == null) listOf<Pair<String?, String>>(null to "Automatic") else emptyList()) +
-                            runners.map { r -> r.runnerId to (if (r.isOnline(now)) r.name else "${r.name}, offline") }
+                            runners.map { r -> r.runnerId to (if (!connected || r.isOnline(now)) r.name else "${r.name}, offline") }
                         val chipTitle = runners.firstOrNull { it.runnerId == runnerId }?.name ?: "Automatic"
                         RunnerChip(title = chipTitle, options = options, selected = runnerId) { runnerId = it }
                     }
@@ -276,11 +293,11 @@ fun NewThreadScreen(close: () -> Unit) {
                     }
                 }
             }
-            offline?.let {
+            queueHint?.let {
                 Row(Modifier.padding(start = 4.dp, top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Line.Moon, null, Modifier.size(16.dp), tint = colors.onSurfaceVariant)
                     Spacer(Modifier.width(8.dp))
-                    Text("$it. It'll start when it's back.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
             }
             Spacer(Modifier.height(24.dp))

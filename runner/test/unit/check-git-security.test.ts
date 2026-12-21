@@ -123,6 +123,21 @@ test('check.sh and check-remote.sh list source files without executing repositor
   assert.equal(fs.existsSync(f.marker), false);
 });
 
+// "What changed from main" is from the main BRANCH. A bare `main` is a tag
+// of that name first, and one on the thread's own tip made HEAD its own
+// base: nothing committed read as changed, so every step chosen by what
+// changed was skipped (Codex's review, 10 Dec 2026).
+test('what changed is measured from the main branch, not a tag someone called main', () => {
+  const f = fixture(); copyCheckGitFiles(f.root);
+  f.git('checkout', '-qb', 'thread/x');
+  fs.writeFileSync(path.join(f.root, 'committed.txt'), 'c\n');
+  f.git('add', 'committed.txt'); f.git('commit', '-qm', 'work');
+  f.git('tag', 'main', 'HEAD');
+  const changed = path.join(f.root, '.changed');
+  execFileSync(process.execPath, [path.join(f.root, 'runner/scripts/deploy-git.mjs'), '--check-lists', f.root, changed, '-'], { stdio: 'pipe' });
+  assert.match(fs.readFileSync(changed, 'utf8'), /^committed\.txt$/m);
+});
+
 test('check-remote.sh full upload flow never executes repository fsmonitor or filters', { skip: IS_WINDOWS }, () => {
   const s = setupRemote({ h1: { state: 'free' } });
   const marker = path.join(s.fake, 'hostile-ran');

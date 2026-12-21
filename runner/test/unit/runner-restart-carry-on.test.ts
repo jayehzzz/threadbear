@@ -6,9 +6,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { CARRY_ON_RESTART } from '../../src/runner.ts';
+import { isCarryOn } from '../../src/runner/carry-on.ts';
 
 const runnerMessages = (h: { runner: { events(id: string): { events: any[] } } }, id: string) =>
   h.runner.events(id).events.filter((e) => e.type === 'user.message' && e.origin === 'runner');
+
+test('a saved restart message is still a continuation, only from the runner and only verbatim', () => {
+  const saved = 'The runner stopped partway through that turn (Threadbear or the Mac restarted) and is back now. Carry on from where you left off.';
+  for (const text of [saved, CARRY_ON_RESTART]) {
+    assert.ok(isCarryOn({ origin: 'runner', text }));
+    assert.ok(!isCarryOn({ text }));
+    assert.ok(!isCarryOn({ origin: 'runner', text: text + '\n\nDo something else.' }));
+  }
+});
 
 test('a crash mid-turn: the next runner carries the thread on, once', async () => {
   const h = makeHarness();
@@ -21,6 +31,11 @@ test('a crash mid-turn: the next runner carries the thread on, once', async () =
   await tick();
   assert.equal(h2.adapter.sessions.length, 1);
   assert.equal(h2.adapter.last.sent[0].text, CARRY_ON_RESTART);
+  const reminder = h2.adapter.last.sent[0].text;
+  assert.match(reminder, /check the current state/);
+  assert.match(reminder, /If the evidence confirms it did not happen, complete the requested work/);
+  assert.match(reminder, /Never report success without confirming the outcome/);
+  assert.match(reminder, /ask the user before retrying/);
   assert.equal(h2.adapter.last.opts.resume, true);
   assert.equal(runnerMessages(h2, thread.id).length, 1);
   assert.ok(h2.notes.some((n) => n.method === 'runner.notice' && /carrying on by itself/.test((n.params as any).message)));

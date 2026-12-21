@@ -84,7 +84,9 @@ test('a run alone that goes on past its time is stopped, with everything it star
     const { first, rest, caps } = await queued(root, main, a, [b, c, d], check(root, 'test -f bad.txt', stuck));
     assert.equal(await first, 0);
     assert.deepEqual(await Promise.all(rest), [0, 1, 0], said(caps));
-    assert.ok(Date.now() - started < 120_000);
+    // Well short of the stuck run's 600 s sleep: it was stopped, not waited out.
+    // A busy 8 GB Mac mid-suite took 136 s, so not tighter than this.
+    assert.ok(Date.now() - started < 300_000);
     assert.doesNotMatch(said(caps), /by itself too|Left out/);
     assert.match(said(caps), /Checking them in smaller groups/);
     // The shell and the sleep under it are gone.

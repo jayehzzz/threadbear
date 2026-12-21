@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isLoopbackHost, websiteUrl } from './secure-url.ts';
 
-export const DEPLOY_ENV_FILE = 'convex-deploy.env';
+const DEPLOY_ENV_FILE = 'convex-deploy.env';
 export const SELF_HOSTED_ENV_FILE = 'convex-self-hosted.env';
 
 export type ConvexAdmin =

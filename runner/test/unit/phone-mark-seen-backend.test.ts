@@ -146,3 +146,13 @@ test('a late finishCommand after forceUnread bumped updatedMs between takenAt an
   assert.notEqual(id2, id1);
   assert.equal(b.rows('commands').length, 2);
 });
+
+// API 156: a note's "Should've shown me" on the website or a phone.
+test("an unarchive from the phone carries Quiet inbox's shouldHaveShown verdict to the runner, and no other", async () => {
+  const b = await setup({ view: 'den' });
+  const id = await call(b.ctx, phone.update, { token: TOKEN, threadId: 'T', change: { unarchive: true, verdict: 'shouldHaveShown' } });
+  const cmd = b.rows('commands').find((c) => c._id === id) as { kind: string; args: unknown } | undefined;
+  assert.equal(cmd?.kind, 'update');
+  assert.deepEqual(cmd?.args, { unarchive: true, verdict: 'shouldHaveShown' });
+  await assert.rejects(call(b.ctx, phone.update, { token: TOKEN, threadId: 'T', change: { unarchive: true, verdict: 'worked' } }));
+});

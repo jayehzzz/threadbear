@@ -12,6 +12,11 @@
 # scripts/ and mock-runner/ too, which import the runner's code, so a change
 # there that drops the last importer of an export runs this as well.
 #
+# And check.sh's "lint suppressions" step (scripts/check-suppressions.mjs,
+# 10 Dec 2026): a count in eslint-suppressions.json that the change raised,
+# or an entry it added, has to be what ESLint finds, so one bumped by hand
+# past the real number doesn't leave room for the next problems.
+#
 # Its own workflow rather than a job in runner.yml, as it covers more than
 # that one's paths (features/'s steps, shared/'s JavaScript, the lint setup)
 # and a spec change shouldn't run the runner's tests on four machines.
@@ -80,6 +85,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # One commit back as well: a pull request is checked as its merge
+          # into the base, whose first parent is the base the "Raised
+          # suppressions" step compares with.
+          fetch-depth: 2
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
@@ -101,6 +111,49 @@ jobs:
         run: |
           NODE_OPTIONS="--max-old-space-size=4096" npm run lint:files -- . || {
             echo "::error::ESLint found problems (eslint.config.mjs, with the counts in eslint-suppressions.json). To see them: npm run lint:files -- <the files you changed>, or ./check.sh --quick. A file over its suppressed count lists every old problem of that rule in it: fix the one your change added (git diff shows which). Never hand-edit eslint-suppressions.json: npx eslint <file> --suppress-rule <rule> records one that must stay."
+            exit 1
+          }
+
+      - name: Raised suppressions
+        # check.sh's "lint suppressions" step, against the pull request's
+        # base, or on main the commit before the push (several commits can
+        # come in one), whose copy of the file is handed to the script. A run
+        # started by hand has no base, so it has nothing to compare, and
+        # neither has a branch's first push (a "before" of all zeros).
+        # Any other push has one, and not getting it fails the step: a
+        # fetch that failed used to pass with a notice, so a bad moment on
+        # the network let a raised count through unchecked (Codex's review,
+        # 10 Dec 2026). The commit is often here already (a push of one
+        # commit, with the checkout's depth of 2), and then nothing is fetched.
+        # runner/test/unit/lint-workflow.test.ts runs these lines.
+        if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' }}
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base='HEAD^1'
+          else
+            base="$BEFORE"
+            case "$base" in
+              *[!0]*) ;;
+              ?*)
+                echo "::notice::This push has no commit before it, so the counts raised in eslint-suppressions.json have nothing to be checked against."
+                exit 0 ;;
+            esac
+            tries=0
+            until git cat-file -e "$base^{commit}" 2>/dev/null; do
+              tries=$((tries + 1))
+              if [ "$tries" -gt 3 ]; then
+                echo "::error::The commit before this push ($base) couldn't be fetched in 3 tries, so the counts raised in eslint-suppressions.json weren't checked. Re-run this job. If that commit is gone for good (a forced push), the next push is checked against this one."
+                exit 1
+              fi
+              git fetch -q --depth=1 origin "$base" || sleep $((tries * 5))
+            done
+          fi
+          # A base with no such file: every entry is new.
+          git show "$base:eslint-suppressions.json" > "$RUNNER_TEMP/suppressions-base.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/suppressions-base.json"
+          node scripts/check-suppressions.mjs --base-file "$RUNNER_TEMP/suppressions-base.json" || {
+            echo "::error::A count this change raised in eslint-suppressions.json isn't what ESLint finds (scripts/check-suppressions.mjs; the lines above say which). Don't edit the file by hand: npx eslint <file> --suppress-rule <rule> records problems, npx eslint <file> --prune-suppressions takes out fixed ones, and fixing the problem is better than recording it."
             exit 1
           }
 

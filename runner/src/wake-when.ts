@@ -42,7 +42,7 @@ export type WakeInput = {
 
 // What Mike can type, and how far ahead a time can be.
 export const SAID_MAX = 300;
-export const TOPIC_MAX = 80;
+const TOPIC_MAX = 80;
 const LATEST_MS = 2 * 365 * 86_400_000;
 
 export const WAKE_SYSTEM = [
@@ -402,7 +402,7 @@ export function hibernateNote(answer: WakeAnswer, said: string, timeZone: string
 //   days, so a wait of minutes ("or 10 minutes at the latest") keeps its
 //   scale. The model's own latest time stands when it is later.
 export const LATE_CHECKS_MAX = 3;
-export const LATE_BACKOFF = 2;
+const LATE_BACKOFF = 2;
 export const LATE_SLEEP_MAX_MS = 7 * 86_400_000;
 
 // The checks so far (ThreadRecord.lateChecks): how many in a row, how long

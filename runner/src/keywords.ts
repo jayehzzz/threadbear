@@ -6,8 +6,8 @@
 // found nothing, as no message in that thread had the word.
 
 // At most this many words, and bytes in all: a row's worth, not a summary.
-export const KEYWORDS_MAX = 20;
-export const KEYWORDS_CHARS = 200;
+const KEYWORDS_MAX = 20;
+const KEYWORDS_CHARS = 200;
 
 // Lowercase words, each once, leaving out any its title already has (search
 // finds those anyway) and single letters. Letters and digits of any script,

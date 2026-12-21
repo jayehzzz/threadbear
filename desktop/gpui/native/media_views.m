@@ -1017,6 +1017,16 @@ bool tb_media_play(void *nativeView) {
   return true;
 }
 
+// The release tour's clips have a separate pause button in the GPUI card.
+bool tb_media_pause(void *nativeView) {
+  NSView *view = (__bridge NSView *)nativeView;
+  if (![view isKindOfClass:[TBPlayerView class]]) {
+    return false;
+  }
+  [((TBPlayerView *)view).player pause];
+  return true;
+}
+
 void tb_media_state(void *nativeView, TBMediaState *out) {
   NSView *view = (__bridge NSView *)nativeView;
   *out = (TBMediaState){0};

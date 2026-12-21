@@ -45,7 +45,7 @@ pub struct Saved {
     /// and Archived start folded, as `storedCollapsedSections` makes them).
     pub collapsed_sections: Option<Vec<String>>,
     /// `sectionOrder`: the Threads sidebar's section keys in Mike's chosen
-    /// order. None is the default (Starred above Coordinators, then Inbox,
+    /// order. None is the default (Starred, then Inbox,
     /// Running, Hibernating and Archived).
     pub section_order: Option<Vec<String>>,
     /// `collapsedScheduleSections`: the Scheduled list's headings folded
@@ -54,6 +54,32 @@ pub struct Saved {
     pub collapsed_schedule_sections: Option<Vec<String>>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
+    pub task_project_sort: Option<crate::task_workspace::ProjectSort>,
+    /// `taskViews`: the Tasks page's saved views (task_views.rs). None until
+    /// the starters are made, once the first task list has arrived; after
+    /// that whatever the user leaves it as, empty too. Only
+    /// `task_views.rs`'s `list_task_views` and `write_task_views` touch it.
+    #[serde(deserialize_with = "threadbear_core::task_views::read_list")]
+    pub task_views: Option<Vec<threadbear_core::task_views::TaskView>>,
+    pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
+    /// The Tasks page's sort. None is newest added first.
+    pub task_sort: Option<threadbear_core::task_view::TaskSort>,
+    /// The Tasks page's grouping. None groups nothing.
+    pub task_group: Option<threadbear_core::task_view::TaskGroup>,
+    /// The Tasks page's layout: the list, status columns or a month. None
+    /// is the list.
+    pub task_layout: Option<threadbear_core::task_calendar::TaskLayout>,
+    /// The Tasks page's filter switches: done and dropped tasks shown,
+    /// subtasks as rows of their own, and tasks agents added hidden.
+    pub task_show_closed: Option<bool>,
+    pub task_subtask_rows: Option<bool>,
+    pub task_hide_agent_added: Option<bool>,
+    /// `taskBadge`: what the Tasks button's badge counts, rule to tone
+    /// (`task_badge::Rules`). None is overdue, due today and urgent.
+    pub task_badge: Option<threadbear_core::task_badge::Rules>,
+    /// `leftBar`: which left-bar buttons show, and when (`left_bar::Rules`).
+    /// None shows them all.
+    pub left_bar: Option<threadbear_core::left_bar::Rules>,
     /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
     pub inbox_group: Option<String>,
     /// `expandedInboxGroups`: the Inbox's groups opened up, by group
@@ -121,9 +147,14 @@ pub struct Saved {
     /// as the box's keys ("thread:<id>", "panel:<place>|<id>"). The GPUI
     /// app's own; the Swift app hasn't got the box.
     pub open_anything_recent: Option<Vec<String>>,
+    /// `livePagesHideOneOffs`: the Live pages list's filter, hiding pages
+    /// opened only once (live_pages_list.rs). None is off: every page shows.
+    pub live_pages_hide_one_offs: Option<bool>,
     /// `tourSeen`: the first-run tour was done or skipped, so it doesn't come
     /// up by itself again (tour.rs). Brought across from the Swift app's.
     pub tour_seen: Option<bool>,
+    /// Newest release whose invitation was opened or dismissed on this desktop.
+    pub last_release_tour: Option<String>,
     /// `setupHidden`: Finish setting up's Hide this list (setup_panel.rs).
     pub setup_hidden: Option<bool>,
     /// The pages' one-card intros seen, by name ("projects"): the Swift app's
@@ -140,10 +171,12 @@ pub struct Saved {
     /// 13 Nov). A panel with its title hidden moves from its background
     /// either way. The GPUI app's own.
     pub panel_background_drag: Option<bool>,
-    /// `sendLaterArrow`: Settings > Appearance > Message box's Show the Send
-    /// later arrow. None is shown; right-clicking Send offers the same menu
-    /// either way (Mike, 5 Dec).
-    pub send_later_arrow: Option<bool>,
+    /// The corner chevron uses no row space. The retired sendLaterArrow
+    /// preference was for the separate button beside Send.
+    pub send_menu_arrow: Option<bool>,
+    /// `newThreadStats`: the new-thread page's collapsible bottom Floating
+    /// Active Horizon settings (open, view, metric, breakdown, range, period).
+    pub new_thread_stats: Option<threadbear_core::new_thread_stats::NewThreadStatsPrefs>,
     /// Fields this build doesn't know (a newer build's), kept as they are,
     /// so going back a version and forward again loses nothing.
     #[serde(flatten)]
@@ -343,8 +376,8 @@ impl Settings {
         self.saved.panel_background_drag.unwrap_or(false)
     }
 
-    pub fn shows_send_later_arrow(&self) -> bool {
-        self.saved.send_later_arrow.unwrap_or(true)
+    pub fn shows_send_menu_arrow(&self) -> bool {
+        self.saved.send_menu_arrow.unwrap_or(true)
     }
 
     pub fn asks_before_quitting(&self) -> bool {
@@ -367,9 +400,11 @@ mod tests {
         let path = temp_file("roundtrip");
         let mut s = Settings::load_from(path.clone());
         assert_eq!(s.saved, Saved::default(), "no file yet");
+        s.saved.last_release_tour = Some("release/2026-12-14".into());
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
         s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
+        s.saved.task_views = Some(vec![]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -379,11 +414,20 @@ mod tests {
         });
         s.save();
         let read = Settings::load_from(path);
+        assert_eq!(
+            read.saved.last_release_tour.as_deref(),
+            Some("release/2026-12-14")
+        );
         assert_eq!(read.zoom_percent(), 125);
         assert_eq!(read.inbox_order(), InboxOrder::Newest);
         assert_eq!(
             read.section_order(),
             vec!["starred", "running", "inbox", "hibernating", "archived",]
+        );
+        assert_eq!(
+            read.saved.task_views,
+            Some(vec![]),
+            "an emptied list stays empty"
         );
         assert_eq!(
             read.saved.collapsed_sections,

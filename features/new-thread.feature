@@ -90,3 +90,27 @@ Feature: The new-thread page
     When I send "Why did last night's backup fail"
     Then a thread called "Why did last night's backup fail" opens
     And the row "Why did last night's backup fail" says it's in "Photo sync"
+
+  @thread.newpage
+  Scenario: A narrow new thread keeps other pools in the pool menu
+    When I start a new thread
+    And the window is 1000 points wide
+    And I open the pool menu under the new thread box
+    Then exactly one context menu offers "Claude | Work | Codex | Personal | Weekends"
+
+  @thread.newpage
+  Scenario: A long draft leaves room between the login cards and activity chart
+    When I start a new thread
+    And the window is 1000 points wide
+    And I expand the new thread activity chart
+    And I paste a long dictation into the composer
+    Then the login cards end above the activity chart
+    When the window is 2100 points wide
+    Then the login cards end above the activity chart
+    When the window is short
+    Then the login cards end above the activity chart
+    When I scroll down and hide the activity chart
+    Then I can expand the activity chart again
+    When I set the zoom to 200 percent
+    And I paste a long dictation into the composer
+    Then the composer's cursor is in view

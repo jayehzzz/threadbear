@@ -24,15 +24,15 @@ export type InitializeResponse = { userAgent: string; codexHome: string; platfor
 
 // ---- Threads and turns
 
-export type AskForApproval = 'untrusted' | 'on-request' | 'never';
-export type ApprovalsReviewer = 'user' | 'auto_review' | 'guardian_subagent';
-export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+type AskForApproval = 'untrusted' | 'on-request' | 'never';
+type ApprovalsReviewer = 'user' | 'auto_review' | 'guardian_subagent';
+type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type SandboxPolicy = { type: 'dangerFullAccess' } | { type: 'readOnly'; networkAccess: boolean };
-export type ReasoningEffort = string; // "low" ... "ultra"; Codex's own set can grow
+type ReasoningEffort = string; // "low" ... "ultra"; Codex's own set can grow
 
-export type ThreadStatus = { type: 'notLoaded' } | { type: 'idle' } | { type: 'systemError' } | { type: 'active'; activeFlags: string[] };
+type ThreadStatus = { type: 'notLoaded' } | { type: 'idle' } | { type: 'systemError' } | { type: 'active'; activeFlags: string[] };
 
-export type Thread = {
+type Thread = {
   id: string;
   parentThreadId: string | null;
   cwd: string;
@@ -44,9 +44,9 @@ export type Thread = {
   status: ThreadStatus;
 };
 
-export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress';
-export type TurnError = { message: string; codexErrorInfo: unknown; additionalDetails: string | null };
-export type Turn = {
+type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress';
+type TurnError = { message: string; codexErrorInfo: unknown; additionalDetails: string | null };
+type Turn = {
   id: string;
   rootTurnId: string | null;
   status: TurnStatus;
@@ -62,7 +62,7 @@ export type UserInputItem =
 // skills/list (only the fields the runner reads).
 export type SkillsListResponse = { data?: { cwd?: string; skills?: { name?: string; description?: string; shortDescription?: string; path?: string; scope?: string; enabled?: boolean }[] }[] };
 
-export type DynamicToolFunctionSpec = { type: 'function'; name: string; description: string; inputSchema: unknown };
+type DynamicToolFunctionSpec = { type: 'function'; name: string; description: string; inputSchema: unknown };
 export type DynamicToolSpec = { type: 'namespace'; name: string; description: string; tools: DynamicToolFunctionSpec[] };
 
 export type ThreadStartParams = {
@@ -91,12 +91,13 @@ export type ThreadStartResponse = {
 
 // Codex's collaboration mode (experimental): "plan" is its plan mode, which
 // "Plan first" uses. Null developer_instructions means the mode's own.
-export type CollaborationMode = {
+type CollaborationMode = {
   mode: 'plan' | 'default';
   settings: { model: string; reasoning_effort: ReasoningEffort | null; developer_instructions: string | null };
 };
 
 export type TurnStartParams = {
+  serviceTierForTurn?: 'priority';
   threadId: string;
   clientUserMessageId?: string;
   input: UserInputItem[];
@@ -115,7 +116,7 @@ export type TurnSteerParams = { threadId: string; expectedTurnId: string; client
 export type TurnSteerResponse = { turnId: string };
 export type TurnInterruptParams = { threadId: string; turnId: string };
 
-export type ThreadBackgroundTerminal = { itemId: string; processId: string; command: string; cwd: string };
+type ThreadBackgroundTerminal = { itemId: string; processId: string; command: string; cwd: string };
 export type ThreadBackgroundTerminalsListResponse = { data: ThreadBackgroundTerminal[]; nextCursor: string | null };
 export type ThreadBackgroundTerminalsTerminateResponse = { terminated: boolean };
 
@@ -126,7 +127,7 @@ export type ThreadStatusChangedNotification = { threadId: string; status: Thread
 export type ServerRequestResolvedNotification = { threadId: string; requestId: RequestId };
 export type ItemNotification = { threadId: string; turnId: string; item: ThreadItemLike };
 // Enough of a ThreadItem to route and to track open commands.
-export type ThreadItemLike = {
+type ThreadItemLike = {
   type: string;
   id: string;
   // subAgentActivity
@@ -138,7 +139,7 @@ export type ThreadItemLike = {
 
 // ---- Models
 
-export type Model = {
+type Model = {
   id: string;
   model: string;
   displayName: string;
@@ -152,7 +153,7 @@ export type ModelListResponse = { data: Model[]; nextCursor: string | null };
 
 // ---- Accounts and rate limits
 
-export type RateLimitWindow = { usedPercent: number; windowDurationMins: number | null; resetsAt: number | null };
+type RateLimitWindow = { usedPercent: number; windowDurationMins: number | null; resetsAt: number | null };
 export type RateLimitSnapshot = {
   limitId: string | null;
   limitName: string | null;
@@ -172,7 +173,7 @@ export type GetAccountRateLimitsResponse = {
 };
 // The login's usage-limit resets. `credits` may be capped or null (only the
 // count known).
-export type RateLimitResetCreditsSummary = {
+type RateLimitResetCreditsSummary = {
   availableCount: number;
   credits?: { id: string; status: string; expiresAt?: number | null; title?: string | null }[] | null;
 };
@@ -181,8 +182,8 @@ export type GetAccountResponse = { account: { type: string; email?: string | nul
 
 // ---- Requests from Codex
 
-export type CommandAction = { type: 'read' | 'listFiles' | 'search' | 'unknown'; command: string };
-export type CommandExecutionApprovalDecision =
+type CommandAction = { type: 'read' | 'listFiles' | 'search' | 'unknown'; command: string };
+type CommandExecutionApprovalDecision =
   | 'accept'
   | 'acceptForSession'
   | { acceptWithExecpolicyAmendment: { execpolicy_amendment: string[] } }
@@ -211,7 +212,7 @@ export type PermissionsRequestApprovalParams = {
   reason: string | null;
   permissions: { network: unknown; fileSystem: unknown };
 };
-export type ToolRequestUserInputQuestion = {
+type ToolRequestUserInputQuestion = {
   id: string;
   header: string;
   question: string;
@@ -230,7 +231,7 @@ export type McpServerElicitationRequestParams = {
   requestedSchema?: { type?: string; properties?: Record<string, ElicitationProperty>; required?: string[] };
   url?: string;
 };
-export type ElicitationProperty = {
+type ElicitationProperty = {
   type?: string;
   title?: string;
   description?: string;

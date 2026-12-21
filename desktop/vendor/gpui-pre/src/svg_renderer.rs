@@ -102,6 +102,16 @@ pub struct SvgRenderer {
 /// scales should retain this value to avoid re-paying the parse cost.
 pub struct ParsedSvg(usvg::Tree);
 
+impl ParsedSvg {
+    /// Threadbear's attachment preview fits either orientation before drawing.
+    pub fn fitted_size(&self, side: DevicePixels) -> SvgSize {
+        let size = self.0.size();
+        let longest = size.width().max(size.height());
+        let fit = |v: f32| DevicePixels(((v / longest * side.0 as f32).round() as i32).max(1));
+        SvgSize::ExactSize(Size::new(fit(size.width()), fit(size.height())))
+    }
+}
+
 /// The size in which to rasterize the SVG.
 #[derive(Clone, Copy)]
 pub enum SvgSize {

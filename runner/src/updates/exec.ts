@@ -4,8 +4,8 @@
 import { execFile } from 'node:child_process';
 import { Readable } from 'node:stream';
 
-export type ExecResult = { code: number; stdout: string; stderr: string; error?: string };
-export type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: readonly Uint8Array[] };
+type ExecResult = { code: number; stdout: string; stderr: string; error?: string };
+type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: readonly Uint8Array[] };
 export type Exec = (command: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 // The body of a GET, or a thrown error (timeout, status other than 200).
 export type FetchText = (url: string, timeoutMs: number) => Promise<string>;

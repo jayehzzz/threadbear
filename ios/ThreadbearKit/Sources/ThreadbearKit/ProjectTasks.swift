@@ -19,6 +19,9 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     public var id: String
     public var number: Int
     public var projectId: String
+    public var projectIds: [String]?
+    public var tags: [String]?
+    public var list: String?
     public var type: Kind
     public var title: String
     public var state: State
@@ -28,9 +31,25 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     public var order: Double
     public var rev: Int
     public var closedAt: String?
+    /// "urgent", "high", "medium" or "low".
+    public var priority: String?
+    /// An ISO date or time.
+    public var due: String?
+    /// Who added it: "you", "agent" or "librarian".
+    public var by: String?
+    public var details: String?
+    public var createdAt: String?
+    public var updatedAt: String?
 
     public init(id: String, number: Int, projectId: String, type: Kind = .task, title: String, state: State = .todo,
-                owner: Owner? = nil, parentId: String? = nil, threadIds: [String] = [], order: Double? = nil, rev: Int = 1, closedAt: String? = nil) {
+                owner: Owner? = nil, parentId: String? = nil, threadIds: [String] = [], order: Double? = nil, rev: Int = 1, closedAt: String? = nil,
+                priority: String? = nil, due: String? = nil, by: String? = nil, details: String? = nil, createdAt: String? = nil, updatedAt: String? = nil) {
+        self.priority = priority
+        self.due = due
+        self.by = by
+        self.details = details
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
         self.id = id
         self.number = number
         self.projectId = projectId
@@ -97,7 +116,10 @@ public enum ProjectTasks {
         default: break
         }
         let lives = t.threadIds.compactMap(thread)
-        if t.type == .question || t.owner?.kind == "you" || lives.contains(.needsYou) { return .needsYou }
+        if lives.contains(.needsYou) { return .needsYou }
+        // A question or task on Mike whose thread is running is in progress
+        // until the thread stops, as on the Mac.
+        if t.type == .question || t.owner?.kind == "you" { return lives.contains(.running) ? .doing : .needsYou }
         if t.state == .doing || lives.contains(.running) { return .doing }
         if t.state == .waiting { return .waiting }
         return .todo
@@ -142,4 +164,64 @@ public enum ProjectTasks {
 public struct PhoneProjectDetail: Decodable, Sendable, Hashable {
     public var state: String
     public init(state: String) { self.state = state }
+}
+
+public struct PhoneTaskActivity: Codable, Sendable, Identifiable {
+    public var id: String
+    public var taskId: String
+    public var kind: String
+    public var by: String
+    public var body: String
+    public var createdAt: String
+    /// The thread the change came from.
+    public var threadId: String?
+    /// The agent's provider and model, on an agent's change
+    /// (docs/protocol/task-workspace.md); none on older entries.
+    public var provider: String?
+    public var model: String?
+}
+
+public struct PhoneActivityPage: Codable, Sendable {
+    public var items: [PhoneTaskActivity]
+    public var before: String?
+}
+
+/// Save as task on a Done card's follow-up row, as the Mac's: what the form
+/// starts with (docs/protocol/task-workspace.md, "Follow-up suggestions").
+public enum FollowUpTask {
+    /// The server's title limit (runner/src/project-task-limits.ts).
+    public static let titleMax = 80
+    /// The server's details limit (TASK_TEXT_MAX).
+    public static let detailsMax = 2000
+
+    /// The row's words (its links' words, not their Markdown) on one line,
+    /// cut at a word to fit a task's title, without a closing full stop or a
+    /// comma or dash left hanging. A single word too long is cut short.
+    /// Counted in UTF-16, as the server counts.
+    public static func title(_ text: String) -> String {
+        let line = clean(text)
+        guard line.utf16.count > titleMax else { return line }
+        var kept = ""
+        for word in line.split(separator: " ") {
+            let next = kept.isEmpty ? String(word) : kept + " " + word
+            if next.utf16.count > titleMax { break }
+            kept = next
+        }
+        if kept.isEmpty {
+            // One word longer than a title: as much of it as fits.
+            for ch in line where (kept + String(ch)).utf16.count <= titleMax { kept.append(ch) }
+        }
+        return clean(kept.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-–—")))
+    }
+
+    /// The whole row, as its words, for the task's details.
+    public static func details(_ text: String) -> String {
+        String(AskAnswer.linkWords(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(detailsMax))
+    }
+
+    private static func clean(_ text: String) -> String {
+        var t = AskAnswer.linkWords(text).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if t.hasSuffix(".") { t.removeLast() }
+        return t
+    }
 }

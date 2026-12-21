@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { Logger } from './log.ts';
 import { redactSecrets } from './redaction.ts';
 
-export const RUN_EVERY_MS = 10 * 60_000;
+const RUN_EVERY_MS = 10 * 60_000;
 export const RETRY_UNAVAILABLE_MS = 60 * 60_000;
 export const MAX_QUEUE = 200;
 export const TEXTS_PER_RUN = 20;

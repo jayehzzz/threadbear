@@ -172,7 +172,7 @@ const scenes: Record<string, Scene> = {
     seconds: 4,
   },
   // The small motions of 18 Nov (the GPUI app only). Picking an answer: its
-  // button fills from the left and hops, then the card pages on.
+  // tick draws in, then the card pages on.
   'pick-answer': {
     setup: async (app) => {
       const t = await until(app, 'Ship the beta', (d) => titled(d, 'Ship the beta to TestFlight'));

@@ -201,6 +201,17 @@ test('land retries automatically when check exits CHECK_HOSTS_OFFLINE and lands 
     assert.equal(code, 0, cap.err.join('\n'));
     assert.match(cap.out.join('\n'), /waiting \d+s before retrying \(attempt 1\)/);
     assert.ok(fs.existsSync(path.join(main, 'a.txt')));
+    const log = fs.readFileSync(path.join(main, '.git', 'threadbear-land-times.log'), 'utf8');
+    const [first, wait, retry] = log.trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(first.attempt, 1);
+    assert.equal(retry.attempt, 2);
+    assert.equal(first.landingId, retry.landingId);
+    assert.equal(typeof first.waitedSeconds, 'number');
+    assert.equal(retry.waitedSeconds, undefined);
+    assert.equal(wait.landingId, first.landingId);
+    assert.equal(wait.attempt, first.attempt);
+    assert.equal(wait.seconds, undefined);
+    assert.ok(wait.offlineWaitMs >= 40);
   } finally {
     Object.assign(landLimits, before);
   }
@@ -384,10 +395,15 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     ].join('\n'),
   );
   const child = spawn(process.execPath, [runnerScript], { stdio: 'ignore' });
+  let childExited = false;
+  child.once('exit', () => { childExited = true; });
   let workerPid = 0;
   try {
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    // Wait for the landing process to reach its check, not a fixed few seconds: on a
+    // loaded check host starting node and the land's git steps alone can take over 15 s.
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline && !childExited) {
       if (fs.existsSync(pidFile) && fs.existsSync(wrapperPidFile)) {
         const w = Number(fs.readFileSync(pidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -399,11 +415,11 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
       }
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.ok(workerPid > 0 && wrapperPid > 0, 'worker and wrapper should have recorded their pids');
+    assert.ok(workerPid > 0 && wrapperPid > 0, `worker and wrapper should have recorded their pids (landing process ${childExited ? 'exited first' : 'still running after 120 s'})`);
 
     // Wait until the wrapper process itself has exited before killing the landing process.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       try {
         process.kill(wrapperPid, 0);
       } catch {
@@ -415,10 +431,10 @@ test('a reparented background worker dies when the landing process gets SIGKILL 
     assert.equal(wrapperAlive, false, 'wrapper should have exited before landing SIGKILL');
 
     child.kill('SIGKILL');
-    await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+    if (!childExited) await new Promise<void>((resolve) => child.once('exit', () => resolve()));
 
     let alive = true;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 200; i++) {
       try {
         process.kill(workerPid, 0);
       } catch {
@@ -487,7 +503,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     // Wait for wrapper to exit, then verify guard is still alive reserving PGID.
     let wrapperAlive = true;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 400; i++) {
       try {
         process.kill(wrapperPid, 0);
       } catch {

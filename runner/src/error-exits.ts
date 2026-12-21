@@ -108,14 +108,17 @@ export function decideErrorExit(state: ErrorExitState, now: number): ErrorExitDe
 //   starts it again 0.5 s after a planned exit;
 // - exit: a dev runner (dev-runner.sh): it stops, loudly, and isn't
 //   started again, so the error is seen rather than restarted past;
+// - fly: Fly restarts following a nonzero exit. As on an installed
+//   runner, the guard on disk limits repeated restarts.
 // - carry on: anything else (tests, a runner started by hand, an install
 //   with --from-source): nothing here can tell whether something would
 //   start it again, so it logs and carries on, as before.
-export type ErrorMode = 'restart' | 'exit' | 'carry on';
+export type ErrorMode = 'restart' | 'exit' | 'fly' | 'carry on';
 
-export function errorMode(o: { supervised: boolean; devRunner: boolean }): ErrorMode {
+export function errorMode(o: { supervised: boolean; devRunner: boolean; fly?: boolean }): ErrorMode {
   if (o.supervised) return 'restart';
   if (o.devRunner) return 'exit';
+  if (o.fly) return 'fly';
   return 'carry on';
 }
 

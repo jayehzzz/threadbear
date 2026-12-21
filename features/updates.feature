@@ -71,7 +71,9 @@ Feature: The Updates panel
     Then the Updates panel lists "You changed the old app in 1 place that isn't in this one yet. Port it to rebuild it here, or dismiss it."
     When I press "Start a thread that rebuilds this change in the new app" in the Updates panel
     Then a thread called 'Rebuild "Orange dock badge" in the new app' opens
-    And the Updates panel lists '  > Being rebuilt in Rebuild "Orange dock badge" in the new app'
+    And the Updates panel lists '  > Being rebuilt in Rebuild "Orange dock badge" in the new app [Dismiss]'
+    When I press "Leave this change out of the new app" in the Updates panel
+    Then the Updates panel has no old app changes left
 
   @updates.swiftchanges
   Scenario: Updates clears the last old-app change when its port is recorded
@@ -304,3 +306,29 @@ Feature: The Updates panel
     When the web runtime is behind but waiting on cef-rs
     And I open the Updates panel
     Then the Updates panel lists "Web runtime: CEF is over two weeks behind stable. Waiting on cef-rs to support it. Chromium's sandbox is off."
+
+  @updates.panel
+  Scenario: A running release offers its highlights once and keeps them in Updates
+    When my running copy has two highlights from 14 Dec
+    Then the release tour says "2 highlights from 14 Dec"
+    When I press "View the highlights" on the release tour
+    Then the release tour says "1 of 2 · Persistent mode for Codex"
+    When I press "Next highlight" on the release tour
+    Then the release tour says "2 of 2 · Your pool can switch models"
+    When I press "Finish the tour" on the release tour
+    And my running copy has two highlights from 14 Dec
+    And I open the Updates panel
+    Then the Updates panel lists "What’s new · 14 Dec"
+    And the release invitation has gone
+    When I press "Replay the highlights" in the Updates panel
+    Then the release tour says "1 of 2 · Persistent mode for Codex"
+
+  @updates.panel
+  Scenario: I can dismiss the invitation without opening a highlight
+    When my running copy has two highlights from 14 Dec
+    Then the release tour says "2 highlights from 14 Dec"
+    When I press "Dismiss this invitation" on the release tour
+    Then the release invitation has gone
+    When I open the Updates panel
+    And I press "Replay the highlights" in the Updates panel
+    Then the release tour says "1 of 2 · Persistent mode for Codex"

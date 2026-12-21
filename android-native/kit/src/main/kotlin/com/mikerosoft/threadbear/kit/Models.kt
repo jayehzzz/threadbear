@@ -378,8 +378,6 @@ data class PhoneAsk(
         return notes[choice].trim().ifEmpty { null }
     }
 
-    val hasNotes get() = choices.indices.any { note(it) != null }
-
     val suggestedIndex: Int? get() = suggested?.wholeCount()
 
     /** The action on one line, a full stop if needed, then the why. */
@@ -445,6 +443,12 @@ data class PhoneMessage(
     val wakeReason: String? = null,
     /** The asks answered by this user message (backend API 89). */
     val answers: List<AskAnswer>? = null,
+    /**
+     * A note's pill and box as the runner describes them (role note): its
+     * kind, headline, detail and facts. Optional: without one the phone reads
+     * the note's sentence (NoteView.sentence), and a bad one is dropped, not the row.
+     */
+    val noteCard: NoteCard? = null,
 ) {
     companion object {
         fun read(o: JsonObject): PhoneMessage = PhoneMessage(
@@ -471,6 +475,7 @@ data class PhoneMessage(
             planDecision = o.str("planDecision"),
             wakeReason = o.str("wakeReason"),
             answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
+            noteCard = o.obj("noteCard")?.let { runCatching { NoteCard.read(it) }.getOrNull() },
         )
     }
 }
@@ -621,6 +626,12 @@ object BackendApi {
     const val STARRED_MODELS = 116
     /** From 118 cross-device user preferences sync through Convex (`phone:userPrefs`, `phone:setUserPrefs`). */
     const val USER_PREFS = 118
+    /**
+     * From 156 phone:update takes `{ unarchive: true, verdict: "shouldHaveShown" }`:
+     * brought back, and Quiet inbox learns it shouldn't have hidden it (a
+     * note's Should've shown me). Older backends: no button.
+     */
+    const val SHOULD_HAVE_SHOWN = 156
 }
 
 /** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */
@@ -811,6 +822,9 @@ enum class ThreadsView(val wire: String) { INBOX("inbox"), HIBERNATING("hibernat
 
 enum class ArchiveVerdict(val wire: String) { WORKED("worked"), DIDNT_WORK("didntWork"), NOT_NEEDED("notNeeded") }
 
+/** Why a thread came back from the archive: Quiet inbox shouldn't have hidden it (API 156). */
+enum class UnarchiveVerdict(val wire: String) { SHOULD_HAVE_SHOWN("shouldHaveShown") }
+
 /** Three-state patch field for thread settings updates (API 107). */
 sealed interface SettingsField {
     data object Keep : SettingsField
@@ -858,6 +872,7 @@ sealed class ThreadChange {
     data object Archive : ThreadChange()
     data class ArchiveWithVerdict(val verdict: ArchiveVerdict) : ThreadChange()
     data object Unarchive : ThreadChange()
+    data class UnarchiveWithVerdict(val verdict: UnarchiveVerdict) : ThreadChange()
     data object MarkSeen : ThreadChange()
     data class Rename(val title: String) : ThreadChange()
     data class Star(val on: Boolean) : ThreadChange()
@@ -871,6 +886,7 @@ sealed class ThreadChange {
             Archive -> buildJsonObject { put("archive", true) }
             is ArchiveWithVerdict -> buildJsonObject { put("archive", true); put("verdict", verdict.wire) }
             Unarchive -> buildJsonObject { put("unarchive", true) }
+            is UnarchiveWithVerdict -> buildJsonObject { put("unarchive", true); put("verdict", verdict.wire) }
             MarkSeen -> buildJsonObject { put("markSeen", true) }
             is Rename -> buildJsonObject { put("title", title) }
             is Star -> buildJsonObject { put("star", on) }

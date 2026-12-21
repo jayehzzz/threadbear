@@ -11,34 +11,64 @@ import { programMemo, Reads, type FollowOptions } from './script-trust.ts';
 import { realPath } from './platform.ts';
 
 // scanModule for a script a patch's command runs: its problem as words.
-export function scriptScan(src: string, file: string): { specifiers: string[]; packages: string[]; strings: string[]; launches?: string; problem?: string } {
-  const { specifiers, packages, strings, problem: found, launches: at, sloppyThis } = scanModule(src, file);
-  // A script run as CommonJS or plain JS is sloppy unless it says otherwise.
-  const problem = found ?? (sloppyThis !== undefined && !/\.m[jt]s$/.test(file) && !(/\.[jt]sx?$/.test(file) && typeModule(path.dirname(file))) && !/^\s*(#![^\n]*\n\s*)?(\/\/[^\n]*\n\s*|\/\*[\s\S]*?\*\/\s*)*['"]use strict['"]/.test(src) ? { kind: 'computed' as const, line: sloppyThis, code: 'this' } : undefined);
+// `reads`: the follow's (FollowOptions.scanJs), which the package.json that
+// says whether it's a module is read through; `moduleFrom` is that file.
+export function scriptScan(src: string, file: string, reads: Reads = new Reads()): { specifiers: string[]; packages: string[]; strings: string[]; launches?: string; problem?: string; moduleFrom?: string } {
+  const { specifiers, packages, strings, problem: found, launches: at, sloppyThis, strict } = scanModule(src, file);
+  // A script run as CommonJS or plain JS is sloppy unless it says otherwise,
+  // in a directive as the parser reads one (`'use strict'.length;` isn't:
+  // Daybreak 254 review). Only then does its package.json matter, so only
+  // then is it read.
+  const sloppy = found === undefined && sloppyThis !== undefined && !/\.m[jt]s$/.test(file) && !strict;
+  const mode = sloppy && /\.[jt]sx?$/.test(file) ? typeModule(path.dirname(file), reads) : undefined;
+  const moduleFrom = mode?.from;
+  const big = mode?.module === 'big' ? `its package.json (${mode.from}) is over ${MAX_PACKAGE_JSON_BYTES / 1024} KB, more than patch trust reads to tell whether it's a module.` : undefined;
+  const problem = found ?? (sloppy && mode?.module !== true ? { kind: 'computed' as const, line: sloppyThis!, code: 'this' } : undefined);
   const launches = at ? `line ${at.line} starts other programs itself (\`${at.code}\`), and what it runs isn't followed: it could be read from a file no hash covers. Run them from a shell script instead.` : undefined;
-  if (!problem) return { specifiers, packages, strings, ...(launches ? { launches } : {}) };
+  if (!problem) return { specifiers, packages, strings, ...(launches ? { launches } : {}), ...(moduleFrom ? { moduleFrom } : {}) };
   return {
     specifiers,
     packages,
     strings,
     ...(launches ? { launches } : {}),
-    problem: problem.kind === 'parse' ? `can't be read (${problem.code}, line ${problem.line}), so patch trust can't check what it loads.` : `line ${problem.line} loads code by a name worked out as it runs (\`${problem.code}\`), which patch trust can't follow.`,
+    ...(moduleFrom ? { moduleFrom } : {}),
+    problem: problem.kind === 'parse' ? `can't be read (${problem.code}, line ${problem.line}), so patch trust can't check what it loads.` : (big ?? `line ${problem.line} loads code by a name worked out as it runs (\`${problem.code}\`), which patch trust can't follow.`),
   };
 }
 
+// The most of a package.json read to tell whether a script is a module. A
+// real one is a few KB; a huge one was read whole, before trust, on the
+// runner's one thread (Daybreak 254). One over it isn't read, and its .js
+// counts as not a module, so a sloppy `this` in it can't be trusted.
+export const MAX_PACKAGE_JSON_BYTES = 1024 * 1024;
+
 // Whether the package.json nearest `dir` says "type": "module", so its .js
-// files are ES modules, always strict.
-function typeModule(dir: string): boolean {
+// files are ES modules, always strict; 'big' when it's over
+// MAX_PACKAGE_JSON_BYTES. Every place looked is noted in `reads`, so a
+// package.json that turns up nearer, or changes, makes a cached hash look
+// again. `from`: the one that decided it.
+function typeModule(dir: string, reads: Reads): { module: boolean | 'big'; from?: string } {
   for (let d = dir; ; d = path.dirname(d)) {
+    // Node's own look stops at a package's folder in node_modules.
+    if (path.basename(d) === 'node_modules') return { module: false };
     const f = path.join(d, 'package.json');
-    if (isFile(f)) {
-      try {
-        return (JSON.parse(fs.readFileSync(f, 'utf8')) as { type?: unknown }).type === 'module';
-      } catch {
-        return false;
+    const real = reads.real(f);
+    if (real !== undefined) {
+      // Anything there but a folder is read (a pipe or device reads as
+      // 'big', and fails closed), not walked past.
+      if (!isDir(real)) {
+        const text = reads.small(real, MAX_PACKAGE_JSON_BYTES);
+        if (text === 'big') return { module: 'big', from: real };
+        try {
+          return { module: (JSON.parse(text ?? '') as { type?: unknown }).type === 'module', from: real };
+        } catch {
+          return { module: false, from: real };
+        }
       }
+      // A folder by that name: watched, so a file put in its place shows.
+      reads.watch(real);
     }
-    if (path.dirname(d) === d) return false;
+    if (path.dirname(d) === d) return { module: false };
   }
 }
 
@@ -71,7 +101,7 @@ export const SCANNED = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.tsx', '.
 // cluster import, a package known to wrap them, `Bun`, `Deno`,
 // `process.execve`), which a script's follow can't see past: what it runs
 // may be read from data no hash covers (Daybreak 165).
-export type ModuleScan = { specifiers: string[]; packages: string[]; strings: string[]; data?: string[]; worktree?: string[]; launches?: { line: number; code: string }; sloppyThis?: number; problem?: { kind: 'computed' | 'parse'; line: number; code: string } };
+export type ModuleScan = { specifiers: string[]; packages: string[]; strings: string[]; data?: string[]; worktree?: string[]; launches?: { line: number; code: string }; sloppyThis?: number; strict?: true; problem?: { kind: 'computed' | 'parse'; line: number; code: string } };
 
 export function scanModule(src: string, file: string): ModuleScan {
   const ext = path.extname(file);
@@ -402,7 +432,14 @@ export function scanModule(src: string, file: string): ModuleScan {
       }
     }
   }
+  // A 'use strict' among the directives the file starts with, exactly so.
+  let strict = false;
+  for (const s of parsed.program.body as unknown as { type: string; directive?: unknown }[]) {
+    if (s.type !== 'ExpressionStatement' || typeof s.directive !== 'string') break;
+    if (s.directive === 'use strict') strict = true;
+  }
   return {
+    ...(strict ? { strict: true as const } : {}),
     ...(sloppyThis !== undefined ? { sloppyThis: lineAt(sloppyThis) } : {}),
     specifiers: [...specifiers],
     packages: [...packages],
@@ -463,14 +500,14 @@ const LAUNCHER_PACKAGES = new Set([
 // Whether a bare module specifier names a direct process-launcher package or
 // builtin (Daybreak 205). Strips `node:` and any query/hash before matching
 // the package root (`@scope/pkg` or `pkg`).
-export function isLauncherSpecifier(specifier: string): boolean {
+function isLauncherSpecifier(specifier: string): boolean {
   const bare = specifier.replace(/^node:/, '').replace(/[?#].*$/, '');
   const root = bare.split('/').slice(0, bare.startsWith('@') ? 2 : 1).join('/');
   return LAUNCHER_PACKAGES.has(root);
 }
 
 // Whether a bare module specifier names a dynamic code-loader builtin.
-export function isLoaderSpecifier(specifier: string): boolean {
+function isLoaderSpecifier(specifier: string): boolean {
   const clean = specifier.replace(/[?#].*$/, '');
   return LOADER_MODULES.includes(clean) || LOADER_MODULES.includes(clean.replace(/^node:/, ''));
 }
@@ -597,6 +634,14 @@ export function repoTop(dir: string): string {
 }
 
 export const PICTURES = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.icns', '.pdf', '.heic'];
+
+function isDir(p: string): boolean {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export function isFile(p: string): boolean {
   try {

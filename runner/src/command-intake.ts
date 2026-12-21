@@ -21,7 +21,7 @@ export type IntakeCommand = {
   createdAt: number;
 };
 
-export type CommandPhase =
+type CommandPhase =
   | 'taking'
   | 'retryTake'
   | 'running'

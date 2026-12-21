@@ -41,7 +41,7 @@ import { movingFreezes } from './moves.ts';
 // Older primary runners read this marker to choose the challenge.
 export type DrainInfo = { pid: number; port: number; version: string; release?: string; since: string; threads: string[]; auth?: 'challenge' };
 export type Bucket = 'inbox' | 'snoozed' | 'archived';
-export const ALL_BUCKETS: Bucket[] = ['inbox', 'snoozed', 'archived'];
+const ALL_BUCKETS: Bucket[] = ['inbox', 'snoozed', 'archived'];
 
 export function drainFile(home: string, pid: number): string {
   return path.join(paths.run(home), `drain-${pid}.json`);
@@ -52,7 +52,7 @@ export function processRegistryProof(key: string, nonce: string, entries: Entry[
   return crypto.createHmac('sha256', key).update('threadbear-process-registry-v1\n').update(nonce).update('\n').update(JSON.stringify(entries)).update('\n').update(JSON.stringify(authority)).digest('hex');
 }
 
-export function validProcessRegistryProof(key: string, nonce: string, entries: Entry[], proof: unknown, authority: Record<string, PermissionMode> = {}): boolean {
+function validProcessRegistryProof(key: string, nonce: string, entries: Entry[], proof: unknown, authority: Record<string, PermissionMode> = {}): boolean {
   return typeof proof === 'string' && /^[0-9a-f]{64}$/.test(proof) && crypto.timingSafeEqual(Buffer.from(proof, 'hex'), Buffer.from(processRegistryProof(key, nonce, entries, authority), 'hex'));
 }
 
@@ -96,7 +96,7 @@ export function runnerAlive(pid: number, info = processInfo(pid), windows = IS_W
   return /main\.ts/.test(info.command) || (windows && /^node(\.exe)?$/i.test(info.command.trim()));
 }
 
-export function bucketOf(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil'>, now: number): Bucket {
+function bucketOf(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil'>, now: number): Bucket {
   if (t.archivedAt) return 'archived';
   if (t.snoozedUntil && Date.parse(t.snoozedUntil) > now) return 'snoozed';
   return 'inbox';
@@ -130,7 +130,7 @@ function marked(t: ThreadSummary): ThreadSummary {
 
 // Peers.openCards: how long startup waits for it, and its page size (the
 // most threads.events gives).
-export const OPEN_CARDS_DEADLINE_MS = 5_000;
+const OPEN_CARDS_DEADLINE_MS = 5_000;
 const OPEN_CARDS_PAGE = 10_000;
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -194,6 +194,17 @@ export function scheduledSendMethods(runner: Pick<Runner, 'sendScheduled' | 'fin
   };
 }
 
+// The outside content holding back a thread this runner doesn't have
+// (runner/outside.ts), for the scheduler as it sends a run. By the old
+// runner's summary while it has the thread. One on its way here from a
+// runner that went (not taken in yet, so nobody's summary has it) is read
+// from its saved record, which that runner wrote the mark to (Codex's and
+// Opus's second reviews, 10 Dec 2026).
+export function outsideElsewhere(peers: { find(threadId: string): ThreadSummary | undefined }, store: { load(threadId: string): { outside?: { source: string } } | undefined }, threadId: string): string | undefined {
+  const there = peers.find(threadId);
+  return there ? there.outside?.source : store.load(threadId)?.outside?.source;
+}
+
 export async function sendScheduled(runner: Pick<Runner, 'sendScheduled' | 'has'>, peers: Pick<Peers, 'call'>, threadId: string, text: string, scheduleId: string, run?: string, since?: number, preserve?: boolean, ceiling?: PermissionMode, outside?: string): Promise<{ turnId: string }> {
   try {
     return await peers.call(threadId, run ? 'drain.sendScheduledOnce' : 'drain.sendScheduled', { threadId, text, scheduleId, ...(run ? { run, since } : {}), ...(preserve !== undefined ? { preserve } : {}), ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside } : {}) }) as { turnId: string };
@@ -228,9 +239,8 @@ export async function dropScheduled(runner: Pick<Runner, 'dropScheduled' | 'has'
 
 export type PeerClient = Pick<RunnerClient, 'call' | 'onNotification' | 'waitClosed' | 'close'>;
 
-type ProjectWaitReport = { thread: ThreadSummary; turnId: string; timer: ReturnType<typeof setTimeout> };
 // abandoned: a startup attempt that failed, whose word counts for nothing.
-type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
+type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
 
 export type PeersDeps = {
   home: string;
@@ -242,7 +252,6 @@ export type PeersDeps = {
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
   registryKey?: string;
-  projectWaitReport?: (thread: ThreadSummary, turnId: string) => void;
   // Whenever what status() says changes (runner.updates, main.ts).
   onChange?: () => void;
   // Stops the process groups a dead draining runner left.
@@ -295,7 +304,6 @@ type Failure = { msg: string; extra: Record<string, unknown> };
 // between attempts.
 const ATTEMPT_MS = 10_000;
 const RETRY_MS = 200;
-const PROJECT_WAIT_REPORT_MS = 5_000;
 
 export class Peers {
   private deps: PeersDeps;
@@ -306,7 +314,6 @@ export class Peers {
   private arriving = new Set<string>();
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private closing = false;
-  private settlingProjectWaits = true;
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
   // and the threads they're for.
   private deferring?: (() => void)[];
@@ -341,7 +348,7 @@ export class Peers {
     // A thread that comes across meanwhile is taken in only once startup
     // goes ahead (startAdopting, after Runner.start): waiting on one runner
     // may end in giving up, and a turn started here then would die with this
-    // process; and before start, schedule ceilings and coordinators aren't
+    // process; and before start, schedule ceilings aren't
     // set up. It's kept, so start leaves it to adopt.
     this.deferring = [];
     this.cameAcross.clear();
@@ -435,15 +442,28 @@ export class Peers {
       connecting.then((c) => c.close(), () => {});
       return { msg: 'could not reach a draining runner', extra: { pid: info.pid, port: info.port, error: String(e) } };
     }
-    const peer: Peer = { info, client, threads: new Map(), projectWaits: new Map(), gone: false };
+    const peer: Peer = { info, client, threads: new Map(), gone: false };
     // Before any call, so nothing it says in between is missed.
     const unlisten = client.onNotification((method, params) => this.onNotification(peer, method, params));
     try {
-      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', this.deps.projectWaitReport ? { projectWaitReports: true } : {}), left());
+      const hello = await withTimeout(client.call<{ threads: string[]; version?: string; release?: string }>('drain.hello', {}), left());
       peer.info = { ...info, threads: hello.threads, version: hello.version ?? info.version, release: hello.release ?? info.release };
-      const { threads } = await withTimeout(client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ALL_BUCKETS }), left());
       const keeps = new Set(hello.threads);
-      for (const t of threads) if (keeps.has(t.id)) peer.threads.set(t.id, marked(t));
+      // Taken as the reply is read (client.ts's `first`), not when this
+      // function next runs: a thread.updated right behind the reply is
+      // handled before that, and onNotification drops one for a thread it
+      // doesn't have yet. The summary then stayed as listed until the
+      // thread's next change, without a mode lowered or a hold by outside
+      // content (runner/outside.ts) that came in between, which the gate
+      // reads from it (Codex's and Opus's reviews, 10 Dec 2026).
+      let seeded = false;
+      const seed = (listed: { threads: ThreadSummary[] }) => {
+        if (seeded) return;
+        seeded = true;
+        for (const t of listed.threads) if (keeps.has(t.id)) peer.threads.set(t.id, marked(t));
+      };
+      // (Again after: a client that doesn't hand the reply over first, a test's.)
+      seed(await withTimeout(client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ALL_BUCKETS }, seed), left()));
       // Live events for each, from here on. The backlog isn't needed: a
       // client that subscribes gets its own through threads.subscribe.
       for (const id of peer.threads.keys()) await withTimeout(client.call('threads.subscribe', { threadId: id, afterSeq: Number.MAX_SAFE_INTEGER }), left());
@@ -451,8 +471,6 @@ export class Peers {
       // A thread it handed over to this attempt is on disk, let go, and
       // the next attempt's hello leaves it out: Runner.start loads it.
       peer.abandoned = true;
-      for (const report of peer.projectWaits.values()) clearTimeout(report.timer);
-      peer.projectWaits.clear();
       unlisten();
       client.close();
       return { msg: 'could not take over from a draining runner', extra: { pid: info.pid, error: String(e) } };
@@ -479,7 +497,6 @@ export class Peers {
       case 'drain.handedOver': {
         const threadId = String(params?.threadId ?? '');
         if (!peer.threads.delete(threadId)) return;
-        this.finishProjectWait(peer, threadId);
         this.deps.log.info('a thread came across from the draining runner', { threadId, pid: peer.info.pid });
         // Loads it from disk; its thread.updated goes out from here.
         if (this.deferring) this.cameAcross.set(threadId, peer);
@@ -492,11 +509,6 @@ export class Peers {
       case 'drain.usage':
         if (typeof params?.accountId === 'string' && params.reading) this.deps.usage?.(params.accountId, params.reading);
         return;
-      case 'drain.projectWait':
-        if (typeof id === 'string' && typeof params.turnId === 'string' && typeof params.waiting === 'boolean') {
-          this.finishProjectWait(peer, id, params.turnId, params.waiting);
-        }
-        return;
       case 'thread.updated': {
         if (typeof id !== 'string' || !peer.threads.has(id)) return;
         const thread = marked(params.thread);
@@ -507,19 +519,10 @@ export class Peers {
       case 'thread.event': {
         const thread = typeof id === 'string' ? peer.threads.get(id) : undefined;
         if (!thread) return;
-        if (params.projectWaitPending === true) {
-          const { event } = params as Extract<Notification, { method: 'thread.event' }>['params'];
-          const turnId = event?.type === 'turn.completed' && event.outcome === 'completed' && event.needs !== 'you' ? event.turnId : undefined;
-          const pending = this.settlingProjectWaits && this.deps.projectWaitReport && typeof turnId === 'string';
-          if (pending) this.keepProjectWait(peer, thread, turnId);
-          this.deps.runner.publish({ method, params: { threadId: thread.id, event }, ...(pending && { projectWaitPending: true }) });
-          return;
-        }
         break;
       }
       case 'thread.deleted':
         if (typeof id !== 'string' || !peer.threads.delete(id)) return;
-        this.finishProjectWait(peer, id);
         // A thread here may be waiting on it (end_turn's waitFor).
         this.deps.runner.waitedOnDeleted(id);
         this.deps.onChange?.();
@@ -533,36 +536,6 @@ export class Peers {
     this.deps.runner.publish({ method, params } as Notification);
   }
 
-  private keepProjectWait(peer: Peer, thread: ThreadSummary, turnId: string): void {
-    if (peer.projectWaits.get(thread.id)?.turnId === turnId) return;
-    this.finishProjectWait(peer, thread.id);
-    const timer = setTimeout(() => this.finishProjectWait(peer, thread.id, turnId), PROJECT_WAIT_REPORT_MS);
-    timer.unref();
-    peer.projectWaits.set(thread.id, { thread, turnId, timer });
-  }
-
-  private finishProjectWait(peer: Peer, threadId: string, turnId?: string, waiting = false): void {
-    const report = peer.projectWaits.get(threadId);
-    if (!report || (turnId !== undefined && turnId !== report.turnId)) return;
-    peer.projectWaits.delete(threadId);
-    clearTimeout(report.timer);
-    if (waiting) return;
-    this.adoptWhenStarted(() => {
-      if (peer.abandoned) return;
-      try {
-        this.deps.projectWaitReport?.(report.thread, report.turnId);
-      } catch (e) {
-        this.deps.log.error('could not report a completed project turn', { threadId, error: String(e) });
-      }
-    });
-  }
-
-  // Keep any unresolved report before this primary shuts down its coordinator.
-  finishProjectWaits(): void {
-    this.settlingProjectWaits = false;
-    for (const peer of this.peers.values()) for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
-  }
-
   // The connection closed. A runner that has handed everything over exits
   // and leaves nothing to do; one that died with threads still on it left
   // them mid-turn, so they're adopted as after a crash.
@@ -570,7 +543,6 @@ export class Peers {
     if (this.closing || peer.gone) return;
     peer.gone = true;
     const left = [...peer.threads.keys()];
-    for (const id of peer.projectWaits.keys()) this.finishProjectWait(peer, id);
     // Neither its nor here yet until they're taken in below: arriving() says
     // so, or the mirror would take their rows (and messages) for stale.
     for (const id of left) this.arriving.add(id);
@@ -656,7 +628,16 @@ export class Peers {
 
   private async finishTakeIn(peer: Peer, left: string[]): Promise<void> {
     if (this.closing) return;
-    this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
+    // A runner that finishes takes its drain file with it (main.ts's stop),
+    // so with the file gone it handed these over, or saved them as it
+    // stopped, and only its word of it was lost: a primary that writes twice
+    // to a runner that has gone before it reads (a start-up freeze, then the
+    // process-entries timer) has the socket closed under it, the
+    // drain.handedOver in it unread (10 Dec 2026). Nothing to report, and
+    // taken in the same way: that leaves a thread at rest as it is.
+    const finished = !fs.existsSync(drainFile(this.deps.home, peer.info.pid));
+    if (finished) this.deps.log.info('a draining runner finished before its last word was read; taking its threads from disk', { pid: peer.info.pid, threads: left });
+    else this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
     await this.cleanUp(peer.info.pid);
     // One that can't be taken in stays arriving, so its row isn't taken for stale.
     this.adoptWhenStarted(() => {
@@ -894,7 +875,6 @@ export class Peers {
   }
 
   close(): void {
-    this.finishProjectWaits();
     this.closing = true;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
@@ -1078,6 +1058,10 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.threadMessages(threadId);
   }
 
+  eventWatchesEnabled(): boolean { return this.runner.eventWatchesEnabled(); }
+  hasStagedWatch(threadId: string): boolean { return this.runner.hasStagedWatch(threadId); }
+  stageEventWatch(threadId: string, input: unknown): string { return this.runner.stageEventWatch(threadId, input); }
+
   cardReopened(threadId: string): boolean {
     return this.runner.cardReopened(threadId);
   }
@@ -1167,6 +1151,11 @@ export class ThreadRouter implements ThreadControl {
     return e ? e.call('threads.send', { threadId, text, images, ...own, ...(opts.answers ? { answers: opts.answers } : {}), ...(opts.ceiling ? { ceiling: opts.ceiling } : {}), ...(opts.notOwner ? { notOwner: true } : {}), ...(opts.outside ? { outside: opts.outside } : {}), ...(opts.sender ? { sender: opts.sender } : {}) }) : this.runner.send(threadId, text, images, opts);
   }
 
+  async getReview(threadId: string, reviewId: string): Promise<ReturnType<Runner['getReview']>> {
+    const e = this.away(threadId);
+    return e ? e.call('reviews.get', {threadId, reviewId}) : this.runner.getReview(threadId, reviewId);
+  }
+
   async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): Promise<ReturnType<Runner['createReview']>> {
     const e = this.away(threadId);
     return e ? e.call('reviews.create', {threadId, ...input}) : this.runner.createReview(threadId, input);
@@ -1174,6 +1163,12 @@ export class ThreadRouter implements ThreadControl {
 
   // Only a thread's own agent makes its buttons, from its CLI on the
   // runner that has the thread, so this never goes elsewhere either.
+  // ask_council (runner/council.ts): the thread's agent is here, so its
+  // council starts here.
+  askCouncil(threadId: string, ask: Parameters<Runner['askCouncil']>[1]): ReturnType<Runner['askCouncil']> {
+    return this.runner.askCouncil(threadId, ask);
+  }
+
   createButton(threadId: string, input: Parameters<Runner['createButton']>[1]): ReturnType<Runner['createButton']> {
     return this.runner.createButton(threadId, input);
   }
@@ -1262,7 +1257,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
         body = placeVideoPaths(text, saved);
         fallbackOpts = { ...o, videos: undefined };
       }
-      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}), ...(o.notOwner ? { notOwner: true } : {}), ...(o.ceiling ? { ceiling: o.ceiling } : {}), ...(o.outside ? { outside: o.outside } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.wakeReason ? { wakeReason: o.wakeReason } : {}), ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}), ...(o.notOwner ? { notOwner: true } : {}), ...(o.ceiling ? { ceiling: o.ceiling } : {}), ...(o.outside ? { outside: o.outside } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
     },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),
@@ -1421,7 +1416,7 @@ export function projectRouter(
 // What the task tools drive. Tasks belong to the primary too (it follows
 // Convex and owns tasks.json), so once this runner is draining its tools
 // read and change them there (drain.tasks), like projectRouter.
-export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean }): TaskControl {
+export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean; ownerSaid?: TaskControl['ownerSaid'] }): TaskControl {
   const via = async <K extends DrainTaskOp>(op: K, args: Parameters<ProjectTaskStore[K]>): Promise<ReturnType<ProjectTaskStore[K]>> => {
     const here = () => (local[op] as (...a: unknown[]) => ReturnType<ProjectTaskStore[K]>).apply(local, args);
     const read = op === 'list' || op === 'find';
@@ -1445,10 +1440,13 @@ export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined
   };
   return {
     on: () => local.on(),
+    workspace: () => local.workspace(),
+    activity: (query) => local.activity(query),
     list: (o) => via('list', [o ?? {}]),
     // No such task comes back as null.
     find: async (ref, projectId) => (await via('find', projectId === undefined ? [ref] : [ref, projectId])) ?? undefined,
     create: (p) => via('create', [p]),
     update: (id, e) => via('update', [id, e]),
+    ...(opts.ownerSaid ? { ownerSaid: opts.ownerSaid } : {}),
   };
 }

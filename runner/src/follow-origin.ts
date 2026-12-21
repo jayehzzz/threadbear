@@ -15,7 +15,7 @@
 // and it's said loudly (tb status, the app's Updates panel, the runner row).
 import fs from 'node:fs';
 import path from 'node:path';
-import { readJsonSync } from './fsutil.ts';
+import { readRunnerJson, type RunnerJson } from './config.ts';
 import { currentLink, readRelease } from './release.ts';
 import { untrustedGit, untrustedGitRunSync, verifyGitObjects } from './safe-git.ts';
 
@@ -27,7 +27,7 @@ const GIT_TIMEOUT_MS = 2 * 60_000;
 // Shown in a heartbeat and the app, so kept to a line or two.
 const MAX_ERROR = 300;
 
-export type OriginProblem = {
+type OriginProblem = {
   // fetch: GitHub couldn't be reached. diverged: main here has commits GitHub's
   // doesn't. stuck: main is behind and git wouldn't move it (uncommitted
   // changes in the way, a rebase under way).
@@ -39,8 +39,17 @@ export type OriginProblem = {
 // the last good fetch).
 export type OriginResult = { ref?: string; problem?: OriginProblem };
 
+// A failed read means off. Never use a cached setting for a fetch or push.
+function findOriginSettings(home: string): RunnerJson | undefined {
+  try {
+    return readRunnerJson(home);
+  } catch {
+    return undefined;
+  }
+}
+
 export function followOriginOn(home: string): boolean {
-  return readJsonSync<{ followOrigin?: unknown }>(path.join(home, 'runner.json'))?.followOrigin === true;
+  return findOriginSettings(home)?.followOrigin === true;
 }
 
 // Git's error in a line or two, without a token someone put in a remote's
@@ -176,7 +185,7 @@ export function landRefusal(home: string, mainCheckout: string): string | undefi
 // stranger's copy, whose origin may be Mike's repo or their fork, never
 // pushes by itself.
 export function pushAfterLanding(home: string, mainCheckout: string): boolean {
-  const list = readJsonSync<{ pushAfterLanding?: unknown }>(path.join(home, 'runner.json'))?.pushAfterLanding;
+  const list = findOriginSettings(home)?.pushAfterLanding;
   if (!Array.isArray(list)) return false;
   const want = repoOf(mainCheckout);
   const home_ = process.env.HOME ?? '';

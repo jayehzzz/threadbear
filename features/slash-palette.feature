@@ -194,4 +194,5 @@ Feature: The slash command palette
     And I drag the palette's right edge 100 points right
     And the window is 760 points wide
     And I set the zoom to 200 percent
-    Then the palette is inside the window
+    Then the palette has drawn in a window 380 points wide
+    And the palette is inside the window

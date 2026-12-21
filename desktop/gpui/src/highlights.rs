@@ -79,9 +79,6 @@ pub(crate) struct PanePreview {
     pub memory: FolderMemory,
     /// A text file with its own text up, raw (the Markdown menu's Markdown).
     pub editing: bool,
-    /// A live page opened big from its card (live_pages.rs, Full size): the
-    /// running page shows here in place of the file's own preview.
-    pub live: bool,
     /// The lines a reply's link named (`a.ts:12-18`), first and last,
     /// counted from 1: tinted and scrolled to once its text is up.
     pub lines: Option<(usize, usize)>,
@@ -97,7 +94,6 @@ impl PanePreview {
             back: vec![],
             memory: Default::default(),
             editing: false,
-            live: false,
             lines: None,
         }
     }
@@ -196,6 +192,18 @@ pub(crate) struct MenuItem {
     pub action: Option<MenuAction>,
     pub checked: bool,
     pub children: Vec<MenuItem>,
+    /// Drawn as a Chrome window's row: its profile over its tabs' icons.
+    pub chrome_window: Option<ChromeWindowRow>,
+}
+
+/// What a Chrome window's row in "Open in Chrome ›" shows
+/// (`reply_links::chrome_window_row`).
+#[derive(Clone)]
+pub(crate) struct ChromeWindowRow {
+    pub profile: String,
+    pub icons: Vec<(Option<String>, bool)>,
+    pub more: usize,
+    pub pictures: std::sync::Arc<std::collections::BTreeMap<String, Vec<u8>>>,
 }
 
 impl MenuItem {
@@ -210,6 +218,7 @@ impl MenuItem {
             action: Some(action),
             checked: false,
             children: vec![],
+            chrome_window: None,
         }
     }
     pub(crate) fn separator() -> Self {
@@ -219,6 +228,7 @@ impl MenuItem {
             action: None,
             checked: false,
             children: vec![],
+            chrome_window: None,
         }
     }
     pub(crate) fn submenu(
@@ -232,21 +242,7 @@ impl MenuItem {
             action: None,
             checked: false,
             children,
-        }
-    }
-    /// Shown, greyed: a choice that's coming but isn't here yet. None just
-    /// now (the folder's Show as icons was the last).
-    #[allow(
-        dead_code,
-        reason = "none just now; kept for the next choice that's coming"
-    )]
-    pub(crate) fn disabled(title: impl Into<String>, symbol: &'static str) -> Self {
-        Self {
-            title: title.into(),
-            symbol: Some(symbol),
-            action: None,
-            checked: false,
-            children: vec![],
+            chrome_window: None,
         }
     }
     pub(crate) fn picture_copy() -> Self {
@@ -286,7 +282,17 @@ fn fill_menu(
         }
         let action = item.action.clone();
         let target = entity.clone();
-        let mut row = PopupMenuItem::new(item.title.clone())
+        let row = match &item.chrome_window {
+            Some(w) => crate::reply_links::chrome_window_row(
+                &item.title,
+                &w.profile,
+                &w.icons,
+                w.more,
+                &w.pictures,
+            ),
+            None => PopupMenuItem::new(item.title.clone()),
+        };
+        let mut row = row
             .checked(item.checked)
             .disabled(action.is_none())
             .on_click(move |_, window, cx| {
@@ -402,6 +408,11 @@ pub(crate) enum MenuAction {
         url: String,
         directory: String,
     },
+    OpenInWindow {
+        url: String,
+        profile: String,
+        window: i64,
+    },
     SetWebClick {
         action: threadbear_core::reply_links::WebLinkAction,
     },
@@ -410,6 +421,9 @@ pub(crate) enum MenuAction {
         id: String,
     },
     OpenThreadInPanel {
+        id: String,
+    },
+    OpenThreadInTab {
         id: String,
     },
     // A PR tab's Merge and Review menus (pr_view.rs).
@@ -424,6 +438,18 @@ pub(crate) enum MenuAction {
         url: String,
         action: String,
     },
+    // A PR tab's Auto-fix menu: the wand for this PR, and the default for
+    // PRs a thread opens (the runner's `prAutoFix`).
+    PrAutoFix {
+        url: String,
+        thread_id: String,
+        on: bool,
+    },
+    PrAutoFixDefault {
+        on: bool,
+    },
+    // Settings > Code review, where the repos it starts in are named.
+    PrAutoFixRepos,
 }
 
 /// The app's window of files read so far and folders looked at lives in
@@ -1226,6 +1252,11 @@ impl SidePane {
             MenuAction::OpenInProfile { url, directory } => {
                 crate::open_gate::open_in_chrome_profile(&url, &directory, cx)
             }
+            MenuAction::OpenInWindow {
+                url,
+                profile,
+                window,
+            } => crate::open_gate::open_in_chrome_window(&url, &profile, window, cx),
             MenuAction::SetWebClick { action } => crate::reply_links::set_web_click(action),
             MenuAction::OpenFolderRow { key, entry } => {
                 self.run_folder_row_action(&key, entry, thread, cx)
@@ -1279,9 +1310,40 @@ impl SidePane {
             MenuAction::PrReview { url, action } => {
                 self.pr_menu_action(&url, &action, None, window, cx)
             }
+            // Off picked while it's off asks nothing. On picked while it's on
+            // still does: one the runner turned on by itself becomes one you
+            // turned on, kept whatever the default is changed to.
+            MenuAction::PrAutoFix { url, thread_id, on } => {
+                let changes = self
+                    .pr_tab_watch(&url, self.thread(cx))
+                    .is_some_and(|(_, now, pending)| !pending && (on || now));
+                if changes {
+                    self.press_pr_watch(thread_id, url, on, cx);
+                }
+            }
+            MenuAction::PrAutoFixRepos => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.open_settings(Some(crate::settings_window::Tab::CodeReview), cx)
+                    });
+                }
+            }
+            MenuAction::PrAutoFixDefault { on } => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.update_runner_settings(serde_json::json!({ "prAutoFix": on }), cx)
+                    });
+                }
+                cx.notify();
+            }
             MenuAction::OpenThreadInPanel { id } => {
                 if let Some(app) = self.app.upgrade() {
                     app.update(cx, |app, cx| app.open_thread_in_panel(id, cx));
+                }
+            }
+            MenuAction::OpenThreadInTab { id } => {
+                if let Some(app) = self.app.upgrade() {
+                    app.update(cx, |app, cx| app.open_thread_in_tab(id, cx));
                 }
             }
         }
@@ -1441,8 +1503,9 @@ impl SidePane {
                 MenuAction::OpenLinkFile { path },
             ));
         } else {
-            let profiles = crate::reply_links::offered_profiles();
-            if profiles.is_empty() {
+            use threadbear_core::reply_links::{ChromeOffer, LinkChoice, LinkMenuEntry};
+            let chrome = crate::reply_links::offered_chrome();
+            if chrome == ChromeOffer::Nothing {
                 // The browser by name where the system says ("Open in Safari").
                 let title = if browser.is_some() {
                     WebLinkAction::Browser.title(browser.as_deref())
@@ -1457,15 +1520,54 @@ impl SidePane {
                     },
                 ));
             }
-            for profile in &profiles {
-                items.push(MenuItem::action(
-                    profile.title(),
+            if let ChromeOffer::Windows(windows) = &chrome {
+                let pictures = std::sync::Arc::new(windows.icons.clone());
+                let children = threadbear_core::reply_links::chrome_window_entries(windows)
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        LinkMenuEntry::Window {
+                            title,
+                            profile,
+                            icons,
+                            more,
+                            choice: LinkChoice::OpenInWindow(index),
+                        } => Some(MenuItem {
+                            chrome_window: Some(ChromeWindowRow {
+                                profile,
+                                icons,
+                                more,
+                                pictures: pictures.clone(),
+                            }),
+                            ..MenuItem::action(
+                                title,
+                                "person.crop.circle",
+                                MenuAction::OpenInWindow {
+                                    url: url.to_owned(),
+                                    profile: windows.windows[index].profile_id.clone(),
+                                    window: windows.windows[index].window_id,
+                                },
+                            )
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                items.push(MenuItem::submenu(
+                    threadbear_core::reply_links::OPEN_IN_CHROME_TITLE,
                     WebLinkAction::Browser.symbol(),
-                    MenuAction::OpenInProfile {
-                        url: url.to_owned(),
-                        directory: profile.directory.clone(),
-                    },
+                    children,
                 ));
+            }
+            if let ChromeOffer::Profiles(profiles) = &chrome {
+                for profile in profiles {
+                    items.push(MenuItem::action(
+                        profile.title(),
+                        WebLinkAction::Browser.symbol(),
+                        MenuAction::OpenInProfile {
+                            url: url.to_owned(),
+                            directory: profile.directory.clone(),
+                        },
+                    ));
+                }
             }
             if core::is_web_page(url) {
                 items.push(MenuItem::action(
@@ -1495,6 +1597,7 @@ impl SidePane {
                     action: Some(MenuAction::SetWebClick { action }),
                     checked: action == click,
                     children: vec![],
+                    chrome_window: None,
                 })
                 .collect();
             items.push(MenuItem::submenu(
@@ -2690,7 +2793,8 @@ impl SidePane {
                                 app.update(cx, |t, cx| t.open(id, window, cx));
                             }
                         })
-                        // Open, or Open in New Panel (`startedRow`'s menu).
+                        // Open, Open in New Panel or Open in New Tab
+                        // (`startedRow`'s menu).
                         .on_menu(move |this, pos, window, cx| {
                             let items = vec![
                                 MenuItem::action(
@@ -2704,6 +2808,13 @@ impl SidePane {
                                     "Open in New Panel",
                                     "rectangle.split.2x1",
                                     MenuAction::OpenThreadInPanel {
+                                        id: menu_id.clone(),
+                                    },
+                                ),
+                                MenuItem::action(
+                                    "Open in New Tab",
+                                    "plus.square.on.square",
+                                    MenuAction::OpenThreadInTab {
                                         id: menu_id.clone(),
                                     },
                                 ),
@@ -3290,11 +3401,6 @@ impl SidePane {
         } else {
             None
         };
-        let viewer = if hosts {
-            self.viewer_overlay(window, cx)
-        } else {
-            None
-        };
         // The section's width as drawn, for the folder list's columns (the
         // column hides under a width, FolderPaneView's layout).
         let measure = {
@@ -3343,7 +3449,6 @@ impl SidePane {
                 )
             })
             .when_some(popover, |s, card| s.child(card))
-            .when_some(viewer, |s, v| s.child(v))
             .into_any_element()
     }
 }

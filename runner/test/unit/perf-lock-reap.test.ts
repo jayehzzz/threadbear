@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { root, GRACEFUL, until, born, host, pausedSnapshot } from '../helpers/perf-lock-harness.ts';
+import { root, GRACEFUL, until, born, host, pausedSnapshot, readPid, assertStopped } from '../helpers/perf-lock-harness.ts';
 import { test } from 'node:test';
 
 test('KILL of the actual measurement worker reaps its detached driver children before unlock', async (t) => {
@@ -16,9 +16,10 @@ test('KILL of the actual measurement worker reaps its detached driver children b
   const registryFile = path.join(h.home, 'registry');
   fs.writeFileSync(entry, `import fs from 'node:fs'; import { GpuiDriver } from ${JSON.stringify(path.join(root, 'features/support/gpui.ts'))}; fs.writeFileSync(${JSON.stringify(registryFile)}, process.env.THREADBEAR_PERF_CHILDREN); const driver = new GpuiDriver(); driver.child('sh', ['-c', 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done', 'sh', ${JSON.stringify(appPid)}], {}); fs.writeFileSync(${JSON.stringify(workerPid)}, String(process.pid)); setInterval(() => {}, 1000);`);
   const first = h.run([process.execPath, entry]);
-  await until(() => fs.existsSync(appPid), 'driver child did not start');
-  const worker = Number(fs.readFileSync(workerPid, 'utf8'));
-  const app = Number(fs.readFileSync(appPid, 'utf8'));
+  await until(() => readPid(appPid) > 1 && readPid(workerPid) > 1, 'driver child did not start');
+  const worker = readPid(workerPid);
+  const app = readPid(appPid);
+  const appBorn = born(String(app));
   process.kill(worker, 'SIGKILL');
   const registry = fs.readFileSync(registryFile, 'utf8');
   await until(() => fs.existsSync(`${registry}.reaping`), 'registry was not atomically retired');
@@ -30,7 +31,7 @@ test('KILL of the actual measurement worker reaps its detached driver children b
   await until(() => next.output.includes('Waiting'), 'worker death released locks before reaping apps');
   assert.equal(await first.done, 137, first.output);
   assert.equal(await next.done, 0, next.output);
-  assert.throws(() => process.kill(app, 0));
+  assertStopped(app, appBorn, 'driver child survived unlock');
   assert.ok(!fs.readdirSync(path.join(h.home, '.cache/threadbear-check')).some((n) => n.startsWith('perf-children-')));
 });
 

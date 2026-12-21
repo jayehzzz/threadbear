@@ -4,6 +4,7 @@
 // most of it is for reading: a schedule can be paused or run from here, and any
 // other change to one, or to a project (bar ticking its tasks), happens on the
 // Mac or through an agent.
+import { useClock } from './clock';
 import { useEffect, useState, type ReactNode } from 'react';
 import { BudgetedPicture } from './budgeted-picture';
 import { useMutation } from 'convex/react';
@@ -135,16 +136,6 @@ function Meter({ label, value, sub, percent, low }: { label: string; value: stri
       </div>
     </div>
   );
-}
-
-// Re-renders every half minute, for "in 3h" and "heard from 12s ago".
-function useClock(): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(t);
-  }, []);
-  return now;
 }
 
 const ThreadRows = ({ rows }: { rows: Row[] }) => (

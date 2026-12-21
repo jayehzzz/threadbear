@@ -1,14 +1,19 @@
 // A message from a schedule or another thread's agent, folded to one line
 // until it's clicked open, as on the Mac (desktop/core/src/reducer/row.rs
-// `UserMessage::folds` and `gist`, rows/folded_message.rs): the clock and the
-// schedule's name, or the sending thread, then the gist. A move's note, the
-// runner's own messages and Mike's don't fold, nor does the message a thread
-// opens with (App.tsx, as `Model::opening_message`).
+// `UserMessage::folds` and `gist`, rows/folded_message.rs): the sending
+// thread, then the gist. A schedule's is a note's pill and box instead
+// (note-card.ts `scheduleView`, since 19 Dec 2026), so it keeps what that
+// needs too: when the schedule runs, what its check found and the message
+// without its header. A move's note, the runner's own messages and Mike's
+// don't fold, nor does the message a thread opens with (App.tsx, as
+// `Model::opening_message`).
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { gfm } from 'micromark-extension-gfm';
 
-export type Folded = { kind: 'schedule'; title: string; gist: string } | { kind: 'agent'; title: string; threadId: string; gist: string };
+export type Folded =
+  | { kind: 'schedule'; title: string; when: string; found?: string; body: string; gist: string }
+  | { kind: 'agent'; title: string; threadId: string; gist: string };
 
 export function foldedMessage(m: { role: string; origin?: string; text: string }): Folded | undefined {
   if (m.role !== 'user') return undefined;
@@ -18,8 +23,11 @@ export function foldedMessage(m: { role: string; origin?: string; text: string }
   if (m.origin === 'schedule') {
     const lead = '[Scheduled: "';
     const split = first.lastIndexOf('", ');
-    if (first.startsWith(lead) && first.endsWith(']') && split >= lead.length) return { kind: 'schedule', title: first.slice(lead.length, split) || 'Untitled', gist: gist(rest) };
-    return { kind: 'schedule', title: '', gist: gist(m.text) };
+    if (first.startsWith(lead) && first.endsWith(']') && split >= lead.length) {
+      return { kind: 'schedule', title: first.slice(lead.length, split), when: first.slice(split + 3, -1), found: checkFound(rest), body: rest, gist: gist(rest) };
+    }
+    const body = m.text.trim();
+    return { kind: 'schedule', title: '', when: '', found: checkFound(body), body, gist: gist(body) };
   }
   const lead = '[Sent by the agent in the thread "';
   if (m.origin || !first.startsWith(lead) || !first.endsWith(')]')) return undefined;
@@ -33,14 +41,32 @@ export function foldedMessage(m: { role: string; origin?: string; text: string }
 // The folded line's words: what a schedule's check found when it found
 // something (the brief is the same every run), or else the message's first
 // sentence, without its Markdown.
-export function gist(body: string): string {
-  const found = 'Its check found this:';
-  const at = body.lastIndexOf(found);
-  if (at >= 0) {
-    const line = firstLine(markdownWords(body.slice(at + found.length)));
-    return line ? clip(line) : firstSentence(body.slice(0, at));
-  }
+function gist(body: string): string {
+  const at = body.lastIndexOf(FOUND);
+  if (at >= 0) return checkFound(body) ?? firstSentence(body.slice(0, at));
   return firstSentence(body);
+}
+
+const FOUND = 'Its check found this:';
+
+// What a schedule's check found, when it found something: the first line of
+// words after "Its check found this:", clipped as the gist is (row.rs
+// `check_found`).
+function checkFound(body: string): string | undefined {
+  const at = body.lastIndexOf(FOUND);
+  if (at < 0) return undefined;
+  const line = firstLine(markdownWords(body.slice(at + FOUND.length)));
+  const words = line && foundWords(line);
+  return words ? clip(words) : undefined;
+}
+
+// A check's line as words: what comes before its first tab (the fields
+// after it, an id or a hash, stay in the opened message), with runs of
+// spaces closed up. "PR #65178 changed: OPEN\t2\t2\t893d05f9" reads
+// "PR #65178 changed: OPEN".
+function foundWords(line: string): string {
+  const tab = line.indexOf('\t');
+  return (tab < 0 ? line : line.slice(0, tab)).replace(/ {2,}/g, ' ').trim();
 }
 
 // Its first line of words, up to the first full stop, question or
@@ -69,7 +95,7 @@ type Node = { type: string; value?: string; children?: Node[] };
 
 // The words of some Markdown, a block to a line, code blocks' contents
 // included (thread_find.rs `markdown_words`).
-export function markdownWords(text: string): string {
+function markdownWords(text: string): string {
   let tree: Node;
   try {
     tree = fromMarkdown(text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }) as Node;

@@ -9,15 +9,16 @@ import { components, internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, projectTask, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, noteCard, projectTask, taskActivityItem, taskActivityPage, runnerDefaults, taskBadgeValidator, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
-import { commandStorageIds, countTasks, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES, taskUsage } from './sync';
+import { commandStorageIds, countTasks, listTaskActivity, recordPhoneActivity, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, keptTaskUsage, MAX_FILES_PER_COMMAND, readEventBody, storedTask, takeBounded, TASK_READ_BYTES, taskUsage } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
-import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
+import { describeTaskChanges, listTaskChanges } from '../runner/src/task-changes';
+import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_RUNNER, TASK_AUTO_FIELDS, TASK_DOC_MAX, TASK_NUMBER_MAX, TASK_TEXT_MAX, TASK_TITLE_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import {
@@ -50,7 +51,7 @@ const WAITING_LIMIT = 50;
 
 const row = v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) });
 const message = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant')), text: v.string(), origin: v.optional(v.string()), at: v.string() });
-const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), wakeReason: v.optional(v.string()), at: v.string() });
+const pageMessage = v.object({ seq: v.number(), role: v.union(v.literal('user'), v.literal('assistant'), v.literal('tool'), v.literal('note')), text: v.string(), origin: v.optional(v.string()), toolKind: v.optional(v.string()), summary: v.optional(v.boolean()), plan: v.optional(v.boolean()), planDecision: v.optional(v.union(v.literal('go'), v.literal('revise'))), turn: v.optional(v.string()), wokeBy: v.optional(v.array(v.object({ kind: v.string(), description: v.string() }))), buttons: v.optional(v.array(messageButton)), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), wakeReason: v.optional(v.string()), noteCard: v.optional(noteCard), at: v.string() });
 // phone:thread's newest text messages for an old phone, and how far back it
 // looks past tool rows for them.
 const MESSAGES_SHOWN = 20;
@@ -192,7 +193,7 @@ export const runners = query({
   // `placed` on the ones he's put in it and `main` on the main Mac: only
   // those are ever a new thread's automatic choice. usagePools and defaults
   // since API 107, for the mobile model picker.
-  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()), usagePools: v.optional(v.array(usagePool)), defaults: v.optional(runnerDefaults) })),
+  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), taskWorkspace: v.optional(v.boolean()), taskBadge: v.optional(taskBadgeValidator), version: v.string(), lastSeenAt: v.string(), draining: v.boolean(), release: v.optional(v.string()), startedAt: v.optional(v.string()), threadCount: v.optional(v.number()), pressure: v.optional(v.string()), placed: v.optional(v.boolean()), main: v.optional(v.boolean()), usagePools: v.optional(v.array(usagePool)), defaults: v.optional(runnerDefaults) })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
     const saved = await readRunnerOrder(ctx);
@@ -201,7 +202,7 @@ export const runners = query({
     // placed ones is online, so the phone never falls back to just "the
     // first listed", which with no main Mac known is a runner key's.
     const main = await mainOwnerRunner(ctx, runners, false);
-    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}), ...(r.usagePools ? { usagePools: r.usagePools } : {}), ...(r.defaults ? { defaults: r.defaults } : {}) }));
+    return runners.map((r) => ({ runnerId: r.runnerId, name: r.name, ...(r.taskWorkspace ? { taskWorkspace: true } : {}), ...(r.taskWorkspace && r.taskBadge ? { taskBadge: r.taskBadge } : {}), version: r.version, lastSeenAt: new Date(r.lastSeenAt).toISOString(), draining: r.draining, ...(r.release ? { release: r.release } : {}), startedAt: r.startedAt, threadCount: r.threadCount, ...(r.pressure ? { pressure: r.pressure } : {}), ...(saved.includes(r.runnerId) ? { placed: true } : {}), ...(r.runnerId === main ? { main: true } : {}), ...(r.usagePools ? { usagePools: r.usagePools } : {}), ...(r.defaults ? { defaults: r.defaults } : {}) }));
   },
 });
 
@@ -546,7 +547,7 @@ export const messages = query({
   handler: async (ctx, { token, threadId, beforeSeq, limit, tools, noImages, notes: withNotes }) => {
     await checkPhoneToken(ctx, token);
     const want = pageLimit(limit, PAGE_DEFAULT, beforeSeq === undefined ? PAGE_MAX_LIVE : PAGE_MAX_CHUNK);
-    const out: { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; turn?: string; buttons?: Doc<'messages'>['buttons']; answers?: Doc<'messages'>['answers']; wakeReason?: string; at: string }[] = [];
+    const out: { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; turn?: string; buttons?: Doc<'messages'>['buttons']; answers?: Doc<'messages'>['answers']; wakeReason?: string; noteCard?: Doc<'messages'>['noteCard']; at: string }[] = [];
     const q = ctx.db
       .query('messages')
       .withIndex('by_thread_seq', (x) => (beforeSeq === undefined ? x.eq('threadId', threadId) : x.eq('threadId', threadId).lt('seq', beforeSeq)))
@@ -581,7 +582,7 @@ export const messages = query({
         hasMore = true;
         break;
       }
-      out.push({ seq: m.seq, role: m.role, text: m.text, ...(m.origin ? { origin: m.origin } : {}), ...(m.toolKind ? { toolKind: m.toolKind } : {}), ...(m.summary ? { summary: true } : {}), ...(m.plan ? { plan: true } : {}), ...(m.plan && m.planDecision ? { planDecision: m.planDecision } : {}), ...(m.turn ? { turn: m.turn } : {}), ...(m.wokeBy ? { wokeBy: m.wokeBy } : {}), ...(m.buttons?.length ? { buttons: m.buttons } : {}), ...(m.answers?.length ? { answers: m.answers } : {}), ...(m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}), at: m.at });
+      out.push({ seq: m.seq, role: m.role, text: m.text, ...(m.origin ? { origin: m.origin } : {}), ...(m.toolKind ? { toolKind: m.toolKind } : {}), ...(m.summary ? { summary: true } : {}), ...(m.plan ? { plan: true } : {}), ...(m.plan && m.planDecision ? { planDecision: m.planDecision } : {}), ...(m.turn ? { turn: m.turn } : {}), ...(m.wokeBy ? { wokeBy: m.wokeBy } : {}), ...(m.buttons?.length ? { buttons: m.buttons } : {}), ...(m.answers?.length ? { answers: m.answers } : {}), ...(m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}), ...(m.role === 'note' && m.noteCard ? { noteCard: m.noteCard } : {}), at: m.at });
     }
     out.reverse();
     const from = hasMore || beforeSeq !== undefined ? out[0]?.seq ?? 0 : 0;
@@ -766,11 +767,68 @@ export const projectThreads = query({
 // open ones, and closed ones from the last 30 days, as the Mac shows them.
 const TASKS_CLOSED_SHOWN_MS = 30 * 24 * 3600_000;
 const PROJECT_TASKS_MAX = 500;
+async function hasTaskWorkspace(ctx: QueryCtx, runnerId: string) {
+  return !!(await ctx.db.query('taskWorkspaces').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique());
+}
+
+async function requireTaskWorkspace(ctx: QueryCtx, runnerId: string) {
+  if (!(await hasTaskWorkspace(ctx, runnerId))) throw new ConvexError({ kind: 'badArgs', message: 'Tasks is off on that runner.' });
+}
+
+// Keep open work ahead of closed history under the same read budget as
+// sync:projectTasks. Index order puts tasks without closedAt first.
+async function listWorkspaceTasks(ctx: QueryCtx, runnerId: string) {
+  const since = new Date(Date.now() - TASKS_CLOSED_SHOWN_MS).toISOString();
+  const open = await takeBounded(ctx.db.query('projectTasks').withIndex('by_runner_closedAt', (q) => q.eq('runnerId', runnerId).eq('closedAt', undefined)), MAX_TASKS_PER_RUNNER, TASK_READ_BYTES);
+  if (!open.all || open.page.length === MAX_TASKS_PER_RUNNER || open.bytes >= TASK_READ_BYTES) return open.page.map(storedTask);
+  const recent = await takeBounded(ctx.db.query('projectTasks').withIndex('by_runner_closedAt', (q) => q.eq('runnerId', runnerId).gte('closedAt', since)).order('desc'), MAX_TASKS_PER_RUNNER - open.page.length, TASK_READ_BYTES, open.bytes);
+  return [...open.page, ...recent.page].map(storedTask);
+}
+
+export const allTasks = query({
+  args: { token: v.string(), runnerId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { token, runnerId }) => {
+    await checkPhoneToken(ctx, token);
+    return (await hasTaskWorkspace(ctx, runnerId)) ? listWorkspaceTasks(ctx, runnerId) : [];
+  },
+});
+
+export const taskActivity = query({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), before: v.optional(v.string()) },
+  returns: taskActivityPage,
+  handler: async (ctx, { token, runnerId, taskId, before }) => {
+    await checkPhoneToken(ctx, token);
+    if (!(await hasTaskWorkspace(ctx, runnerId))) return { items: [] };
+    return listTaskActivity(ctx, runnerId, taskId, undefined, before);
+  },
+});
+
+export const commentTask = mutation({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), body: v.string() },
+  returns: taskActivityItem,
+  handler: async (ctx, { token, runnerId, taskId, body }) => {
+    const me = await checkPhoneToken(ctx, token);
+    await requireTaskWorkspace(ctx, runnerId);
+    const limits = limitKeys('taskComment', me.id, TASK_ADD_LIMITS);
+    await withinLimits(ctx, limits, 'Too many comments');
+    const task = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
+    if (!task) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
+    const item = await recordPhoneActivity(ctx, runnerId, taskId, 'comment', body);
+    await countLimits(ctx, limits);
+    return item;
+  },
+});
+
 export const projectTasks = query({
   args: { token: v.string(), runnerId: v.string(), projectId: v.string() },
   returns: v.array(projectTask),
   handler: async (ctx, { token, runnerId, projectId }) => {
     await checkPhoneToken(ctx, token);
+    if (await hasTaskWorkspace(ctx, runnerId)) {
+      const tasks = await listWorkspaceTasks(ctx, runnerId);
+      return tasks.filter((t) => (t.projectIds ?? [t.projectId]).includes(projectId)).slice(0, PROJECT_TASKS_MAX).sort((a, b) => a.order - b.order || a.number - b.number);
+    }
     // Read open tasks first (closedAt === undefined) so hundreds of older
     // closed tasks can never push open ones past PROJECT_TASKS_MAX, then fill
     // the remaining budget with tasks closed in the last 30 days, newest first.
@@ -819,7 +877,7 @@ export const setTaskState = mutation({
   args: { token: v.string(), runnerId: v.string(), taskId: v.string(), rev: v.number(), state: v.union(v.literal('todo'), v.literal('done')) },
   returns: v.union(v.object({ rev: v.number() }), v.null()),
   handler: async (ctx, { token, runnerId, taskId, rev, state }) => {
-    await checkPhoneToken(ctx, token);
+    const me = await checkPhoneToken(ctx, token);
     const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
     if (!row) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
     if (row.rev !== rev) return null;
@@ -830,11 +888,164 @@ export const setTaskState = mutation({
     // Its runner's count of task bytes (sync.ts taskUsage) keeps up.
     const { runnerId: _r, ...after } = next;
     const grew = taskBytes(after) - taskBytes(storedTask(row));
+    if (await hasTaskWorkspace(ctx, runnerId)) {
+      const limits = limitKeys('taskState', me.id, SEND_LIMITS);
+      await withinLimits(ctx, limits, 'Too many task changes');
+      await recordPhoneActivity(ctx, runnerId, taskId, 'updated', state === 'done' ? 'Marked done' : 'Reopened');
+      await countLimits(ctx, limits);
+    }
     await ctx.db.replace('projectTasks', _id, next);
     await countTasks(ctx, runnerId, 0, grew);
     return { rev: rev + 1 };
   },
 });
+
+// Changes a task from the phone's Tasks screen (API 155): any of its state,
+// list, priority, due date, projects, tags, title and details, from the `rev`
+// the phone showed, written here as setTaskState is and made as the runner's
+// tasks.update makes it (project-tasks-store.ts update), so the row the
+// runner adopts is one it could have written: a null clears a field, a blank
+// list or details is none, closing sets closedAt and reopening takes it off,
+// dropping drops the open tasks under it, and its history says it in the
+// runner's words (task-changes.ts), one entry a task. A field picked here
+// leaves the row's `autoFill`, so the runner's model doesn't fill it over
+// Mike's choice. Projects and tags need Tasks on, as on the Mac. Answers the
+// new rev, the same rev when nothing changes (nothing written, nothing
+// counted), or null when the task changed elsewhere since.
+const taskPatch = v.object({
+  state: v.optional(v.union(v.literal('todo'), v.literal('doing'), v.literal('waiting'), v.literal('done'), v.literal('dropped'))),
+  list: v.optional(v.union(v.string(), v.null())),
+  priority: v.optional(v.union(v.literal('urgent'), v.literal('high'), v.literal('medium'), v.literal('low'), v.null())),
+  due: v.optional(v.union(v.string(), v.null())),
+  projectIds: v.optional(v.array(v.string())),
+  tags: v.optional(v.array(v.string())),
+  title: v.optional(v.string()),
+  details: v.optional(v.union(v.string(), v.null())),
+});
+type TaskPatch = Infer<typeof taskPatch>;
+type StoredTask = ReturnType<typeof storedTask>;
+
+export const updateTask = mutation({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), rev: v.number(), patch: taskPatch },
+  returns: v.union(v.object({ rev: v.number() }), v.null()),
+  handler: async (ctx, { token, runnerId, taskId, rev, patch }) => {
+    const me = await checkPhoneToken(ctx, token);
+    const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
+    if (!row) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
+    if (row.rev !== rev) return null;
+    const workspace = await hasTaskWorkspace(ctx, runnerId);
+    if ((patch.projectIds !== undefined || patch.tags !== undefined) && !workspace) throw new ConvexError({ kind: 'badArgs', message: 'Tasks is off on that runner.' });
+    const before = storedTask(row);
+    const now = new Date().toISOString();
+    const after = patchedTask(before, patch, now);
+    const problem = badProjectTask(after);
+    if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
+    for (const id of patch.projectIds !== undefined ? (after.projectIds ?? []) : []) {
+      const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', id)).unique();
+      if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
+    }
+    if (sameTask(after, before)) return { rev };
+    const changes: [Doc<'projectTasks'>, StoredTask][] = [[row, { ...after, updatedAt: now, rev: rev + 1 }]];
+    if (after.state === 'dropped' && before.state !== 'dropped') {
+      for (const kid of await listOpenDescendants(ctx, row)) changes.push([kid, { ...storedTask(kid), state: 'dropped', closedAt: now, updatedAt: now, rev: kid.rev + 1 }]);
+    }
+    for (const [, next] of changes.slice(1)) {
+      const late = badProjectTask(next);
+      if (late) throw new ConvexError({ kind: 'badArgs', message: `A task under it: ${late}` });
+    }
+    // History and its limits only with Tasks on, as setTaskState.
+    const limits = workspace ? limitKeys('taskState', me.id, SEND_LIMITS) : [];
+    if (workspace) await withinLimits(ctx, limits, 'Too many task changes');
+    let grew = 0;
+    for (const [was, next] of changes) {
+      const said = listTaskChanges(next, storedTask(was));
+      if (workspace && said.length) await recordPhoneActivity(ctx, runnerId, next.id, 'updated', describeTaskChanges(said));
+      grew += taskBytes(next) - taskBytes(storedTask(was));
+      await ctx.db.replace('projectTasks', was._id, { runnerId, ...next });
+    }
+    if (workspace) await countLimits(ctx, limits);
+    // Its runner's count of task bytes (sync.ts taskUsage) keeps up.
+    await countTasks(ctx, runnerId, 0, grew);
+    return { rev: rev + 1 };
+  },
+});
+
+// The task as tasks.update leaves it for the same fields (project-tasks-store.ts
+// update, applyOptional, applyWorkspaceFields), without its new rev and time.
+function patchedTask(task: StoredTask, patch: TaskPatch, now: string): StoredTask {
+  const out: StoredTask = { ...task };
+  const put = <K extends 'list' | 'priority' | 'due' | 'details'>(key: K, value: StoredTask[K] | undefined) => {
+    if (value === undefined) delete out[key];
+    else out[key] = value;
+  };
+  if (patch.title !== undefined) {
+    const title = patch.title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+    if (!title) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
+    if (title.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
+    out.title = title;
+  }
+  if (patch.details !== undefined) {
+    if (patch.details !== null && patch.details.length > TASK_TEXT_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the details to ${TASK_TEXT_MAX.toLocaleString('en')} characters or fewer.` });
+    put('details', patch.details?.trim() ? patch.details : undefined);
+  }
+  if (patch.due !== undefined) {
+    if (patch.due !== null && badDue(patch.due)) throw new ConvexError({ kind: 'badArgs', message: 'due must be a date as YYYY-MM-DD.' });
+    put('due', patch.due ?? undefined);
+  }
+  if (patch.list !== undefined) put('list', patch.list?.replace(/\s+/g, ' ').trim() || undefined);
+  if (patch.priority !== undefined) put('priority', patch.priority ?? undefined);
+  if (patch.projectIds !== undefined) out.projectIds = [...new Set(patch.projectIds)];
+  if (patch.tags !== undefined) out.tags = [...new Set(patch.tags.map((tag) => tag.trim()).filter(Boolean))];
+  if (patch.state !== undefined && patch.state !== task.state) {
+    out.state = patch.state;
+    if (patch.state === 'done' || patch.state === 'dropped') out.closedAt = now;
+    else delete out.closedAt;
+  }
+  // What's picked by hand is Mike's: the runner's model leaves it.
+  const picked = new Set<string>([
+    ...(patch.title !== undefined ? ['title'] : []),
+    ...(patch.list !== undefined ? ['list'] : []),
+    ...(patch.priority !== undefined ? ['priority'] : []),
+    ...(patch.projectIds !== undefined ? ['projects'] : []),
+    ...(patch.tags !== undefined ? ['tags'] : []),
+    ...(patch.due !== undefined ? ['due'] : []),
+  ]);
+  if (task.autoFill) {
+    const left = task.autoFill.filter((f) => !picked.has(f));
+    if (left.length) out.autoFill = left;
+    else delete out.autoFill;
+  }
+  return out;
+}
+
+// Whether two tasks (or two of their fields) hold the same, whatever order their keys are in.
+function sameTask(a: unknown, b: unknown): boolean {
+  const sorted = (x: unknown): unknown => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).filter(([, v]) => v !== undefined).sort(([k], [l]) => (k < l ? -1 : 1)).map(([k, v]) => [k, sorted(v)])) : Array.isArray(x) ? x.map(sorted) : x);
+  return JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
+}
+
+// The open tasks anywhere under one, through closed ones too, as the runner
+// finds them (project-tasks-store.ts descendants): a subtask is always in
+// its parent's project, so that project's tasks, read as addTask reads them.
+async function listOpenDescendants(ctx: QueryCtx, task: Doc<'projectTasks'>): Promise<Doc<'projectTasks'>[]> {
+  const { page: rows } = await takeBounded(
+    ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', task.runnerId).eq('projectId', task.projectId)),
+    PROJECT_TASKS_MAX * 8,
+    TASK_READ_BYTES,
+  );
+  const out: Doc<'projectTasks'>[] = [];
+  const seen = new Set([task.id]);
+  const walk = (parentId: string) => {
+    for (const t of rows) {
+      if (t.parentId !== parentId || seen.has(t.id)) continue;
+      seen.add(t.id);
+      if (t.state !== 'done' && t.state !== 'dropped') out.push(t);
+      walk(t.id);
+    }
+  };
+  walk(task.id);
+  return out;
+}
 
 // Tasks added by hand from a phone or browser (Daybreak 247's follow-up): a
 // stale or stolen sign-in could otherwise add rows without end, as a runner's
@@ -925,71 +1136,179 @@ export const countTasksOf = internalMutation({
 // setTaskState; the runner follows the table and takes it. A runner adding
 // one at the same moment could give the same #number; each keeps its own id.
 // Limited as TASK_ADD_LIMITS says; a refused one throws, so writes nothing.
+// API 147: `details`, and `threadId`, the thread a Done card's follow-up was
+// saved from. That thread marks the created activity only, not threadIds,
+// as the desktop's Save as task leaves it (docs/protocol/projects.md).
+// API 153: the New task box's `autoFields`, kept on the row as `autoFill` for
+// the runner's model to fill in (as tasks.create's), and the fields picked
+// by hand, `list`, `priority`, `due` and `kind`. Only on a capture, as tags.
 export const createTask = mutation({
-  args: { token: v.string(), runnerId: v.string(), projectId: v.string(), title: v.string(), type: v.optional(v.union(v.literal('task'), v.literal('question'))), parentId: v.optional(v.string()) },
+  args: {
+    token: v.string(),
+    runnerId: v.string(),
+    projectId: v.string(),
+    projectIds: v.optional(v.array(v.string())),
+    tags: v.optional(v.array(v.string())),
+    title: v.string(),
+    type: v.optional(v.union(v.literal('task'), v.literal('question'))),
+    parentId: v.optional(v.string()),
+    details: v.optional(v.string()),
+    threadId: v.optional(v.string()),
+    autoFields: v.optional(v.array(v.string())),
+    list: v.optional(v.string()),
+    priority: v.optional(v.union(v.literal('urgent'), v.literal('high'), v.literal('medium'), v.literal('low'))),
+    due: v.optional(v.string()),
+    kind: v.optional(v.union(v.literal('feature'), v.literal('bug'), v.literal('chore'))),
+  },
   returns: projectTask,
-  handler: async (ctx, { token, runnerId, projectId, title, type, parentId: givenParent }) => {
+  handler: async (ctx, { token, ...task }) => {
     const me = await checkPhoneToken(ctx, token);
-    // An empty parent is none.
-    const parentId = givenParent || undefined;
-    const clean = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
-    if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
-    if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
-    const limits = taskAddLimits(me.id);
-    await withinLimits(ctx, limits, 'Too many tasks added');
-    const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
-    if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
-    // What's refused is found with a row or two, before the project's tasks
-    // are read: a refusal throws, so it counts against no limit.
-    if (parentId) {
-      const parent = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', parentId)).first();
-      if (!parent || parent.projectId !== projectId) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
-    }
-    // Room for the largest task there could be, so nothing is refused once its project's tasks are read.
-    const used = await keptTaskUsage(ctx, runnerId);
-    if (used && (used.rows + 1 > TASK_HARD_CAP.rows || used.bytes + TASK_DOC_MAX > TASK_HARD_CAP.bytes)) throw new ConvexError(TOO_MANY_TASKS);
-    const now = new Date().toISOString();
-    const draft = {
-      id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
-      number: 1,
-      projectId,
-      type: type ?? ('task' as const),
-      title: clean,
-      state: 'todo' as const,
-      ...(parentId ? { parentId } : {}),
-      threadIds: [],
-      order: 1,
-      by: 'you' as const,
-      rev: 1,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const problem = badProjectTask(draft);
-    if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
-    const { page: rows } = await takeBounded(
-      ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
-      PROJECT_TASKS_MAX * 8,
-      TASK_READ_BYTES,
-    );
-    const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
-    // Numbered and placed after the rest, whatever odd numbers older rows
-    // hold: a whole number in range and a finite order, so the task that
-    // passed as a draft passes now (its size grows by a few digits at most).
-    const highest = (xs: number[]) => xs.reduce((m, x) => (Number.isFinite(x) && x > m ? x : m), 0);
-    const task = {
-      ...draft,
-      number: Math.min(TASK_NUMBER_MAX, Math.floor(highest(rows.map((t) => t.number))) + 1),
-      order: highest(siblings.map((t) => t.order)) + 1,
-    };
-    const late = badProjectTask(task);
-    if (late) throw new ConvexError({ kind: 'badArgs', message: late });
-    if (!used) await ctx.scheduler.runAfter(0, internal.phone.countTasksOf, { runnerId });
-    await countLimits(ctx, limits);
-    await ctx.db.insert('projectTasks', { runnerId, ...task });
-    await countTasks(ctx, runnerId, 1, taskBytes(task));
-    return task;
+    return await addTask(ctx, taskAddLimits(me.id), task);
   },
 });
+
+// What a shortcut's task leaves to the runner's model, besides a title.
+const CAPTURE_AUTO_FIELDS = ['list', 'priority', 'tags', 'due', 'kind'];
+
+// A task one of Mike's own shortcuts adds (POST /tasks/add, taskCapture.ts),
+// once its key has been checked: always unfiled, in Backlog, as Mike's. Its
+// adds count against the key's own limits (`keyId`, from its hash, so a new
+// key starts afresh), the same size as a sign-in's, and the deployment's,
+// beside the phones'. A dictated title too long for one keeps all its words
+// in the details, as the New task box does, under the start of them.
+export const captureTask = internalMutation({
+  args: { runnerId: v.string(), keyId: v.string(), title: v.string(), details: v.optional(v.string()) },
+  returns: projectTask,
+  handler: async (ctx, { runnerId, keyId, title, details }) => {
+    const limits = [...TASK_ADD_LIMITS.signIn.map((l) => ({ key: `taskCapture:${l.windowMs}:${keyId}`, max: l.max, windowMs: l.windowMs })), ...limitKeys('task', null, TASK_ADD_LIMITS)];
+    const fitted = fitTitle(title, details);
+    // The runner's model fills the rest in, as for the New task box
+    // (task-autofill.ts), but never a project: a shortcut's task stays
+    // unfiled. A new title only for one cut short here, whose details then
+    // hold all of it; a short one is Mike's own words.
+    const autoFields = [...(fitted.title !== title ? ['title'] : []), ...CAPTURE_AUTO_FIELDS];
+    return await addTask(ctx, limits, { runnerId, projectId: 'unfiled', projectIds: [], ...fitted, autoFields });
+  },
+});
+
+export function fitTitle(title: string, details: string | undefined): { title: string; details?: string } {
+  const words = title.replace(/\s+/g, ' ').trim();
+  if (words.length <= TASK_TITLE_MAX) return { title, ...(details !== undefined ? { details } : {}) };
+  const cut = words.slice(0, TASK_TITLE_MAX - 1);
+  const space = cut.lastIndexOf(' ');
+  const short = (space > TASK_TITLE_MAX / 2 ? cut.slice(0, space) : cut).replace(/[\s,.;:!?-]+$/, '') + '…';
+  return { title: short, details: details?.trim() ? `${title.trim()}\n\n${details.trim()}` : title.trim() };
+}
+
+type NewTask = {
+  runnerId: string;
+  projectId: string;
+  projectIds?: string[];
+  tags?: string[];
+  title: string;
+  type?: 'task' | 'question';
+  parentId?: string;
+  details?: string;
+  threadId?: string;
+  autoFields?: string[];
+  list?: string;
+  priority?: 'urgent' | 'high' | 'medium' | 'low';
+  due?: string;
+  kind?: 'feature' | 'bug' | 'chore';
+};
+
+// A due date the phone picked: a real day, YYYY-MM-DD.
+function badDue(due: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) return true;
+  const at = Date.parse(due + 'T00:00:00Z');
+  return !Number.isFinite(at) || new Date(at).toISOString().slice(0, 10) !== due;
+}
+
+async function addTask(ctx: MutationCtx, limits: CountedLimit[], { runnerId, projectId, projectIds, tags, title, type, parentId: givenParent, details: givenDetails, threadId, autoFields, list: givenList, priority, due, kind }: NewTask): Promise<Infer<typeof projectTask>> {
+  // An empty parent is none, and blank details are none.
+  const parentId = givenParent || undefined;
+  const details = givenDetails?.trim() || undefined;
+  // A blank list is the default one.
+  const list = givenList?.replace(/\s+/g, ' ').trim() || undefined;
+  if (autoFields?.some((f) => !(TASK_AUTO_FIELDS as readonly string[]).includes(f))) throw new ConvexError({ kind: 'badArgs', message: `autoFields is a list of ${TASK_AUTO_FIELDS.join(', ')}.` });
+  const autoFill = [...new Set(autoFields ?? [])];
+  if (due !== undefined && badDue(due)) throw new ConvexError({ kind: 'badArgs', message: 'due must be a date as YYYY-MM-DD.' });
+  const clean = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
+  if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
+  if (details && details.length > TASK_TEXT_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the details to ${TASK_TEXT_MAX.toLocaleString('en')} characters or fewer.` });
+  if (threadId !== undefined) {
+    const from = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
+    if (!from || from.runnerId !== runnerId) throw new ConvexError({ kind: 'notFound', message: 'That thread is gone.' });
+  }
+  await withinLimits(ctx, limits, 'Too many tasks added');
+  const workspace = await hasTaskWorkspace(ctx, runnerId);
+  const capture = projectIds !== undefined || tags !== undefined || projectId === 'unfiled';
+  if (capture && !workspace) throw new ConvexError({ kind: 'badArgs', message: 'Tasks is off on that runner.' });
+  if (!capture && (autoFill.length || list !== undefined || priority !== undefined || due !== undefined || kind !== undefined)) throw new ConvexError({ kind: 'badArgs', message: 'autoFields, list, priority, due and kind are for Tasks: send projectIds too.' });
+  const ids = projectIds ?? (projectId === 'unfiled' ? [] : [projectId]);
+  if (ids.length > 12 || (ids[0] ?? 'unfiled') !== projectId) throw new ConvexError({ kind: 'badArgs', message: 'Choose up to 12 projects, with the primary project first.' });
+  for (const id of ids) {
+    const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', id)).unique();
+    if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
+  }
+  // What's refused is found with a row or two, before the project's tasks
+  // are read: a refusal throws, so it counts against no limit.
+  if (parentId) {
+    const parent = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', parentId)).first();
+    if (!parent || parent.projectId !== projectId) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
+  }
+  // Room for the largest task there could be, so nothing is refused once its project's tasks are read.
+  const used = await keptTaskUsage(ctx, runnerId);
+  if (used && (used.rows + 1 > TASK_HARD_CAP.rows || used.bytes + TASK_DOC_MAX > TASK_HARD_CAP.bytes)) throw new ConvexError(TOO_MANY_TASKS);
+  const now = new Date().toISOString();
+  const draft = {
+    id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
+    number: 1,
+    projectId,
+    ...(capture ? { projectIds: ids, tags: (tags ?? []).map((tag) => tag.trim()), list: list ?? 'Backlog' } : {}),
+    type: type ?? ('task' as const),
+    title: clean,
+    ...(details ? { details } : {}),
+    ...(due !== undefined ? { due } : {}),
+    ...(priority !== undefined ? { priority } : {}),
+    ...(kind !== undefined ? { kind } : {}),
+    ...(autoFill.length ? { autoFill } : {}),
+    state: 'todo' as const,
+    ...(parentId ? { parentId } : {}),
+    threadIds: [],
+    order: 1,
+    by: 'you' as const,
+    rev: 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const problem = badProjectTask(draft);
+  if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
+  const { page: rows } = await takeBounded(
+    ctx.db.query('projectTasks').withIndex('by_runner_project_closedAt', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId)),
+    PROJECT_TASKS_MAX * 8,
+    TASK_READ_BYTES,
+  );
+  const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
+  // Numbered and placed after the rest, whatever odd numbers older rows
+  // hold: a whole number in range and a finite order, so the task that
+  // passed as a draft passes now (its size grows by a few digits at most).
+  const highest = (xs: number[]) => xs.reduce((m, x) => (Number.isFinite(x) && x > m ? x : m), 0);
+  const task = {
+    ...draft,
+    number: Math.min(TASK_NUMBER_MAX, Math.floor(highest(rows.map((t) => t.number))) + 1),
+    order: highest(siblings.map((t) => t.order)) + 1,
+  };
+  const late = badProjectTask(task);
+  if (late) throw new ConvexError({ kind: 'badArgs', message: late });
+  if (!used) await ctx.scheduler.runAfter(0, internal.phone.countTasksOf, { runnerId });
+  await countLimits(ctx, limits);
+  await ctx.db.insert('projectTasks', { runnerId, ...task });
+  if (workspace) await recordPhoneActivity(ctx, runnerId, task.id, 'created', 'Created ' + task.title, threadId);
+  await countTasks(ctx, runnerId, 1, taskBytes(task));
+  return task;
+}
 
 // Legacy Pocket stubs: Pocket was removed, but App Store iPhone 1.0.5/1.0.6
 // and older Android clients still subscribe to phone:pocket and call
@@ -1342,10 +1661,16 @@ export const update = mutation({
       v.object({ wake: v.literal(true) }),
       // verdict (API 43): how it went, from the done card's Archive menu.
       v.object({ archive: v.literal(true), verdict: v.optional(v.union(v.literal('worked'), v.literal('didntWork'), v.literal('notNeeded'))) }),
-      v.object({ unarchive: v.literal(true) }),
+      // verdict (API 156): Quiet inbox's "Should've shown me", from a note's
+      // button: bring it back and say Quiet inbox shouldn't have hidden it.
+      v.object({ unarchive: v.literal(true), verdict: v.optional(v.literal('shouldHaveShown')) }),
       v.object({ markSeen: v.literal(true) }),
       v.object({ title: v.string() }),
       v.object({ star: v.boolean() }),
+      // API 145: the done card's Tasks strip (docs/protocol/task-workspace.md).
+      // trackOffer is from older apps only: runners since 18 Dec 2026 refuse it.
+      v.object({ trackOffer: v.string() }),
+      v.object({ taskClosing: v.object({ taskId: v.string(), on: v.boolean() }) }),
       // API 107: model, effort, pool or login from the phone's composer picker.
       v.object({
         accountId: v.optional(v.string()),
@@ -1360,7 +1685,7 @@ export const update = mutation({
   handler: async (ctx, { token, threadId, change }) => {
     const me = await checkPhoneToken(ctx, token);
     if (
-      !('snooze' in change || 'wake' in change || 'archive' in change || 'unarchive' in change || 'markSeen' in change || 'title' in change || 'star' in change) &&
+      !('snooze' in change || 'wake' in change || 'archive' in change || 'unarchive' in change || 'markSeen' in change || 'title' in change || 'star' in change || 'trackOffer' in change || 'taskClosing' in change) &&
       change.accountId === undefined &&
       change.poolId === undefined &&
       change.model === undefined &&
@@ -1448,15 +1773,28 @@ export const share = mutation({
 // takes it, else the main runner still online (or the first one back, as
 // "any"): mainRunner.
 export const create = mutation({
-  args: { token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), poolId: v.optional(v.string()), provider: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
+  args: { startKey: v.optional(v.string()), token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), poolId: v.optional(v.string()), provider: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images, videos }) => {
+  handler: async (ctx, { startKey, token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
+    if (startKey !== undefined) {
+      if (!/^\d{13}-[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(startKey) || images?.length || videos?.length) {
+        throw new ConvexError({ kind: 'badArgs', message: 'Invalid text start key.' });
+      }
+      const existing = await ctx.db.query('commands').withIndex('by_issuer_start', (q) =>
+        q.eq('issuerTokenId', me.id).eq('startKey', startKey)).first();
+      if (existing) return existing._id;
+      // A finished command survives 24 hours. Never recreate one after it could have gone.
+      const ageMs = Date.now() - Number(startKey.slice(0, 13));
+      if (ageMs > 20 * 60 * 60_000 || ageMs < -5 * 60_000) {
+        throw new ConvexError({ kind: 'badArgs', message: 'Could not confirm delivery. Check your inbox before trying again.' });
+      }
+    }
     await withinLimits(ctx, limitKeys('send', me.id, SEND_LIMITS), 'Too many sent');
     const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
     const photoArgs = await commandImages(ctx, me.id, images);
     const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
-    return queue(ctx, me.id, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(poolId ? { poolId } : {}), ...(poolId && provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...photoArgs, ...videoArgs });
+    return queue(ctx, me.id, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(poolId ? { poolId } : {}), ...(poolId && provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...photoArgs, ...videoArgs }, startKey);
   },
 });
 
@@ -1933,7 +2271,7 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // issuerTokenId so only that token can take it back (cancel), and so its
 // runner runs it only while that token is still good (commandSender.ts senderGone).
 // Each counts against SEND_LIMITS, checked before anything else here.
-async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>, startKey?: string) {
   const limits = limitKeys('send', issuer, SEND_LIMITS);
   await withinLimits(ctx, limits, 'Too many sent');
   let n = 0;
@@ -1952,7 +2290,7 @@ async function queue(ctx: MutationCtx, issuer: Id<'tokens'>, runnerId: string, k
       throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
     }
   }
-  const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, issuerTokenId: issuer, createdAt: Date.now() });
+  const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, ...(startKey ? { startKey } : {}), issuerTokenId: issuer, createdAt: Date.now() });
   for (const storageId of new Set(commandStorageIds(args))) await ctx.db.insert('commandFiles', { storageId, commandId });
   await countLimits(ctx, limits);
   return commandId;

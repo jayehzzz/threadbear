@@ -5,6 +5,7 @@
   "hibernate-and-archive": "archive",
   "panels": "columns",
   "highlights": "push-pin",
+  "tasks": "check",
   "projects": "stack",
   "librarian": "books",
   "schedules": "clock",

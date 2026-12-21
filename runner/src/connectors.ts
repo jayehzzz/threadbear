@@ -1,5 +1,5 @@
 // The Connectors gateway (plugbear, optional; runner.json's gateway): which of its
-// services are signed in, for the app's Connectors panel, and the sign-in
+// services are signed in, for the app's Settings > Connectors, and the sign-in
 // problems an agent runs into, for end_turn to turn into an ask
 // (docs/protocol/panels.md, "Connectors").
 //
@@ -11,6 +11,7 @@
 // fallback.
 
 import fs from 'node:fs';
+import path from 'node:path';
 import type { PersistedEvent } from './protocol.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 
@@ -147,6 +148,31 @@ export function gatewayBase(url: string): string | undefined {
 export function findGateway(json: { url?: unknown; enabled?: unknown } | undefined, claudeJsonPath: string): string | undefined {
   const found = gatewayUrlFrom(json, claudeJsonPath);
   return found ? gatewayBase(found.url) : undefined;
+}
+
+// Only the registration for this login and project can be replaced. An
+// unreadable project override or a different host leaves its tools alone.
+export function claudeSessionGateway(file: string, cwd: string): string | undefined {
+  try {
+    type Entry = { mcpServers?: { connectors?: { url?: string } } };
+    const config = JSON.parse(fs.readFileSync(file, 'utf8')) as Entry & { projects?: Record<string, Entry> };
+    const local = config.projects?.[cwd]?.mcpServers?.connectors;
+    if (local !== undefined) return typeof local.url === 'string' ? gatewayBase(local.url) : undefined;
+    for (let dir = cwd; ; dir = path.dirname(dir)) {
+      const project = path.join(dir, '.mcp.json');
+      if (fs.existsSync(project)) {
+        const stat = fs.lstatSync(project);
+        if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
+        const entry = (JSON.parse(fs.readFileSync(project, 'utf8')) as Entry).mcpServers?.connectors;
+        if (entry !== undefined) return typeof entry.url === 'string' ? gatewayBase(entry.url) : undefined;
+      }
+      if (dir === path.dirname(dir)) break;
+    }
+    const url = config.mcpServers?.connectors?.url;
+    return typeof url === 'string' ? gatewayBase(url) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // The gateway URL as configured, unchecked, and where it came from (for
@@ -306,7 +332,8 @@ const URL_IN_TEXT = /https?:\/\/[^\s"'<>)\]]+/g;
 // The gateway's MCP server, as install-clients.sh names it (findGateway
 // reads the same entry): its tools are mcp__connectors__<service>__<tool>,
 // and its own are mcp__connectors__connectors__<tool> (status, approvals).
-export const GATEWAY_TOOL_PREFIX = 'mcp__connectors__';
+const GATEWAY_TOOL_PREFIX = 'mcp__connectors__';
+const SHARED_TOOL_PREFIX = 'mcp__threadbear_shared__';
 
 // What a tool result says about signing in, from where it came from and
 // whether it failed, never from what it says: what a connector reads (an
@@ -328,10 +355,11 @@ export type SignInSignal = { source: 'claude.ai'; problem: SignInProblem } | { s
 
 export function signInSignal(toolName: string, ok: boolean, text: string, gateway?: string): SignInSignal | undefined {
   if (!toolName.startsWith('mcp__') || toolName.startsWith('mcp__threadbear__')) return undefined;
-  if (toolName.startsWith(GATEWAY_TOOL_PREFIX)) {
-    const origin = gateway ? gatewayBase(gateway) : undefined;
-    const [prefix, ...rest] = toolName.slice(GATEWAY_TOOL_PREFIX.length).split('__');
-    if (!origin || !prefix || !rest.length || prefix === 'connectors') return undefined;
+  const shared = toolName.startsWith(SHARED_TOOL_PREFIX);
+  if (shared || toolName.startsWith(GATEWAY_TOOL_PREFIX)) {
+    if (!shared && (!gateway || !gatewayBase(gateway))) return undefined;
+    const [prefix, ...rest] = toolName.slice(shared ? SHARED_TOOL_PREFIX.length : GATEWAY_TOOL_PREFIX.length).split('__');
+    if (!prefix || !rest.length || prefix === 'connectors') return undefined;
     if (rest.join('__') !== 'sign_in' && ok) return undefined;
     const ids = new Set([prefix]);
     for (const raw of text.slice(0, 4000).match(URL_IN_TEXT) ?? []) {
@@ -361,7 +389,7 @@ export function signInSignal(toolName: string, ok: boolean, text: string, gatewa
 export async function turnSignIns(
   events: PersistedEvent[],
   gateway?: string,
-  health?: () => Promise<ConnectorService[] | undefined>,
+  health?: (shared?: boolean) => Promise<ConnectorService[] | undefined>,
 ): Promise<SignInProblem[]> {
   let start = 0;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -372,18 +400,20 @@ export async function turnSignIns(
   }
   const names = new Map<string, string>();
   const out = new Map<string, SignInProblem>();
-  const candidates: string[][] = [];
+  const candidates: { ids: string[]; shared: boolean }[] = [];
   for (const e of events.slice(start)) {
     if (e.type === 'tool.call') names.set(e.itemId, e.name);
     else if (e.type === 'tool.result') {
-      const signal = signInSignal(names.get(e.itemId) ?? '', e.ok, e.text ?? '', gateway);
+      const name = names.get(e.itemId) ?? '';
+      const signal = signInSignal(name, e.ok, e.text ?? '', gateway);
       if (signal?.source === 'claude.ai' && !out.has(signal.problem.service.toLowerCase())) out.set(signal.problem.service.toLowerCase(), signal.problem);
-      else if (signal?.source === 'gateway') candidates.push(signal.ids);
+      else if (signal?.source === 'gateway') candidates.push({ ids: signal.ids, shared: name.startsWith(SHARED_TOOL_PREFIX) });
     }
   }
-  const services = candidates.length && health ? await health().catch(() => undefined) : undefined;
-  for (const ids of candidates) {
-    const s = services?.find((x) => ids.includes(x.id) && x.state === 'signed_out');
+  const checked = new Map<boolean, ConnectorService[] | undefined>();
+  for (const { ids, shared } of candidates) {
+    if (!checked.has(shared) && health) checked.set(shared, await health(shared).catch(() => undefined));
+    const s = checked.get(shared)?.find((x) => ids.includes(x.id) && x.state === 'signed_out');
     if (s && !out.has(s.title.toLowerCase())) out.set(s.title.toLowerCase(), { service: s.title, source: 'gateway', ...(s.connectUrl ? { url: s.connectUrl } : {}) });
   }
   return [...out.values()];
@@ -420,7 +450,7 @@ export function notSignIns<T extends AskLike>(asks: T[], problems: SignInProblem
 // The nudge: what needs signing in and where, and what to do about it.
 export function signInNudge(problems: SignInProblem[]): string {
   const lines = problems.map((p) => {
-    const where = p.source === 'claude.ai' ? `on claude.ai, for this thread's login: ${p.url}` : p.url ? `in the Connectors gateway: ${p.url}` : "in the Connectors gateway (Threadbear's Connectors panel has the button)";
+    const where = p.source === 'claude.ai' ? `on claude.ai, for this thread's login: ${p.url}` : p.url ? `in the Connectors gateway: ${p.url}` : "in the Connectors gateway (Threadbear's Settings, under Connectors, has the button)";
     return `- ${p.service} needs signing in again, ${where}`;
   });
   return (

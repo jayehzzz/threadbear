@@ -750,3 +750,37 @@ test("a read's blockedUntil goes into the reading it records", async () => {
   assert.deepEqual(recorded, [{ id: 'antigravity-main', blocked: true, blockedUntil: T0 + 3_600_000 }]);
   r.stop();
 });
+
+test('Claude polls even with room and refreshes on demand, skipping post-turn reads and protecting newer token readings', async () => {
+  const clock = new FakeClock(T0);
+  const login = { ...codex('interactive', { provider: 'claude', week: 70 }), email: 'one@example.org' };
+  const token = { ...login, id: 'token', yearToken: {}, email: 'One@example.org' };
+  const accounts = [login, token, { ...token, id: 'other', email: 'two@example.org' }, { ...token, id: 'ended', planEnded: true }];
+  const reads: string[] = [];
+  const recorded: string[] = [];
+  const adapter = { provider: 'claude', limitsPollMs: RECHECK_MS, readLimits: async (a: Account) => {
+    reads.push(a.id);
+    if (a.yearToken) return null;
+    return { kind: 'limits', windows: login.usage!.windows, email: login.email, blocked: false };
+  } } as unknown as AgentAdapter;
+  const r = new LimitRecheck({ clock, log: nullLogger, accounts: () => accounts, adapters: { claude: adapter }, record: (id) => recorded.push(id) });
+  r.start();
+  clock.advance(FIRST_RECHECK_MS);
+  await settle();
+  assert.deepEqual(recorded, ['interactive', 'token']);
+  r.afterTurn(login.id);
+  clock.advance(AFTER_TURN_GAP_MS + AFTER_TURN_DELAY_MS);
+  await settle();
+  assert.equal(reads.filter(id => id === login.id).length, 1);
+  const pending = r.refreshNow({ force: true });
+  token.usage = { ...token.usage!, readAt: new Date(clock.now()).toISOString() };
+  await pending;
+  assert.deepEqual(recorded, ['interactive', 'token', 'interactive']);
+  clock.advance(RECHECK_MS - AFTER_TURN_GAP_MS - AFTER_TURN_DELAY_MS);
+  await settle();
+  assert.equal(reads.filter(id => id === login.id).length, 2, 'the forced read is still fresh');
+  clock.advance(RECHECK_MS);
+  await settle();
+  assert.equal(reads.filter(id => id === login.id).length, 3);
+  r.stop();
+});

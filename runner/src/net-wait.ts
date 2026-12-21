@@ -43,18 +43,16 @@
 //               (the `carryOn` effect; the caller sends it, then
 //               `carriedOn`). A turn running: wait on, as that turn's end
 //               says whether it got through. Moved on by itself (deleted,
-//               a message waiting, snoozed or archived) or a coordinator's
-//               helper whose run is over: the wait just ends.
+//               a message waiting, snoozed or archived): the wait just
+//               ends.
 //   carriedOn   the runner's carry-on was sent, as turnId.
 //   withheld    a queued message was held back or dropped as it left the
 //               queue (raised above its ceiling meanwhile, runner/ceiling.ts;
-//               outside content on a Codex thread, runner/outside.ts; a
-//               helper's run over): if it was the carry-on, no turn will run
-//               for it, so the wait ends.
+//               outside content on a Codex thread, runner/outside.ts): if
+//               it was the carry-on, no turn will run for it, so the wait
+//               ends.
 //   tick        a probe round: a wait older than NET_WAIT_MAX_MS ends with
 //               a note.
-//   reset       the runner carries the thread on some other way (a
-//               coordinator's helper after a restart).
 //
 // A restart or handover carries the fields as they are: no event. The
 // runner that loads them probes again (armNetTimer at start and on adopt).
@@ -74,15 +72,14 @@ export type NetWaitEvent =
   // released CLI taking it down on its way out; crashed: the CLI died
   // without saying how the turn went; errorKind: a failure's kind.
   | { kind: 'turnEnded'; turnId: string; outcome: 'completed' | 'interrupted' | 'failed'; reached: boolean; stopped: boolean; crashed?: boolean; errorKind?: 'usageLimit' | 'auth' }
-  | { kind: 'up'; now: number; busy: boolean; movedOn: boolean; helperDone: boolean }
+  | { kind: 'up'; now: number; busy: boolean; movedOn: boolean }
   | { kind: 'carriedOn'; turnId: string; since: string; tries: number }
   | { kind: 'withheld'; turnId: string }
-  | { kind: 'tick'; now: number }
-  | { kind: 'reset' };
+  | { kind: 'tick'; now: number };
 
 // What the runner does after a move: a note in the thread, and the carry-on
 // to send (with the outage it counts against).
-export type NetWaitEffect =
+type NetWaitEffect =
   | { kind: 'note'; note: 'lost' | 'gaveUp' }
   | { kind: 'carryOn'; since: string; tries: number };
 
@@ -120,7 +117,6 @@ export function moveNetWait(s: NetWait, e: NetWaitEvent): NetWaitMove {
     case 'up':
       if (s.kind !== 'waiting') return stay;
       if (expired(s.since, e.now)) return { state: NONE, effects: [{ kind: 'note', note: 'gaveUp' }] };
-      if (e.helperDone) return { state: NONE, effects: [] };
       if (e.busy) return stay;
       if (e.movedOn) return { state: NONE, effects: [] };
       return { state: NONE, effects: [{ kind: 'carryOn', since: s.since, tries: s.tries }] };
@@ -133,8 +129,6 @@ export function moveNetWait(s: NetWait, e: NetWaitEvent): NetWaitMove {
     case 'tick':
       if (s.kind === 'waiting' && expired(s.since, e.now)) return { state: NONE, effects: [{ kind: 'note', note: 'gaveUp' }] };
       return stay;
-    case 'reset':
-      return { state: NONE, effects: [] };
   }
 }
 

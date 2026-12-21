@@ -23,6 +23,16 @@ Feature: The activity log
     Then the activity log has a message sent in "Morning brief"
     And the activity log has nothing of "nothing of these words goes in the log"
 
+  # The permission menu's rows have no tooltip to name a click by: a pick is
+  # noted by the mode, so a retro can tell whether an email hold was lifted
+  # (11 Dec 2026).
+  @system.activitylog
+  Scenario: A pick from the permission menu is noted by the mode picked
+    Given the activity log is on
+    When I open the thread "Morning brief"
+    And I pick "Ask before edits" from the "permission" menu
+    Then the activity log has the menu pick "Permission > Ask before edits"
+
   # A window coming to the front is heard inside the app's own update, and
   # naming it there read the app again: opening Settings with the log on
   # crashed the GPUI app (12 Nov). The Swift app's scripted windows can't be

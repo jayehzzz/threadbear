@@ -6,7 +6,7 @@ import type { ThreadbearWorld } from '../support/world.ts';
 // The Projects view, the page of cards and a project's page. The dump's
 // `project` is the open page (its title, folders and threads by id), and
 // `search` with `projects` answers with the cards the search leaves.
-type WithPage = Dump & { project?: { title: string; folders?: string[]; threads?: string[] } | null };
+type WithPage = Dump & { project?: { title: string; folders?: string[]; threads?: string[]; goals?: string; editing?: { project: string; field: string; draft: string } | null } | null };
 
 const page = (d: Dump) => (d as WithPage).project;
 
@@ -91,18 +91,26 @@ Then('the project card {string} says {string}', async function (this: Threadbear
     ((d as WithProjects).projectCards ?? []).some((line) => line.startsWith(`${title}: `) && line.includes(words)));
 });
 
-Then('the first project card is {string}', async function (this: ThreadbearWorld, title: string) {
-  await this.until(`"${title}" first on the Projects page`, (d) =>
-    ((d as WithProjects).projectCards ?? [])[0]?.startsWith(`${title}: `) === true);
+// A text section's box on a project's page: its draft is kept while another
+// project's page is up, and ⌘Return saves it.
+When('I edit the project goals and add {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.app.do({ cmd: 'click', tip: 'Edit the goals (or double-click it)' });
+  await this.until('the goals box open', (d) => page(d)?.editing?.field === 'Goals');
+  await this.app.do({ cmd: 'type', here: true, text: `\n${text}` });
 });
 
-Then('the sidebar\'s first project is {string}', async function (this: ThreadbearWorld, title: string) {
-  await this.until(`"${title}" first in the sidebar`, (d) => d.sidebar.sections[0]?.name === title);
+Then('the project editor still contains {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.until('the kept draft', (d) => page(d)?.editing?.draft.includes(text) === true);
 });
 
-// The projects under the Coordinated heading (`coordinatedProjects`), by title.
-Then('the Coordinated heading lists {string}', async function (this: ThreadbearWorld, list: string) {
-  const want = list ? list.split(', ') : [];
-  await this.until(`Coordinated listing "${list}"`, (d) =>
-    JSON.stringify((d as Dump & { coordinatedProjects?: string[] }).coordinatedProjects ?? []) === JSON.stringify(want));
+When('I save the project text', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'menu-key', key: 'enter', modifiers: ['cmd'] });
+});
+
+Then('the project goals contain {string}', async function (this: ThreadbearWorld, text: string) {
+  await this.until('the saved goals', (d) => page(d)?.goals?.includes(text) === true);
+});
+
+Then('the project editor is closed', async function (this: ThreadbearWorld) {
+  await this.until('the editor closed after saving', (d) => Boolean(page(d)) && page(d)?.editing == null);
 });

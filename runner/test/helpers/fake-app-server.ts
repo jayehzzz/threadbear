@@ -125,8 +125,11 @@ export class FakeConn {
     }
   }
 
-  // The next message (not answered automatically) matching pred.
-  next(pred: (m: Msg) => boolean = () => true, ms = 5000): Promise<Msg> {
+  // The next message (not answered automatically) matching pred. Waits as
+  // long as every other test wait: 5 s failed on a busy Windows CI runner
+  // (16 Dec), and as tests in a file share one fake, the stray session it
+  // left failed a dozen tests after it. A wait expecting nothing passes ms.
+  next(pred: (m: Msg) => boolean = () => true, ms = PATIENCE_MS): Promise<Msg> {
     const i = this.unclaimed.findIndex(pred);
     if (i >= 0) return Promise.resolve(this.unclaimed.splice(i, 1)[0]);
     return new Promise((resolve, reject) => {

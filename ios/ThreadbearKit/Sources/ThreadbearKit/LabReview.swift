@@ -89,8 +89,10 @@ public enum LabReviewText {
         let open = r.findings.filter { $0.outcome == nil || $0.outcome == "left" }.count
         let result: String
         if r.unstructured == true {
-            result = "see its reply"
-        } else if r.unchecked == true {
+            if r.findings.isEmpty { return "Not reviewed · No verdict received" }
+            return "Review incomplete · Missing verdict" + (open > 0 ? " · \(open) open" : "")
+        }
+        if r.unchecked == true {
             result = "last fixes not re-reviewed"
         } else if r.passed {
             result = r.findings.isEmpty ? "nothing found" : "passed"

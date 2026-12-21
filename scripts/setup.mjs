@@ -170,7 +170,7 @@ function has(cmd) {
 }
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(new TextDecoder().decode(fs.readFileSync(file)));
   } catch {
     return {};
   }
@@ -182,7 +182,8 @@ function readJson(file) {
 function readRunnerJson() {
   let text;
   try {
-    text = fs.readFileSync(runnerJsonPath, 'utf8');
+    // TextDecoder skips the UTF-8 BOM some Windows editors write.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(runnerJsonPath));
   } catch (e) {
     if (e.code === 'ENOENT') {
       // A link to a file that has gone is a runner.json that's there.
@@ -1029,12 +1030,12 @@ function install() {
     const file = path.join(home, 'desktop-settings.json');
     writeJson(file, { ...readJson(file), tourSeen: true });
   }
-  // The GPUI app (desktop/), not the frozen Swift one in app/: Mike, 18 Nov,
+  // The desktop app (desktop/), not the frozen Swift one in app/: Mike, 18 Nov,
   // "we should definitely be retiring the Swift app. It should not be
   // recommended on the install path". The same installer as the Swift
   // app's Start using the new app: Rust if there's none, a build of main
   // (20 to 40 minutes the first time; its updates then follow main by
-  // themselves, app_update.rs), ~/Applications/Threadbear GPUI.app,
+  // themselves, app_update.rs), ~/Applications/Threadbear.app,
   // threadbear:// links pointed at it, and the app opened on its setup cards.
   note('Building the Mac app: the first build takes 20 to 40 minutes.');
   // THREADBEAR_HOME: it reads that runner.json for where to build (an

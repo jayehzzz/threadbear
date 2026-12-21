@@ -83,7 +83,7 @@ export function fcmReason(body: unknown): string | undefined {
 // failing comes back as a 400 or 401 too, and the next key must still be
 // tried.
 export type FcmResult = { status: number; reason?: string };
-export const wrongProject = (r: FcmResult) => r.reason === 'SENDER_ID_MISMATCH';
+const wrongProject = (r: FcmResult) => r.reason === 'SENDER_ID_MISMATCH';
 /** The token's own project has answered: sent, or a verdict on the token. */
 export const fcmSettled = (r: FcmResult) => r.status === 200 || r.reason === 'UNREGISTERED' || r.reason === 'INVALID_ARGUMENT';
 // With nothing settled, a failure of the relay's own (a timeout, a 503) is

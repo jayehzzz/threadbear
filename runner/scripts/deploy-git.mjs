@@ -1,18 +1,15 @@
 // Git reads for setup/deployment use the same hostile-repository boundary
 // as the runner. Node 24 strips these modules' types; no packages are needed.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { untrustedGitRunSync, untrustedGitEnv, gitProgram, verifyGitObjectsSync } from '../src/safe-git.ts';
+import { untrustedGitRunSync, createIsolatedGitEnv, gitProgram, verifyGitObjectsSync, verifyPreviewObjectsSync, movesMainByHand, NOT_ON_MAIN } from '../src/safe-git.ts';
 
-// GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
-// file on every system: Git for Windows can't open Node's os.devNull
-// (\\.\nul) as a config file ("unable to access '\\.\nul'"), as
-// upstream.ts found before.
 export function isolatedGit(home, args, input, extraEnv = {}) {
-  const env = { ...untrustedGitEnv(), HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '/dev/null', NoDefaultCurrentDirectoryInExePath: '1', ...extraEnv };
+  const env = { ...createIsolatedGitEnv(home), ...extraEnv };
   return spawnSync(gitProgram(), args, { env, input, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer', timeout: 60_000 });
 }
 
@@ -26,6 +23,73 @@ export function git(cwd, args, opts = {}) {
   const r = gitResult(cwd, args, { ...opts, bytes: opts.encoding === 'buffer' });
   if (!r.ok) throw new Error(`git ${args.join(' ')} failed: ${r.stderr.trim()}`);
   return opts.encoding === 'buffer' ? r.bytes : r.stdout.trim();
+}
+
+// In an agent's shell, a checkout on main isn't one to merge or replay into
+// by hand (safe-git.ts, movesMainByHand): scripts/merge-prepared.mjs asks
+// before it starts. A fork whose main moves by hand has said so in its
+// config, as for the hooks.
+export function refuseOnMain(cwd) {
+  if (!movesMainByHand()) return;
+  const flag = (key) => gitResult(cwd, ['config', '--type=bool', '--get', key]).stdout.trim() === 'true';
+  const head = gitResult(cwd, ['symbolic-ref', '-q', 'HEAD']).stdout.trim();
+  // Capitals count where the disk doesn't tell them apart, as for the hooks.
+  if (head !== 'refs/heads/main' && !(/^refs\/heads\/main$/i.test(head) && flag('core.ignorecase'))) return;
+  if (flag('threadbear.pushMainByHand')) return;
+  throw new Error(NOT_ON_MAIN);
+}
+
+// Run as a command in an agent's shell, any git at all goes through here
+// with no hooks, a move of main among it. So there it runs with this
+// checkout's own scripts/git-hooks as its hooks and nothing else's: the
+// three that refuse a hand push or move of main, from the same tree as this
+// file, never the target's .git/hooks. Anywhere else (a person's terminal,
+// setup, the runner) it runs none, as before.
+//
+// Only on the repo this file is in: pointed at another project, it is
+// plain hook-free git as before, and that project's main is its own
+// business. And from a copy made before the command, in a folder of its
+// own: a merge writes the incoming files before git asks the hook, so one
+// that deletes or replaces scripts/git-hooks/reference-transaction would
+// have chosen the hook it was asked by (both Codex's review, 10 Dec 2026).
+// `done` takes the copy away.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const OWN_HOOKS = path.resolve(HERE, '..', '..', 'scripts', 'git-hooks');
+const HOOK_NAMES = ['pre-push', 'reference-transaction', 'pre-rebase'];
+
+// The shared .git of the checkout a folder is in, read from the files
+// themselves (a worktree's .git is a file naming its own, which names the
+// shared one), or nothing: no git runs to find out whose hooks git gets.
+function commonGitDir(start) {
+  try {
+    for (let dir = fs.realpathSync(start); ; dir = path.dirname(dir)) {
+      const dot = path.join(dir, '.git');
+      const st = fs.statSync(dot, { throwIfNoEntry: false });
+      if (st?.isDirectory()) return fs.realpathSync(dot);
+      if (st?.isFile()) {
+        const named = /^gitdir: (.+)$/m.exec(fs.readFileSync(dot, 'utf8'))?.[1]?.trim();
+        if (!named) return undefined;
+        const own = path.resolve(dir, named);
+        const shared = fs.existsSync(path.join(own, 'commondir')) ? path.resolve(own, fs.readFileSync(path.join(own, 'commondir'), 'utf8').trim()) : own;
+        return fs.realpathSync(shared);
+      }
+      if (path.dirname(dir) === dir) return undefined;
+    }
+  } catch { return undefined; }
+}
+
+export function byHandArgs(cwd, args) {
+  const plain = { args, done: () => {} };
+  if (!movesMainByHand() || !fs.existsSync(path.join(OWN_HOOKS, 'reference-transaction'))) return plain;
+  const own = commonGitDir(HERE);
+  if (!own || own !== commonGitDir(cwd)) return plain;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-hooks-'));
+  for (const name of HOOK_NAMES) {
+    if (!fs.existsSync(path.join(OWN_HOOKS, name))) continue;
+    fs.copyFileSync(path.join(OWN_HOOKS, name), path.join(dir, name));
+    fs.chmodSync(path.join(dir, name), 0o755);
+  }
+  return { args: ['-c', `core.hooksPath=${dir}`, ...args], done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
 export function refuseSubstitutes(cwd) {
@@ -266,7 +330,9 @@ export function releaseMatches(runner, release, commit) {
 // Exits 1 only when the file list can't be read.
 export function checkLists(root, changedOut, filesOut) {
   const names = new Set();
-  const base = gitResult(root, ['merge-base', 'HEAD', 'main']);
+  // The branch, by its full name: a tag called main comes first for a bare
+  // `main`, and one on HEAD made every committed change read as unchanged.
+  const base = gitResult(root, ['merge-base', 'HEAD', 'refs/heads/main']);
   if (base.ok) {
     const d = gitResult(root, ['diff', '--name-only', base.stdout.trim()]);
     if (d.ok) for (const n of d.stdout.split('\n')) if (n) names.add(n);
@@ -282,12 +348,19 @@ export function checkLists(root, changedOut, filesOut) {
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  if (process.argv[2] === '--verify-preview') {
+    try { verifyPreviewObjectsSync(process.argv[3], process.argv[4], process.argv[5]); }
+    catch (error) { console.error(error.message); process.exit(1); }
+    process.exit(0);
+  }
   if (process.argv[2] === '--verify-objects') { try { verifyRepositoryObjects(process.argv[3], process.argv.slice(4).length ? process.argv.slice(4) : ['HEAD'], process.argv.slice(4).length > 1); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }
   if (process.argv[2] === '--isolated') { const r = isolatedGit(process.argv[3], process.argv.slice(4)); process.stdout.write(r.stdout ?? ''); process.stderr.write(r.stderr ?? ''); process.exit(r.status ?? 1); }
   if (process.argv[2] === '--save-preview') { try { savePreview(...process.argv.slice(3)); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }
   if (process.argv[2] === '--copy-launcher') { try { copyVerifiedLauncher(process.argv[3], process.argv[4]); process.exit(0); } catch (e) { console.error(e.message); process.exit(1); } }
   if (process.argv[2] === '--check-lists') process.exit(checkLists(process.argv[3], process.argv[4], process.argv[5]) ? 0 : 1);
   if (process.argv[2] === '--matches-release') process.exit(releaseMatches(process.argv[3], process.argv[4], process.argv[5]) ? 0 : 1);
-  const r = gitResult(process.argv[2], process.argv.slice(3), { bytes: true });
+  const hand = byHandArgs(process.argv[2], process.argv.slice(3));
+  let r;
+  try { r = gitResult(process.argv[2], hand.args, { bytes: true }); } finally { hand.done(); }
   process.stdout.write(r.bytes ?? r.stdout); process.stderr.write(r.stderr); process.exitCode = r.code < 0 ? 1 : r.code;
 }

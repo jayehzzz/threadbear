@@ -211,6 +211,7 @@ test("landing checks: counts, typical and slowest times, Mike's step names only,
     JSON.stringify({ at: at(2), ok: false, seconds: 1440, waitedSeconds: 120, steps: [{ name: 'runner unit tests', status: 'FAIL', seconds: 800 }, { name: 'desktop core tests', status: 'ok', seconds: 90 }] }),
     JSON.stringify({ at: at(1), ok: true, seconds: 300, host: 'olli-mini', steps: [{ name: 'runner unit tests', status: 'ok', seconds: 200 }] }),
     JSON.stringify({ at: at(1), dryRun: true, seconds: 5 }),
+    JSON.stringify({ at: at(1), alone: true, passed: true, seconds: 77 }),
     '{"cut sho',
     JSON.stringify({ at: at(1), ok: true, seconds: 10, steps: [null, { name: 'private-client\nrunner unit tests', status: 'ok', seconds: 5 }] }),
     JSON.stringify({ at: at(1), ok: true, seconds: 10, steps: {} }),
@@ -218,6 +219,8 @@ test("landing checks: counts, typical and slowest times, Mike's step names only,
   ];
   const k = landingChecks(lines, NOW - 14 * DAY, (name) => name !== 'their secret step')!;
   assert.deepEqual(k, { count: 5, failed: 1, medianSeconds: 300, slowestSeconds: 1440, medianWaitSeconds: 120, onCheckHost: 1, steps: [{ name: 'runner unit tests', medianSeconds: 700 }, { name: 'desktop core tests', medianSeconds: 90 }] });
+  const mixed = [...lines, JSON.stringify({ at: at(1), ok: true, seconds: 1, waitedSeconds: 4, lockGapSeconds: 0 })];
+  assert.equal(landingChecks(mixed, NOW - 14 * DAY, () => true)?.medianWaitSeconds, 4);
   const c: Checkup = { sinceDays: 14, errors: [], otherErrors: 0, updateFailing: false, patches: [], otherPatchesFailing: 0, checks: k };
   const out = formatCheckup(c);
   assert.match(out, /Landing checks in the last 14 days: 5 \(1 failed\), 1 on a check host, 4 on their Mac\. Typical 5 min, slowest 24 min, typical wait for the lock 2 min\./);

@@ -62,7 +62,14 @@ case "$kind:$when" in
   first:now) exec "${TRY[@]}" "$gate" "${TRY[@]}" "$lock" /bin/sh -c "$cmd" ;;
   first:wait)
     "${TRY[@]}" "$gate" "${TRY[@]}" "$lock" true 2>/dev/null || echo "Waiting for another check on $name to finish..."
-    exec "${HOLD[@]}" "$first/$id" "${HOLD[@]}" "$gate" "${HOLD[@]}" "$lock" /bin/sh -c "$cmd" ;;
+    # Measure on the host so the transfer and the SSH connection stay out
+    # of its wait. Keep the original command in its own shell.
+    exec "${HOLD[@]}" "$first/$id" "${HOLD[@]}" "$gate" "${HOLD[@]}" "$lock" /bin/sh -c '
+      elapsed=$(($(date +%s) - $1))
+      [ "$elapsed" -ge 0 ] || elapsed=0
+      echo "Check host wait: ${elapsed}s"
+      exec /bin/sh -c "$2"
+    ' sh "$(date +%s)" "$cmd" ;;
   after:now)
     ! first_waiting || exit 75
     exec "${TRY[@]}" "$gate" /bin/bash "$0" after inside-now "$base" "$id" "$name" "$cmd" ;;

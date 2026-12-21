@@ -80,6 +80,7 @@ import com.mikerosoft.threadbear.kit.FoldedMessage
 import com.mikerosoft.threadbear.kit.Hibernate
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.MessageImage
+import com.mikerosoft.threadbear.kit.NoteButton
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.PhoneSection
@@ -505,11 +506,25 @@ private fun Transcript(
         if (state.firstVisibleItemIndex <= 2) state.animateScrollToItem(0)
     }
 
+    // A note's Wake now or Should've shown me goes from the thread as shown
+    // here, so a tap takes its button away at once (and back if refused).
+    val changing by model.commands.entries.collectAsStateWithLifecycle()
+    val asShown = model.shown(thread, changing)
+    val lastSleep = remember(messages) { NoteButton.lastSleepNote(messages) }
+    val api = model.apiVersion
+    val noteActions = remember(asShown, lastSleep, api) {
+        NoteActions(
+            buttons = { m, view -> NoteButton.of(view, m.seq, asShown, lastSleep, api, java.time.Instant.now()) },
+            press = { model.change(asShown.threadId, it.change) },
+        )
+    }
+
     CompositionLocalProvider(
         LocalThreadLink provides ::follow,
         LocalThreadPictures provides pictures,
         LocalOpenPlan provides { planShown = it },
         LocalOpeningMessage provides opening,
+        LocalNoteActions provides noteActions,
     ) {
         PageSwipes(back = leave) {
             LazyColumn(

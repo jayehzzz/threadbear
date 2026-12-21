@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.mikerosoft.threadbear.kit.ApprovalOption
+import com.mikerosoft.threadbear.kit.AskAnswer
 import com.mikerosoft.threadbear.kit.LooseEnds
 import com.mikerosoft.threadbear.kit.PendingApproval
 import com.mikerosoft.threadbear.kit.PhoneAsk
@@ -322,11 +323,10 @@ fun AsksCard(
                     val choose = { choice: Int ->
                         if (asks.size == 1) { pick(index, choice); send() } else pick(index, if (picks[index] == choice) null else choice)
                     }
-                    if (ask.hasNotes) {
-                        // Plain accent links, so they don't read as one of the answers.
-                        if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
-                        }
+                    if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        links.forEach { l -> TextLink(l.title) { open(l.url, null) } }
+                    }
+                    if (ask.choices.isNotEmpty()) {
                         // One grouped block with hairlines between, as the iPhone
                         // draws it: outlined pills on two-line answers looked
                         // heavy (Mike picked this from three mockups, 16 Nov).
@@ -337,15 +337,6 @@ fun AsksCard(
                                 AnswerRow(label, ask.note(choice) ?: "", { choose(choice) }, picked = picked,
                                     star = ask.suggestedIndex == choice, spinning = picked && busy && asks.size == 1,
                                     faded = busy && !picked, enabled = !busy)
-                            }
-                        }
-                    } else if (links.isNotEmpty() || ask.choices.isNotEmpty()) {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            links.forEach { l -> Pill(l.title, { open(l.url, null) }, icon = Line.External) }
-                            ask.choices.forEachIndexed { choice, label ->
-                                val picked = picks[index] == choice
-                                Pill(label, { choose(choice) }, filled = picked, star = ask.suggestedIndex == choice,
-                                    spinning = picked && busy && asks.size == 1, enabled = !busy || picked)
                             }
                         }
                     }
@@ -434,7 +425,7 @@ fun DoneCard(
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(step, style = MaterialTheme.typography.bodyLarge)
+                        Text(AskAnswer.linkWords(step), style = MaterialTheme.typography.bodyLarge)
                         if (suggested) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Line.StarFilled, null, Modifier.size(11.dp), tint = Color(0xFFDBB354))

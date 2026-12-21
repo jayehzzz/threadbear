@@ -12,6 +12,7 @@ struct LabReviewTests {
 
     @Test func headingSaysWhoAndHowItCameOut() {
         #expect(LabReviewText.heading(ledger) == "Reviewed by Codex: all answered")
+        #expect(LabReviewText.heading(PhoneLabReview(reviewer: "Codex", unstructured: true, findings: [])) == "Not reviewed · No verdict received")
         var open = ledger
         open.rounds = 2
         open.findings[0].outcome = nil

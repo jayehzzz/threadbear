@@ -9,6 +9,14 @@ class StartingTest {
         StartingThread("cmd", message, runnerId, photos, NOW, failed)
     private fun runner(id: String, secondsAgo: Long = 10) = PhoneRunner(id, id.uppercase(), lastSeenAt = NOW.minusSeconds(secondsAgo))
 
+    @Test fun retriesKeepTheFirstKeyAndStopAfterTheReceipt() {
+        val saved = StartDelivery.Local.beginSubmission("id", NOW)!!
+        val restored = StartDelivery.Submitting(saved.key)
+        assertEquals(saved, restored.beginSubmission("id", NOW.plusSeconds(60)))
+        assertEquals(null, StartDelivery.Accepted("cmd").beginSubmission("id", NOW))
+        assertEquals(null, StartDelivery.Failed("note").beginSubmission("id", NOW))
+    }
+
     @Test fun theTitleIsTheFirstLineOrThePhotos() {
         assertEquals("Fix the build", row().title)
         assertEquals("A photo", row("", photos = 1).title)

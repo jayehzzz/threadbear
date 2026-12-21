@@ -61,7 +61,7 @@ export const FETCH_INTERVAL_MS = 6 * 60 * 60_000;
 // missed releases for days (a fork's runner, 8 to 15 Nov), and the Updates
 // panel took their commits for the copy's own.
 export const RETRY_AFTER_FAILURE_MS = 15 * 60_000;
-export const PUBLISH_INTERVAL_MS = 60 * 60_000;
+const PUBLISH_INTERVAL_MS = 60 * 60_000;
 // The first look, a while after the runner starts: never in the way of a
 // start that's about to be rolled back.
 export const FIRST_LOOK_MS = 2 * 60_000;
@@ -162,7 +162,7 @@ export type CiRun = { workflow: string; name: string; status: string; conclusion
 // such a key signs through, /usr/lib/ssh-keychain.dylib unless set.
 // delegate: sign with a weekly key the signing key certifies, so a
 // release needn't wait for a touch (release-delegate.ts).
-export type PublishConfig = { publish: boolean; signingKey?: string; signingProvider?: string; delegate?: boolean };
+type PublishConfig = { publish: boolean; signingKey?: string; signingProvider?: string; delegate?: boolean };
 
 // How long the release signature waits for Touch ID before giving up for
 // this hour, and the library a Secure Enclave key signs through on macOS.
@@ -239,7 +239,7 @@ export type UpstreamDeps = {
 // The push runs on one commit of a public GitHub repo ("owner/name"). No
 // token: the repo's public, and an hourly look is far inside the 60 an
 // hour GitHub allows without one.
-export async function githubRuns(repo: string, commit: string): Promise<CiRun[]> {
+async function githubRuns(repo: string, commit: string): Promise<CiRun[]> {
   const res = await fetch(`https://api.github.com/repos/${repo}/actions/runs?head_sha=${commit}&event=push&per_page=100`, {
     headers: { accept: 'application/vnd.github+json', 'user-agent': 'threadbear-runner' },
     signal: AbortSignal.timeout(30_000),
@@ -252,7 +252,7 @@ export async function githubRuns(repo: string, commit: string): Promise<CiRun[]>
 // newest first: earlierVerdict looks back through them. One page is a day
 // or two of a busy main, and a workflow quiet for longer than that has
 // nothing on main since to have broken.
-export async function githubWorkflowRuns(repo: string, file: string): Promise<CiRun[]> {
+async function githubWorkflowRuns(repo: string, file: string): Promise<CiRun[]> {
   const res = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(path.basename(file))}/runs?branch=main&event=push&per_page=${HISTORY_PAGE}`, {
     headers: { accept: 'application/vnd.github+json', 'user-agent': 'threadbear-runner' },
     signal: AbortSignal.timeout(30_000),
@@ -304,7 +304,7 @@ const NO_VERDICT = new Set(['skipped', 'neutral', 'stale']);
 // How many of a workflow's runs on main earlierVerdict is given.
 export const HISTORY_PAGE = 100;
 // How far back along main newestGreen looks for a green commit.
-export const GREEN_LOOKBACK = 80;
+const GREEN_LOOKBACK = 80;
 
 // A workflow that didn't run on the tip, as its paths didn't change: what
 // its last finished run on a commit the tip has says, from `history`
@@ -334,12 +334,12 @@ export function signersPath(home: string): string {
 // How long one git command may take before it's stopped: a fetch from a
 // remote that answers slowly or never (Daybreak, 7 Nov 2026) held the
 // release check, and every check after it, for good.
-export const GIT_TIMEOUT_MS = 2 * 60_000;
+const GIT_TIMEOUT_MS = 2 * 60_000;
 export const FETCH_TIMEOUT_MS = 5 * 60_000;
 const GIT_MAX_OUTPUT = 16 * 1024 * 1024;
 // The most a release check may fetch before anything is verified: a few
 // days' releases are a few MB, and a fork's checkout already has the rest.
-export const STAGE_MAX_BYTES = 512 * 1024 * 1024;
+const STAGE_MAX_BYTES = 512 * 1024 * 1024;
 
 // The bytes in a folder's files, everything below it.
 function folderBytes(dir: string): number {
@@ -457,7 +457,7 @@ const RECEIVE_PACK = '--receive-pack=git-receive-pack';
 const KEEP_ENV = /^GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)$/;
 const OWNER_ENV = /^GIT_(CONFIG_(GLOBAL|SYSTEM|NOSYSTEM)|SSH_COMMAND)$/;
 
-export function releaseGitEnv(opts: Pick<GitOptions, 'env' | 'owner'> = {}): NodeJS.ProcessEnv {
+function releaseGitEnv(opts: Pick<GitOptions, 'env' | 'owner'> = {}): NodeJS.ProcessEnv {
   const kept = Object.fromEntries(Object.entries(process.env).filter(([k]) => KEEP_ENV.test(k) || (opts.owner && OWNER_ENV.test(k))));
   return {
     ...untrustedGitEnv(),
@@ -479,7 +479,7 @@ export function releaseGitEnv(opts: Pick<GitOptions, 'env' | 'owner'> = {}): Nod
 // look found: one the checkout's config gains between the look and the
 // command isn't, as for a thread's move (safe-git.ts untrustedGit); the
 // programs above are set whatever it says.
-export async function releaseGitConfig(cwd: string, env: NodeJS.ProcessEnv, opts: Pick<GitOptions, 'network' | 'files'> = {}): Promise<string[]> {
+async function releaseGitConfig(cwd: string, env: NodeJS.ProcessEnv, opts: Pick<GitOptions, 'network' | 'files'> = {}): Promise<string[]> {
   const listed = await new Promise<Buffer>((resolve, reject) => {
     execFile('git', [...LISTING_GIT_CONFIG, '-C', cwd, ...bareRepoArgs(cwd), 'config', '--list', '--show-scope', '-z'], { env, encoding: 'buffer', timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) =>
       err ? reject(new Error(`couldn't read the checkout's git config: ${String(stderr).trim() || err.message}`)) : resolve(stdout),
@@ -626,8 +626,8 @@ export function parseImportant(out: string): { commit: string; why: string }[] {
 //
 //   Every change:
 //   - Website: project search reaches goals and state again
-export const NOTES_HEADING = "What's new:";
-export const CHANGES_HEADING = 'Every change:';
+const NOTES_HEADING = "What's new:";
+const CHANGES_HEADING = 'Every change:';
 const MAX_NOTE_LINES = 12;
 
 export function parseNotes(message: string): string[] {
@@ -916,6 +916,22 @@ export class Upstream {
         throw e;
       },
     );
+  }
+
+  // Reconnects and restarts can fall between release checks. Revalidate
+  // this one tag from the local store without relying on a previous status.
+  async tourRelease(name: string, publisher: boolean): Promise<string | undefined> {
+    const checkout = this.deps.checkout;
+    if (!checkout || !RELEASE_NAME.test(name)) return undefined;
+    const url = await this.configuredUrl(checkout, publisher ? 'origin' : 'upstream');
+    if (!url || repoKey(url) !== 'github.com/mikecann/threadbear') return undefined;
+    const ns = publisher ? 'refs/tags/' + TAG_PREFIX : REF_NS;
+    const ref = (await this.refs(checkout, ns + name)).get('');
+    if (!ref) return undefined;
+    const signers = publisher ? path.join(checkout, SIGNERS_FILE) : signersPath(this.deps.home);
+    const signed = await this.verified(checkout, ref, TAG_PREFIX + name, signers);
+    if (signed && await this.isAncestor(checkout, signed.commit, 'refs/heads/main')) return signed.commit;
+    return undefined;
   }
 
   // Fetches a bounded few of upstream's release tags into a folder of their
@@ -2032,14 +2048,14 @@ export function splitSignedTag(raw: Buffer, tag: string): SignedTag | undefined 
 
 // Whether `body` is the git object `oid` of `type`: its id is the hash of
 // "<type> <size>\0" and its bytes (SHA-1, or SHA-256 for a 64-digit id).
-export function objectIs(type: string, oid: string, body: Buffer): boolean {
+function objectIs(type: string, oid: string, body: Buffer): boolean {
   if (!OBJECT_ID.test(oid)) return false;
   return createHash(oid.length === 64 ? 'sha256' : 'sha1').update(`${type} ${body.length}\0`).update(body).digest('hex') === oid;
 }
 
 // The entry `name` in a tree object's bytes: "<mode> <name>\0<id bytes>",
 // one after another.
-export function treeEntry(tree: Buffer, name: string, idBytes: number): { mode: string; oid: string } | undefined {
+function treeEntry(tree: Buffer, name: string, idBytes: number): { mode: string; oid: string } | undefined {
   const want = Buffer.from(name, 'utf8');
   let i = 0;
   while (i < tree.length) {

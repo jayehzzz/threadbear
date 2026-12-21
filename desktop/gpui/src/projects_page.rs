@@ -5,7 +5,6 @@
 // sidebar's Projects view lists the threads.
 use crate::app::Threadbear;
 use crate::projects::{project_icon, ProjectsHomeMode};
-use crate::projects_list::{group_look, COORDINATED, OTHER};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
 use crate::tips::Tip as _;
@@ -74,7 +73,7 @@ impl Threadbear {
 
     /// The cards the search leaves, in order: (title, id).
     pub(crate) fn shown_project_cards(&self, cx: &App) -> Vec<(String, String)> {
-        let (sections, _) = self.project_sections(now_ms());
+        let sections = self.project_sections(now_ms());
         let cards = rules::cards(&sections, 3);
         rules::matching(cards, &self.projects_query(cx).unwrap_or_default())
             .into_iter()
@@ -98,8 +97,8 @@ impl Threadbear {
             window.focus(&handle, cx);
         }
         let query = self.projects_query(cx);
-        let (all, total, summary, coordinated) = {
-            let (sections, coordinated) = self.project_sections(now_ms());
+        let (all, total, summary) = {
+            let sections = self.project_sections(now_ms());
             let all = rules::cards(&sections, 3);
             let total = all.len();
             let summary = match &query {
@@ -113,9 +112,7 @@ impl Threadbear {
                     status: c.status,
                 })
                 .collect();
-            // A search ranks by where it matched, so the cards stay one grid.
-            let coordinated = if query.is_some() { 0 } else { coordinated };
-            (shown, total, summary, coordinated)
+            (shown, total, summary)
         };
         let summary = summary.unwrap_or_else(|| rules::match_count(all.len(), total));
         let faint = style::faint_text(cx);
@@ -186,21 +183,6 @@ impl Threadbear {
                 .text_color(secondary)
                 .child("No projects match that.")
                 .into_any_element()
-        } else if coordinated > 0 {
-            let mut all = all;
-            let rest = all.split_off(coordinated.min(all.len()));
-            let mut column = v_flex().w_full().gap(px(12.));
-            for (key, cards) in [(COORDINATED, all), (OTHER, rest)] {
-                if cards.is_empty() {
-                    continue;
-                }
-                column = column.child(group_heading(key, cards.len(), cx)).child(
-                    div()
-                        .pb(px(14.))
-                        .child(self.render_project_cards(cards, cx)),
-                );
-            }
-            column.into_any_element()
         } else {
             self.render_project_cards(all, cx)
         };
@@ -568,7 +550,7 @@ impl Threadbear {
         {
             return None;
         }
-        let (sections, _) = self.project_sections(now_ms());
+        let sections = self.project_sections(now_ms());
         let cards = rules::cards(&sections, 3);
         Some(
             cards
@@ -705,40 +687,6 @@ fn thread_count_badge(status: &CardStatus, id: &str, cx: &App) -> AnyElement {
         )
     })
     .into_any_element()
-}
-
-/// A group's heading on the Projects page, as the sidebar's sections have
-/// theirs: its symbol, its name, a hairline and how many.
-fn group_heading(key: &str, count: usize, cx: &App) -> AnyElement {
-    let (title, symbol) = group_look(key);
-    let secondary = style::secondary_text(cx);
-    h_flex()
-        .w_full()
-        .gap(px(7.))
-        .items_center()
-        .child(
-            icons::symbol(symbol)
-                .with_size(px(13.))
-                .text_color(secondary),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(14.))
-                .line_height(px(18.))
-                .font_semibold()
-                .text_color(secondary)
-                .child(title),
-        )
-        .child(div().flex_1().h(px(1.)).mx(px(4.)).bg(cx.theme().border))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(style::size::SIDEBAR_META))
-                .text_color(style::faint_text(cx))
-                .child(count.to_string()),
-        )
-        .into_any_element()
 }
 
 /// A bordered push button with a symbol before its words (SwiftUI's `Button`

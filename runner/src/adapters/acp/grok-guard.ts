@@ -107,7 +107,7 @@ export function grokTrusts(cwd: string, grokHome: string = process.env.GROK_HOME
 
 // Run by the runner's own node, never by anything a thread's folder supplies.
 // Kept free of imports beyond node's, as it's written out and run on its own.
-export const ASK_SCRIPT = `// Threadbear's guard for Grok, written by runner/src/adapters/acp/grok-guard.ts.
+const ASK_SCRIPT = `// Threadbear's guard for Grok, written by runner/src/adapters/acp/grok-guard.ts.
 // Grok runs it before every tool call. "ask" sends the call to Threadbear,
 // whatever Grok's own mode and rules would have done.
 import fs from 'node:fs';
@@ -224,14 +224,14 @@ process.stdin.on('end', () => {
 `;
 
 // A small job's: every call is denied, whatever it is.
-export const DENY_SCRIPT = `// Threadbear's guard for Grok's small jobs (runner/src/adapters/acp/grok-guard.ts).
+const DENY_SCRIPT = `// Threadbear's guard for Grok's small jobs (runner/src/adapters/acp/grok-guard.ts).
 process.stdin.resume();
 process.stdin.on('end', () => process.stdout.write(JSON.stringify({ decision: 'deny', reason: 'Tools are off for this job.' })));
 `;
 
 // Run as each prompt goes in, so Grok reports that Threadbear's plugin is
 // loaded before the model can do anything.
-export const SEEN_SCRIPT = `// Threadbear's sign that its Grok plugin loaded (runner/src/adapters/acp/grok-guard.ts).
+const SEEN_SCRIPT = `// Threadbear's sign that its Grok plugin loaded (runner/src/adapters/acp/grok-guard.ts).
 process.stdin.resume();
 `;
 

@@ -9,7 +9,7 @@
 // function, so one install saying "$x", "é" or "toString" broke the stats
 // for good (Gautam's 6 Nov convex scan, F2). Kept to this when stored, and
 // counted in a Map whatever was stored before.
-export const VERSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+const VERSION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 export const UNKNOWN = 'unknown';
 
 /** What's stored for a version an install sent: itself, or "unknown". */

@@ -24,12 +24,12 @@ import os from 'node:os';
 import path from 'node:path';
 // The tour's sample threads, the runner's own (it runs TypeScript as it is).
 import { SAMPLE_THREADS } from '../runner/src/samples.ts';
+import { localWhen } from '../runner/src/wake-when.ts';
 import { fileURLToPath } from 'node:url';
 import { reviewDraft, reviewReply, sameDraft } from '../runner/src/reviews.ts';
 import { authProof, isNonce, newNonce } from '../runner/src/rpc-auth.ts';
 import { PROVIDER_INFO } from '../runner/src/providers.ts';
 import { wellFormedJson } from '../runner/src/well-formed-json.ts';
-import { coordinatorDemo } from './coordinators.mjs';
 
 // Outgoing JSON must have no lone UTF-16 surrogates (serde_json drops the
 // whole WebSocket message), and text cuts / streaming deltas shouldn't split
@@ -80,7 +80,7 @@ const quiet = Boolean(args.quiet);
 // default its settings name.
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const models = [
-  { id: 'opus', model: 'claude-opus-5-5', title: 'Opus 5.5', description: 'For complex work and everyday tasks', effortLevels: EFFORTS },
+  { id: 'opus', model: 'claude-opus-5-5', supportsFastMode: true, title: 'Opus 5.5', description: 'For complex work and everyday tasks', effortLevels: EFFORTS },
   { id: 'claude-fable-5-1[1m]', model: 'claude-fable-5-1', title: 'Fable 5.1', description: 'For your toughest challenges', effortLevels: EFFORTS },
   { id: 'sonnet', model: 'claude-sonnet-5-5', title: 'Sonnet 5.5', description: 'Most efficient for simpler tasks', effortLevels: EFFORTS },
   { id: 'haiku', model: 'claude-haiku-5-5', title: 'Haiku 5.5', description: 'Fastest for quick answers', effortLevels: EFFORTS },
@@ -90,9 +90,12 @@ const models = [
 // Codex's list, as its model/list gives it: its own levels (up to ultra;
 // the luna models stop at max) and a default level per model.
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+let nextPickerModels;
 const codexModels = [
   { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'GPT-6.1-Sol', description: 'Frontier model for complex work', effortLevels: CODEX_EFFORTS, defaultEffort: 'low' },
   { id: 'gpt-6-luna', model: 'gpt-6-luna', title: 'GPT-6-Luna', description: 'Fast and affordable', effortLevels: CODEX_EFFORTS.slice(0, 5), defaultEffort: 'medium' },
+  // Codex lists Persistent mode as a level of its own for the models that have it.
+  { id: 'gpt-6.3-astra', supportsFastMode: true, model: 'gpt-6.3-astra', title: 'GPT-6.3-Astra', description: 'Our most capable and intuitive model', effortLevels: [...CODEX_EFFORTS, 'persistent'], defaultEffort: 'medium' },
 ];
 // Usage as the runner reports it from Token Stats' limits.json and live
 // readings, relative to now so reset times stay in the future. `extra`
@@ -185,8 +188,11 @@ if (process.env.TB_MOCK_REVIEWERS) {
   accounts = [
     ...accounts,
     { id: 'grok-main', provider: 'grok', title: 'Grok · alex@example.com', configDir: '~/.grok', models: [{ id: 'grok-4.7', model: 'grok-4.7', title: 'grok-4.7', effortLevels: ['low', 'medium', 'high'] }] },
-    { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '~/.config/opencode', models: [{ id: 'google/gemini-4-neon', model: 'google/gemini-4-neon', title: 'google/gemini-4-neon', effortLevels: ['low', 'medium', 'high'] }, { id: 'zai/glm-5', model: 'zai/glm-5', title: 'zai/glm-5' }] },
   ];
+}
+// The spend spec uses the same OpenCode login, without adding it to a pool.
+if (process.env.TB_MOCK_REVIEWERS || process.env.TB_MOCK_OPENCODE_SPEND) {
+  accounts.push({ id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: '~/.config/opencode', models: [{ id: 'google/gemini-4-neon', model: 'google/gemini-4-neon', title: 'google/gemini-4-neon', effortLevels: ['low', 'medium', 'high'] }, { id: 'zai/glm-5', model: 'zai/glm-5', title: 'zai/glm-5' }] });
 }
 // TB_MOCK_GROK_OUT: a Grok login with the reading Grok's _x.ai/billing gave
 // Mike's on 24 Nov 2026 (the week's share used up, back when it resets), for
@@ -385,6 +391,11 @@ const clis = [
 ];
 // The Settings window's settings, as a runner with a key set and a little
 // spent would have them, so a shot of it has something in every row.
+// The Convex panel's made-up deployments (mock.convexPanel): a local one is
+// at this Mac's own address, as the runner sends it.
+const MOCK_LOCAL_DEPLOYMENT = 'local-alex-walkies';
+const mockDeploymentUrl = (deployment) => deployment === MOCK_LOCAL_DEPLOYMENT ? 'http://127.0.0.1:3210'
+  : deployment === 'busy-bear-456' ? 'https://busy-bear-456.ap-southeast-2.convex.cloud' : `https://${deployment}.convex.cloud`;
 // Settings › Phone & browser: what the demo shows as paired. The
 // deployment and site are made up, so a demo pairing link opens nothing.
 const DEMO_DEPLOYMENT = 'https://demo-bear-123.convex.cloud';
@@ -416,15 +427,12 @@ const devicesRefusal = () => {
 
 let mockInstructions = { text: '' };
 const settings = {
-  defaultCwd: defaults.cwd, idleMinutes: 30, maxLiveCLIs: 6, followMain: true, bulletReplies: true, oneReply: true, labReview: true, labReviewers: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'claude', effort: 'xhigh' }], labPanel: [], labPanelLines: 150, keepAwake: true, fullSync: false, spareWeek: true, quietInbox: false,
+  defaultCwd: defaults.cwd, idleMinutes: 30, maxLiveCLIs: 6, followMain: true, bulletReplies: true, oneReply: true, labReview: true, labReviewers: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'claude', effort: 'xhigh' }], labPanel: [], labPanelLines: 150, keepAwake: true, fullSync: false, spareWeek: true, quietInbox: false, prAutoFix: true, prAutoFixAlso: [], prAutoFixNever: [], outsideHold: true,
   models: {
     pool: 'claude',
     privateFolders: ['~/dev/clients/acme'],
   },
 };
-if (process.env.TB_MOCK_COORDINATORS) {
-  settings.experiments = [{ id: 'coordinators', name: 'Project coordinators', does: 'Keep a project moving with a coordinator and helpers.', on: true }];
-}
 if (process.env.TB_MOCK_REVIEWERS) {
   settings.labReviewers = [{ provider: 'codex', effort: 'high' }, { provider: 'grok', model: 'grok-4.7', effort: 'high' }, { provider: 'claude', effort: 'high' }];
   settings.labPanel = [{ provider: 'codex', effort: 'high' }, { provider: 'opencode', model: 'google/gemini-4-neon', effort: 'high' }];
@@ -471,6 +479,7 @@ let moveLeftBehind = ['1 background job, which gets stopped'];
 // the last threads.move's params, for the specs (mock.moveClone, mock.lastMove).
 let moveClone;
 let lastMove;
+let lastSendSpeed = {};
 // The last archive's thread and verdict, for the specs (mock.lastArchive).
 let lastArchive;
 // The quiet inbox's "Should have shown me" (docs/protocol/threads.md, "Inbox
@@ -497,19 +506,16 @@ let yearTokenFlow;
 // mac-mini's switch, and its send held by mock.holdShares until
 // mock.releaseShares, so the spinner can be looked at.
 let loginShare;
-// Experiment runnerScreens (RunnerInfo.screen): each runner's shared screen.
-// This Mac's is off; mac-mini's waits for macOS's permission (and keeps its
-// hand-written address, which wins: runners.list gives it without its
-// sign-in, screen.open whole). screen.set answers starting and stays
-// there until mock.screen moves it on, as Voxl's download takes a while.
-const runnerScreens = new Map([
-  ['runner_mock', { state: 'off' }],
-  ['runner_mini', { state: 'needs-permission', needs: ['screen', 'input'], host: 'mac-mini.example.ts.net' }],
-]);
-// mac-mini's hand-written screen address, as this Mac's runner.json has it.
-const MINI_SCREEN_URL = 'https://mac-mini.example.ts.net:6901/?token=handwritten';
-// The demo thread screen.approve answers as the one it started.
-const SCREEN_APPROVE_THREAD = 'demo_settings_tabs';
+// Get this Mac's memory (runners.memoryAccess, runners.setMemoryAccess):
+// mac-mini's switch, never chosen at first. Its set is held by
+// mock.holdMemory until mock.releaseMemory, so the spinner can be looked at,
+// and the one after mock.refuseMemory is refused, so the switch goes back.
+let memoryAccess = 'unset';
+let memoryHold;
+let memoryRefuse = false;
+// mock.revokeMemoryRunner: its key was revoked elsewhere, so it has no switch
+// any more: it's no longer listed, and a set for it is refused.
+let memoryRevoked = false;
 let shareHold;
 // Files on mac-mini's Mac that its threads name (docs/protocol/runners.md, "Other
 // runners' threads"): the picture is a real PNG, the rest text. None of
@@ -546,6 +552,7 @@ addDemoSchedules();
 let projects = [];
 let librarian;
 const MOCK_GATEWAY = 'https://mac-mini.example.ts.net:8443';
+let sharedConnectors;
 let connectors = {
   state: 'ok',
   url: MOCK_GATEWAY,
@@ -559,15 +566,6 @@ let connectors = {
   ],
 };
 addDemoProjects();
-const coordinatorRequest = process.env.TB_MOCK_COORDINATORS ? coordinatorDemo({
-  threads, projects, broadcast, projectChanged: broadcastProjects, threadChanged: broadcastSummary, error: rpcError,
-  accountFor(p) {
-    const pool = p.poolId ? poolOf(p.poolId) : undefined;
-    const id = p.accountId ?? (pool ? pickInPool(pool, providerOfModel(p.model)) : defaults.accountId);
-    if (providerOf(id) !== 'claude') throw rpcError(-32602, 'Coordinators currently support Claude. Choose a Claude pool and model.');
-    return id;
-  },
-}) : undefined;
 if (process.env.TB_MOCK_LIVE_PAGES) addLivePageDemo(process.env.TB_MOCK_LIVE_PAGES);
 // The experiments the mock's hello says are on: nested threads with
 // TB_MOCK_NESTED, etc.
@@ -575,9 +573,9 @@ function mockExperiments() {
   return [
     // TB_MOCK_NESTED_OFF keeps its demo threads with the experiment off.
     ...(process.env.TB_MOCK_NESTED && !process.env.TB_MOCK_NESTED_OFF ? ['nestedThreads'] : []),
-    ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
+    ...(process.env.TB_MOCK_SVG_PREVIEWS ? ['svgPreviews'] : []),
   ];
 }
 
@@ -684,6 +682,44 @@ async function archiveRequest(method, p) {
     },
     items: session.items.map(([sequence, role, text]) => ({ sequence, role, text })),
   };
+}
+
+// TB_MOCK_ASK: a model to ask for a thread (docs/protocol/threads.md, "Asking
+// for a thread"); without it the mock has none. No model here either way, so the librarian's answers are canned, by a word
+// in what was typed: the first of these whose word it has. The upload one's
+// first hit is sure, with a hit for a thread the app hasn't got (left out
+// there) and a maybe after it; the poster is a maybe alone; "offline" fails
+// as a model that didn't answer does; anything else finds nothing.
+// TB_MOCK_ASK_MS slows every answer, for the Looking row. `mock.asked` says
+// how often it was warmed and what it was asked, with no model too, where
+// an app that asks after hearing so is the bug.
+const ASK_ANSWERS = [
+  {
+    words: ['upload', 'crash'],
+    hits: [
+      { threadId: 'demo_upload_resume', sure: true, brief: 'Uploads pick up from the last finished chunk. Waiting on you to try a forced quit.' },
+      { threadId: 'th_on_another_runner', sure: false, brief: 'Not one of the app\'s threads.' },
+      { threadId: 'demo_release_notes', sure: false, brief: 'The 0.4 notes are drafted, with uploads resuming at the top.' },
+    ],
+  },
+  {
+    words: ['poster', 'flyer'],
+    hits: [{ threadId: 'demo_codex_poster', sure: false, brief: 'Stopped at the usage limit before the poster was drawn.' }],
+  },
+];
+const asked = { warms: 0, texts: [] };
+
+async function askRequest(method, p) {
+  if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+  const text = String(p.text ?? '').slice(0, 500).toLowerCase();
+  if (method === 'ask.warm') asked.warms += 1;
+  else asked.texts.push(text);
+  if (!process.env.TB_MOCK_ASK) return method === 'ask.warm' ? { off: 'no_model' } : { hits: [], off: 'no_model' };
+  if (method === 'ask.warm') return {};
+  await sleep(Number(process.env.TB_MOCK_ASK_MS ?? 150));
+  if (text.includes('offline')) throw rpcError(-32000, "The librarian's model didn't answer in 20 seconds.");
+  const answer = ASK_ANSWERS.find((a) => a.words.some((w) => text.includes(w)));
+  return { hits: answer ? answer.hits.slice(0, 3) : [] };
 }
 
 // TB_MOCK_RECIPES: seeds sample recipes in every state (and their demo runs)
@@ -842,6 +878,120 @@ async function recipeRequest(client, method, p) {
   throw rpcError(-32601, `Unknown method ${method}`);
 }
 
+// TB_MOCK_PAGES_LIST: seeds the Live pages list (docs/protocol/connection.md,
+// `artifacts.list`) with seven made-up pages: two in Walkies and three in
+// Threadbear, each from a demo thread of that project, and two in no project.
+// Between them: a shared page that holds data, a private one, some not on the
+// web, two opened only once (which the list's filter hides), one whose file
+// has gone, and one that's only a web copy. The files are real ones in a temp
+// folder, so the app's viewer can show them. Without the switch `artifacts.list`
+// still answers `{ on: true, pages: [] }` (standard feature).
+const livePages = new Map();
+const pageSource = (file) => crypto.createHash('sha256').update(file).digest('hex');
+function addLivePagesList() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-mock-live-pages-'));
+  const minutes = (n) => Date.now() - n * 60_000;
+  const make = ({ file, title, write = true, ...rest }) => {
+    const full = path.join(dir, file);
+    if (write) fs.writeFileSync(full, `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>body{font:16px system-ui;margin:40px;background:#16181d;color:#e8e8ea}h1{font-size:28px}</style></head><body><h1>${title}</h1><p>A page the mock runner made for the Live pages list.</p></body></html>\n`);
+    livePages.set(pageSource(full), { title, path: full, threads: [], opens: 2, ...rest });
+  };
+  make({ file: 'share-button-colours.html', title: 'Share button colours', threads: ['demo_button_colour'], url: 'https://pages.example.test/a/k3v9share', visibility: 'private', shownByAgent: true, opens: 3, at: minutes(12) });
+  make({ file: 'settings-tabs.html', title: 'Settings tabs mockup', threads: ['demo_settings_tabs'], shownByAgent: true, opens: 1, at: minutes(40) });
+  make({ file: 'release-notes.html', title: 'Release notes 0.4 preview', threads: ['demo_release_notes'], shownByAgent: true, opens: 4, at: minutes(60 * 3) });
+  make({ file: 'scratch-chart.html', title: 'Scratch chart', opens: 1, at: minutes(60 * 26) });
+  make({ file: 'walk-rsvp.html', title: 'Walk sharing RSVP', threads: ['demo_dark_mode', 'demo_button_colour'], url: 'https://pages.example.test/a/p7walkrsvp', visibility: 'public', hasTables: true, shownByAgent: true, opens: 6, at: minutes(60 * 24 * 2) });
+  // Its file was deleted after it was shown.
+  make({ file: 'storage-options.html', title: 'Storage options compared', write: false, threads: ['demo_sqlite_vs_files'], shownByAgent: true, at: minutes(60 * 24 * 5) });
+  // A web copy made on another Mac: no file here to open.
+  livePages.set(pageSource('/Users/alex/Desktop/launch-party.html'), { title: 'Launch party invite', threads: [], url: 'https://pages.example.test/a/q2launch', visibility: 'public', hasTables: true, opens: 0, at: minutes(60 * 24 * 9) });
+}
+if (process.env.TB_MOCK_PAGES_LIST) addLivePagesList();
+
+// `LivePage[]`, newest first: each page's threads and their projects are
+// looked up as the list is read, as the runner's are.
+function livePagesNow() {
+  return [...livePages.entries()].map(([id, page]) => {
+    const from = page.threads.map((t) => threads.get(t)?.summary).filter(Boolean);
+    const seen = new Set();
+    const inProjects = from.flatMap((t) => t.projects ?? []).filter((x) => !seen.has(x.id) && seen.add(x.id)).map((x) => ({ id: x.id, title: x.title }));
+    const oneOff = page.opens <= 1 && page.visibility !== 'public' && !page.hasTables;
+    return {
+      id, title: page.title, ...(page.path ? { path: page.path } : {}), ...(page.path && !fs.existsSync(page.path) ? { missing: true } : {}),
+      ...(page.url ? { url: page.url, visibility: page.visibility ?? 'private' } : {}), ...(page.url && page.hasTables ? { hasTables: true } : {}),
+      threads: from.map((t) => ({ id: t.id, title: t.title })), projects: inProjects,
+      ...(page.shownByAgent ? { shownByAgent: true } : {}), opens: page.opens, ...(oneOff ? { oneOff: true } : {}), at: page.at,
+    };
+  }).sort((a, b) => b.at - a.at);
+}
+function livePagesChanged() {
+  if (process.env.TB_MOCK_PAGES_LIST_OFF) return;
+  broadcast('artifacts.updated', { pages: livePagesNow() });
+}
+const SOURCE_RE = /^[0-9a-f]{64}$/;
+function livePagesRequest(method, p) {
+  if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+  const off = Boolean(process.env.TB_MOCK_PAGES_LIST_OFF);
+  switch (method) {
+    case 'artifacts.preview': {
+      if (off || typeof p.url !== 'string') throw rpcError(-32602, 'Choose a live page.');
+      const page = livePagesNow().find((row) => row.url === p.url);
+      if (!page) throw rpcError(-32602, 'Page no longer available.');
+      return { html: `<!doctype html><style>body{background:#171d26;color:white;font:18px system-ui;margin:44px}</style><h1>${page.title}</h1><p>Saturday at six in the courtyard.</p><script>document.title = 'Party invite ready'</script>` };
+    }
+    case 'artifacts.list':
+      return off ? { on: false, pages: [] } : { on: true, pages: livePagesNow() };
+    case 'artifacts.recordOpen': {
+      if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) throw rpcError(-32602, 'Choose a local HTML file.');
+      if (off) return {};
+      const id = pageSource(p.path);
+      const page = livePages.get(id) ?? { title: path.basename(p.path), path: p.path, threads: [], opens: 0 };
+      page.opens += 1;
+      page.at = Date.now();
+      if (typeof p.threadId === 'string' && threads.has(p.threadId)) page.threads = [p.threadId, ...page.threads.filter((t) => t !== p.threadId)];
+      livePages.set(id, page);
+      livePagesChanged();
+      return {};
+    }
+    case 'artifacts.forget': {
+      if (typeof p.id !== 'string' || !SOURCE_RE.test(p.id)) throw rpcError(-32602, 'Name the page to take off the list.');
+      if (off) return { forgotten: false };
+      const page = livePages.get(p.id);
+      // A web copy still up stays listed, with no path.
+      if (page?.url) delete page.path;
+      else livePages.delete(p.id);
+      if (page) livePagesChanged();
+      return { forgotten: Boolean(page) && !page.url };
+    }
+  }
+  throw rpcError(-32601, `Unknown method ${method}`);
+}
+// `artifacts.manage` with `source`, a row's id, in place of a path: a web
+// copy with no file on this Mac is looked up, shared, made private or taken
+// down by it.
+function manageLivePage(p) {
+  const validAction = p.action === 'status'
+    || (p.action === 'unpublish' && typeof p.expected === 'string' && p.expected.length > 0)
+    || (p.action === 'setVisibility' && (p.visibility === 'public' || p.visibility === 'private'));
+  if (!validAction) throw rpcError(-32602, 'Open the HTML file to change its web copy.');
+  if (!mockArtifacts && !process.env.TB_MOCK_PAGES_LIST) return { available: false };
+  const page = livePages.get(p.source);
+  const now = () => ({ available: true, url: page?.url ?? null, visibility: page?.url ? page.visibility ?? 'private' : null });
+  if (p.action === 'status') return { ...now(), changed: false };
+  if (!page?.url || (typeof p.expected === 'string' && p.expected !== page.url)) return { ...now(), changed: false };
+  if (p.action === 'setVisibility') page.visibility = p.visibility;
+  else {
+    delete page.url;
+    delete page.visibility;
+    delete page.hasTables;
+    // Nothing left of one that was only a web copy.
+    if (!page.path) livePages.delete(p.source);
+  }
+  page.at = Date.now();
+  livePagesChanged();
+  return { ...now(), changed: true };
+}
+
 // TB_MOCK_LIVE_PAGES=<an .html file>: demo_live_page, a thread whose reply
 // shows that page as a live page.
 function addLivePageDemo(page) {
@@ -865,6 +1015,8 @@ function addLivePageDemo(page) {
 const MOCK_PR_URL = 'https://github.com/acme/app/pull/72';
 // Set once a TB_MOCK_PR_DRAFT draft is marked ready, so it stays open.
 let mockPrReadied = false;
+// The PRs whose auto-fix wand is on (`prWatch.set`).
+const mockPrWatched = new Set();
 const mockPr = {
   url: MOCK_PR_URL, owner: 'acme', repo: 'app', number: 72, title: 'Fewer approvals when a fork brings in a release', author: 'ianmacartney',
   state: 'open', head: 'approvals-fixes', base: 'main', additions: 33, deletions: 11, changedFiles: 2,
@@ -1048,11 +1200,13 @@ let mockArtifacts;
 let mockAccessRequests = [];
 
 async function dispatch(client, method, p) {
-  if (coordinatorRequest && (method.startsWith('coordinators.') || ['mock.coordinatorFinish', 'mock.coordinatorVerify', 'mock.coordinatorNotesChanged', 'mock.coordinatorAsk', 'mock.coordinatorTaskBoard'].includes(method))) {
-    if (method.startsWith('coordinators.') && !settings.experiments.find((e) => e.id === 'coordinators')?.on) throw rpcError(-32602, 'The coordinator experiment is off.');
-    return coordinatorRequest(method, p);
-  }
   switch (method) {
+    case 'mock.moveLivePage': {
+      const file = [...livePages.values()].find((row) => row.title === 'Walk sharing RSVP')?.path;
+      if (!file || !file.startsWith(path.join(os.tmpdir(), 'tb-mock-live-pages-')) || path.basename(file) !== 'walk-rsvp.html') throw rpcError(-32602, 'No demo file.');
+      fs.renameSync(file, file + '.moved');
+      return {};
+    }
     case 'mock.artifacts':
       mockArtifacts = new Map();
       mockAccessRequests = [];
@@ -1092,7 +1246,16 @@ async function dispatch(client, method, p) {
       broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
       return { ok: true, slug: req.slug, changed: true };
     }
+    case 'artifacts.list':
+    case 'artifacts.preview':
+    case 'artifacts.recordOpen':
+    case 'artifacts.forget':
+      return livePagesRequest(method, p);
     case 'artifacts.manage': {
+      if (p.path === undefined && typeof p.source === 'string' && SOURCE_RE.test(p.source)) return manageLivePage(p);
+      if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
+        throw rpcError(-32602, 'Choose a local HTML file.');
+      }
       if (!mockArtifacts) return { available: false };
       let entry = mockArtifacts.get(p.path) ?? null;
       if (p.action === 'status') {
@@ -1143,7 +1306,7 @@ async function dispatch(client, method, p) {
       }
       return {
         runnerVersion, protocol: 1, accounts: publicAccounts(),
-        defaults: oldRunner ? { ...defaults, poolId: undefined } : defaults, ...(oldRunner ? {} : { providers: [PROVIDER_INFO.claude, PROVIDER_INFO.codex, ...(process.env.TB_MOCK_ANTIGRAVITY ? [PROVIDER_INFO.antigravity] : [])], clis, updates, pools, experiments: mockExperiments() }),
+        defaults: oldRunner ? { ...defaults, poolId: undefined } : defaults, ...(oldRunner ? {} : { providers: [PROVIDER_INFO.claude, PROVIDER_INFO.codex, ...(process.env.TB_MOCK_ANTIGRAVITY ? [PROVIDER_INFO.antigravity] : [])], clis, updates, pools, supportsPersistentOnce: true, experiments: mockExperiments() }),
       };
     // Moving a thread to another runner (docs/protocol.md): a guess from
     // "that runner", and a move that only marks the row, for the app's
@@ -1249,7 +1412,7 @@ async function dispatch(client, method, p) {
     case 'usage.stats': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       const days = p.days ?? 8;
-      if (!Number.isInteger(days) || days < 1 || days > 14) throw rpcError(-32602, 'days must be a whole number from 1 to 14');
+      if (!Number.isInteger(days) || days < 1 || days > 92) throw rpcError(-32602, 'days must be a whole number from 1 to 92');
       return mockUsageStats(days);
     }
     // The Usage panel's refresh (docs/protocol/settings.md): a moment's wait
@@ -1260,7 +1423,7 @@ async function dispatch(client, method, p) {
     case 'usage.refresh': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       const days = p.days ?? 8;
-      if (!Number.isInteger(days) || days < 1 || days > 14) throw rpcError(-32602, 'days must be a whole number from 1 to 14');
+      if (!Number.isInteger(days) || days < 1 || days > 92) throw rpcError(-32602, 'days must be a whole number from 1 to 92');
       if (!p.force) await new Promise((r) => setTimeout(r, 20_000));
       if (p.force) {
         await new Promise((r) => setTimeout(r, 1200));
@@ -1411,6 +1574,20 @@ async function dispatch(client, method, p) {
     // The Usage panel's Find work for it (protocol `accounts.findWork`): a
     // thread pinned to that login, or the one already open for it. A moment's
     // wait, so the button's spinner shows.
+    case 'mock.nextPickerModels':
+      nextPickerModels = p;
+      return {};
+    case 'accounts.refreshModels': {
+      if (nextPickerModels) {
+        for (const login of accounts) {
+          const model = nextPickerModels[login.provider];
+          if (model) login.models = [model, ...(login.models ?? [])];
+        }
+        nextPickerModels = undefined;
+        broadcast('accounts.updated', { accounts: publicAccounts() });
+      }
+      return {};
+    }
     case 'accounts.findWork': {
       const accountId = p.accountId;
       if (!accounts.some((a) => a.id === accountId)) throw rpcError(-32010, `No login ${accountId} on this runner.`);
@@ -1459,6 +1636,7 @@ async function dispatch(client, method, p) {
     }
     case 'threads.send': {
       const t = need(p.threadId);
+      lastSendSpeed = { text: p.text, speed: p.persistentOnce ? 'persistent' : p.fastOnce ?? 'ordinary' };
       // A message declines any secret card still open, first (docs/
       // protocol/threads.md, "Secrets"), as the real runner does.
       const resolved = new Set(t.events.filter((e) => e.type === 'approval.resolved').map((e) => e.approvalId));
@@ -1509,7 +1687,59 @@ async function dispatch(client, method, p) {
       if (t.interrupt) t.interrupt();
       return {};
     }
+    case 'mock.vanishOnUpdate':
+      need(p.threadId).vanishOnUpdate = true;
+      return {};
+    case 'mock.watch': {
+      const t = [...threads.values()].find((entry) => entry.summary.title === p.title);
+      if (!t) throw rpcError(-32602, 'No such thread');
+      const until = new Date(Date.now() + 86_400_000).toISOString();
+      const eventWatch = {
+        id: crypto.randomUUID(), title: 'Ian’s reply', person: 'Ian Macartney', until, since: new Date().toISOString(),
+        sources: [
+          { kind: 'slack', label: '#support · SSH approval prompts', url: 'https://example.slack.com/archives/C0123/p1700000000000000' },
+          { kind: 'email', label: 'Work inbox · SSH approvals', url: 'https://mail.google.com/mail/u/0/#inbox/abc' },
+        ],
+      };
+      if (p.directMessage) Object.assign(eventWatch, {
+        title: 'Alex’s message', person: 'Alex Example',
+        sources: [{ kind: 'slack', label: 'Personal notes', url: 'https://example.slack.com/archives/D0123', directMessage: true }],
+      });
+      if (p.message) {
+        const id = t.summary.id;
+        const turn = 'turn_watch';
+        persist(id, { type: 'user.message', text: 'Let me know when Ian replies about the SSH approval prompts, on Slack or by email.', images: [] }, turn);
+        persist(id, { type: 'turn.started' }, turn);
+        persist(id, { type: 'assistant.text', itemId: 'watch_reply', text: p.message, final: true }, turn);
+        armEventWatch(t, eventWatch);
+        persist(id, { type: 'turn.completed', outcome: 'completed', needs: 'nothing', durationMs: 1400 }, turn);
+      } else armEventWatch(t, eventWatch);
+      return { thread: t.summary };
+    }
+    case 'threads.editWatch': {
+      const t = need(p.threadId);
+      const watch = t.summary.eventWatch;
+      if (!watch || watch.id !== p.id) throw rpcError(-32602, 'Watch changed');
+      if (p.action === 'undo') {
+        if (!t.previousWatch) throw rpcError(-32602, 'Nothing to undo');
+        t.summary.eventWatch = { ...t.previousWatch, id: crypto.randomUUID(), undo: false };
+        delete t.previousWatch;
+      } else {
+        t.previousWatch = watch;
+        const sources = watch.sources.filter((_, i) => p.action !== 'stop' && p.indices.includes(i) === (p.action === 'only'));
+        t.summary.eventWatch = { ...watch, id: crypto.randomUUID(), undo: true, stopped: !sources.length, sources: sources.length ? sources : watch.sources };
+      }
+      const next = t.summary.eventWatch;
+      if (next.stopped) {
+        delete t.summary.snoozedUntil;
+        t.summary.waitState = 'done';
+        persist(t.summary.id, { type: 'system.note', text: 'Stopped watching.' });
+      } else if (watch.stopped) armEventWatch(t, next);
+      else broadcastSummary(t.summary.id);
+      return { thread: t.summary };
+    }
     case 'threads.update': {
+      if (threads.get(p.threadId)?.vanishOnUpdate) threads.delete(p.threadId);
       const t = need(p.threadId);
       const s = t.summary;
       // Like the runner: an account of the other provider switches provider
@@ -1590,6 +1820,8 @@ async function dispatch(client, method, p) {
           if (p.verdict) s.archiveVerdict = p.verdict;
           else delete s.archiveVerdict;
           lastArchive = { threadId: s.id, verdict: p.verdict ?? null };
+          // Like the runner: his tasks that were waiting on it close now.
+          if (!p.byAgent && (p.archivedBy ?? 'mike') === 'mike') closeTasksWith(s.id);
         }
       }
       if (p.starred === true) s.starredAt ??= iso();
@@ -1849,16 +2081,60 @@ async function dispatch(client, method, p) {
       // `key` says how panels.convexKey answers: "none" (the default, the
       // CLI's own error), "ok" (a made-up key), "signedOut" (-32040, until a
       // sign-in through panels.convexLogin) or "noAccess" (-32041).
+      // `local`: the project is on a local deployment (convex dev's own, on
+      // this Mac), with the cloud ones still in its menu.
       const t = need(p.threadId);
-      const deployment = 'happy-otter-123';
+      const deployment = p.local ? MOCK_LOCAL_DEPLOYMENT : 'happy-otter-123';
       t.summary.panels = [{ id: 'convex.dashboard', title: 'Convex', kind: 'url', patch: 'convex',
         url: `https://dashboard.convex.dev/d/${deployment}`,
-        convex: { deployment, deploymentUrl: `https://${deployment}.convex.cloud`, team: 'alex', project: 'walkies' } }];
+        convex: { deployment, deploymentUrl: mockDeploymentUrl(deployment), team: 'alex', project: 'walkies' } }];
+      t.convexLocal = p.local === true;
       t.convexKeyRequests ??= [];
       t.convexKeyMode = p.key ?? 'none';
       broadcastSummary(t.summary.id);
       return { keyRequests: t.convexKeyRequests };
     }
+    case 'mock.taskByTitle':
+      return { task: tasksOf().find((task) => task.title === p.title) };
+    case 'mock.taskTouched': {
+      // Nobody has changed this task for `daysAgo` days.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      task.updatedAt = iso(-p.daysAgo * 86400000);
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskAutoFilled': {
+      // The small model filled these fields from what was typed, as the
+      // real runner's task-autofill.ts does after a save.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      Object.assign(task, p.fields);
+      task.autoFilled = Object.keys(p.fields).map((k) => (k === 'projectIds' ? 'projects' : k));
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskAutoFilling': {
+      // The model is still filling these fields in (`autoFilling`), as the
+      // real runner says from the save until it answers; [] says it has.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      if (Array.isArray(p.fields) && p.fields.length) task.autoFilling = [...p.fields];
+      else delete task.autoFilling;
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskClosing': {
+      // An agent in `threadId` finished this task of the user's: it waits,
+      // ticked, to close when they archive that thread.
+      const task = tasksOf().find((x) => x.title === p.title);
+      if (!task) throw rpcError(-32602, `No task ${p.title}.`);
+      task.closing = { threadId: p.threadId, on: true };
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    case 'mock.taskActivity':
+      return listTaskActivity(p);
     case 'mock.threadByTitle': {
       // A thread's summary as the mock runner has it, found by title. Not
       // `mock.thread`, which makes one (further down): a second case of that
@@ -1880,19 +2156,19 @@ async function dispatch(client, method, p) {
       return { panels: t.summary.panels };
     }
     case 'panels.convexDeployments': {
-      need(p.threadId);
+      const t = need(p.threadId);
       return { deployments: [
-        { deployment: 'happy-otter-123', deploymentUrl: 'https://happy-otter-123.convex.cloud', label: 'Development' },
-        { deployment: 'busy-bear-456', deploymentUrl: 'https://busy-bear-456.ap-southeast-2.convex.cloud', label: 'Production' },
+        ...(t.convexLocal ? [{ deployment: MOCK_LOCAL_DEPLOYMENT, deploymentUrl: mockDeploymentUrl(MOCK_LOCAL_DEPLOYMENT), label: 'Local' }] : []),
+        { deployment: 'happy-otter-123', deploymentUrl: mockDeploymentUrl('happy-otter-123'), label: 'Development' },
+        { deployment: 'busy-bear-456', deploymentUrl: mockDeploymentUrl('busy-bear-456'), label: 'Production' },
       ] };
     }
     case 'panels.convexKey': {
       const t = need(p.threadId);
       (t.convexKeyRequests ??= []).push({ deployment: p.deployment, renew: p.renew === true });
-      const deployment = p.deployment ?? 'happy-otter-123';
+      const deployment = p.deployment ?? (t.convexLocal ? MOCK_LOCAL_DEPLOYMENT : 'happy-otter-123');
       if (t.convexKeyMode === 'ok') {
-        const deploymentUrl = deployment === 'busy-bear-456' ? 'https://busy-bear-456.ap-southeast-2.convex.cloud' : `https://${deployment}.convex.cloud`;
-        return { deployment, deploymentUrl, adminKey: `mock-admin-key|${deployment}` };
+        return { deployment, deploymentUrl: mockDeploymentUrl(deployment), adminKey: `mock-admin-key|${deployment}` };
       }
       if (t.convexKeyMode === 'signedOut') throw rpcError(-32040, "The runner's Convex CLI isn't signed in.");
       if (t.convexKeyMode === 'noAccess') throw rpcError(-32041, "The runner's Convex login can't reach this deployment.");
@@ -2047,7 +2323,22 @@ async function dispatch(client, method, p) {
         t.highlightsFailed = (t.highlightsFailed ?? 0) + 1;
         throw rpcError(-32000, 'Highlights are temporarily unavailable');
       }
-      return highlights.get(t.summary.id) ?? t.fixtureHighlights ?? { highlights: [], edited: [] };
+      const list = highlights.get(t.summary.id) ?? t.fixtureHighlights ?? { highlights: [], edited: [] };
+      // TB_MOCK_PR_ROW: the mock's PR as a link the thread mentioned, so its
+      // row and its tab have an auto-fix wand. Each PR row says whether its
+      // wand is on, as the runner's does on the way out.
+      const rows = process.env.TB_MOCK_PR_ROW && !list.highlights.some((h) => h.url === MOCK_PR_URL)
+        ? [...list.highlights, { id: `pr:${MOCK_PR_URL}`, kind: 'pr', title: 'acme/app#72', url: MOCK_PR_URL, how: 'mentioned', seq: 1, lastSeq: 1, at: iso() }]
+        : list.highlights;
+      return { ...list, highlights: rows.map((h) => (h.kind === 'pr' && mockPrWatched.has(h.url) ? { ...h, watched: true } : h)) };
+    }
+    case 'prWatch.set': {
+      need(p.threadId);
+      for (const url of p.urls ?? []) {
+        if (p.on) mockPrWatched.add(url);
+        else mockPrWatched.delete(url);
+      }
+      return { watched: [...mockPrWatched] };
     }
     case 'threads.removeHighlight':
     case 'mock.unpin': {
@@ -2121,6 +2412,16 @@ async function dispatch(client, method, p) {
       fs.copyFileSync(source, dest);
       const size = imageSize(dest);
       return { image: { path: dest, mediaType: mediaType(ext), ...size } };
+    }
+    case 'schedules.history': {
+      const last = schedules.find((x) => x.id === p.scheduleId)?.lastRun;
+      const runs = last ? [last] : [];
+      if (p.scheduleId === 'sc_demo_deps' && last) {
+        const earlier = (weeks) => new Date(Date.parse(last.at) - weeks * 7 * 86400000).toISOString();
+        runs.push({ at: earlier(1), outcome: 'failed', note: 'The project folder was unavailable.' },
+          { at: earlier(2), outcome: 'sent', threadId: 'demo_ci_slow' });
+      }
+      return { runs };
     }
     case 'schedules.list': {
       const list = sortedSchedules();
@@ -2217,6 +2518,21 @@ async function dispatch(client, method, p) {
         : undefined;
       return loginShare ?? { runnerId: BRUCE, on: false, state: 'off' };
     }
+    case 'runners.memoryAccess':
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      return { runners: memoryRevoked ? [] : [{ runnerId: BRUCE, access: memoryAccess }] };
+    case 'runners.setMemoryAccess': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      if (p.runnerId !== BRUCE || typeof p.on !== 'boolean') throw rpcError(-32602, "That isn't another of your runners.");
+      if (memoryHold) await memoryHold.promise;
+      if (memoryRevoked) throw rpcError(-32602, "Runner runner_mini has no key of its own (tb runner list shows them), so there's no memory switch for it.");
+      if (memoryRefuse) {
+        memoryRefuse = false;
+        throw rpcError(-32602, "Runner runner_mini hasn't connected yet: set this once it has.");
+      }
+      memoryAccess = p.on ? 'on' : 'off';
+      return { runnerId: BRUCE, access: memoryAccess };
+    }
     case 'runners.setOrder': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       if (!Array.isArray(p.runnerIds) || !p.runnerIds.every((x) => typeof x === 'string')) throw rpcError(-32602, 'runnerIds must be a list of runner ids');
@@ -2244,50 +2560,17 @@ async function dispatch(client, method, p) {
     }
     case 'runners.list':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      // With what each one's heartbeat says, for the Runners panel: mac-mini
+      // With what each one's heartbeat says, for Settings > Runners: mac-mini
       // a release behind and up for a day.
       return {
         runners: runners.map((r) => ({
           id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: r.self,
           ...(r.self
             ? { version: '0.1.0+20261105T064853Z-c4d90ca', release: '20261105T064853Z-c4d90ca', startedAt: iso(-16 * 60_000) }
-            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000),
-              // Experiment runnerScreens: its screen's address, from runner.json.
-              ...(r.name === 'mac-mini' ? { screenUrl: MINI_SCREEN_URL.split('?')[0] } : {}) }),
-          ...(runnerScreens.has(r.id) ? { screen: runnerScreens.get(r.id) } : {}),
+            : { version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-26 * 3_600_000) }),
         })).concat(MORE_RUNNERS.map((r) => ({ id: r.id, name: r.name, icon: r.icon, online: true, lastSeenAt: iso(), self: false,
           version: '0.1.0+20261104T221010Z-51ae514', release: '20261104T221010Z-51ae514', startedAt: iso(-3 * 3_600_000) }))),
       };
-    // Experiment runnerScreens (docs/protocol/types.md RunnerInfo.screen).
-    case 'screen.set': {
-      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, "That runner can't share its screen.");
-      if (typeof p.on !== 'boolean') throw rpcError(-32602, 'on must be true or false');
-      const screen = p.on ? { state: 'starting' } : { state: 'off' };
-      runnerScreens.set(p.runnerId, screen);
-      return { screen };
-    }
-    case 'screen.open': {
-      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      if (runners.find((r) => r.id === p.runnerId)?.name === 'mac-mini') return { url: MINI_SCREEN_URL };
-      const screen = runnerScreens.get(p.runnerId);
-      if (screen?.state !== 'on') throw rpcError(-32602, "That runner's screen isn't on.");
-      const name = runners.find((r) => r.id === p.runnerId)?.name ?? p.runnerId;
-      return { url: `https://${screen.host ?? `${name}.example.ts.net`}:6901/?token=mock-screen-password` };
-    }
-    case 'screen.approve': {
-      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, "That runner can't share its screen.");
-      if (p.runnerId === SELF_RUNNER.id) return { opened: 'settings' };
-      return { threadId: SCREEN_APPROVE_THREAD };
-    }
-    case 'mock.screen': {
-      // A runner's screen as its next heartbeat would say: { runnerId, state, needs?, host? }.
-      if (!runnerScreens.has(p.runnerId)) throw rpcError(-32602, `No screen for ${p.runnerId}`);
-      const name = runners.find((r) => r.id === p.runnerId)?.name ?? p.runnerId;
-      runnerScreens.set(p.runnerId, { state: p.state, ...(p.needs ? { needs: p.needs } : {}), host: p.host ?? `${name}.example.ts.net` });
-      return { ok: true };
-    }
     case 'runners.stats': {
       // Each runner's machine figures, a little different each ask.
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
@@ -2378,9 +2661,12 @@ async function dispatch(client, method, p) {
       return projectRequest(method, p);
     // Project tasks (docs/protocol/projects.md, "Tasks"): a canned list on the
     // Threadbear demo project, kept in memory.
+    case 'tasks.activity':
     case 'tasks.list':
     case 'tasks.create':
     case 'tasks.update':
+    case 'tasks.delete':
+    case 'tasks.parseView':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       return taskRequest(method, p);
     // The Connectors gateway (docs/protocol/panels.md, "Connectors"): a made-up
@@ -2398,6 +2684,37 @@ async function dispatch(client, method, p) {
     case 'archive.search':
     case 'archive.read':
       return archiveRequest(method, p);
+    // Describing a thread to the librarian in Open Anything, with TB_MOCK_ASK.
+    case 'ask.warm':
+    case 'ask.threads':
+      return askRequest(method, p);
+    case 'connectors.shared':
+    case 'connectors.configure':
+      if (oldRunner) throw rpcError(-32601, 'Unknown method');
+      if (sharedConnectors) {
+        if (method === 'connectors.configure') {
+          const service = sharedConnectors.services.find((s) => s.id === p.id);
+          if (service && p.action === 'enable' && sharedConnectors.state !== 'remote') {
+            sharedConnectors.state = 'running';
+            Object.assign(service, { enabled: true, state: 'signed_out' });
+          }
+          if (service && p.action === 'open') service.state = 'connected';
+          // Set up with an agent: a thread that makes the user's own app.
+          if (service?.setup === 'agent' && p.action === 'setup') {
+            const made = await dispatch(client, 'threads.create', { text: `Set up ${service.title} for my agents.`, title: `Set up ${service.title}` });
+            return { ...sharedConnectors, threadId: made.thread.id, thread: made.thread };
+          }
+        }
+        return sharedConnectors;
+      }
+      return {
+        state: 'running', offered: false,
+        services: [
+          { id: 'gmail', title: 'Gmail · Personal', enabled: true, state: 'connected', message: 'Signed in' },
+          { id: 'deepwiki', title: 'DeepWiki', enabled: false, state: 'disabled' },
+        ],
+        matches: [{id:'demo',service:'Gmail · Personal',provider:'Codex',action:'List labels',evidence:'Both connections found the same 34 labels.',applied:p.action==='apply'}],
+      };
     case 'connectors.status':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       if (p.refresh) connectors = { ...connectors, checkedAt: iso() };
@@ -2512,6 +2829,16 @@ async function dispatch(client, method, p) {
       if (p.fullSync !== undefined) settings.fullSync = Boolean(p.fullSync);
       if (p.spareWeek !== undefined) settings.spareWeek = Boolean(p.spareWeek);
       if (p.quietInbox !== undefined) settings.quietInbox = Boolean(p.quietInbox);
+      if (p.prAutoFix !== undefined) settings.prAutoFix = Boolean(p.prAutoFix);
+      for (const key of ['prAutoFixAlso', 'prAutoFixNever']) {
+        if (p[key] === undefined) continue;
+        // As the runner: owners (acme), repos (acme/api) or *.
+        if (!Array.isArray(p[key]) || p[key].some((e) => typeof e !== 'string' || !/^(?:\*|[A-Za-z0-9_.][A-Za-z0-9_.-]*(?:\/(?:\*|[A-Za-z0-9_.][A-Za-z0-9_.-]*))?)$/.test(e))) {
+          throw rpcError(-32602, `${key} must be a list of up to 100 owners (acme), repos (acme/api) or *`);
+        }
+        settings[key] = [...new Set(p[key])];
+      }
+      if (p.outsideHold !== undefined) settings.outsideHold = Boolean(p.outsideHold);
       const m = p.models ?? {};
       if (m.pool !== undefined) {
         if (m.pool !== null && !poolOf(m.pool)) throw rpcError(-32602, `No pool called ${m.pool}`);
@@ -2720,8 +3047,11 @@ async function dispatch(client, method, p) {
       return { clone: moveClone ?? null };
     case 'mock.lastMove':
       return { params: lastMove ?? null };
+    case 'mock.lastSendSpeed': return lastSendSpeed;
     case 'mock.lastArchive':
       return { params: lastArchive ?? null };
+    case 'mock.asked':
+      return asked;
     case 'mock.quietArchive': {
       // The quiet inbox archived these threads today, a minute apart, the
       // first newest (docs/protocol/threads.md, "Inbox guess"). `refuse`:
@@ -2756,6 +3086,22 @@ async function dispatch(client, method, p) {
     case 'mock.releaseShares':
       shareHold?.release();
       shareHold = undefined;
+      return { ok: true };
+    case 'mock.holdMemory': {
+      let release;
+      const promise = new Promise((r) => { release = r; });
+      memoryHold = { promise, release };
+      return { ok: true };
+    }
+    case 'mock.releaseMemory':
+      memoryHold?.release();
+      memoryHold = undefined;
+      return { ok: true };
+    case 'mock.refuseMemory':
+      memoryRefuse = true;
+      return { ok: true };
+    case 'mock.revokeMemoryRunner':
+      memoryRevoked = true;
       return { ok: true };
     case 'mock.holdTokens': {
       let release;
@@ -2804,6 +3150,7 @@ async function dispatch(client, method, p) {
       return { scheduled: true, waitingFor };
     }
     case 'mock.connectors': {
+      if (p.shared) sharedConnectors = p.shared;
       // { state?, error?, services? }: replaces what connectors.status
       // answers and sends connectors.updated.
       connectors = { ...connectors, state: p.state ?? 'ok', services: Array.isArray(p.services) ? p.services : connectors.services, checkedAt: iso() };
@@ -2825,6 +3172,7 @@ async function dispatch(client, method, p) {
       if (p.launcherChanged && p.launcherStages !== false) updates.launcherStages = true;
       if (p.reinstall && typeof p.reinstall === 'object') updates.reinstall = p.reinstall;
       // Mike's releases (protocol "Mike's releases"), as given.
+      if (p.tour && typeof p.tour === 'object') updates.tour = p.tour;
       if (p.upstream && typeof p.upstream === 'object') updates.upstream = p.upstream;
       // A fork's own Swift changes (protocol "Your changes to the old app").
       if (p.swiftChanges && typeof p.swiftChanges === 'object') updates.swiftChanges = p.swiftChanges;
@@ -2913,14 +3261,6 @@ async function dispatch(client, method, p) {
       return { ok: true };
     case 'mock.restart':
       return restartNow(p);
-    case 'mock.coordinatorExperiment': {
-      if (pendingSettingsUpdates.size) await Promise.allSettled([...pendingSettingsUpdates]);
-      const experiment = settings.experiments?.find((e) => e.id === 'coordinators');
-      if (!experiment) throw rpcError(-32601, 'The coordinator fixture is off.');
-      experiment.on = Boolean(p.on);
-      if (p.notify !== false) broadcastSettings();
-      return {};
-    }
     // The runner going away with no notice first (it crashed, or was
     // stopped): the apps say they can't reach it, rather than "restarting".
     case 'mock.goAway':
@@ -3030,6 +3370,25 @@ async function dispatch(client, method, p) {
         persist(id, { type: 'assistant.text', itemId: `wake_${i}`, text: turn.reply, ts: at(clock + 3) }, turnId);
         persist(id, { type: 'turn.completed', turnId, outcome: 'completed', durationMs: 5000, ts: at(clock + 5) }, turnId);
       }
+      setStatus(id, 'idle');
+      return { thread: t.summary };
+    }
+    case 'mock.scheduleWake': {
+      // A thread its agent put to sleep until its PR watch ran, then woken
+      // by the watch's message, whose check printed tab-separated fields
+      // (thread 9390dd2c, 18 Dec 2026): the folded line drew the fields as
+      // wide gaps and a commit's whole hash.
+      const t = need(p.threadId);
+      const id = t.summary.id;
+      persist(id, { type: 'user.message', text: 'Watch the docs PR and tell me when Seth reviews it', images: [] }, 'turn_ask');
+      persist(id, { type: 'turn.started' }, 'turn_ask');
+      persist(id, { type: 'assistant.text', itemId: 'ask_m', text: 'Watching it every 30 minutes.', final: true }, 'turn_ask');
+      persist(id, { type: 'turn.completed', outcome: 'completed', durationMs: 5000, needs: 'nothing' }, 'turn_ask');
+      persist(id, { type: 'system.note', text: 'Hibernating until "Watch Cascade Delete docs PR #65178" runs, as the agent was asked to.' });
+      persist(id, { type: 'user.message', text: '[Scheduled: "Watch Cascade Delete docs PR #65178", Every 30 minutes]\n\nLook at the PR again.\n\nIts check found this:\n\n```\nPR #65178 changed: OPEN\t2\t2\t893d05f92c81ec8bd996c5aa01\n```', images: [], origin: 'schedule' }, 'turn_watch');
+      persist(id, { type: 'turn.started' }, 'turn_watch');
+      persist(id, { type: 'assistant.text', itemId: 'watch_m', text: 'Seth approved it and it merged.', final: true }, 'turn_watch');
+      persist(id, { type: 'turn.completed', outcome: 'completed', durationMs: 5000, needs: 'nothing' }, 'turn_watch');
       setStatus(id, 'idle');
       return { thread: t.summary };
     }
@@ -3771,6 +4130,12 @@ function updateReviewCount(t) {
 
 // ---------------------------------------------------------------- events
 
+function armEventWatch(t, watch) {
+  Object.assign(t.summary, { eventWatch: watch, snoozedUntil: watch.until, waitState: 'hibernating' });
+  const at = localWhen(Date.parse(watch.until), Intl.DateTimeFormat().resolvedOptions().timeZone);
+  persist(t.summary.id, { type: 'system.note', text: `Hibernating until the first match for “${watch.title}”, or ${at} at the latest.` });
+}
+
 function persist(threadId, fields, turnId) {
   const t = threads.get(threadId);
   const s = t.summary;
@@ -4323,21 +4688,82 @@ function addDemoSchedules() {
 
 // ---------------------------------------------------------------- project tasks
 
+const taskComments = [];
+function listTaskActivity(p) {
+  const threadId = 'demo_sqlite_vs_files';
+  const base = { threadId, taskId: 't_demo0006', by: 'agent', provider: 'claude', model: 'claude-opus-5-5', createdAt: threads.get(threadId)?.events.at(-1)?.ts ?? iso() };
+  const items = [
+    { ...base, id: 'comparison', kind: 'created', body: 'Created Compare SQLite and plain files' },
+    { ...base, id: 'details', kind: 'updated', body: 'Changed description · Changed links' },
+    { ...base, id: 'started', kind: 'updated', body: 'To do → In progress' },
+    { ...base, id: 'finished', kind: 'updated', body: 'In progress → Done' },
+    { ...base, id: 'reopened', kind: 'updated', body: 'Done → To do' },
+    { ...base, id: 'files', kind: 'comment', body: 'Plain files keep one thread per file and are easier to inspect.' },
+    ...taskComments,
+  ];
+  return { items: items.filter((item) => p.taskId ? item.taskId === p.taskId : item.threadId === p.threadId) };
+}
+
+// tasks.parseView (docs/protocol/task-workspace.md, "Saved views (desktop)"):
+// a few fixed sentences in place of the runner's model, so specs know what
+// comes back. Anything else reads as nothing, with the reason the runner
+// gives then.
+const PARSED_VIEWS = {
+  'high priority with no due date': { view: { name: 'High, no date', filter: { all: [
+    { field: 'priority', op: 'is', values: ['high'] },
+    { field: 'due', op: 'is', values: ['none'] },
+  ] } }, unused: [] },
+  'backlog chores due by friday': { view: { name: 'Backlog chores', filter: { all: [
+    { field: 'list', op: 'is', values: ['Backlog'] },
+    { field: 'kind', op: 'is', values: ['chore'] },
+  ] } }, unused: ['due by friday'] },
+  'everything by project': { view: { name: 'By project', filter: { all: [] }, group: 'project' }, unused: [] },
+};
+function parseView(text) {
+  const said = typeof text === 'string' ? text.trim() : '';
+  if (!said || said.length > 500) throw rpcError(-32602, 'Say what the view shows, in 1 to 500 characters.');
+  const known = PARSED_VIEWS[said.toLowerCase().replace(/[.!?]+$/, '')];
+  return known ? structuredClone(known) : { unused: [], reason: 'Nothing in that could be read as a filter.' };
+}
+
 let projectTasks;
 function demoTasks() {
   const t = (n, title, state, extra = {}) => ({
     id: `t_demo${String(n).padStart(4, '0')}`, number: n, projectId: 'p_3b1d9e20', type: 'task', title, state,
-    threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso(), updatedAt: iso(), ...extra,
+    // Added an hour apart, the highest number last, so newest-first has an order to show.
+    threadIds: [], order: n, by: 'agent', rev: 1, createdAt: iso((n - 10) * 3600000), updatedAt: iso(), ...extra,
   });
+  // A local date `days` from today, as the New task box saves one, for the
+  // Tasks button's badge (overdue and due today).
+  const day = (days) => {
+    const d = new Date(Date.now() + days * 86400000);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
   return [
     t(1, 'Pick a sidebar layout for tasks', 'todo', { type: 'question', by: 'librarian', list: 'Milestone 1', priority: 'high', options: [{ label: 'A' }, { label: 'B' }] }),
     t(2, 'Make uploads resume after a crash', 'doing', { list: 'Milestone 1', priority: 'high', kind: 'feature', details: 'Resume chunked uploads from the last acknowledged byte offset.', links: [{ title: 'Upload spec', url: 'https://example.com/upload-spec' }], threadIds: ['demo_upload_resume'] }),
     t(3, 'Resume from the last good chunk', 'done', { parentId: 't_demo0002', list: 'Milestone 1', closedAt: iso() }),
-    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug' }),
+    t(4, 'Retry with backoff', 'todo', { parentId: 't_demo0002', list: 'Milestone 1', kind: 'bug', due: day(-1) }),
     t(5, 'Relay keys', 'waiting', { list: 'Backlog', priority: 'medium', kind: 'chore', owner: { kind: 'person', name: 'Wayne' } }),
-    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'] }),
+    t(6, 'Compare SQLite and plain files', 'todo', { list: 'Backlog', priority: 'low', threadIds: ['demo_sqlite_vs_files'], due: day(0) }),
     t(7, 'Ship the release notes', 'done', { list: 'Milestone 1', closedAt: iso() }),
+    ...(process.env.TB_MOCK_TASK_READY === '1' ? [
+      t(8, 'Verify the watcher after Bruce switches hosts', 'todo', { threadIds: ['demo_sqlite_vs_files'], ready: { id: 'example-report', why: 'The migration thread confirmed the switch.', expiresAt: Date.now() + 3600000 } }),
+      t(9, 'Message the tea room when on the bus', 'todo', { list: 'Backlog', ready: { id: 'example-chat', why: 'You mentioned you’re on the bus.', inlineThreadId: 'demo_sqlite_vs_files', expiresAt: Date.now() + 3600000 } }),
+    ] : []),
   ];
+}
+// The tasks waiting to close with a thread the user archived: the ticked
+// ones are done, and none of them waits any longer.
+function closeTasksWith(threadId) {
+  const projects = new Set();
+  for (const task of tasksOf()) {
+    if (task.closing?.threadId !== threadId) continue;
+    if (task.closing.on && task.state !== 'done' && task.state !== 'dropped') Object.assign(task, { state: 'done', closedAt: iso(), updatedAt: iso(), rev: task.rev + 1 });
+    delete task.closing;
+    projects.add(task.projectId);
+  }
+  for (const projectId of projects) broadcast('tasks.updated', { projectId, tasks: tasksOf(projectId) });
 }
 function tasksOf(projectId) {
   projectTasks ??= demoTasks();
@@ -4347,17 +4773,43 @@ function tasksOf(projectId) {
 // off answers (no list, and changes refused).
 function taskRequest(method, p) {
   projectTasks ??= demoTasks();
+  if (method === 'tasks.activity') {
+    if (!process.env.TB_MOCK_TASK_WORKSPACE || process.env.TB_MOCK_TASKS_OFF) throw rpcError(-32602, 'Tasks is off here.');
+    return listTaskActivity(p);
+  }
   if (process.env.TB_MOCK_TASKS_OFF) {
     if (method === 'tasks.list') return { on: false, tasks: [] };
     throw rpcError(-32602, 'Project tasks are an experiment that is off here.');
   }
-  if (method === 'tasks.list') return { on: true, tasks: tasksOf(p.projectId) };
+  const workspace = process.env.TB_MOCK_TASK_WORKSPACE === '1';
+  if (method === 'tasks.list') return { on: true, workspace, tasks: tasksOf(p.projectId) };
+  if (method === 'tasks.parseView') {
+    if (!workspace) throw rpcError(-32601, 'Unknown method tasks.parseView');
+    return parseView(p.text);
+  }
+  // Gone for good, with everything under it (project-tasks-store.ts remove).
+  if (method === 'tasks.delete') {
+    const top = projectTasks.find((x) => x.id === p.taskId);
+    if (!top) throw rpcError(-32602, `No task ${p.taskId}.`);
+    const gone = new Set([top.id]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const x of projectTasks) if (x.parentId && gone.has(x.parentId) && !gone.has(x.id)) grew = gone.add(x.id) && true;
+    }
+    projectTasks = projectTasks.filter((x) => !gone.has(x.id));
+    broadcast('tasks.updated', { projectId: top.projectId, tasks: tasksOf(top.projectId) });
+    return { deleted: [...gone] };
+  }
   let task;
   if (method === 'tasks.create') {
-    needProject(p.projectId);
+    if (workspace) p = { ...p, projectId: p.projectId ?? p.projectIds?.[0] ?? 'unfiled' };
+    if (!workspace || p.projectId !== 'unfiled') needProject(p.projectId);
     const n = Math.max(0, ...tasksOf(p.projectId).map((x) => x.number)) + 1;
-    task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
-    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links']) {
+    task = { id: 't_' + crypto.randomBytes(5).toString('hex'), number: n, projectId: p.projectId, type: p.type ?? 'task', title: String(p.title ?? '').trim(), state: p.state ?? 'todo', threadIds: typeof p.threadId === 'string' && p.threadId ? [p.threadId] : [], order: n, by: 'you', rev: 1, createdAt: iso(), updatedAt: iso() };
+    // autoTitle and autoFields are kept so a spec can see what was left on
+    // automatic; the real runner fills those in the background instead
+    // (task-autofill.ts).
+    for (const key of ['owner', 'parentId', 'details', 'due', 'list', 'priority', 'kind', 'links', 'projectIds', 'tags', 'offer', 'autoTitle', 'autoFields']) {
       if (p[key] !== undefined && p[key] !== null) task[key] = p[key];
     }
     if (!task.title) throw rpcError(-32602, 'A task needs a title.');
@@ -4365,18 +4817,35 @@ function taskRequest(method, p) {
   } else {
     task = projectTasks.find((x) => x.id === p.taskId);
     if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
+    if (p.dismissReady && p.dismissReady === task.ready?.id) {
+      delete task.ready;
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    if (typeof p.closing === 'boolean') {
+      if (!task.closing) throw rpcError(-32602, "That task isn't waiting to close with a thread.");
+      task.closing = { ...task.closing, on: p.closing };
+      broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
+      return { task };
+    }
+    if (p.state) {
+      delete task.ready;
+      delete task.closing;
+    }
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
-    for (const key of ['title', 'type', 'state', 'owner', 'parentId', 'details', 'answer', 'due', 'list', 'priority', 'kind', 'links']) {
+    for (const key of ['title', 'type', 'state', 'owner', 'parentId', 'details', 'answer', 'due', 'list', 'priority', 'kind', 'links', 'projectIds', 'tags']) {
       if (p[key] === null) delete task[key];
       else if (p[key] !== undefined) task[key] = p[key];
     }
     if (typeof p.addThread === 'string' && p.addThread && !task.threadIds.includes(p.addThread)) {
       task.threadIds.push(p.addThread);
     }
+    if (workspace && p.removeThread) task.threadIds = task.threadIds.filter((id) => id !== p.removeThread);
     if (p.state) task.closedAt = p.state === 'done' || p.state === 'dropped' ? iso() : undefined;
     task.rev += 1;
     task.updatedAt = iso();
   }
+  if (p.comment) taskComments.push({ id: crypto.randomUUID(), taskId: task.id, body: p.comment, createdAt: task.updatedAt, by: 'you', kind: 'comment' });
   broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
   return { task };
 }
@@ -5034,6 +5503,7 @@ function addDemoHighlights() {
     };
     const home = file('mockups/home.html', homeMockup());
     const pricing = file('mockups/pricing.html', homeMockup('Pricing'));
+    file('mockups/First use/preview.html', homeMockup('First use'));
     const review = file('docs/copy-review.md', `# Copy review: home, pricing, docs
 
 The new hero is shorter, and every page now leads with what the app does.
@@ -5219,6 +5689,13 @@ function loadFixtures() {
         event.threadId = summary.id;
         if (event.images) event.images = fixPaths(event.images);
         if (event.type === 'review.updated') event.review.options = event.review.options.map((option) => ({ ...option, image: fixPaths([option.image])[0] }));
+        if (event.type === 'review.updated' && process.env.TB_MOCK_REVIEW_TABS) {
+          for (const option of event.review.options) {
+            option.question = ['A','B'].includes(option.id) ? 'Account' : 'Fallback';
+            if (option.id === 'B' || option.id === 'C') option.suggested = true;
+          }
+          delete event.review.recommended;
+        }
         if (event.type === 'review.updated' && process.env.TB_MOCK_REVIEW_NOTES) addCanvasMarks(event.review);
         return event;
       });

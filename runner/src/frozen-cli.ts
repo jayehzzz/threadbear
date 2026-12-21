@@ -28,7 +28,7 @@ export const SWEEP_MS = 30_000;
 export const QUIET_MS = 60_000;
 // Between looks at a turn that seems fine. It doubles up to the most, as a
 // quiet CLI is nearly always a long command, and sampling costs a second.
-export const MAX_GAP_MS = 5 * 60_000;
+const MAX_GAP_MS = 5 * 60_000;
 // How long after saying so a frozen CLI is stopped. Long enough to get to
 // the dialog if you're at that Mac, and nothing is lost: the session resumes.
 export const STOP_AFTER_MS = 5 * 60_000;
@@ -165,15 +165,15 @@ export class FrozenClis {
   }
 }
 
-export function frozenText(machine: string): string {
+function frozenText(machine: string): string {
   return `Claude Code is stuck opening a file on ${machine}, so this thread isn't getting anywhere. macOS is probably showing a permission prompt on that Mac's screen, or a disk isn't responding. Answer the prompt there, or give Threadbear Runner Full Disk Access in System Settings > Privacy & Security on that Mac. If nothing changes, this turn stops in ${STOP_AFTER_MS / 60_000} minutes.`;
 }
 
-export function movingText(machine: string): string {
+function movingText(machine: string): string {
   return `Claude Code on ${machine} is moving again.`;
 }
 
-export function stoppedText(machine: string): string {
+function stoppedText(machine: string): string {
   return `Stopped this turn: Claude Code stayed stuck opening a file on ${machine}, probably on a macOS permission prompt nobody answered. Answer it on that Mac's screen, or give Threadbear Runner Full Disk Access in System Settings > Privacy & Security there, then send your message again.`;
 }
 

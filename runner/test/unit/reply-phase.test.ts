@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { REPLY_FIELDS, dropsStream, moveReply, replyFields, replyOf, replyTurn, type ReplyEvent, type ReplyFields } from '../../src/reply-phase.ts';
+import { REPLY_FIELDS, dropsStream, moveReply, replyFields, replyOf, replyTurn, turnNeeds, type ReplyEvent, type ReplyFields } from '../../src/reply-phase.ts';
 import {
-  ALREADY_ENDED, ARCHIVE_ADDED, BULLETS_ONLY, ENDED, NARRATION_ONLY, SNOOZE_ADDED, endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze,
+  ALREADY_ENDED, APPROVAL_CHOICES_REQUIRED, ARCHIVE_ADDED, BULLETS_ONLY, ENDED, NARRATION_ONLY, SNOOZE_ADDED, endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze,
   endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, endTurnTaken,
   endTurnWantsReply, needsFromTool, oneReplyAccepted, oneReplyAlreadyWritten, replyWithoutRepeat, splitReplySection, summaryFromTool, summaryMarkdown,
   unreadMessageRefusal, type Needs,
@@ -170,7 +170,7 @@ const norm = (t: object) => Object.fromEntries(Object.entries(t).filter(([, v]) 
 const BULLETS = ['Fixed the build', 'Found a flaky test'];
 const CALLS: Record<string, Record<string, unknown>> = {
   oneReply: { headline: ' Fixed it ', needs: 'nothing' },
-  asks: { needs: 'you', asks: [{ question: 'Deploy it?' }] },
+  asks: { needs: 'you', asks: [{ question: 'Deploy it?', options: [{ label: 'Deploy', does: 'Publish' }, { label: 'Wait', does: 'Leave it' }] }] },
   next: { needs: 'nothing', next: ['Try the new button'] },
   bullets: { needs: 'nothing', summary: BULLETS },
   bulletsAsks: { needs: 'you', summary: BULLETS, asks: [{ action: 'Say yes' }] },
@@ -353,6 +353,24 @@ test('an unchanged field keeps its object', () => {
   replyTurn(t as unknown as Turn, { kind: 'reasoning', itemId: 'r9' });
   assert.equal(t.finalTexts, finals);
   assert.equal(t.endTurn, input);
+});
+
+test('a rejected end_turn missing approval choices or an answer description cannot become the fallback card', () => {
+  const t: T = {};
+  for (const ask of [
+    { question: 'Merge PR #407?' },
+    ...['Deploy', { label: 'Deploy' }, { label: 'Deploy', does: ' ' }].map((option) => ({ question: 'Ready?', options: [option] })),
+  ]) {
+    const input = { asks: [ask] };
+    viaModule(t, { kind: 'call', itemId: 'first', input, by: { mode: 'full' } });
+    viaModule(t, { kind: 'call', itemId: 'bad', input, by: { mode: 'full' } });
+    viaModule(t, { kind: 'result', itemId: 'first', ok: false, text: 'Invalid arguments' });
+    viaModule(t, { kind: 'result', itemId: 'bad', ok: false, text: 'options' in ask ? 'Invalid arguments' : APPROVAL_CHOICES_REQUIRED });
+    assert.equal(turnNeeds(t), undefined);
+  }
+  viaModule(t, { kind: 'call', itemId: 'ok', input: CALLS.asks, by: { mode: 'full' } });
+  viaModule(t, { kind: 'result', itemId: 'ok', ...RESULTS.replyNextYou });
+  assert.equal(turnNeeds(t)?.asks?.[0]?.action, 'Deploy it?');
 });
 
 test('a second end_turn that adds archive or snooze keeps the card taken', () => {

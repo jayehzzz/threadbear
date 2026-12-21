@@ -61,7 +61,7 @@ fetch the bytes and load them into their sealed views.
 
 | | Still | Running |
 |---|---|---|
-| Mac (GPUI) | a card with Run (no page made until then) | the side pane's sealed page view, placed in the card |
+| Mac (GPUI) | a compact clickable bar in the reply (`live_pages.rs`) | the side pane's sealed page view (`Site::page_only`, `PreviewSite::live`) |
 | iPhone | a card with Run | WKWebView, RichWebSandbox's rules, scripts on |
 | Android | WebView, scripts off, blocking network loads | scripts on |
 | Website | iframe, `sandbox=""` | `sandbox="allow-scripts"`, CSP `default-src 'none'` with inline and data: |
@@ -72,17 +72,16 @@ fetch the bytes and load them into their sealed views.
    page, checked to be markup, stored as plain bytes, with `mediaType` on
    the phone's pictures. No new request, so no parity row; the phones and
    website show a page as the picture they can't load until their slices.
-2. Mac (built): the reply's `![title](page.html)` becomes a card
-   (`desktop/gpui/src/live_pages.rs`). Run shows the page there in the side
-   pane's sealed page view (`web_panels::live_page`, a fresh token origin,
-   served only while its bytes are the ones Run was pressed for), scripts
-   on, with `worker-src blob:` added for a live page only, as three.js
-   decodes models in a worker. The view is native, so it shows only while
-   the whole card is in the transcript; partly scrolled out it hides and
-   Chromium pauses it. One runs at a time; Stop closes its view. Full size
-   (Mike, 20 Nov: "a bit small and can't be resized") moves the running
-   page into the side pane, as wide as he drags it; the card says it's
-   there, and Stop, Run on another or the pane closing stop it.
+2. Mac (built; simplified 9 Dec 2026): Mike found the inline card wasteful
+   ("almost always expand it") and picked Option A (review `9eab16e0`): the
+   reply's `![title](page.html)` draws as a compact 40 pt clickable bar
+   (`desktop/gpui/src/live_pages.rs`) showing an `• Open` accent state while
+   the page is showing in the side pane. Clicking opens or focuses the page
+   directly in the side pane (`files.rs` / `web_panels::local_page`), sealed
+   to that single file (`Site::page_only`, at most 10 MB) with scripts and
+   `worker-src blob:` on once Chromium is sandboxed. Re-clicking checks off
+   the main thread whether the file changed and reloads only when it did.
+   Passed over: preview thumbnail card (B), auto-opening in the side pane (C).
 3. iPhone (built): `ios/Threadbear/LivePageView.swift`. Run fetches the
    bytes and runs them in a WKWebView with RichWebSandbox's dead proxy,
    fresh store and link guard, a rule list of about:, data: and blob: only,

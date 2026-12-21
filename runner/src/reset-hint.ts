@@ -15,7 +15,7 @@ const OUT_PERCENT = 1;
 export const RESET_EXPIRING_MS = 3 * 24 * 60 * 60_000;
 // And how little of the week has to be left for using it then to gain
 // something: under this, a reset buys back at least 30% of a week.
-export const RESET_WORTH_PERCENT = 70;
+const RESET_WORTH_PERCENT = 70;
 
 export function resetHint(account: Pick<Account, 'usage' | 'signedOut' | 'planEnded'>, now: number): ResetHint | undefined {
   if (account.signedOut || account.planEnded) return undefined;

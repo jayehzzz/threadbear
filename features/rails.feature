@@ -19,27 +19,61 @@ Feature: The rails down the window's edges
     When I click "Threads" in the activity bar
     Then the sidebar shows the "inbox" view
 
+  # Mike picked a name under every icon from four sketches on 11 Dec, and
+  # 10 pt between buttons later that day. Even after Connectors and Runners
+  # went into Settings, the eight left need 498 points, so in the shortest
+  # window (480) they all go bare rather than only some of them.
   @rail.activity
-  Scenario: The foot of the bar opens Connectors, Runners and Updates under the threads
-    Then the activity bar has a "Connectors" button
-    And the activity bar has a "Runners" button
+  Scenario: The activity bar's buttons have their names under them, in a window with room
+    Then the activity bar's buttons have their names under them
+    When the window is short
+    Then the activity bar's buttons are bare icons
     And the activity bar has a "Updates" button
-    When I click "Runners" at the foot of the activity bar
-    Then the Runners panel is open
-    And the activity bar's "Runners" button is lit
+
+  @rail.activity
+  Scenario: The foot of the bar opens Updates under the threads
+    Then the activity bar has a "Updates" button
     When I click "Updates" at the foot of the activity bar
     Then the Updates panel is open
-    And the Runners panel is closed
+    And the activity bar's "Updates" button is lit
     When I click "Updates" at the foot of the activity bar
     Then the Updates panel is closed
 
+  # Mike asked to choose which buttons show, and when, on 19 Dec 2026, and
+  # picked a small right-click menu per button plus one Edit left bar
+  # popover of switches (B of three). Threads and Settings always show, and
+  # their right-click opens the popover straight away.
+  @rail.activity
+  Scenario: A button's right-click hides it, and Edit left bar brings it back
+    When I right-click "Recipes" in the activity bar
+    And I choose "Hide" in the menu
+    Then the activity bar has no "Recipes" button
+    When I right-click "Threads" in the activity bar
+    And I press the control "Always show Recipes"
+    Then the activity bar has a "Recipes" button
+
+  # Connectors and Runners were buttons here until 11 Dec 2026: Mike rarely
+  # opened them, so they are sections of Settings.
+  @rail.activity
+  Scenario: Connectors and Runners are in Settings, not on the bar
+    Then the activity bar has no "Connectors" button
+    And the activity bar has no "Runners" button
+    When I open Settings on "connectors"
+    Then Settings › Connectors lists "Notion: Signed in"
+    When I open Settings on "runners"
+    Then Settings › Runners says "All online"
+
+  # The gear's dot is the one thing only I can do there: sign a service back
+  # in. A gateway that can't be reached is not mine to fix, so it has none.
   @rail.dots
-  Scenario: Connectors has the accent dot while a service is signed out, and a grey one while the gateway can't be reached
-    Then the activity bar's "Connectors" button has the accent dot
+  Scenario: The Settings gear has the accent dot while a Connectors service is signed out, and its click opens Connectors
+    Then the activity bar's "Settings" button has the accent dot
+    When I click the Settings gear
+    Then Settings shows "connectors"
     When the gateway can't be reached
-    Then the activity bar's "Connectors" button has the grey dot
+    Then the activity bar's "Settings" button has no dot
     When every service on the gateway is signed in
-    Then the activity bar's "Connectors" button has no dot
+    Then the activity bar's "Settings" button has no dot
 
   @rail.dots
   Scenario: Updates has a grey dot while a CLI has a new version, and the accent one when only I can act

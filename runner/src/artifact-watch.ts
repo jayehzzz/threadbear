@@ -16,7 +16,7 @@ export const LEASE_MS = 3 * 60_000;
 // At most one "changed" a second for a page: a burst of rows is one reload.
 export const SETTLE_MS = 1_000;
 export const MAX_WATCHES = 16;
-export const MAX_VIEWS = 8;
+const MAX_VIEWS = 8;
 
 export type ArtifactWatchDeps = {
   // The page's web copy now, if it has tables and the backend can be watched;

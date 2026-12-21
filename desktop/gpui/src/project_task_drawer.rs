@@ -1,24 +1,21 @@
 //! Slide-over Linear-style inspector drawer for a selected `ProjectTask`.
-//! Opened beside the project page or coordinator Tasks tab when clicking any
+//! Opened beside the project page or its Tasks workspace when clicking any
 //! task row or board card.
 use crate::app::Threadbear;
+use crate::due_calendar;
 use crate::icons;
 use crate::project_tasks::{
-    list_color, priority_color, status_color, status_icon, TaskDetailsEdit, TaskMenuAction,
-    TaskTitleEdit,
+    list_color, priority_color, status_color, status_icon, TaskDetailsEdit, TaskTitleEdit,
 };
-use crate::sidebar::{MenuAction, MenuRow};
 use crate::style::{self, px};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Map, Value};
-use threadbear_core::project_tasks::{
-    lists_in, subtasks_of, Owner, Priority, ProjectTask, State, TaskLink, ThreadLive, WorkKind,
-};
-
-const LIST_PRESETS: [&str; 4] = ["Backlog", "Milestone 1", "Milestone 2", "Ideas"];
+use threadbear_core::inbox_priority;
+use threadbear_core::project_tasks::{subtasks_of, ProjectTask, State, TaskLink, ThreadLive};
+use threadbear_core::task_capture::{due_label, today, NaiveDate};
 
 impl Threadbear {
     /// Starts editing the selected task's title inline.
@@ -216,45 +213,59 @@ impl Threadbear {
         self.set_task_list(&task, next, cx);
     }
 
-    fn start_editing_task_due(
+    /// Opens the Due date's calendar card, or closes it when it's open.
+    fn toggle_task_due_picker(
         &mut self,
         task: &ProjectTask,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = task.due.clone().unwrap_or_default();
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("YYYY-MM-DD")
-                .default_value(current)
-        });
-        let pid = task.project_id.clone();
-        let tid = task.id.clone();
-        let sub = cx.subscribe_in(&input, window, move |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.commit_task_due(&pid, &tid, cx);
-            }
-        });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        crate::web_panels::keyboard_to_app(window);
-        self.tasks.due_input = Some((task.id.clone(), input, sub));
-        cx.notify();
-    }
-
-    fn commit_task_due(&mut self, project_id: &str, task_id: &str, cx: &mut Context<Self>) {
-        let Some((id, input, _)) = self.tasks.due_input.take() else {
+        if self.tasks.due_closed_outside.just_closed(&task.id) {
             return;
-        };
-        if id != task_id {
+        }
+        if self.tasks.due_picker.take().is_some() {
             cx.notify();
             return;
         }
-        let raw = input.read(cx).value().trim().to_owned();
-        let next = (!raw.is_empty()).then_some(raw);
+        let current = inbox_priority::due_day(task.due.as_deref());
+        let state = due_calendar::new_state(current, window, cx);
+        let pid = task.project_id.clone();
+        let tid = task.id.clone();
+        let picked = cx.subscribe_in(&state, window, move |this, _, ev, _, cx| {
+            if let Some(day) = due_calendar::picked_day(ev) {
+                this.set_task_due(&pid, &tid, Some(day), cx);
+            }
+        });
+        state
+            .update(cx, |s, _| s.focus_handle.clone())
+            .focus(window, cx);
+        crate::web_panels::keyboard_to_app(window);
+        self.tasks.due_picker = Some(due_calendar::DuePicker {
+            task_id: task.id.clone(),
+            state,
+            _picked: picked,
+        });
+        cx.notify();
+    }
+
+    /// Sets or clears a task's due date (a plain day), closing the picker.
+    fn set_task_due(
+        &mut self,
+        project_id: &str,
+        task_id: &str,
+        day: Option<NaiveDate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tasks.due_picker = None;
         let Some(task) = self.task_for(project_id, task_id) else {
             cx.notify();
             return;
         };
+        let next = day.map(|d| d.format("%Y-%m-%d").to_string());
+        if next == task.due {
+            cx.notify();
+            return;
+        }
         let mut fields = Map::new();
         fields.insert(
             "due".into(),
@@ -481,7 +492,11 @@ impl Threadbear {
                                 .with_size(px(12.))
                                 .text_color(secondary),
                         ),
-                    format!("Start a thread for #{}", task.number),
+                    if self.task_workspace_on() {
+                        format!("Draft a thread for #{}", task.number)
+                    } else {
+                        format!("Start a thread for #{}", task.number)
+                    },
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.discuss_project_task(&discuss_pid, &discuss_task, window, cx);
@@ -568,7 +583,8 @@ impl Threadbear {
                     .child(props)
                     .children(resolution_block)
                     .child(desc_block)
-                    .child(subtasks_block),
+                    .child(subtasks_block)
+                    .children(self.render_task_activity(&task, window, cx)),
             );
 
         Some(
@@ -667,6 +683,7 @@ impl Threadbear {
                     .line_height(px(21.))
                     .font_semibold()
                     .when(task.state.closed(), |s| s.text_color(faint).line_through())
+                    .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
                 "Click to rename this task",
             )
@@ -696,7 +713,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let _ = window;
         let secondary = style::secondary_text(cx);
         let prop_row = |label: &'static str, value: AnyElement| {
             h_flex()
@@ -714,6 +730,50 @@ impl Threadbear {
                 )
                 .child(h_flex().flex_1().min_w_0().items_center().child(value))
         };
+        // A value the runner's small model filled in from what was typed
+        // (task-autofill.ts): a quiet blue "auto" after it until it's changed.
+        let filling_look = crate::project_tasks::filling_look(cx);
+        let mark = |field: &str, value: AnyElement| -> AnyElement {
+            // Still on its way from the model: a pulsing grey bar where it
+            // will go (before "auto", which a guessed project already has).
+            if task.filling(field) {
+                return crate::highlights::tipped(
+                    div()
+                        .id(SharedString::from(format!("task-filling-{field}")))
+                        .child(crate::project_tasks::filling_bar(
+                            SharedString::from(format!("task-filling-bar-{field}")),
+                            match field {
+                                "projects" | "tags" => 120.,
+                                "due" => 90.,
+                                _ => 70.,
+                            },
+                            filling_look,
+                        )),
+                    "Filling in from what you wrote",
+                )
+                .into_any_element();
+            }
+            if !task.auto_filled.iter().any(|f| f == field) {
+                return value;
+            }
+            // Full width, so a value that grows (the tags box) keeps its room.
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .items_center()
+                .child(value)
+                .child(crate::highlights::tipped(
+                    div()
+                        .id(SharedString::from(format!("task-auto-{field}")))
+                        .flex_none()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(hsla(213. / 360., 0.85, 0.68, 0.95))
+                        .child("auto"),
+                    "Filled in from what you wrote. Change it to make it yours",
+                ))
+                .into_any_element()
+        };
 
         v_flex()
             .w_full()
@@ -721,16 +781,74 @@ impl Threadbear {
             .pb(px(14.))
             .border_b_1()
             .border_color(style::hairline(cx))
-            .child(prop_row("List", self.render_prop_list(task, cx)))
-            .child(prop_row("Type", self.render_prop_type(task, cx)))
+            .when(self.task_workspace_on(), |el| {
+                el.child(prop_row(
+                    "Projects",
+                    mark("projects", self.render_task_memberships(task, cx)),
+                ))
+                .child(prop_row(
+                    "Tags",
+                    mark("tags", self.render_task_tags(task, window, cx)),
+                ))
+            })
+            .child(prop_row(
+                "List",
+                h_flex()
+                    .gap(px(6.))
+                    .child(mark("list", self.render_prop_list(task, cx)))
+                    .when(
+                        self.task_workspace_on()
+                            && task.state == State::Todo
+                            && task.list.as_deref() != Some("Up next")
+                            && !task.is_question(),
+                        |el| {
+                            let selected = task.clone();
+                            el.child(
+                                crate::highlights::tipped(
+                                    div()
+                                        .id("task-plan-next")
+                                        .rounded(px(5.))
+                                        .px(px(6.))
+                                        .py(px(3.))
+                                        .cursor_pointer()
+                                        .bg(style::chip_fill(cx))
+                                        .text_color(style::link_text(cx))
+                                        .text_size(px(style::size::DETAIL))
+                                        .child("Up next"),
+                                    "Move to Up next without starting a thread",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.set_task_list(
+                                            &selected,
+                                            Some("Up next".to_owned()),
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                        },
+                    )
+                    .into_any_element(),
+            ))
+            .child(prop_row(
+                "Type",
+                mark("kind", self.render_prop_type(task, cx)),
+            ))
             .child(prop_row(
                 "Status",
                 self.render_prop_status(task, status, cx),
             ))
-            .child(prop_row("Priority", self.render_prop_priority(task, cx)))
+            .child(prop_row(
+                "Priority",
+                mark("priority", self.render_prop_priority(task, cx)),
+            ))
             .child(prop_row("Owner", self.render_prop_owner(task, cx)))
             .child(prop_row("Threads", self.render_prop_threads(task, cx)))
-            .child(prop_row("Due date", self.render_prop_due(task, cx)))
+            .child(prop_row(
+                "Due date",
+                mark("due", self.render_prop_due(task, cx)),
+            ))
             .child(prop_row("Links", self.render_prop_links(task, cx)))
             .into_any_element()
     }
@@ -784,13 +902,6 @@ impl Threadbear {
         } else {
             let pid = task.project_id.clone();
             let tid = task.id.clone();
-            let existing_lists = lists_in(self.tasks_for(&task.project_id));
-            let mut choices: Vec<String> = existing_lists;
-            for preset in LIST_PRESETS {
-                if !choices.iter().any(|c| c.eq_ignore_ascii_case(preset)) {
-                    choices.push(preset.to_owned());
-                }
-            }
             let current_list = task.list.clone();
             let chip_label = current_list.clone().unwrap_or_else(|| "None".to_owned());
             let chip_dot = current_list.as_deref().map(|l| list_color(l, cx));
@@ -827,40 +938,10 @@ impl Threadbear {
                 "Change this task's list",
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                let mut rows: Vec<MenuRow> = choices
-                    .iter()
-                    .map(|name| {
-                        MenuRow::item(
-                            name.clone(),
-                            "tag",
-                            MenuAction::ProjectTask(TaskMenuAction::SetList {
-                                project_id: pid.clone(),
-                                task_id: tid.clone(),
-                                list: Some(name.clone()),
-                            }),
-                        )
-                    })
-                    .collect();
-                rows.push(MenuRow::separator());
-                rows.push(MenuRow::item(
-                    "New list…",
-                    "plus",
-                    MenuAction::ProjectTask(TaskMenuAction::PromptCustomList {
-                        project_id: pid.clone(),
-                        task_id: tid.clone(),
-                    }),
-                ));
-                if current_list.is_some() {
-                    rows.push(MenuRow::item(
-                        "Clear list",
-                        "xmark",
-                        MenuAction::ProjectTask(TaskMenuAction::SetList {
-                            project_id: pid.clone(),
-                            task_id: tid.clone(),
-                            list: None,
-                        }),
-                    ));
-                }
+                let Some(task) = this.task_for(&pid, &tid) else {
+                    return;
+                };
+                let rows = this.task_list_rows(&task);
                 let at = ev.position();
                 this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
             }))
@@ -878,8 +959,7 @@ impl Threadbear {
         } else {
             ("checklist", "Task")
         };
-        let pid_type = task.project_id.clone();
-        let tid_type = task.id.clone();
+        let type_task = task.clone();
         crate::highlights::tipped(
             h_flex()
                 .id("task-prop-type")
@@ -904,42 +984,7 @@ impl Threadbear {
             "Change task type",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let mut rows: Vec<MenuRow> = WorkKind::ALL
-                .iter()
-                .map(|&wk| {
-                    MenuRow::item(
-                        wk.label(),
-                        wk.symbol(),
-                        MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                            project_id: pid_type.clone(),
-                            task_id: tid_type.clone(),
-                            kind: Some(wk),
-                            is_question: false,
-                        }),
-                    )
-                })
-                .collect();
-            rows.push(MenuRow::item(
-                "Task",
-                "checklist",
-                MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                    project_id: pid_type.clone(),
-                    task_id: tid_type.clone(),
-                    kind: None,
-                    is_question: false,
-                }),
-            ));
-            rows.push(MenuRow::separator());
-            rows.push(MenuRow::item(
-                "Question",
-                "questionmark.circle",
-                MenuAction::ProjectTask(TaskMenuAction::SetWorkKind {
-                    project_id: pid_type.clone(),
-                    task_id: tid_type.clone(),
-                    kind: None,
-                    is_question: true,
-                }),
-            ));
+            let rows = crate::task_row_menu::type_rows(&type_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -953,8 +998,7 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hover = style::hover_fill(cx);
-        let pid_st = task.project_id.clone();
-        let tid_st = task.id.clone();
+        let status_task = task.clone();
         crate::highlights::tipped(
             h_flex()
                 .id("task-prop-status")
@@ -975,27 +1019,7 @@ impl Threadbear {
             "Change task status",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let choices = [
-                (State::Todo, "To do", "circle"),
-                (State::Doing, "In progress", "task.progress"),
-                (State::Waiting, "Waiting", "circle.dashed"),
-                (State::Done, "Done", "checkmark.circle.fill"),
-                (State::Dropped, "Dropped", "minus.circle"),
-            ];
-            let rows = choices
-                .into_iter()
-                .map(|(state, label, sym)| {
-                    MenuRow::item(
-                        label,
-                        sym,
-                        MenuAction::ProjectTask(TaskMenuAction::SetState {
-                            project_id: pid_st.clone(),
-                            task_id: tid_st.clone(),
-                            state,
-                        }),
-                    )
-                })
-                .collect();
+            let rows = crate::task_row_menu::status_rows(&status_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -1005,8 +1029,7 @@ impl Threadbear {
     fn render_prop_priority(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
-        let pid_pri = task.project_id.clone();
-        let tid_pri = task.id.clone();
+        let priority_task = task.clone();
         let has_pri = task.priority.is_some();
         crate::highlights::tipped(
             h_flex()
@@ -1040,32 +1063,7 @@ impl Threadbear {
             "Change priority",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let mut rows: Vec<MenuRow> = Priority::ALL
-                .iter()
-                .map(|&p| {
-                    MenuRow::item(
-                        p.label(),
-                        p.symbol(),
-                        MenuAction::ProjectTask(TaskMenuAction::SetPriority {
-                            project_id: pid_pri.clone(),
-                            task_id: tid_pri.clone(),
-                            priority: Some(p),
-                        }),
-                    )
-                })
-                .collect();
-            if has_pri {
-                rows.push(MenuRow::separator());
-                rows.push(MenuRow::item(
-                    "None",
-                    "minus",
-                    MenuAction::ProjectTask(TaskMenuAction::SetPriority {
-                        project_id: pid_pri.clone(),
-                        task_id: tid_pri.clone(),
-                        priority: None,
-                    }),
-                ));
-            }
+            let rows = crate::task_row_menu::priority_rows(&priority_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -1075,8 +1073,7 @@ impl Threadbear {
     fn render_prop_owner(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
-        let pid_own = task.project_id.clone();
-        let tid_own = task.id.clone();
+        let owner_task = task.clone();
         let owner_label = task
             .owner
             .as_ref()
@@ -1107,36 +1104,7 @@ impl Threadbear {
             "Change owner",
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-            let rows = vec![
-                MenuRow::item(
-                    "You",
-                    "person.2",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: Some(Owner::You),
-                    }),
-                ),
-                MenuRow::item(
-                    "Agent",
-                    "sparkles",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: Some(Owner::Agent),
-                    }),
-                ),
-                MenuRow::separator(),
-                MenuRow::item(
-                    "Unassigned",
-                    "minus",
-                    MenuAction::ProjectTask(TaskMenuAction::SetOwner {
-                        project_id: pid_own.clone(),
-                        task_id: tid_own.clone(),
-                        owner: None,
-                    }),
-                ),
-            ];
+            let rows = crate::task_row_menu::owner_rows(&owner_task);
             let at = ev.position();
             this.open_menu(None, rows, point(at.x, at.y + px(12.)), false, window, cx);
         }))
@@ -1148,16 +1116,29 @@ impl Threadbear {
         let secondary = style::secondary_text(cx);
         let hover = style::hover_fill(cx);
         let link_color = style::link_text(cx);
-        let mut threads_wrap = h_flex().flex_wrap().gap(px(5.)).items_center();
+        let workspace = self.task_workspace_on();
+        // Even in the narrowest dock the unlink button needs its own space.
+        // The title takes the remainder and truncates inside the chip.
+        let mut threads_wrap = if workspace {
+            v_flex().w_full().min_w_0().gap(px(5.)).items_start()
+        } else {
+            h_flex().flex_wrap().gap(px(5.)).items_center()
+        };
         for (i, tid) in task.thread_ids.iter().enumerate() {
-            let Some(summary) = self.threads.get(tid) else {
+            let summary = self.threads.get(tid);
+            if summary.is_none() && !self.task_workspace_on() {
                 continue;
-            };
-            let title = if summary.title.is_empty() {
-                "Untitled".to_owned()
-            } else {
-                summary.title.clone()
-            };
+            }
+            let title = summary.map_or_else(
+                || format!("Unavailable thread · {tid}"),
+                |t| {
+                    if t.title.is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        t.title.clone()
+                    }
+                },
+            );
             let live = self.task_thread_live(tid).unwrap_or(ThreadLive::Idle);
             let dot_color = match live {
                 ThreadLive::NeedsYou => style::needs_you(cx),
@@ -1165,14 +1146,16 @@ impl Threadbear {
                 ThreadLive::Idle => faint,
             };
             let open_id = tid.clone();
-            threads_wrap = threads_wrap.child(
+            let thread_label = if summary.is_some() {
                 crate::highlights::tipped(
                     h_flex()
                         .id(("task-drawer-thread", i))
                         .role(Role::Button)
                         .gap(px(5.))
                         .items_center()
-                        .max_w(px(180.))
+                        .min_w_0()
+                        .when(workspace, |el| el.flex_1())
+                        .when(!workspace, |el| el.max_w(px(180.)))
                         .px(px(7.))
                         .py(px(3.))
                         .rounded(px(5.))
@@ -1194,8 +1177,61 @@ impl Threadbear {
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.open_thread_from_page(open_id.clone(), window, cx);
-                })),
-            );
+                }))
+                .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .when(workspace, |el| el.flex_1())
+                    .when(!workspace, |el| el.max_w(px(180.)))
+                    .truncate()
+                    .text_size(px(style::size::SMALL))
+                    .text_color(faint)
+                    .child(title.clone())
+                    .into_any_element()
+            };
+            let mut row = h_flex()
+                .min_w_0()
+                .when(workspace, |el| el.w_full())
+                .gap(px(3.))
+                .child(thread_label);
+            if self.task_workspace_on() {
+                let task_id = task.id.clone();
+                let project_id = task.project_id.clone();
+                let unlink = tid.clone();
+                row = row.child(
+                    crate::highlights::tipped(
+                        div()
+                            .id(("unlink-task-thread", i))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .p(px(4.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(
+                                icons::symbol("xmark")
+                                    .with_size(px(10.))
+                                    .text_color(secondary),
+                            ),
+                        format!("Unlink {title} from this task"),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            let Some(current) = this.task_for(&project_id, &task_id) else {
+                                return;
+                            };
+                            let fields = Map::from_iter([("removeThread".into(), json!(unlink))]);
+                            this.patch_project_task(
+                                &current,
+                                |t| t.thread_ids.retain(|id| id != &unlink),
+                                fields,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+            threads_wrap = threads_wrap.child(row);
         }
         let spawn_task = task.clone();
         let spawn_pid = task.project_id.clone();
@@ -1204,7 +1240,12 @@ impl Threadbear {
                 div()
                     .id("task-prop-add-thread")
                     .role(Role::Button)
-                    .size(px(22.))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .gap(px(4.))
+                    .when(self.task_workspace_on(), |el| {
+                        el.text_size(px(style::size::DETAIL)).child("Draft thread…")
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1219,7 +1260,11 @@ impl Threadbear {
                             .with_size(px(10.))
                             .text_color(secondary),
                     ),
-                format!("Start a linked thread for #{}", task.number),
+                if self.task_workspace_on() {
+                    format!("Draft a linked thread for #{}", task.number)
+                } else {
+                    format!("Start a linked thread for #{}", task.number)
+                },
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.discuss_project_task(&spawn_pid, &spawn_task, window, cx);
@@ -1231,86 +1276,109 @@ impl Threadbear {
     fn render_prop_due(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
-        if let Some((_, input, _)) = self
-            .tasks
-            .due_input
-            .as_ref()
-            .filter(|(id, _, _)| id == &task.id)
-        {
-            let input = input.clone();
-            let pid = task.project_id.clone();
-            let tid = task.id.clone();
+        let day = inbox_priority::due_day(task.due.as_deref());
+        let label = match (day, task.due.as_deref()) {
+            (Some(d), _) => due_label(d, today()),
+            (None, Some(raw)) => raw.to_owned(),
+            (None, None) => "Add due date".to_owned(),
+        };
+        let has_due = task.due.is_some();
+        let open_task = task.clone();
+        let chip = crate::highlights::tipped(
             h_flex()
-                .w_full()
+                .id("task-prop-due")
+                .role(Role::Button)
                 .gap(px(5.))
                 .items_center()
-                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.tasks.due_input = None;
-                        cx.notify();
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(div().flex_1().min_w_0().child(Input::new(&input).small()))
+                .px(px(7.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .bg(style::chip_fill(cx))
+                .border_1()
+                .border_color(style::card_border(cx))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .text_size(px(style::size::SMALL))
+                .text_color(if has_due {
+                    cx.theme().foreground
+                } else {
+                    faint
+                })
                 .child(
-                    crate::highlights::tipped(
-                        div()
-                            .id("task-due-save")
-                            .role(Role::Button)
-                            .px(px(6.))
-                            .py(px(3.))
-                            .rounded(px(5.))
-                            .bg(style::button_fill(cx))
-                            .cursor_pointer()
-                            .text_size(px(style::size::SMALL))
-                            .child("Set"),
-                        "Save due date",
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            this.commit_task_due(&pid, &tid, cx);
-                        },
-                    )),
+                    icons::symbol("calendar")
+                        .with_size(px(11.))
+                        .text_color(faint),
                 )
-                .into_any_element()
-        } else {
-            let due_task = task.clone();
-            let due_text = task
-                .due
-                .as_deref()
-                .map(|d| d.split('T').next().unwrap_or(d).to_owned())
-                .unwrap_or_else(|| "Set date".to_owned());
-            let has_due = task.due.is_some();
-            crate::highlights::tipped(
-                h_flex()
-                    .id("task-prop-due")
-                    .role(Role::Button)
-                    .gap(px(5.))
-                    .items_center()
-                    .px(px(7.))
-                    .py(px(3.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .text_size(px(style::size::SMALL))
-                    .text_color(if has_due {
-                        cx.theme().foreground
-                    } else {
-                        faint
-                    })
-                    .child(
-                        icons::symbol("calendar")
-                            .with_size(px(11.))
-                            .text_color(faint),
+                .child(label)
+                .when(has_due, |el| {
+                    let pid = task.project_id.clone();
+                    let tid = task.id.clone();
+                    el.child(
+                        crate::highlights::tipped(
+                            div()
+                                .id("task-prop-due-clear")
+                                .role(Role::Button)
+                                .ml(px(2.))
+                                .px(px(2.))
+                                .rounded(px(3.))
+                                .hover(move |s| s.bg(hover))
+                                .child(icons::symbol("xmark").with_size(px(9.)).text_color(faint)),
+                            "Clear the due date",
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.set_task_due(&pid, &tid, None, cx);
+                            },
+                        )),
                     )
-                    .child(due_text),
-                "Set or clear due date",
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.start_editing_task_due(&due_task, window, cx);
+                }),
+            if has_due {
+                "Change the due date"
+            } else {
+                "Set a due date"
+            },
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.toggle_task_due_picker(&open_task, window, cx);
+        }));
+        let Some(picker) = self
+            .tasks
+            .due_picker
+            .as_ref()
+            .filter(|p| p.task_id == task.id)
+        else {
+            return chip.into_any_element();
+        };
+        let me = cx.entity().downgrade();
+        let pid = task.project_id.clone();
+        let tid = task.id.clone();
+        let pick = move |day: Option<NaiveDate>, _: &mut Window, cx: &mut App| {
+            me.update(cx, |this, cx| this.set_task_due(&pid, &tid, day, cx))
+                .ok();
+        };
+        let close_tid = task.id.clone();
+        let card = div()
+            .id("task-due-picker")
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.tasks.due_picker = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
             }))
+            .on_mouse_down_out(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                if this.tasks.due_picker.take().is_some() {
+                    this.tasks.due_closed_outside.note(&close_tid);
+                    cx.notify();
+                }
+            }))
+            .child(due_calendar::card(&picker.state, day, pick, cx));
+        div()
+            .relative()
+            .child(chip)
+            .child(crate::chips::under(24., card.into_any_element()))
             .into_any_element()
-        }
     }
 
     fn render_prop_links(&self, task: &ProjectTask, cx: &mut Context<Self>) -> AnyElement {
@@ -1719,10 +1787,11 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let kids: Vec<ProjectTask> = subtasks_of(self.tasks_for(&task.project_id), &task.id)
-            .into_iter()
-            .cloned()
-            .collect();
+        let kids: Vec<ProjectTask> =
+            subtasks_of(self.storage_tasks_for(&task.project_id), &task.id)
+                .into_iter()
+                .cloned()
+                .collect();
         let secondary = style::secondary_text(cx);
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);

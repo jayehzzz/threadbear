@@ -77,23 +77,6 @@ pub(crate) fn step(
                 f32::from(size.height) as i32
             )))
         }
-        "runners-front" => {
-            crate::runners_panel::automation(app, &json!({ "show": true }), window, cx)?;
-            #[cfg(target_os = "macos")]
-            if let Some(native) = crate::window_menu::ns_window(window) {
-                native.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-            }
-            cx.activate(true);
-            window.activate_window();
-            window.render_frame(cx);
-            let bounds = window.window_bounds().get_bounds();
-            Ok(json!(format!(
-                "ok {} {} {}",
-                window_number(window),
-                f32::from(bounds.origin.x) as i32,
-                f32::from(bounds.origin.y) as i32
-            )))
-        }
         "point" => point_command(cmd, window, cx),
         other => Err(format!("unknown compatibility command {other}")),
     }

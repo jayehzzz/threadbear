@@ -9,9 +9,13 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 fn draw(svg: &[u8], cap: Option<u64>) -> (Option<i32>, Vec<u8>) {
+    draw_as(svg, cap, "1")
+}
+
+fn draw_as(svg: &[u8], cap: Option<u64>, mode: &str) -> (Option<i32>, Vec<u8>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_threadbear-gpui"));
     command
-        .args(["--threadbear-draw-svg", "1"])
+        .args(["--threadbear-draw-svg", mode])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -56,4 +60,37 @@ fn a_picture_taking_more_than_its_share_ends_the_process() {
     let (code, answer) = draw(svg, Some(1 << 20));
     assert_eq!(code, Some(3));
     assert!(answer.is_empty());
+}
+
+#[test]
+fn composer_preview_preserves_colour_and_transparency() {
+    let (_, png) = draw_as(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><rect width="10" height="10" fill="red"/></svg>"#, None, "preview");
+    let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(image.dimensions(), (1200, 600));
+    assert_eq!(image.get_pixel(100, 100).0, [255, 0, 0, 255]);
+    assert_eq!(image.get_pixel(900, 100).0[3], 0);
+}
+
+#[test]
+fn preview_fits_both_wide_and_tall_artwork() {
+    for (width, height, size) in [(2400, 1, (1200, 1)), (10, 20, (600, 1200))] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="100%" height="100%" fill="red"/></svg>"#
+        );
+        let (_, png) = draw_as(svg.as_bytes(), None, "preview");
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), size);
+    }
+}
+
+#[test]
+fn no_composer_preview_for_an_unreadable_or_unsupported_svg() {
+    for source in [
+        b"not a drawing".as_slice(),
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="other.png"/></svg>"#,
+    ] {
+        assert!(draw_as(source, None, "preview").1.is_empty());
+    }
 }

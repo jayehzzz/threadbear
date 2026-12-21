@@ -11,7 +11,7 @@ import { phoneReview } from '../../src/phone-reviews.ts';
 
 // Real runner -> real backend validators -> phone command -> runner. Only
 // the model, clock, storage and network are fakes; no private thread data.
-export async function phoneReviewScenario() {
+export async function phoneReviewScenario(tabbed = false) {
   const owner = 'review-owner', token = 'review-phone';
   process.env.RUNNER_KEY = owner;
   delete process.env.RUNNER_KEY_NEXT;
@@ -24,9 +24,11 @@ export async function phoneReviewScenario() {
   h.adapter.last.init();
   const file = path.join(h.home, 'preview.png');
   fs.writeFileSync(file, makePng(120, 80));
-  const review = h.runner.createReview(thread.id, { title: 'Layout', recommended: 'A', options: [
-    { id: 'A', title: 'First', path: file, shots: [{ path: file, title: 'Detail' }] },
-    { id: 'Café', title: 'Today', path: file, reference: true },
+  if (tabbed) fs.writeFileSync(path.join(h.home,'runner.json'),JSON.stringify({experiments:{multiReview:true}}));
+  const review = h.runner.createReview(thread.id, { title: 'Layout', ...(tabbed ? {} : {recommended:'A'}), options: [
+    ...(tabbed ? [{id:'B',title:'Dark',path:file,question:'Theme',suggested:true}] : []),
+    { id: 'A', ...(tabbed ? {question:'Layout',suggested:true} : {}), title: 'First', path: file, shots: [{ path: file, title: 'Detail' }] },
+    { id: 'Café', ...(tabbed ? {question:'Layout'} : {}), title: 'Today', path: file, reference: true },
   ] }).review;
   h.adapter.last.result();
   let push: ((value: unknown) => void) | undefined;
@@ -86,7 +88,11 @@ export async function phoneReviewScenario() {
     assert.equal((await request('respondReview', { reviewId: review.id, revision: 0, draft: { pickedId: 'Café', notes: [] } })).state, 'failed');
     const saved = h.runner.saveReview(thread.id, review.id, 0, { notes: { A: 'Saved on the Mac' } }).review;
     assert.equal((await request('respondReview', { reviewId: review.id, revision: 0, draft: { pickedId: 'A', notes: [] } })).state, 'failed');
-    const response = { pickedIds: ['A'], notes: [{ id: 'Café', text: 'Keep its spacing' }], reply: 'Build the first one' };
+    if (tabbed) {
+      assert.equal(JSON.parse(read.result).review.options[0].title,'Theme · Dark ★');
+      assert.equal((await request('respondReview',{reviewId:review.id,revision:saved.revision,draft:{pickedIds:['A'],notes:[]}})).state,'failed');
+    }
+    const response = { pickedIds: tabbed ? ['A','B'] : ['A'], notes: [{ id: 'Café', text: 'Keep its spacing' }], reply: 'Build the first one' };
     assert.equal((await request('respondReview', { reviewId: review.id, revision: saved.revision, draft: response })).state, 'done');
     const count = () => h.runner.events(thread.id, {}).events.filter(e => e.type === 'user.message' && e.reviewId === review.id).length;
     const before = count();

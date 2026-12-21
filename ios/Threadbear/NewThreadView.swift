@@ -56,12 +56,12 @@ struct NewThreadView: View {
                         // below stay live, as start() reads them once the photos are up.
                         .disabled(starting != nil)
 
-                    if model.canChooseRunner || !models.isEmpty {
+                    if model.canPickStartTarget || !models.isEmpty {
                         chipBar
                     }
 
-                    if let offline = offlineText {
-                        Label("\(offline). It'll start when it's back.", systemImage: "moon.zzz")
+                    if let hint = queueHint {
+                        Label(hint, systemImage: model.connected ? "moon.zzz" : "icloud.slash")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 14)
@@ -75,13 +75,27 @@ struct NewThreadView: View {
                 .padding(.bottom, 24)
             }
             .scrollDismissesKeyboard(.interactively)
+            // Dictating: the drawer comes up from the bottom of the sheet, with
+            // the waveform and a Stop the full width, as in a thread (18 Dec).
+            .safeAreaInset(edge: .bottom) {
+                if hearing {
+                    DictationDrawer(dictation: dictation)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.bar)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.25), value: hearing)
+            // A swipe down would close the sheet and drop what Whisper heard.
+            .interactiveDismissDisabled(hearing)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("New thread")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear(perform: pickRunner)
-            .onChange(of: model.runners) { pickRunner() }
+            .onChange(of: model.startTargets) { pickRunner() }
             // The backend's API version can come after the sheet's up.
-            .onChange(of: model.canChooseRunner) { pickRunner() }
+            .onChange(of: model.canPickStartTarget) { pickRunner() }
             .onChange(of: runnerId) {
                 // Switching runners resets pool/account/model if they don't exist on the new runner.
                 let runner = chosenRunner
@@ -155,16 +169,22 @@ struct NewThreadView: View {
                     if starting != nil { ProgressView() } else {
                         // Not with a photo still on its way, which would be left behind.
                         // Nor with Whisper still to type out what was said.
-                        Button("Start", action: start)
+                        Button(queueHint == nil || (!model.connected && !photos.isEmpty) ? "Start" : "Queue", action: start)
                             .fontWeight(.semibold)
                             .disabled((words.message.isEmpty && photos.isEmpty) || adding > 0
-                                      || dictation.holdsWords)
+                                      || dictation.holdsWords || (!model.connected && !photos.isEmpty))
                     }
                 }
             }
             .onAppear { Dictation.prepare() }
             .onDisappear { dictation.close() }
             #if DEBUG
+            // For sim-shots.sh: the drawer, as the simulator has no one talking.
+            .task {
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("-ThreadbearDictating") { dictation.fakeListening() }
+                if args.contains("-ThreadbearTypingOut") { dictation.fakeTypingOut() }
+            }
             .onChange(of: model.clipTyped) { if let typed = model.clipTyped { text = typed } }
             .onChange(of: model.clipStartTaps) { start() }
             #endif
@@ -177,6 +197,8 @@ struct NewThreadView: View {
             }
         }
     }
+
+    private var hearing: Bool { dictation.isListening || dictation.isTranscribing }
 
     private var promptCard: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -224,7 +246,7 @@ struct NewThreadView: View {
     private var chipBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                if model.canChooseRunner {
+                if model.canPickStartTarget {
                     runnerChip
                 }
                 if !models.isEmpty {
@@ -247,9 +269,9 @@ struct NewThreadView: View {
                     Label("Automatic", systemImage: "checkmark")
                 }
             }
-            ForEach(model.runners) { runner in
+            ForEach(model.startTargets) { runner in
                 let online = runner.isOnline(at: model.now)
-                let label = online ? runner.name : "\(runner.name), offline"
+                let label = online || !model.connected ? runner.name : "\(runner.name), offline"
                 Button {
                     runnerId = runner.runnerId
                 } label: {
@@ -283,17 +305,23 @@ struct NewThreadView: View {
         .accessibilityLabel("Runner: \(chosenRunner?.name ?? "Automatic")")
     }
 
-    private var models: [PhoneModelChoice] { model.newThreadModels(on: model.canChooseRunner ? runnerId : nil) }
-    private var chosenRunner: PhoneRunner? { model.runners.first { $0.runnerId == runnerId } }
+    private var models: [PhoneModelChoice] { model.newThreadModels(on: model.canPickStartTarget ? runnerId : nil) }
+    private var chosenRunner: PhoneRunner? { model.startTargets.first { $0.runnerId == runnerId } }
     private var pickerContext: ModelPickerContext {
-        model.newThreadPickerContext(settings: settings, runnerId: model.canChooseRunner ? runnerId : nil)
+        model.newThreadPickerContext(settings: settings, runnerId: model.canPickStartTarget ? runnerId : nil)
     }
 
     /// With a runner picked, whether that one's asleep; otherwise whether they all are.
-    private var offlineText: String? {
-        guard model.canChooseRunner, let runner = chosenRunner else { return model.offlineText }
-        guard !runner.isOnline(at: model.now) else { return nil }
-        return "\(runner.name) offline since \(RelativeTime.clock(runner.lastSeenAt, now: model.now))"
+    private var queueHint: String? {
+        if !model.connected {
+            if !photos.isEmpty { return "Photos and videos need a connection." }
+            if model.canQueueText { return "Queue saves this on your phone. Threadbear will send it when the app reconnects." }
+            return nil
+        }
+        if let runner = chosenRunner ?? (model.startTargets.count == 1 ? model.startTargets.first : nil) {
+            return runner.isOnline(at: model.now) ? nil : "This thread will start when \(runner.name) comes online. You can close the app once it’s queued."
+        }
+        return model.offlineText.map { "\($0). It’ll start when it’s back." }
     }
 
     /// The first runner online in Mike's order, once the runners are in.
@@ -301,13 +329,13 @@ struct NewThreadView: View {
     private func pickRunner() {
         // Down to one runner (one revoked meanwhile, say): back to the
         // backend's choice, and to a model that one has.
-        guard model.canChooseRunner else {
+        guard model.canPickStartTarget else {
             runnerId = nil
             return
         }
-        if let runnerId, model.runners.contains(where: { $0.runnerId == runnerId }) { return }
+        if let runnerId, model.startTargets.contains(where: { $0.runnerId == runnerId }) { return }
         // Gone from the list: picked afresh, or the backend's choice.
-        runnerId = NewThreadChoices.runner(model.runners, now: model.now)?.runnerId
+        runnerId = NewThreadChoices.runner(model.startTargets, now: model.now)?.runnerId
     }
 
     private func start() {
@@ -325,7 +353,7 @@ struct NewThreadView: View {
                 try Task.checkCancellation()
                 // Picked now if the sheet never got to (the runners or the
                 // API version came in as Start was tapped).
-                if model.canChooseRunner, runnerId == nil { pickRunner() }
+                if model.canPickStartTarget, runnerId == nil { pickRunner() }
                 // Taken once: the chips can still change while the request goes.
                 let resolved = pickerContext.resolvedNewThreadSettings(draft: settings)
                 let wireSettings = model.canChangeThreadSettings
@@ -334,7 +362,7 @@ struct NewThreadView: View {
                 let draft = NewThreadDraft(
                     text: typed,
                     photos: photos,
-                    runnerId: model.canChooseRunner ? runnerId : nil,
+                    runnerId: model.canPickStartTarget ? runnerId : (model.canQueueText && photos.isEmpty ? model.startTargets.first?.runnerId : nil),
                     poolId: wireSettings.poolId,
                     accountId: wireSettings.accountId,
                     provider: wireSettings.provider,
@@ -342,6 +370,12 @@ struct NewThreadView: View {
                     effort: wireSettings.effort
                 )
                 guard let backend = model.liveBackend(forPairing: pairingEpoch) else { throw TransportError.server("Not connected.") }
+                if photos.isEmpty, model.canQueueText {
+                    let id = try model.queueText(message, draft: draft)
+                    onStarted(id)
+                    dismiss()
+                    return
+                }
                 let commandId = try await backend.create(text: message, runnerId: draft.runnerId, cwd: nil, images: images,
                                                          videos: videos, settings: wireSettings)
                 try Task.checkCancellation()

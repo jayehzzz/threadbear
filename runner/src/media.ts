@@ -73,8 +73,9 @@ export function sniffImage(buf: Buffer): ImageInfo | null {
 }
 
 // An MP4 or QuickTime file's type and picture size, which the phone lays out
-// from as it does a picture's. The size is optional: a file can have it
-// anywhere, or not in a way this finds, and the phone then gets it on loading.
+// from as it does a picture's. The size is optional here (a design review's
+// clip, read from its first megabyte, may not have it); a reply's video
+// isn't sent without one (video-budget.ts).
 export function sniffVideo(buf: Buffer): ImageInfo | null {
   if (buf.length < 12 || buf.toString('ascii', 4, 8) !== 'ftyp') return null;
   const brand = buf.toString('ascii', 8, 12);
@@ -184,7 +185,7 @@ export function sniffAudio(buf: Buffer, name = ''): ImageInfo | null {
 
 // Where an ID3v2 tag ends: undefined with no tag, null for one that's
 // malformed (or claims "ID3" and isn't one).
-export function id3End(buf: Buffer): number | undefined | null {
+function id3End(buf: Buffer): number | undefined | null {
   if (buf.length < 10 || buf.toString('ascii', 0, 3) !== 'ID3') return undefined;
   const version = buf[3]!;
   if (version < 2 || version > 4 || buf[4] === 0xff) return null;

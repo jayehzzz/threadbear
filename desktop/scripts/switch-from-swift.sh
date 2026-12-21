@@ -21,8 +21,10 @@
 #    starts), so setup run again after a pull leaves it current rather than
 #    the app building it in the background minutes later (Tinker Desk's
 #    second account, 19 Nov 2026).
-# 2. Moved into ~/Applications/Threadbear GPUI.app, and threadbear:// links
-#    pointed at it (thread-links.sh).
+# 2. Moved into ~/Applications/Threadbear.app, and threadbear:// links
+#    pointed at it (thread-links.sh). Beside the old Swift app, which has
+#    that name, it goes in as Threadbear GPUI.app, its name until 11 Dec
+#    2026, and takes the plain one itself once the Swift app has quit.
 # 3. Opened. It brings over the Swift app's settings, drafts and files by
 #    itself the first time it starts (desktop/gpui/src/swift_import.rs).
 #
@@ -47,7 +49,19 @@ OPEN=1
 [ "$(uname -s)" = Darwin ] || { echo "Only for a Mac." >&2; exit 2; }
 
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin:$PATH"
-TARGET="$HOME/Applications/Threadbear GPUI.app"
+# Where the app is installed: ~/Applications/Threadbear.app. Under its old
+# name, Threadbear GPUI.app, while it's still there or the old Swift app has
+# the plain one: the app renames itself as it restarts (app_update.rs,
+# take_plain_name), which a script can't do under an app that's running.
+app_place() {
+  local plain="$HOME/Applications/Threadbear.app" old="$HOME/Applications/Threadbear GPUI.app"
+  if [ -d "$old" ] || { [ -e "$plain" ] && [ ! -e "$plain/Contents/MacOS/threadbear-gpui" ]; }; then
+    echo "$old"
+  else
+    echo "$plain"
+  fi
+}
+TARGET="$(app_place)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-switch-XXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -190,7 +204,7 @@ if installed; then
     code=0
     if ( room_for_it ); then
       from_main stage-update.sh
-      "$work/stage-update.sh" "$CHECKOUT" --next "$HOME/Applications/.Threadbear GPUI.app.next" || code=$?
+      "$work/stage-update.sh" "$CHECKOUT" --next "$(dirname "$TARGET")/.$(basename "$TARGET").next" || code=$?
     else
       code=6
     fi
@@ -205,7 +219,7 @@ else
   room_for_it
   echo "STEP Building the new app (a first build takes 20 to 40 minutes, its later updates far less)"
   from_main stage-update.sh
-  "$work/stage-update.sh" "$CHECKOUT" --next "$work/Threadbear GPUI.app" || build_failed "$?"
+  "$work/stage-update.sh" "$CHECKOUT" --next "$work/Threadbear.app" || build_failed "$?"
 
   mkdir -p "$HOME/Applications"
   # Not over one that turned up while it built (installed from a terminal).
@@ -213,7 +227,7 @@ else
   # looks installed.
   if ! installed; then
     rm -rf "$TARGET.installing"
-    ditto "$work/Threadbear GPUI.app" "$TARGET.installing"
+    ditto "$work/Threadbear.app" "$TARGET.installing"
     rm -rf "$TARGET"
     mv "$TARGET.installing" "$TARGET"
   fi

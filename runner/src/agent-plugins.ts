@@ -1,13 +1,14 @@
 // Agent Plugins v1.0.0 support (https://agent-plugins.org/specification). Loads portable plugin directories (`plugin.json`,
 // `skills/<name>/SKILL.md`, `mcp.json`), validates them strictly per spec, gates
-// MCP servers on explicit user trust of the whole folder (re-asking whenever any
-// file in it changes, or the program a bare command finds on PATH), starts them
-// from a read-only snapshot of what was trusted, and bridges skills + MCP
-// servers into Claude Code, Codex and ACP harnesses.
+// skills and MCP servers on explicit user trust of the whole folder (re-asking
+// whenever any file in it changes, or the program a bare command finds on
+// PATH), links skills to and starts servers from a read-only snapshot of what
+// was trusted, and bridges both into Claude Code, Codex and ACP harnesses.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { linkTargetInside, sameLinkTarget } from './codex-home-share.ts';
 import { expandHome } from './config.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { startupEnv } from './startup-env.ts';
@@ -30,7 +31,7 @@ const ALLOWED_MCP_ROOT_KEYS = new Set(['$schema', 'mcpServers']);
 const ALLOWED_STDIO_KEYS = new Set(['type', 'command', 'args', 'env', 'cwd']);
 const ALLOWED_REMOTE_KEYS = new Set(['type', 'url', 'headers']);
 const RESERVED_ENV_KEYS = new Set(['PLUGIN_ROOT', 'PLUGIN_DATA']);
-const RESERVED_SERVER_NAMES = new Set(['threadbear', 'agent-archive']);
+const RESERVED_SERVER_NAMES = new Set(['threadbear', 'agent-archive', 'threadbear_shared']);
 
 const STDIO_LAUNCHER = path.join(import.meta.dirname, 'agent-plugin-stdio.mjs');
 
@@ -39,13 +40,13 @@ export type RunnerMcpServer =
   | { kind: 'http'; url: string; headers?: Record<string, string> }
   | { kind: 'sse'; url: string; headers?: Record<string, string> };
 
-export type PluginSkillSummary = {
+type PluginSkillSummary = {
   name: string;
   description: string;
   dir: string;
 };
 
-export type PluginMcpSummary = {
+type PluginMcpSummary = {
   name: string;
   type: 'stdio' | 'streamable-http' | 'sse';
   detail: string;
@@ -62,9 +63,12 @@ export type LoadedPlugin = {
   skills: PluginSkillSummary[];
   mcpServers: Record<string, RunnerMcpServer>;
   mcpSummaries: PluginMcpSummary[];
-  /** Digest of the whole folder and the programs its servers find on PATH (see pluginTreeDigest). */
-  mcpDigest?: string;
-  /** Why its MCP servers can't be trusted (and so were dropped), if so. */
+  /**
+   * What trusting it binds, when it has skills or MCP servers to trust: the
+   * whole folder and the programs its servers find on PATH (see pluginTreeDigest).
+   */
+  digest?: string;
+  /** Why it can't be trusted (and so its skills and MCP servers were dropped), if so. */
   trustError?: string;
   mcpCommands: string[];
   ignoredExtensions: string[];
@@ -184,11 +188,15 @@ function parseSkillFrontmatter(text: string): Record<string, string> | null {
 // each link's target, which must stay inside the folder. Trusting copies the
 // folder into a read-only snapshot in the data dir named by that digest, and
 // MCP servers start only from the snapshot, so a file swapped in after the
-// check never runs. The folder and the snapshot are both checked again at each
-// session's start: any change stops the plugin's MCP servers until it's
-// trusted again. Too big a folder, a link out of it or a special file can't be
-// bound, so it can't be trusted either. `.git` and `.DS_Store` aren't copied
-// (nothing can run from what isn't in the snapshot).
+// check never runs. Skills are the same (Daybreak 249): a skill is
+// instructions an agent follows with the thread's access, so a skills-only
+// plugin waits for trust too, and the harnesses' skill folders link to the
+// snapshot's copy, never the plugin folder an agent or contributor may
+// change. The folder and the snapshot are both checked again at each
+// session's start: any change stops the plugin's MCP servers and unlinks its
+// skills until it's trusted again. Too big a folder, a link out of it or a
+// special file can't be bound, so it can't be trusted either. `.git` and
+// `.DS_Store` aren't copied (nothing can run from what isn't in the snapshot).
 const TREE_MAX_ENTRIES = 10_000;
 const TREE_MAX_BYTES = 100 * 1024 * 1024;
 const TREE_SKIP_LOWER = new Set(['.git', '.ds_store']);
@@ -592,12 +600,20 @@ function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string }
   return { digest: hash.digest('hex') };
 }
 
-/** The trust digest: the whole folder, plus the program each server finds on PATH. */
-function computeMcpDigest(treeDigest: string, programs: string[]): string {
+/**
+ * The trust digest: the whole folder, the program each server finds on PATH,
+ * and what the trust card shows of it (`shown`: its name, skills and
+ * servers as parsed). The card's parse and the folder's hash are separate
+ * reads, so a file swapped between them would show one version and trust
+ * another; with what's shown in the digest, the snapshot's own parse must
+ * match the card or trusting it fails (Codex's review of Daybreak 249).
+ */
+function computeTrustDigest(treeDigest: string, programs: string[], shown: unknown): string {
   const hash = crypto.createHash('sha256');
-  hash.update('agent-plugin-trust/2\0');
+  hash.update('agent-plugin-trust/3\0');
   hash.update(treeDigest);
   for (const p of programs) hash.update(`\0program:${p}`);
+  hash.update(`\0shown:${JSON.stringify(shown)}`);
   return hash.digest('hex');
 }
 
@@ -750,7 +766,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
 
   // 3. MCP servers discovery (§7.2, §9): root mcp.json
   const roots = [rootReal, ...(sourceReal ? [sourceReal] : [])];
-  let mcpDigest: string | undefined;
+  let digest: string | undefined;
   let trustError: string | undefined;
   // The programs outside the folder that servers start: bound into the digest
   // by where PATH finds them, so a program put earlier on PATH afterwards
@@ -825,7 +841,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
               const resolvedCmd = launch.command;
               const leadArgs = launch.lead;
               // What really starts, when it isn't just the plugin's own file.
-              const program = launch.programs.length > 0 ? [resolvedCmd, ...leadArgs.map((a) => (staysWithin(rootReal, a) ? path.relative(rootReal, a) : a))].join(' ') : undefined;
+              const program = launch.programs.length > 0 ? [resolvedCmd, ...leadArgs.map((a) => (path.isAbsolute(a) && staysWithin(rootReal, a) ? path.relative(rootReal, a) : a))].join(' ') : undefined;
 
               let args: string[] = [];
               if (rawServer.args !== undefined) {
@@ -945,21 +961,27 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
               warnings.push(`mcp.json: server "${serverName}" has unknown type "${String(type)}"; skipped.`);
             }
           }
-          if (Object.keys(mcpServers).length > 0) {
-            const tree = pluginTreeDigest(rootReal);
-            if ('error' in tree) {
-              // Nothing it can't bind runs: no servers, and nothing to trust.
-              trustError = `This plugin can't be trusted to run MCP servers: ${tree.error}.`;
-              warnings.push(trustError);
-              for (const key of Object.keys(mcpServers)) delete mcpServers[key];
-              mcpSummaries.length = 0;
-              mcpCommands.length = 0;
-            } else {
-              mcpDigest = computeMcpDigest(tree.digest, programs.sort());
-            }
-          }
         }
       }
+    }
+  }
+
+  // 4. What trusting it binds, when it has anything to trust.
+  if (skills.length > 0 || Object.keys(mcpServers).length > 0) {
+    const tree = pluginTreeDigest(rootReal);
+    if ('error' in tree) {
+      // Nothing it can't bind is used: no skills, no servers, nothing to trust.
+      trustError = `This plugin can't be trusted: ${tree.error}.`;
+      warnings.push(trustError);
+      skills.length = 0;
+      for (const key of Object.keys(mcpServers)) delete mcpServers[key];
+      mcpSummaries.length = 0;
+      mcpCommands.length = 0;
+    } else {
+      const version = typeof manifest.version === 'string' ? manifest.version : undefined;
+      const description = typeof manifest.description === 'string' ? manifest.description : undefined;
+      const shown = { name, version, description, skills: skills.map((sk) => [sk.name, sk.description]), servers: mcpSummaries, commands: mcpCommands };
+      digest = computeTrustDigest(tree.digest, programs.sort(), shown);
     }
   }
 
@@ -972,7 +994,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: Plugin
     skills,
     mcpServers,
     mcpSummaries,
-    mcpDigest,
+    digest,
     ...(trustError ? { trustError } : {}),
     mcpCommands,
     ignoredExtensions,
@@ -1023,14 +1045,16 @@ function defaultSkillRoots(claudeMainDir?: string, codexMainDir?: string, homeDi
 
 // A snapshot's folders and files are read-only (so a server can't write into
 // its own PLUGIN_ROOT, Python's __pycache__ included) until it's removed.
-function lockTree(dir: string): void {
+// `top: false` leaves the folder itself writable: macOS 26 refuses to rename a
+// folder that isn't, so the snapshot's own folder is locked after it's moved.
+function lockTree(dir: string, top = true): void {
   for (const name of fs.readdirSync(dir)) {
     const p = path.join(dir, name);
     const st = fs.lstatSync(p);
     if (st.isDirectory()) lockTree(p);
     else if (st.isFile()) fs.chmodSync(p, st.mode & 0o111 ? 0o500 : 0o400);
   }
-  fs.chmodSync(dir, 0o500);
+  if (top) fs.chmodSync(dir, 0o500);
 }
 
 function removeTree(dir: string): void {
@@ -1049,6 +1073,44 @@ function removeTree(dir: string): void {
   };
   unlock(dir);
   fs.rmSync(dir, { recursive: true, force: true });
+}
+
+// Whether `link` is one an older runner made into a plugin folder: its own
+// target (read, not followed through the plugin's links, which the plugin
+// controls) is inside the folder. Older runners linked a skill's real folder,
+// which had to be inside it.
+function linksInto(link: string, pluginDir: string): boolean {
+  // Only names the old installer made (a skill's folder name).
+  if (!SKILL_NAME_RE.test(path.basename(link))) return false;
+  try {
+    const got = fs.readlinkSync(link);
+    return linkTargetInside(link, got, pluginDir) || linkTargetInside(link, got, fs.realpathSync(pluginDir));
+  } catch {
+    return false;
+  }
+}
+
+// Whether a managed link already points at `target`: compared as Codex's
+// home sharing does, as Windows reads a junction back with a \\?\ or \??\
+// prefix and a trailing backslash, so each session's start doesn't unlink and
+// relink every skill.
+function pointsAt(link: string, target: string): boolean {
+  try {
+    return sameLinkTarget(link, fs.readlinkSync(link), target);
+  } catch {
+    return false;
+  }
+}
+
+// What's at `p`, by one look: a link, something else, nothing, or
+// 'unknown' when looking failed for another reason than its not being there.
+function lookAt(p: string): 'link' | 'other' | 'none' | 'unknown' {
+  try {
+    return fs.lstatSync(p).isSymbolicLink() ? 'link' : 'other';
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'none' : 'unknown';
+  }
 }
 
 function isSymlink(p: string): boolean {
@@ -1091,7 +1153,7 @@ export class AgentPluginsStore {
     return loadAgentPlugin(dir, this.pluginDataDir(id), { ...this.loadOpts(), ...(sourceRoot ? { sourceRoot } : {}) });
   }
 
-  /** The read-only copy a trusted plugin's MCP servers start from. */
+  /** The read-only copy a trusted plugin's MCP servers start from and its skills are linked to. */
   snapshotDir(digest: string): string {
     return path.join(this.snapshotRoot, digest);
   }
@@ -1115,25 +1177,37 @@ export class AgentPluginsStore {
         },
         link: (rel, target, isDir) => fs.symlinkSync(platform === 'win32' ? target.split('/').join('\\') : target, at(rel), platform === 'win32' ? (isDir ? 'dir' : 'file') : undefined),
       });
-      if ('error' in tree) throw new RpcError(ErrorCode.badParams, `This plugin can't be trusted to run MCP servers: ${tree.error}.`);
+      if ('error' in tree) throw new RpcError(ErrorCode.badParams, `This plugin can't be trusted: ${tree.error}.`);
       const copy = this.load(tmp, id, rootReal);
-      if (!copy.valid || copy.mcpDigest !== expected) {
+      if (!copy.valid || copy.digest !== expected) {
         throw new RpcError(ErrorCode.badParams, 'The plugin folder changed while it was being trusted. Reload and look again.');
       }
       const dest = this.snapshotDir(expected);
       this.brokenSnapshots.delete(expected);
       if (fs.existsSync(dest)) {
         const existing = this.load(dest, id, rootReal);
-        if (existing.valid && existing.mcpDigest === expected) {
+        if (existing.valid && existing.digest === expected) {
           lockTree(dest);
           removeTree(tmp);
           return expected;
         }
         removeTree(dest);
       }
-      // Read-only before it's in place, so it's never there writable.
-      lockTree(tmp);
+      // Everything inside is read-only before it's in place; the folder itself
+      // straight after the move.
+      lockTree(tmp, false);
       fs.renameSync(tmp, dest);
+      try {
+        fs.chmodSync(dest, 0o500);
+      } catch (error) {
+        // The outer cleanup only knows about tmp, which has already moved.
+        try {
+          removeTree(dest);
+        } catch (cleanupError) {
+          this.deps.log.warn('agent-plugins: could not remove an unfinished snapshot', { error: (cleanupError as Error).message });
+        }
+        throw error;
+      }
       return expected;
     } catch (e) {
       if (fs.existsSync(tmp)) removeTree(tmp);
@@ -1190,15 +1264,15 @@ export class AgentPluginsStore {
       // A snapshot no longer the bytes trusted shows as changed from the start,
       // not only once a session finds it.
       const digest = entry.trustedDigest;
-      if (digest && fs.existsSync(this.snapshotDir(digest)) && this.load(this.snapshotDir(digest), entry.id, entry.dir).mcpDigest !== digest) this.brokenSnapshots.add(digest);
+      if (digest && fs.existsSync(this.snapshotDir(digest)) && this.load(this.snapshotDir(digest), entry.id, entry.dir).digest !== digest) this.brokenSnapshots.add(digest);
     }
   }
 
   private trustStateOf(entry: StoredPlugin, loaded: LoadedPlugin): PluginTrustState {
-    if (!loaded.valid || !loaded.mcpDigest) return 'not-needed';
+    if (!loaded.valid || !loaded.digest) return 'not-needed';
     if (!entry.trustedDigest) return 'untrusted';
     // Trusted before snapshots (or its snapshot gone): trust it again to make one.
-    return entry.trustedDigest === loaded.mcpDigest && !this.brokenSnapshots.has(entry.trustedDigest) && fs.existsSync(this.snapshotDir(entry.trustedDigest)) ? 'trusted' : 'changed';
+    return entry.trustedDigest === loaded.digest && !this.brokenSnapshots.has(entry.trustedDigest) && fs.existsSync(this.snapshotDir(entry.trustedDigest)) ? 'trusted' : 'changed';
   }
 
   private viewOf(entry: StoredPlugin): PluginView {
@@ -1212,7 +1286,7 @@ export class AgentPluginsStore {
       enabled: entry.enabled,
       valid: loaded.valid,
       trustState: this.trustStateOf(entry, loaded),
-      ...(loaded.mcpDigest ? { digest: loaded.mcpDigest } : {}),
+      ...(loaded.digest ? { digest: loaded.digest } : {}),
       mcpCommands: loaded.mcpCommands,
       skills: loaded.skills.map((s) => ({ name: s.name, description: s.description })),
       mcpServers: loaded.mcpSummaries,
@@ -1260,11 +1334,11 @@ export class AgentPluginsStore {
     }
 
     const loaded = this.load(realDir, id);
-    const needsTrust = Boolean(loaded.mcpDigest);
+    const needsTrust = Boolean(loaded.digest);
     const entry: StoredPlugin = {
       id,
       dir: realDir,
-      // Skills-only plugins can turn on right away; MCP plugins wait for explicit user trust.
+      // A plugin with skills or MCP servers waits for explicit user trust (Daybreak 249: skills too).
       enabled: !needsTrust,
       addedAt: Date.now(),
     };
@@ -1280,11 +1354,11 @@ export class AgentPluginsStore {
   remove(id: string): PluginsListResponse {
     const idx = this.stored.findIndex((p) => p.id === id);
     if (idx === -1) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
-    this.stored.splice(idx, 1);
+    const [gone] = this.stored.splice(idx, 1);
     this.cache.delete(id);
     this.writeStore();
     this.pruneSnapshots();
-    this.syncSkills();
+    this.syncSkills(undefined, gone.enabled ? [gone] : []);
     const list = this.list();
     this.deps.publish?.(list);
     return list;
@@ -1301,12 +1375,14 @@ export class AgentPluginsStore {
       }
       const trust = this.trustStateOf(entry, loaded);
       if (trust === 'untrusted' || trust === 'changed') {
-        throw new RpcError(ErrorCode.badParams, 'Trust this plugin before turning it on because it runs MCP servers.');
+        throw new RpcError(ErrorCode.badParams, 'Trust this plugin before turning it on: its skills and MCP servers are used only as you trusted them.');
       }
     }
+    const wasOn = entry.enabled;
     entry.enabled = enabled;
     this.writeStore();
-    this.syncSkills();
+    // Turned off: its old links are swept this once too, as it's no longer enabled.
+    this.syncSkills(undefined, wasOn && !enabled ? [entry] : []);
     const list = this.list();
     this.deps.publish?.(list);
     return list;
@@ -1325,12 +1401,12 @@ export class AgentPluginsStore {
       throw new RpcError(ErrorCode.badParams, loaded.errors[0] ?? 'This plugin is not valid and cannot be trusted.');
     }
     if (loaded.trustError) throw new RpcError(ErrorCode.badParams, loaded.trustError);
-    if (shown !== undefined && shown !== loaded.mcpDigest) {
+    if (shown !== undefined && shown !== loaded.digest) {
       const list = this.list();
       this.deps.publish?.(list);
       throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again, then trust it.');
     }
-    if (loaded.mcpDigest && loaded.rootReal) entry.trustedDigest = this.snapshot(loaded.rootReal, entry.id, loaded.mcpDigest);
+    if (loaded.digest && loaded.rootReal) entry.trustedDigest = this.snapshot(loaded.rootReal, entry.id, loaded.digest);
     if (enable) entry.enabled = true;
     this.writeStore();
     this.pruneSnapshots();
@@ -1349,11 +1425,34 @@ export class AgentPluginsStore {
   }
 
   /**
-   * Synchronizes managed skill symlinks into Claude, Codex and OpenCode skill folders.
-   * Only symlinks recorded in agent-plugins-links.json are ever removed; user-owned
-   * skills are never overwritten or deleted.
+   * The snapshot a trusted plugin's skills and MCP servers come from, read
+   * again and checked to be the bytes trusted; undefined if the plugin isn't
+   * trusted as it is now, or its snapshot was changed.
    */
-  syncSkills(): void {
+  private verifiedRun(entry: StoredPlugin): LoadedPlugin | undefined {
+    const loaded = this.cache.get(entry.id);
+    if (!loaded?.valid || !entry.trustedDigest || this.trustStateOf(entry, loaded) !== 'trusted') return undefined;
+    const run = this.load(this.snapshotDir(entry.trustedDigest), entry.id, entry.dir);
+    if (!run.valid || run.digest !== entry.trustedDigest) {
+      this.brokenSnapshots.add(entry.trustedDigest);
+      this.deps.log.warn('agent-plugins: snapshot no longer matches what was trusted; its skills and MCP servers are off', { id: entry.id });
+      return undefined;
+    }
+    return run;
+  }
+
+  /**
+   * Synchronizes managed skill symlinks into Claude, Codex and OpenCode skill
+   * folders: each enabled, trusted plugin's skills, linked to its verified
+   * snapshot (never the plugin folder, which can change after trust). Only
+   * symlinks recorded in agent-plugins-links.json are ever removed, and links
+   * straight into an enabled plugin's folder (an older Threadbear's, below);
+   * user-owned skills are never overwritten or deleted. `runs`: the snapshots
+   * freshen just checked, so they aren't read twice. `gone`: a plugin that
+   * was enabled and was just removed or turned off, whose old links are
+   * swept this once too.
+   */
+  syncSkills(runs?: Map<string, LoadedPlugin>, gone: StoredPlugin[] = []): void {
     const prev = readJsonSync<ManagedLinksFile>(this.linksPath)?.links ?? [];
     const desired = new Map<string, string>(); // linkPath -> targetSkillDir
 
@@ -1363,13 +1462,10 @@ export class AgentPluginsStore {
 
     for (const entry of this.stored) {
       if (!entry.enabled) continue;
-      const loaded = this.cache.get(entry.id);
-      if (!loaded || !loaded.valid) continue;
       // If anything trust binds changed since, keep the plugin halted until re-trusted.
-      const trust = this.trustStateOf(entry, loaded);
-      if (trust === 'untrusted' || trust === 'changed') continue;
-
-      for (const skill of loaded.skills) {
+      const run = runs ? runs.get(entry.id) : this.verifiedRun(entry);
+      if (!run) continue;
+      for (const skill of run.skills) {
         for (const root of roots) {
           const linkPath = path.join(root, skill.name);
           if (!desired.has(linkPath)) desired.set(linkPath, skill.dir);
@@ -1377,32 +1473,59 @@ export class AgentPluginsStore {
       }
     }
 
-    const prevSet = new Set(prev);
-    // Remove stale managed symlinks first
-    for (const oldLink of prev) {
-      const wantTarget = desired.get(oldLink);
-      if (wantTarget) {
-        try {
-          if (isSymlink(oldLink) && fs.readlinkSync(oldLink) === wantTarget) continue;
-        } catch {
-          // recreate below
-        }
+    // A link an older runner made straight into a plugin folder is
+    // Threadbear's too, even if its ledger never got it (a crash between the
+    // two): it's live to whatever the folder says next, so it goes (Codex's
+    // review of Daybreak 249). Older runners linked only enabled plugins, so
+    // a folder added just to look at it leaves the user's own links alone.
+    const legacy: string[] = [];
+    const swept = [...this.stored.filter((entry) => entry.enabled), ...gone];
+    for (const root of swept.length > 0 ? roots : []) {
+      let names: string[];
+      try {
+        names = fs.readdirSync(root);
+      } catch {
+        continue;
       }
-      if (isSymlink(oldLink)) {
-        try {
-          fs.unlinkSync(oldLink);
-        } catch (e) {
-          this.deps.log.warn('agent-plugins: failed removing stale skill link', { link: oldLink, error: (e as Error).message });
-        }
+      for (const name of names) {
+        const link = path.join(root, name);
+        // One in `desired` too: the loop below keeps it only if it's already the snapshot's.
+        if (prev.includes(link) || !isSymlink(link)) continue;
+        const into = swept.find((entry) => linksInto(link, entry.dir));
+        if (!into) continue;
+        this.deps.log.warn('agent-plugins: removing a skill link straight into a plugin folder (from an older Threadbear)', { link, id: into.id });
+        legacy.push(link);
       }
     }
 
-    const activeLinks: string[] = [];
+    const prevSet = new Set(prev);
+    // Remove stale managed symlinks first. One that can't be removed stays
+    // in the ledger, so the next sync tries again.
+    const stuck: string[] = [];
+    for (const oldLink of [...prev, ...legacy]) {
+      const at = lookAt(oldLink);
+      // Can't be looked at just now (a permission, a lock): kept, to try again.
+      if (at === 'unknown') {
+        stuck.push(oldLink);
+        continue;
+      }
+      if (at !== 'link') continue;
+      const wantTarget = desired.get(oldLink);
+      if (wantTarget && pointsAt(oldLink, wantTarget)) continue;
+      try {
+        fs.unlinkSync(oldLink);
+      } catch (e) {
+        stuck.push(oldLink);
+        this.deps.log.warn('agent-plugins: failed removing stale skill link', { link: oldLink, error: (e as Error).message });
+      }
+    }
+
+    const activeLinks: string[] = [...stuck];
     const platform = this.deps.platform ?? process.platform;
     for (const [linkPath, targetDir] of desired.entries()) {
       if (isSymlink(linkPath)) {
         try {
-          if (fs.readlinkSync(linkPath) === targetDir) {
+          if (pointsAt(linkPath, targetDir)) {
             activeLinks.push(linkPath);
             continue;
           }
@@ -1428,34 +1551,62 @@ export class AgentPluginsStore {
       }
     }
 
+    const ledger = [...new Set(activeLinks)].sort();
+    // Each session's start comes here: write only when the links changed.
+    if (ledger.length === prev.length && ledger.every((l, i) => l === prev[i]) && fs.existsSync(this.linksPath)) return;
     fs.mkdirSync(this.deps.dataDir, { recursive: true });
-    atomicWriteFileSync(this.linksPath, `${JSON.stringify({ links: activeLinks.sort() }, null, 2)}\n`);
+    atomicWriteFileSync(this.linksPath, `${JSON.stringify({ links: ledger }, null, 2)}\n`);
+  }
+
+  /**
+   * Each session's start, before its harness runs: re-reads every enabled
+   * plugin's folder (and where PATH finds its programs) and its snapshot,
+   * and relinks skills from that, so a plugin changed since it was trusted
+   * has its skills unlinked (and its MCP servers held back by mcpServers)
+   * until it's trusted again. Returns the verified snapshots by plugin id.
+   */
+  private freshen(): Map<string, LoadedPlugin> {
+    const runs = new Map<string, LoadedPlugin>();
+    let changed = false;
+    for (const entry of this.stored) {
+      if (!entry.enabled) continue;
+      const before = this.cache.get(entry.id);
+      const wasTrusted = before ? this.trustStateOf(entry, before) : undefined;
+      this.cache.set(entry.id, this.load(entry.dir, entry.id));
+      const run = this.verifiedRun(entry);
+      if (run) runs.set(entry.id, run);
+      if (this.trustStateOf(entry, this.cache.get(entry.id)!) !== wasTrusted || before?.digest !== this.cache.get(entry.id)?.digest) changed = true;
+    }
+    this.syncSkills(runs);
+    // An open Settings > Plugins shows it changed at once, not on the next Reload.
+    if (changed) this.deps.publish?.(this.list());
+    return runs;
+  }
+
+  /**
+   * Every added plugin's folder, as the disk has it: what an agent writes
+   * there is what a later session's skills say and its MCP servers run once
+   * the owner trusts it again, so outside Full access such a write always
+   * asks (writeRunsAsCode, Daybreak 249).
+   */
+  sourceDirs(): string[] {
+    return this.stored.map((p) => p.dir);
   }
 
   /**
    * Returns active, trusted MCP servers for new agent sessions, started from
    * each plugin's snapshot. Re-reads the plugin folder (and where PATH finds
    * its programs) first, so a change since it was trusted stops its servers
-   * before any start (fail closed), and checks the snapshot is still the
-   * trusted bytes.
+   * and unlinks its skills before any start (fail closed), and checks the
+   * snapshot is still the trusted bytes.
    */
   mcpServers(): Record<string, RunnerMcpServer> {
     const out: Record<string, RunnerMcpServer> = {};
+    const runs = this.freshen();
     for (const entry of this.stored) {
-      if (!entry.enabled) continue;
+      const run = runs.get(entry.id);
+      if (!run) continue;
       const dataDir = this.pluginDataDir(entry.id);
-      const loaded = this.load(entry.dir, entry.id);
-      this.cache.set(entry.id, loaded);
-      if (!loaded.valid) continue;
-      const trust = this.trustStateOf(entry, loaded);
-      if (trust !== 'trusted' || !entry.trustedDigest) continue;
-      const run = this.load(this.snapshotDir(entry.trustedDigest), entry.id, entry.dir);
-      if (!run.valid || run.mcpDigest !== entry.trustedDigest) {
-        this.brokenSnapshots.add(entry.trustedDigest);
-        this.deps.log.warn('agent-plugins: snapshot no longer matches what was trusted; MCP servers not started', { id: entry.id });
-        continue;
-      }
-
       for (const [rawName, server] of Object.entries(run.mcpServers)) {
         let key = rawName;
         if (RESERVED_SERVER_NAMES.has(key) || key in out) {

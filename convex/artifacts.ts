@@ -1,6 +1,6 @@
 import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
-import { env, internalMutation, type MutationCtx, type QueryCtx } from './_generated/server';
+import { env, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, sanitizeRequesterName, slugFromUrl } from './artifactPage';
 import {
@@ -103,6 +103,35 @@ function artifactUrl(slug: string) {
 function visibilityOf(row: { visibility?: ArtifactVisibility } | null): ArtifactVisibility | null {
   if (!row) return null;
   return row.visibility ?? 'public';
+}
+
+// Every hosted page, for the owner's Live pages list (API 137): what the
+// list shows of each and the `source` the runner pairs with its own record
+// of the file. Never the page itself: a legacy row's inline `html` stays
+// here. Read once by a runner as it starts and when its list is refreshed,
+// not followed, so a page saving doesn't read the whole table again.
+export const ARTIFACT_LIST_MAX = 2000;
+export const artifactListItem = v.object({
+  url: v.string(),
+  title: v.string(),
+  visibility: artifactVisibility,
+  hasTables: v.boolean(),
+  source: v.optional(v.string()),
+  bytes: v.optional(v.number()),
+  updatedAt: v.optional(v.number()),
+});
+
+export async function listArtifacts(ctx: QueryCtx): Promise<(typeof artifactListItem.type)[]> {
+  const rows = await ctx.db.query('artifacts').order('desc').take(ARTIFACT_LIST_MAX);
+  return rows.map((row) => ({
+    url: artifactUrl(row.slug),
+    title: row.title,
+    visibility: row.visibility ?? 'public',
+    hasTables: Boolean(row.hasTables),
+    ...(row.source !== undefined ? { source: row.source } : {}),
+    ...(row.bytes !== undefined ? { bytes: row.bytes } : {}),
+    updatedAt: row.updatedAt ?? Math.floor(row._creationTime),
+  }));
 }
 
 function expectedMatches(expected: string | null | undefined, current: { slug: string } | null): boolean {
@@ -261,6 +290,7 @@ async function storeArtifact(
     // generation they were minted in, and stale ones are pruned as they expire.
     const dataEpoch = (current.dataEpoch ?? 0) + (current.hasTables && !nextHasTables ? 1 : 0);
     await ctx.db.patch('artifacts', current._id, {
+      ...await invalidatePreview(ctx, current),
       title,
       html: validated.html,
       storageId: validated.storageId,
@@ -402,6 +432,7 @@ export async function manageArtifact(
     const oldStorageId = current.storageId;
     const oldSlug = current.slug;
     const hadTables = Boolean(current.hasTables);
+    if (current.previewId) await ctx.db.delete('artifactCards', current.previewId);
     await ctx.db.delete('artifacts', current._id);
     if (oldStorageId) await deps.freeStorage(oldStorageId);
     if (hadTables) {
@@ -418,6 +449,7 @@ export async function manageArtifact(
       return { url, visibility, digest, hasTables, changed: true };
     }
     await ctx.db.patch('artifacts', current._id, {
+      ...await invalidatePreview(ctx, current),
       visibility: change.visibility,
       updatedAt: Date.now(),
     });
@@ -968,6 +1000,7 @@ export const unpublish = internalMutation({
     if (!current) return false;
     const oldStorageId = current.storageId;
     const hadTables = Boolean(current.hasTables);
+    if (current.previewId) await ctx.db.delete('artifactCards', current.previewId);
     await ctx.db.delete('artifacts', current._id);
     if (oldStorageId) await deleteUnusedArtifactBlob(ctx, oldStorageId);
     if (hadTables) {
@@ -985,6 +1018,49 @@ export const data = internalMutation({
   handler: (ctx, { slug, req }) => runArtifactData(ctx, { slug, isOwner: true, req }),
 });
 
+async function invalidatePreview(ctx: MutationCtx, page: { previewId?: Id<'artifactCards'>; previewVersion?: number }) {
+  if (page.previewId) await ctx.db.delete('artifactCards', page.previewId);
+  return { previewId: undefined, previewVersion: (page.previewVersion ?? 0) + 1 };
+}
+
+const previewArgs = { slug: v.string(), version: v.number() };
+
+async function findPreviewPage(ctx: QueryCtx, slug: string, version: number) {
+  const page = await bySlug(ctx, slug);
+  return page && visibilityOf(page) === 'public' && (page.previewVersion ?? 0) === version ? page : null;
+}
+
+export const readPreview = internalQuery({
+  args: previewArgs,
+  returns: v.union(v.null(), v.object({ png: v.bytes() }), v.object({
+    title: v.string(), html: v.optional(v.string()), storageId: v.optional(v.id('_storage')),
+  })),
+  handler: async (ctx, { slug, version }) => {
+    const page = await findPreviewPage(ctx, slug, version);
+    if (!page) return null;
+    if (page.previewId) {
+      const cached = await ctx.db.get('artifactCards', page.previewId);
+      if (cached) return { png: cached.png };
+    }
+    return { title: page.title, html: page.html, storageId: page.storageId };
+  },
+});
+
+// The page may have changed, gone private or been deleted during rendering.
+export const savePreview = internalMutation({
+  args: { ...previewArgs, png: v.bytes() },
+  returns: v.boolean(),
+  handler: async (ctx, { slug, version, png }) => {
+    const page = await findPreviewPage(ctx, slug, version);
+    if (!page) return false;
+    if (!page.previewId) {
+      const previewId = await ctx.db.insert('artifactCards', { png });
+      await ctx.db.patch('artifacts', page._id, { previewId });
+    }
+    return true;
+  },
+});
+
 export async function readPublished(ctx: QueryCtx, slug: string) {
   const current = await bySlug(ctx, slug);
   if (!current) return null;
@@ -993,6 +1069,7 @@ export async function readPublished(ctx: QueryCtx, slug: string) {
     ...(current.html !== undefined ? { html: current.html } : {}),
     ...(current.storageId !== undefined ? { storageId: current.storageId } : {}),
     visibility: current.visibility ?? 'public',
+    ...(current.previewVersion !== undefined ? { previewVersion: current.previewVersion } : {}),
     ...(current.hasTables ? { hasTables: true } : {}),
   };
 }

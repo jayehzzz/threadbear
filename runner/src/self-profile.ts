@@ -15,7 +15,7 @@ import { Session } from 'node:inspector/promises';
 import type { Logger } from './log.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 
-export const MAX_PROFILE_SECONDS = 120;
+const MAX_PROFILE_SECONDS = 120;
 
 type CallFrame = { functionName: string; url: string; lineNumber: number; columnNumber: number };
 type ProfileNode = { id: number; callFrame: CallFrame; hitCount?: number; children?: number[] };

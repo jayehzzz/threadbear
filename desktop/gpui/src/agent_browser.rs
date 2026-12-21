@@ -1190,3 +1190,85 @@ impl crate::app::Threadbear {
         }
     }
 }
+
+// ---------------------------------------------------------------- one-off asks
+
+/// Why a one-off ask of BrowserBear got no answer.
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    /// It isn't there (no socket, or nothing listening).
+    Absent,
+    /// It didn't answer in time.
+    Slow,
+    /// It answered with an error, or something unreadable.
+    Said(String),
+}
+
+/// One request on a connection of its own, waited for here, at most `wait`
+/// for each read: for a right-click's menu, which needs its answer before it
+/// opens and can't wait on the pane's `Pipe` (one per Browser pane, and
+/// none while it's shut). BrowserBear answers these in a few milliseconds.
+#[cfg(unix)]
+pub(crate) fn ask_once(cmd: &str, args: Value, wait: Duration) -> Result<Value, Unanswered> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let slow = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Unanswered::Slow,
+        _ => Unanswered::Said(e.to_string()),
+    };
+    let path = socket().ok_or(Unanswered::Absent)?;
+    let mut stream =
+        std::os::unix::net::UnixStream::connect(path).map_err(|_| Unanswered::Absent)?;
+    stream
+        .set_read_timeout(Some(wait))
+        .and_then(|_| stream.set_write_timeout(Some(wait)))
+        .map_err(|e| Unanswered::Said(e.to_string()))?;
+    stream
+        .write_all(&bear::request_line(1, cmd, args, None))
+        .map_err(slow)?;
+    let started = Instant::now();
+    let mut reader = std::io::BufReader::new(stream);
+    loop {
+        let mut line = Vec::new();
+        let read = (&mut reader)
+            .take(bear::MAX_LINE as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(slow)?;
+        if read == 0 {
+            return Err(Unanswered::Absent);
+        }
+        match bear::read_line(&line) {
+            Some(bear::Line::Reply { id: 1, answer }) => return answer.map_err(Unanswered::Said),
+            // Anything else it says on the way.
+            Some(_) if started.elapsed() < wait => {}
+            Some(_) => return Err(Unanswered::Slow),
+            None => return Err(Unanswered::Said("an unreadable answer".into())),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn ask_once(_cmd: &str, _args: Value, _wait: Duration) -> Result<Value, Unanswered> {
+    Err(Unanswered::Absent)
+}
+
+/// Every Chrome window in the profiles BrowserBear is in, with their tabs'
+/// icons, for a web link's "Open in Chrome ›". None when BrowserBear isn't
+/// there, is too old to say, or is slow: after a slow answer it isn't asked
+/// for a minute, so a stuck BrowserBear doesn't hold up every menu.
+pub(crate) fn chrome_windows() -> Option<threadbear_core::reply_links::ChromeWindows> {
+    use threadbear_core::reply_links as rules;
+    static SLOW: Mutex<Option<Instant>> = Mutex::new(None);
+    const WAIT: Duration = Duration::from_millis(250);
+    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+    if slow.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return None;
+    }
+    match ask_once(rules::CHROME_WINDOWS_COMMAND, json!({}), WAIT) {
+        Ok(answer) => rules::chrome_windows(&answer),
+        Err(Unanswered::Slow) => {
+            *slow = Some(Instant::now());
+            None
+        }
+        Err(_) => None,
+    }
+}

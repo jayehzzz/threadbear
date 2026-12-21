@@ -199,6 +199,8 @@ final class AppModel {
     /// for a thread's list (backend API 62, phone:slashCommands).
     var canUseSlashCommands: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.slashCommandsAPIVersion }
     var canStop: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.stopAPIVersion }
+    /// An archive note's Should've shown me: the backend takes the verdict on unarchive (API 156).
+    var canSayShouldHaveShown: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.shouldHaveShownAPIVersion }
     /// Whether an existing thread's model, effort, pool or login can be changed
     /// from the phone (backend API 106).
     var canChangeThreadSettings: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.mobilePickerAPIVersion }
@@ -1096,6 +1098,93 @@ final class AppModel {
     /// waits behind any sync it's in the middle of, and on 7 Nov the sheet's
     /// spinner sat there 22 seconds after the M5's runner had restarted.
     private(set) var starting: [StartingThread] = []
+    private var startStore: StartStore?
+    private var receivedTargets = false
+    var canQueueText: Bool { startStore?.supported == true }
+    var startTargets: [PhoneRunner] {
+        receivedTargets || !canQueueText ? runners : startStore?.targets ?? []
+    }
+    var canPickStartTarget: Bool { canChooseRunner || (canQueueText && startTargets.count > 1) }
+
+    private func rememberTargets() {
+        guard let apiVersion, receivedTargets else { return }
+        do { try startStore?.remember(runners, supported: apiVersion >= 142) }
+        catch { report(error) }
+    }
+
+    private func saveStarts() throws {
+        startStore?.pending = starting.compactMap(\.textStart)
+        try startStore?.save()
+    }
+
+    func queueText(_ message: String, draft: NewThreadDraft) throws -> String {
+        let start = TextStart(message: message, runnerId: draft.runnerId, settings: draft.settings)
+        starting.insert(StartingThread(start), at: 0)
+        do { try saveStarts() } catch {
+            starting.removeFirst()
+            startStore?.pending.removeAll { $0.id == start.id }
+            throw error
+        }
+        latestStart = start.id
+        resumeStarts()
+        return start.id
+    }
+
+    private func resumeStarts() {
+        for row in starting.reversed() where row.failed == nil && startingTasks[row.id] == nil {
+            if let start = row.textStart {
+                switch start.delivery {
+                case .accepted(let command): watchStarting(row.id, command: command)
+                case .local, .submitting:
+                    if connected, let client = backend as? ConvexBackend { submitStart(start, client: client) }
+                case .failed: break
+                }
+            } else { watchStarting(row.id) }
+        }
+    }
+
+    private func submitStart(_ start: TextStart, client: ConvexBackend) {
+        var request = start
+        let id = request.id
+        guard let key = request.beginSubmission(), let i = starting.firstIndex(where: { $0.id == id }) else { return }
+        starting[i].textStart = request
+        do { try saveStarts() } catch {
+            starting[i].textStart = start
+            report(error)
+            return
+        }
+        startingTasks[id] = Task { [weak self] in
+            var delay: Duration = .seconds(1)
+            while !Task.isCancelled {
+                do {
+                    let command = try await client.submitStart(request, key: key)
+                    guard !Task.isCancelled, let self, let i = self.starting.firstIndex(where: { $0.id == id }) else { return }
+                    self.starting[i].textStart?.accept(command)
+                    self.persistStarts()
+                    self.watchStarting(id, command: command)
+                    return
+                } catch {
+                    guard !Task.isCancelled, let self, let i = self.starting.firstIndex(where: { $0.id == id }) else { return }
+                    if case TransportError.network = error {
+                        try? await Task.sleep(for: delay)
+                        delay = min(delay * 2, .seconds(30))
+                        continue
+                    }
+                    self.startingTasks[id] = nil
+                    self.starting[i].failed = error.localizedDescription
+                    self.starting[i].textStart?.fail(error.localizedDescription)
+                    self.persistStarts()
+                    self.report(error)
+                    return
+                }
+            }
+        }
+    }
+
+    private func persistStarts() {
+        do { try saveStarts() } catch { report(error) }
+    }
+
     private var startingTasks: [String: Task<Void, Never>] = [:]
     /// A thread that started soon after it was asked for, for the inbox to
     /// open as the sheet used to. One that took longer (its Mac was asleep)
@@ -1117,6 +1206,7 @@ final class AppModel {
     func dropStarting(_ id: String) {
         startingTasks.removeValue(forKey: id)?.cancel()
         starting.removeAll { $0.id == id }
+        if startStore?.pending.contains(where: { $0.id == id }) == true { persistStarts() }
     }
 
     /// A failed one back in the new thread sheet as it was: words, photos,
@@ -1132,10 +1222,10 @@ final class AppModel {
         retryDraft = row.draft
     }
 
-    private func watchStarting(_ id: String) {
+    private func watchStarting(_ id: String, command: String? = nil) {
         guard let backend else { return }
         startingTasks[id]?.cancel()
-        startingTasks[id] = follow(backend.command(id)) { $0.startingChanged(id, $1) }
+        startingTasks[id] = follow(backend.command(command ?? id)) { $0.startingChanged(id, $1) }
     }
 
     private func startingChanged(_ id: String, _ status: CommandStatus?) {
@@ -1146,6 +1236,10 @@ final class AppModel {
             if id == latestStart, Date.now.timeIntervalSince(row.startedAt) < 60 { justStarted = (id, threadId) }
         } else if status?.state == .failed {
             starting[i].failed = status?.note ?? "The runner couldn't start it."
+            if let note = starting[i].failed, starting[i].textStart != nil {
+                starting[i].textStart?.fail(note)
+                persistStarts()
+            }
             for photo in starting[i].draft.photos { photo.upload = nil }
             startingTasks.removeValue(forKey: id)?.cancel()
         } else if status == nil || status?.state == .done {
@@ -1180,6 +1274,7 @@ final class AppModel {
             // -ThreadbearSlowLoad: the lists answer after a few seconds, to see the loading rows.
             // -ThreadbearPictures: and a thread with pictures, "pics".
             // -ThreadbearLoginNote: and one whose login ran out and moved, "moved".
+            // -ThreadbearNotes: and one with each kind of note pill, "notes" (-ThreadbearNotesOpen opens them).
             // -ThreadbearDiagrams: and one with a mermaid diagram and an html block.
             // -ThreadbearCode: and one with sql, ts and untagged code blocks, "code".
             // -ThreadbearLong: and a very long thread, "long".
@@ -1188,7 +1283,7 @@ final class AppModel {
             // -ThreadbearOffline: the Mac's been asleep for hours, so messages wait, and a3 has two waiting.
             let offline = args.contains("-ThreadbearOffline")
             // -ThreadbearManyThreads: and a long inbox, a few more running and starred, to scroll.
-            let fake = FakeBackend(runnerOnline: !offline, listDelay: args.contains("-ThreadbearSlowLoad") ? .seconds(6) : .zero, pictures: args.contains("-ThreadbearPictures"), long: args.contains("-ThreadbearLong"), secret: args.contains("-ThreadbearSecret"), diagrams: args.contains("-ThreadbearDiagrams"), code: args.contains("-ThreadbearCode"), runners: args.contains("-ThreadbearRunners"), queued: offline, many: args.contains("-ThreadbearManyThreads"), loginMoved: args.contains("-ThreadbearLoginNote"))
+            let fake = FakeBackend(runnerOnline: !offline, listDelay: args.contains("-ThreadbearSlowLoad") ? .seconds(6) : .zero, pictures: args.contains("-ThreadbearPictures"), long: args.contains("-ThreadbearLong"), secret: args.contains("-ThreadbearSecret"), diagrams: args.contains("-ThreadbearDiagrams"), code: args.contains("-ThreadbearCode"), runners: args.contains("-ThreadbearRunners"), queued: offline, many: args.contains("-ThreadbearManyThreads"), loginMoved: args.contains("-ThreadbearLoginNote"), notes: args.contains("-ThreadbearNotes"), tasks: args.contains("-ThreadbearTasks") || args.contains("-ThreadbearTaskWorkspace"))
             // -ThreadbearSlowStart: a new thread takes a minute to start, so its Starting row stays.
             if args.contains("-ThreadbearSlowStart") { fake.startDelay = .seconds(60) }
             // -ThreadbearShortInbox: one thread in the inbox, one running, one of each put away.
@@ -1346,14 +1441,15 @@ final class AppModel {
         case let .star(on): (key, value, verb) = (.star(threadId), on ? "on" : "off", on ? "star" : "unstar")
         case .wake: (key, value, verb) = (.wake(threadId), nil, "wake")
         case .markSeen: (key, value, verb) = (.markSeen(threadId), nil, "mark as read")
-        case .unarchive: (key, value, verb) = (.unarchive(threadId), nil, "bring back")
+        case .unarchive, .unarchiveWithVerdict: (key, value, verb) = (.unarchive(threadId), nil, "bring back")
         case .archive, .archiveWithVerdict: return archive(threadId, change)
         case .snooze, .snoozeUntilRestart: return hibernate(threadId, change)
         case let .rename(title): return rename(threadId, to: title)
         case let .settings(settings): return updateSettings(threadId: threadId, change: settings)
+        case let .taskClosing(taskId, on): return tickDoneTask(threadId, DoneTaskTick(.close(taskId: taskId), on: on))
         }
         // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
-        if case .unarchive = change {
+        if key == .unarchive(threadId) {
             dismissUndoNotice(for: threadId)
             commands.forget(.archive(threadId))
         }
@@ -1366,7 +1462,7 @@ final class AppModel {
         if case .star = change, commands[key].holdsChange { commands.forget(key) }
         let serialized: Bool
         switch change {
-        case .unarchive, .wake: serialized = true
+        case .unarchive, .unarchiveWithVerdict, .wake: serialized = true
         default: serialized = false
         }
         let started = commands.start(key, value: value, send: { [weak self] backend in
@@ -1379,6 +1475,28 @@ final class AppModel {
             self?.said(state, failing: "The runner couldn't \(verb) that thread.")
         }
         if started { UISelectionFeedbackGenerator().selectionChanged() }
+    }
+
+    /// A tick on the done card's Tasks strip (docs/protocol/task-workspace.md,
+    /// "On the phone and the website"): shown at once (`doneTaskTick`), one at
+    /// a time, and back as it was with why if the runner refuses it.
+    func tickDoneTask(_ threadId: String, _ tick: DoneTaskTick) {
+        let started = commands.start(.doneTask(threadId), value: tick.value, send: { try await $0.update(threadId: threadId, change: tick.change) }) { [weak self] state in
+            self?.said(state, failing: "The Mac couldn't change that task.")
+        }
+        if started { UISelectionFeedbackGenerator().selectionChanged() }
+    }
+
+    /// The Tasks strip tick on its way for a thread, if any.
+    func doneTaskTick(_ threadId: String) -> DoneTaskTick? {
+        let key = CommandKey.doneTask(threadId)
+        guard commands[key].holdsChange else { return nil }
+        return commands.value(key).flatMap(DoneTaskTick.init(value:))
+    }
+
+    /// Whether a Tasks strip tick is still to be answered: the strip takes no more taps till then.
+    func doneTaskBusy(_ threadId: String) -> Bool {
+        commands[.doneTask(threadId)].locked
     }
 
     /// Shares a thread by link, stops sharing it, or gives it a new link: the
@@ -2080,6 +2198,8 @@ final class AppModel {
         resetUserPrefsSync()
         clearLocalSyncedPrefs()
         UserDefaults.standard.removeObject(forKey: "syncedPrefsDeploymentURL")
+        startStore = nil
+        do { try StartStore.clear() } catch { report(error) }
         PairingStore.clear()
         // Pairing again keeps the runner keys its link carries afresh.
         KeychainRunnerKeyStore.clearAll()
@@ -2316,6 +2436,23 @@ final class AppModel {
             ?? UserDefaults.standard.string(forKey: "syncedPrefsDeploymentURL")
         let nextURL = pairing?.deploymentURL.absoluteString
         let sameDeployment = !isFake && nextURL != nil && nextURL == previousURL
+        if self.pairing != pairing || (backend is FakeBackend) != isFake {
+            startStore = nil
+            starting = []
+            latestStart = nil
+            retryDraft = nil
+            justStarted = nil
+            runners = []
+            apiVersion = nil
+            receivedTargets = false
+            if let pairing {
+                do {
+                    startStore = try StartStore.load(pairing)
+                    starting = startStore?.pending.map { StartingThread($0) } ?? []
+                } catch { report(error) }
+            }
+        }
+        connected = backend is FakeBackend
         self.pairing = pairing
         isFake = backend is FakeBackend
         authProblem = nil
@@ -2339,6 +2476,8 @@ final class AppModel {
         tasks.append(follow(backend.runners()) { model, list in
             model.liveRunnersEpoch += 1
             model.receiveRunners(list)
+            model.receivedTargets = true
+            model.rememberTargets()
             if !model.isFake { model.watchdog.runnersDelivered(list, at: .now) }
         })
         tasks.append(follow(backend.projects()) { model, list in
@@ -2348,7 +2487,11 @@ final class AppModel {
         followLists()
         tasks.append(follow(backend.accounts()) { $0.accounts = $1 })
         tasks.append(Task { [weak self] in
-            for await up in backend.connectionStates() { self?.connected = up }
+            for await up in backend.connectionStates() {
+                guard !Task.isCancelled else { return }
+                self?.connected = up
+                if up { self?.resumeStarts() }
+            }
         })
         tasks.append(Task { [weak self] in
             guard let identity = try? await backend.me() else {
@@ -2360,8 +2503,10 @@ final class AppModel {
             // asked for phone:wakes, and one since never reads every schedule
             // whole (Backend.wakes says why).
             if !Task.isCancelled, let self { self.followWakes(backend, small: (identity.apiVersion ?? 0) >= BackendCompatibility.wakesAPIVersion) }
+            guard !Task.isCancelled else { return }
             self?.backendProblem = BackendCompatibility.problem(identity)
             self?.apiVersion = identity.apiVersion ?? 0
+            self?.rememberTargets()
             self?.siteSaid = identity.site
             // The inbox started before this was known: over to following its
             // changes. The list on screen stays until the new one answers.
@@ -2401,7 +2546,7 @@ final class AppModel {
                 })
             }
         })
-        for row in starting where row.failed == nil { watchStarting(row.id) }
+        resumeStarts()
         if registerPush, let apnsToken { register(apnsToken) }
     }
 
@@ -2468,7 +2613,7 @@ final class AppModel {
             while !Task.isCancelled {
                 do {
                     for try await value in stream() {
-                        guard let self else { return }
+                        guard !Task.isCancelled, let self else { return }
                         apply(self, value)
                         delay = .seconds(1)
                     }
@@ -2650,7 +2795,7 @@ enum Keychain {
 /// A new thread on its way (AppModel.starting): what was asked, until the
 /// runner has made it, or why it couldn't.
 struct StartingThread: Identifiable {
-    /// The create command's id.
+    /// Stable local id for text, command id for media.
     let id: String
     /// What went to the runner, photos as "Picture 1" chips' text.
     let message: String
@@ -2658,6 +2803,25 @@ struct StartingThread: Identifiable {
     let draft: NewThreadDraft
     let startedAt: Date
     var failed: String?
+    var textStart: TextStart?
+
+    var onPhone: Bool {
+        switch textStart?.delivery {
+        case .local, .submitting: true
+        default: false
+        }
+    }
+}
+
+extension StartingThread {
+    init(_ start: TextStart) {
+        let settings = start.settings
+        let draft = NewThreadDraft(text: start.message, photos: [], runnerId: start.runnerId,
+                                   poolId: settings.poolId, accountId: settings.accountId,
+                                   provider: settings.provider, modelId: settings.model, effort: settings.effort)
+        self.init(id: start.id, message: start.message, draft: draft, startedAt: start.startedAt, textStart: start)
+        if case let .failed(note) = start.delivery { failed = note }
+    }
 }
 
 /// What the new thread sheet had in it when Start was tapped.

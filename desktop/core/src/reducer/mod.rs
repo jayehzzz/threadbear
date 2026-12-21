@@ -16,6 +16,7 @@ pub mod feed;
 pub mod format;
 pub mod groups;
 pub mod model;
+pub mod note_view;
 pub mod pending;
 pub mod review_note;
 pub mod row;
@@ -32,6 +33,7 @@ pub use feed::{FeedAction, ThreadFeed};
 pub use format::{cost_text, duration, short_tokens, token_line, TurnTokens};
 pub use groups::{BackgroundWork, DiffPreview, WorkSummary};
 pub use model::{PrependResult, TranscriptChange, TranscriptModel};
+pub use note_view::{gap_view, note_view, schedule_view, NoteFact, NoteKind, NoteTone, NoteView};
 pub use pending::PendingMessage;
 pub use review_note::ReviewNote;
 pub use row::{

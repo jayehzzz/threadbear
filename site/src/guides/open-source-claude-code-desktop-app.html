@@ -1,0 +1,51 @@
+<!--page {"title": "Open-source desktop app for Claude Code, Codex, OpenCode & Gemini · Threadbear", "description": "Run Claude Code, Codex, Grok, Cursor, OpenCode and Gemini in one MIT-licensed desktop app for Mac, Windows and Linux, on your existing CLI logins.", "path": "/guides/open-source-claude-code-desktop-app", "article": true} -->
+    <article class="legal doc">
+      <nav class="guide-crumb" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/guides">Guides</a><span>/</span><span aria-current="page">Open-source desktop app</span></nav>
+      <h1>Open-source desktop app for Claude Code, Codex, OpenCode &amp; Gemini</h1>
+      <p class="lede">Threadbear is a free, MIT-licensed desktop app for Mac, Windows and Linux built for running multiple AI coding agent threads at once on the subscriptions you already pay for.</p>
+
+      <div class="guide-shot">
+        {{mac mac-thread}}
+      </div>
+
+      <h2>Why use a thread inbox instead of terminal tabs</h2>
+      <p>Once you have three or four coding agents running across different repos, terminal tabs turn into guesswork. You end up clicking through windows to check which agent finished, which one is stuck on a permission prompt and which one asked a question ten minutes ago.</p>
+      <p>Threadbear treats agent sessions like an inbox. Threads that are working drop down into Running, threads that need an answer or a command approval stay at the top of your Inbox with clickable buttons, and finished ones archive in one click. Each thread can also run in its own Git worktree, so parallel tasks in the same repository stay out of each other's way.</p>
+
+      <h2>Six coding agents in one app, using your own logins</h2>
+      <p>Threadbear drives the official CLI tools installed on your computer rather than asking you to copy API keys or login tokens:</p>
+      <ul>
+        <li><strong>Claude Code and Codex:</strong> runs the official <code>claude</code> and <code>codex</code> CLIs logged in as you, tracking 5-hour and weekly usage directly from your logins.</li>
+        <li><strong>OpenCode, Cursor and Grok:</strong> runs threads over the Agent Client Protocol once their CLIs are installed and signed in (OpenCode's free models work with no login).</li>
+        <li><strong>Gemini:</strong> runs through Google's Antigravity CLI (<code>agy</code>) on a Google AI Pro or Ultra plan.</li>
+      </ul>
+      <p>You can pick models across providers from one model picker and star favourites that sync across your devices. See the <a href="/docs/accounts">Accounts, pools and Usage docs</a> for how each CLI connects.</p>
+
+      <h2>Native Rust + GPUI app with a background runner</h2>
+      <p>The desktop app is built in Rust with <a href="https://gpui.rs">GPUI</a> (the same UI framework behind Zed), giving one native app for macOS (Apple silicon, macOS 26+), Windows and Linux. A separate local background process called the runner owns the agent CLIs, so closing, quitting or updating the desktop app never interrupts a running turn.</p>
+      <p>Windows and Linux support are newer than macOS (the install guide is still written mostly for a Mac, and on Windows repo hooks run only when clicked), and a Linux machine or spare Mac also works well as an always-on second runner.</p>
+
+      <h2>Your own Convex backend and full source code</h2>
+      <p>Every thread's full transcript and tool output stay on your computer. Setup creates a deployment in your own free <a href="https://convex.dev">Convex</a> account for syncing thread titles, messages and approvals to your phone and browser, so none of your work goes through a third-party server. If you prefer everything local, you can <a href="/docs/self-hosting">self-host Convex in Docker</a> or turn sync off in <code>runner.json</code>.</p>
+      <p>Because Threadbear is installed by forking the <a href="https://github.com/mikecann/threadbear">GitHub repository</a>, you own the source and can have your agent add custom TypeScript <a href="/docs/patches">patches</a> (buttons, panels and after-turn hooks) or change the app itself. Daily updates come through the Updates panel as a release a thread merges in for you.</p>
+
+      <h2>Related guides and docs</h2>
+      <ul class="guide-links">
+        <li><a href="/guides/approve-claude-code-from-iphone-and-android">Approve Claude Code and Codex from your iPhone or Android phone</a></li>
+        <li><a href="/guides/pool-multiple-claude-code-and-codex-accounts">Pool multiple Claude Code and Codex accounts without hitting limits</a></li>
+        <li><a href="/docs/threads">Threads and the Inbox in the full docs</a></li>
+        <li><a href="/docs/patches">Patches: adding your own buttons and panels</a></li>
+      </ul>
+
+      <section class="guide-cta" aria-labelledby="install-heading">
+        <h2 id="install-heading">Install Threadbear with one prompt</h2>
+        <p>Paste this into Claude Code or Codex. Your agent forks the repo, audits it against <code>docs/on-your-mac.md</code> before running anything, and then follows <code>INSTALL.md</code> once you say go.</p>
+        <figure class="prompt-card">
+          <figcaption>{{icon terminal-window}}For Claude Code or Codex</figcaption>
+          <pre class="prompt-box" id="prompt"><code>{{prompt}}</code></pre>
+          <div class="prompt-actions">
+            {{copyButton}}
+          </div>
+        </figure>
+      </section>
+    </article>

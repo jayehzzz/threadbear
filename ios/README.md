@@ -12,6 +12,10 @@ directly, so it works with the Mac asleep: whatever you send waits in
 - `ThreadbearKit/`: the rows, the inbox order (same rules as the Mac
   sidebar), the Convex transport, a `FakeBackend` with sample data. `swift
   test` runs on the Mac, and `./check.sh` runs it whenever `ios/` changed.
+  It also builds the app itself for the simulator (`iphone app build`:
+  arm64, unsigned, no simulator booted) whenever something the app compiles
+  changed, `--quick` and so `tb land` included, so a Swift error in
+  `Threadbear/` stops a landing.
 - Every mic tap goes through `Threadbear/MicTap.swift`, which waits for the
   mic's format to settle (a tap too early crashed dictation);
   `MicTapTests` fails on an `installTap` anywhere else.
@@ -41,7 +45,7 @@ directly, so it works with the Mac asleep: whatever you send waits in
 - `Threadbear/`: the SwiftUI app. iOS 18, so the XS Max runs it too.
 - `scripts/sim-shots.sh [dir] [--dark]`: screenshots on sample data in the
   simulator (`-ThreadbearFake`, `-ThreadbearOpen <threadId>`,
-  `-ThreadbearCompose <text>`, `-ThreadbearSearch <text>`, `-ThreadbearLong` for a very long thread, "long", `-ThreadbearSecret` for one waiting on a secret card, "secret", `-ThreadbearCode` for replies with sql, ts, bash, diff, python, yaml and untagged code blocks, coloured by language (`CodeHighlighter`), "code", `-ThreadbearShortInbox` for one row in the inbox and one of each put away, `-ThreadbearEmptyInbox` for none, `-ThreadbearFinishSoon` for the running thread's turn to end after 14 s, `-ThreadbearNewReply <text> -ThreadbearNewTurn <seconds>` for what a new thread's first turn says and how long it works (for filming one), `-ThreadbearRunnersAwake` with `-ThreadbearRunners` for the MacBook Pro online too, `-ThreadbearClip <text>` to play starting a thread with it (New thread, the words typing in, Start), printing `CLIP <step> <time>` for each step, `-ThreadbearManyThreads` for a long inbox with more starred and running too, `-ThreadbearScrollTo <threadId>` to start with the inbox scrolled to that row (with `-foldedSections "(hibernating,archived)"` for Running open: the headings sticking), `-ThreadbearSlowAnswers` for answers to cards to take 3 s to land, `-ThreadbearRefuseAnswers` for them then to be refused, `-ThreadbearShare` with `-ThreadbearOpen` for that thread shared and its share sheet open, "share", `-ThreadbearProject <projectId>` for a project's sheet open, "project"), on a 6.9" iPhone, so they're App Store sized.
+  `-ThreadbearCompose <text>`, `-ThreadbearSearch <text>`, `-ThreadbearTaskWorkspace` for the Tasks button in the Inbox, `-ThreadbearTasks` for the Tasks page open on its sample tasks ("tasks"), with `-ThreadbearTasksLayout list|board|month` for that layout ("tasks-board", "tasks-month"), `-ThreadbearTasksUndated` for the Month's no due date list open ("tasks-month-undated"), `-ThreadbearTasksFilter <chip>` (`pressing`, `project:<id>`...) for a view chip, `-ThreadbearTaskOpen <taskId>` for that task open ("task-open") and `-ThreadbearTaskDue <taskId>` for its Due sheet ("task-due"), `-ThreadbearLong` for a very long thread, "long", `-ThreadbearSecret` for one waiting on a secret card, "secret", `-ThreadbearNotes` for one with each kind of note pill, "notes", and one hibernating whose note has Wake now, "nap" (`-ThreadbearNotesOpen` starts them open, "notes-wake"), `-ThreadbearCode` for replies with sql, ts, bash, diff, python, yaml and untagged code blocks, coloured by language (`CodeHighlighter`), "code", `-ThreadbearShortInbox` for one row in the inbox and one of each put away, `-ThreadbearEmptyInbox` for none, `-ThreadbearFinishSoon` for the running thread's turn to end after 14 s, `-ThreadbearNewReply <text> -ThreadbearNewTurn <seconds>` for what a new thread's first turn says and how long it works (for filming one), `-ThreadbearRunnersAwake` with `-ThreadbearRunners` for the MacBook Pro online too, `-ThreadbearClip <text>` to play starting a thread with it (New thread, the words typing in, Start), printing `CLIP <step> <time>` for each step, `-ThreadbearManyThreads` for a long inbox with more starred and running too, `-ThreadbearScrollTo <threadId>` to start with the inbox scrolled to that row (with `-foldedSections "(hibernating,archived)"` for Running open: the headings sticking), `-ThreadbearSlowAnswers` for answers to cards to take 3 s to land, `-ThreadbearRefuseAnswers` for them then to be refused, `-ThreadbearShare` with `-ThreadbearOpen` for that thread shared and its share sheet open, "share", `-ThreadbearProject <projectId>` for a project's sheet open, "project", `-ThreadbearSaveTask` with `-ThreadbearOpen a4 -ThreadbearTaskWorkspace` for Save as task's sheet open on the Done card's first follow-up, "save-task", and `-ThreadbearSavedTask` for it saved, "saved-task", `-ThreadbearNewTask` for New › New task's sheet open, with `-ThreadbearNewTaskText <text>` in its box, "new-task"), on a 6.9" iPhone, so they're App Store sized.
 - `scripts/sim.sh [boot|stop]`: this worktree's own simulator, for
   `sim-shots.sh` and any repro of your own. It prints the id; use that
   rather than picking a simulator from `simctl list`, which may be another
@@ -63,7 +67,8 @@ directly, so it works with the Mac asleep: whatever you send waits in
   "cryptexd"). "Unable to launch ... could not be unlocked" at the end is
   fine: it's installed, just not opened. That's his own phone only:
   uploading to App Store Connect still needs him to ask.
-- `scripts/make-icon.swift`: the icon, from the same mascot as the Mac's.
+- The app icon (`Assets.xcassets/AppIcon.appiconset/icon-1024.png`) is a copy of
+  `shared/icons/threadbear.png`, the one icon every app uses: change that and copy it here.
 
 ## The demo
 
@@ -71,8 +76,7 @@ directly, so it works with the Mac asleep: whatever you send waits in
 the app on `FakeBackend`'s made-up threads, on the phone only. It's how App
 Review sees the app working without a token into anyone's deployment, so
 the sample data must never name Mike's own projects or machines
-(`sampleDataHasNothingPersonal`). The menu and Settings have "Leave the
-demo", back to pairing. It isn't remembered across launches.
+(`sampleDataHasNothingPersonal`). In Settings, "Leave the demo" takes you back to pairing. It isn't remembered across launches.
 
 ## Pairing
 

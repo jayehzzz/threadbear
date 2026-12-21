@@ -12,7 +12,7 @@
 // and checks every address it resolves to (a name can point anywhere), and
 // never follows a redirect. Not "use node", so the mutation can use it too.
 
-export const WEB_PUSH_ENDPOINT_MAX = 1024;
+const WEB_PUSH_ENDPOINT_MAX = 1024;
 // The connector's keys, base64url without padding (RFC 8291): an uncompressed
 // P-256 point (65 bytes) and a 16-byte auth secret.
 // An uncompressed point starts 0x04, which is "B" in base64url (whether it's
@@ -37,7 +37,7 @@ export function endpointProblem(endpoint: string): string | null {
   return null;
 }
 
-export const isIpLiteral = (host: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+const isIpLiteral = (host: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
 
 /**
  * True for an address this deployment shouldn't post to: IPv4 private,

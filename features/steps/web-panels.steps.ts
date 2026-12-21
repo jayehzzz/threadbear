@@ -12,7 +12,7 @@ import { okValue, sleep, type Dump } from '../support/driver.ts';
 import { pane } from '../support/pane.ts';
 import { sites } from '../support/web-runtime.ts';
 
-type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
+type PageInfo = { key: string; url?: string; title?: string; address?: string; loading?: boolean; loads?: number; reachesThisMac?: boolean; canGoBack?: boolean; hidden?: boolean; muted?: boolean; slot?: [number, number, number, number]; frame?: [number, number, number, number]; picture?: [number, number] | null };
 type ConvexInfo = { project?: string | null; label?: string; deployment?: string; choices?: string[]; note?: string | null; failure?: string | null; code?: string | null; signInFailure?: string | null };
 type WebPane = { url?: string; shows: string; note?: string; buttons: string[]; page?: PageInfo; convex?: ConvexInfo };
 
@@ -44,6 +44,19 @@ Given('the thread has the Convex panel', async function (this: ThreadbearWorld) 
 
 Given('the thread has the Convex panel, with a deploy key', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok' } });
+});
+
+Given('the thread has the Convex panel for a local deployment, with a deploy key', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'convexPanel', params: { threadId: await threadId(this), key: 'ok', local: true } });
+});
+
+// Chromium asks before a public page talks to 127.0.0.1, where a local
+// deployment runs, and only that deployment's dashboard is told yes. The
+// stand-in dashboard is itself on this Mac, so what's checked is which page
+// would be told yes (panel_rules::grants has the rule's own tests).
+Then("the panel's page {word} reach this Mac", async function (this: ThreadbearWorld, may: string) {
+  assert.ok(may === 'may' || may === "can't", may);
+  await this.until(`a page that ${may} reach this Mac`, (d) => web(d)?.shows === 'page' && web(d)?.page?.reachesThisMac === (may === 'may'));
 });
 
 Given('the thread has the Convex panel, signed out of Convex', async function (this: ThreadbearWorld) {
@@ -100,8 +113,8 @@ When("I right-click the panel's tab bar", async function (this: ThreadbearWorld)
   await this.app.do({ cmd: 'click-at', x: x + 30, y: y - 14, right: true });
 });
 
-Then("the panel's page is out of sight under the menu", async function (this: ThreadbearWorld) {
-  await this.until('the page hidden under the menu', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
+Then("the panel's page is out of sight under the menu/card", async function (this: ThreadbearWorld) {
+  await this.until('the page hidden under what covers it', (d) => (d as { webPanels?: { covered?: boolean } }).webPanels?.covered === true && pages(d).some((p) => p.key === sites().home && p.hidden === true));
 });
 
 Then('the panel shows the page {string} without loading it again', async function (this: ThreadbearWorld, title: string) {

@@ -581,16 +581,14 @@ impl MarkdownView {
         }
     }
 
-    /// Whether a file opens with its raw text up for typing: a Markdown file
-    /// once Markdown was the last pick, and code and plain text always (they
-    /// read the same either way, and clicking into them to type should just
-    /// work). Pictures, pages and the like open to look at. Nothing's
-    /// written until something's typed (`EditSession::save_now`).
+    /// Patch files open as changes. Markdown remembers the last pick.
+    /// Other text opens ready to type, with no write until the first edit.
     pub fn opens_raw(path: &str, last_pick: MarkdownView) -> bool {
         if is_markdown(path) {
             return last_pick == MarkdownView::Markdown;
         }
-        crate::highlights::viewer_for_path(path) == crate::highlights::Viewer::Text
+        crate::highlights::code_language(path) != Some("diff")
+            && crate::highlights::viewer_for_path(path) == crate::highlights::Viewer::Text
     }
 }
 
@@ -1009,6 +1007,15 @@ mod tests {
         assert_eq!(session.note, Some(words::cant_save(false)));
         assert!(!session.takes_typing());
         assert_eq!(fs::read(&path).unwrap(), [0x6f, 0x6e, 0x65, 0xFF]);
+    }
+
+    #[test]
+    fn patches_open_unified_regardless_of_markdown_preference() {
+        for path in ["review.patch", "review.DIFF"] {
+            for preference in MarkdownView::ALL {
+                assert!(!MarkdownView::opens_raw(path, preference));
+            }
+        }
     }
 
     #[test]

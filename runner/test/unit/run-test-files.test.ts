@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { NO_SIGNALS_ON_WINDOWS } from '../helpers/platform.ts';
 import { test } from 'node:test';
+import { resolveProgramOnPath } from '../../src/script-trust.ts';
 
 const helpers = path.resolve(import.meta.dirname, '../helpers');
 const DRIVER = path.join(helpers, 'run-test-files.mjs');
@@ -32,6 +33,51 @@ test(${JSON.stringify(name)}, () => { fs.appendFileSync(${JSON.stringify(path.jo
   };
   return { dir, run };
 }
+
+test('Mac workers use the selected Apple Git directly and leave custom Git first', { skip: process.platform !== 'darwin' }, (t) => {
+  const f = files(t, { probe: `return import('node:child_process').then(({ execFileSync }) => fs.writeFileSync('found', execFileSync('/usr/bin/which', ['git'])))` });
+  const lookup = (search: string, env = {}) => {
+    const result = spawnSync(process.execPath, [DRIVER, '--import=' + path.join(helpers, 'clean-env.ts'), 'test/probe.test.mjs'], {
+      cwd: f.dir, env: { ...process.env, ...env, PATH: search }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return fs.realpathSync(fs.readFileSync(path.join(f.dir, 'found'), 'utf8').trim());
+  };
+  assert.equal(lookup('/usr/bin:/bin', { DEVELOPER_DIR: path.join(f.dir, 'absent') }), '/usr/bin/git');
+  fs.writeFileSync(path.join(f.dir, 'git'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  assert.equal(lookup(f.dir + ':/usr/bin:/bin'), fs.realpathSync(path.join(f.dir, 'git')));
+  const selected = spawnSync('/usr/bin/xcrun', ['--find', 'git'], { encoding: 'utf8' }).stdout?.trim();
+  if (!selected) return t.skip('no developer tools');
+  const core = path.resolve(path.dirname(selected), '../libexec/git-core/git');
+  if (!fs.existsSync(core) || fs.realpathSync(core) !== fs.realpathSync(selected)) return t.skip('no matching git-core link');
+  const choice = resolveProgramOnPath('git', [path.dirname(core)], { strict: true, top: path.resolve(helpers, '../../..') });
+  const expected = choice.ok && choice.resolved ? fs.realpathSync(selected) : '/usr/bin/git';
+  assert.equal(lookup('/usr/bin/:/bin'), expected);
+});
+
+test('Mac workers skip a Git installation under a temporary directory', { skip: process.platform !== 'darwin' }, (t) => {
+  if (spawnSync('/usr/bin/xcrun', ['--find', 'git']).status !== 0) return t.skip('no Apple Git for the fallback');
+  const f = files(t, { paths: `fs.writeFileSync('paths', process.env.PATH);
+return import('node:child_process').then(({ execFileSync }) => execFileSync('git', ['--version']));` });
+  // Simulate xcrun selecting a developer directory that strict PATH checks reject.
+  const executable = path.join(f.dir, 'bin/git');
+  const core = path.join(f.dir, 'libexec/git-core');
+  fs.mkdirSync(path.dirname(executable));
+  fs.mkdirSync(core, { recursive: true });
+  fs.writeFileSync(executable, '', { mode: 0o755 });
+  fs.symlinkSync(executable, path.join(core, 'git'));
+  const preload = path.join(f.dir, 'developer.mjs');
+  fs.writeFileSync(preload, `import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (file, ...args) => file === '/usr/bin/xcrun' ? ${JSON.stringify(executable)} : original(file, ...args);
+syncBuiltinESMExports();`);
+  const result = spawnSync(process.execPath, ['--import', preload, DRIVER, '--import=' + path.join(helpers, 'clean-env.ts'), 'test/paths.test.mjs'], {
+    cwd: f.dir, env: { ...process.env, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 30_000,
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'paths'), 'utf8'), '/usr/bin:/bin');
+});
 
 test('files run longest first by the times kept, new ones before them all, and each run writes its times', (t) => {
   const f = files(t, { a: '', b: '', c: '', d: '' });

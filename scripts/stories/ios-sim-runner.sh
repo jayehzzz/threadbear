@@ -17,6 +17,23 @@ DD_ARG=${5:-}
 mkdir -p "$OUT_DIR"
 cd "$REPO_ROOT/ios"
 
+# An Xcode update can leave the selected IDE waiting for an admin to
+# finish setup. Keep xcrun and xcodebuild on the same working toolchain
+# for this capture only. Respect a deliberate DEVELOPER_DIR override.
+if [[ -n "${TB_STORIES_REMOTE:-}" && -z "${DEVELOPER_DIR:-}" ]] && ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+  for candidate in /Applications/Xcode*.app/Contents/Developer(N/); do
+    if DEVELOPER_DIR="$candidate" xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+      export DEVELOPER_DIR="$candidate"
+      echo "Using $DEVELOPER_DIR for this capture while the selected Xcode needs setup." >&2
+      break
+    fi
+  done
+  if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    echo "The selected Xcode needs setup and no other Xcode is ready for iPhone capture." >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "${SIM_NAME:-}" ]]; then
   SIM=$(xcrun simctl list devices available | grep -F "    $SIM_NAME (" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
   if [[ -z "$SIM" ]]; then

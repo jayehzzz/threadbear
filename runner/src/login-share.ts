@@ -3,7 +3,7 @@
 // logins someone signed in to on that machine, and on 26 Nov 2026 Bruce
 // stalled on its one login while the M5 had others with room. A year-long
 // token (year-token.ts) works on any machine, so the main Mac can hand its
-// tokens to a runner Mike switches on in the Runners panel.
+// tokens to a runner Mike switches on in Settings > Runners.
 //
 // Convex carries them, but only ever sealed: the receiving runner answers a
 // `logins.sealKey` call with the public half of its secrets key (secrets.ts),
@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sealBytes } from './secrets.ts';
-import { TOKEN_FILE, readYearToken, rememberToken } from './year-token.ts';
+import { getYearTokenPath, TOKEN_FILE, readYearToken, rememberToken } from './year-token.ts';
 import { atomicWriteFileSync, renameWithRetry } from './fsutil.ts';
 import type { Account, Pool } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
@@ -27,19 +27,19 @@ import type { Logger } from './log.ts';
 /** The file in a login folder that says it came from the main Mac, and for which email. */
 export const MARKER_FILE = 'threadbear-shared.json';
 /** What a shared login links back to in that runner's own claude-main folder. */
-export const SHARED_LINKS = ['CLAUDE.md', 'settings.json', 'skills'] as const;
+const SHARED_LINKS = ['CLAUDE.md', 'settings.json', 'skills'] as const;
 /** At most this many go in one share (convex/relay.ts SHARED_LOGINS_MAX). */
-export const MAX_SHARED = 20;
+const MAX_SHARED = 20;
 /**
  * A sealed box's base64 is at most this long (convex/relay.ts
  * SHARED_BOX_MAX): 20 of them stay under the backend's 64 KB of args. A
  * token and a trimmed profile come to about 1.3 KB.
  */
-export const MAX_BOX = 2800;
+const MAX_BOX = 2800;
 /** What's kept of a login's oauthAccount: short plain values, at most this much JSON. */
 const PROFILE_MAX = 1200;
 /** How often the main Mac looks again while a switch is on, and retries one that failed. */
-export const RECHECK_MS = 10 * 60_000;
+const RECHECK_MS = 10 * 60_000;
 const REMOVED_DIR = '.removed';
 const TOKEN_SHAPE = /^sk-ant-oat01-[A-Za-z0-9_-]{40,}$/;
 const EMAIL_SHAPE = /^[^\s@]{1,100}@[^\s@]{1,100}$/;
@@ -52,8 +52,8 @@ export function sealInfo(runnerId: string, email: string): string {
 /** One login as it travels, sealed: never written anywhere but its new folder. */
 export type SharedLogin = { email: string; token: string; madeAt?: string; oauthAccount: Record<string, unknown> };
 export type SealedLogin = { email: string; box: string };
-export type ShareState = 'added' | 'updated' | 'same' | 'adopted' | 'here' | 'failed';
-export type ShareResult = { email: string; state: ShareState; accountId?: string; message?: string };
+type ShareState = 'added' | 'updated' | 'same' | 'adopted' | 'here' | 'failed';
+type ShareResult = { email: string; state: ShareState; accountId?: string; message?: string };
 export type ShareAnswer = { logins: ShareResult[]; removed: { email: string; accountId: string }[] };
 
 // ------------------------------------------------------------ the main Mac's side
@@ -80,7 +80,7 @@ export function shareable(accounts: Account[], pools: Pool[]): Account[] {
 }
 
 /** A .claude.json's oauthAccount, or undefined. Nothing else in it is kept. */
-export function readOauthAccount(claudeJson: string): Record<string, unknown> | undefined {
+function readOauthAccount(claudeJson: string): Record<string, unknown> | undefined {
   try {
     const o = (JSON.parse(fs.readFileSync(claudeJson, 'utf8')) as { oauthAccount?: unknown }).oauthAccount;
     return o && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>) : undefined;
@@ -245,8 +245,8 @@ function sameToken(a: string, b: string): boolean {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-function writeToken(dir: string, l: SharedLogin): void {
-  atomicWriteFileSync(path.join(dir, TOKEN_FILE), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
+function writeToken(dir: string, l: SharedLogin, staging = dir): void {
+  atomicWriteFileSync(getYearTokenPath(dir, staging), JSON.stringify({ token: l.token, ...(l.madeAt ? { madeAt: l.madeAt } : {}) }) + '\n', 0o600);
 }
 
 function writeMarker(dir: string, email: string, now: Date): void {
@@ -319,12 +319,17 @@ async function addLogin(layout: ShareLayout, l: SharedLogin, now: Date): Promise
     if (problem) throw new Error(`Couldn't make ${id}'s folder private: ${problem}`);
     // The marker first, so a folder that's here at all is one this made.
     writeMarker(temp, l.email, now);
-    writeToken(temp, l);
     atomicWriteFileSync(path.join(temp, '.claude.json'), claudeJsonFor(layout, l), 0o600);
     const said = linkShared(layout, temp);
     const final = path.join(layout.accountsDir, id);
     if (fs.existsSync(final)) throw new Error(`${id} appeared while it was being made; try again.`);
-    renameWithRetry(temp, final);
+    writeToken(final, l, temp);
+    try {
+      renameWithRetry(temp, final);
+    } catch (e) {
+      fs.rmSync(getYearTokenPath(final, temp), { force: true });
+      throw e;
+    }
     return { accountId: id, said };
   } catch (e) {
     fs.rmSync(path.join(temp, TOKEN_FILE), { force: true });
@@ -342,7 +347,9 @@ function removeLogin(layout: ShareLayout, id: string, dir: string, now: Date): v
   const aside = path.join(layout.accountsDir, REMOVED_DIR);
   fs.mkdirSync(aside, { recursive: true, mode: 0o700 });
   const to = path.join(aside, `${id}-${now.toISOString().replace(/[:.]/g, '-')}`);
+  const token = getYearTokenPath(dir);
   renameWithRetry(dir, to);
+  fs.rmSync(token, { force: true });
   dropTokenFiles(to);
 }
 
@@ -389,7 +396,11 @@ function clearRemoved(accountsDir: string): void {
   for (const name of listNames(aside)) {
     const dir = path.join(aside, name);
     // Only one this set aside: named for its login, with its marker.
-    if (/^claude-\d+-/.test(name) && realFolder(dir) && readMarker(dir)) dropTokenFiles(dir);
+    const id = /^(claude-\d+)-/.exec(name)?.[1];
+    if (id && realFolder(dir) && readMarker(dir)) {
+      fs.rmSync(getYearTokenPath(path.join(accountsDir, id), dir), { force: true });
+      dropTokenFiles(dir);
+    }
   }
 }
 
@@ -398,9 +409,11 @@ function clearRemoved(accountsDir: string): void {
 // being made now.
 function clearPartials(accountsDir: string): void {
   for (const name of listNames(accountsDir)) {
-    if (!/^\.claude-\d+\.partial-/.test(name)) continue;
+    const id = /^\.(claude-\d+)\.partial-/.exec(name)?.[1];
+    if (!id) continue;
     const dir = path.join(accountsDir, name);
     if (!realFolder(dir)) continue;
+    fs.rmSync(getYearTokenPath(path.join(accountsDir, id), dir), { force: true });
     dropTokenFiles(dir);
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -471,8 +484,9 @@ export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], fa
         // recipe) is this Mac's login already: taken on, so renewals and
         // the switch reach it. Any other was signed in here: left alone.
         const copied = same.find((a) => {
+          if (!ownFolderIn(a.configDir, layout.accountsDir)) return false;
           const theirs = readYearToken(a.configDir);
-          return theirs !== undefined && sameToken(theirs.token, l.token) && ownFolderIn(a.configDir, layout.accountsDir);
+          return theirs !== undefined && sameToken(theirs.token, l.token);
         });
         // On Windows the helper refuses a folder holding links (a copied
         // folder's skills junction, say): then it's left as it is, as one
@@ -514,7 +528,7 @@ export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], fa
 
 // ------------------------------------------------------------ the switches, on the main Mac
 
-export type ShareRowState = 'off' | 'sending' | 'ok' | 'waiting' | 'failed';
+type ShareRowState = 'off' | 'sending' | 'ok' | 'waiting' | 'failed';
 /** runners.sharedLogins's row for one runner. */
 export type ShareRow = { runnerId: string; on: boolean; state: ShareRowState; at?: string; message?: string; logins?: ShareResult[] };
 
@@ -556,7 +570,7 @@ export type SharerDeps = {
 };
 
 /**
- * The Runners panel's switches and their sends. One send per runner at a
+ * Settings > Runners' switches and their sends. One send per runner at a
  * time; asked for meanwhile, one more goes after it.
  */
 export class LoginSharer {

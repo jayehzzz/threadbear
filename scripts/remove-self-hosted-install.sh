@@ -29,7 +29,7 @@ TS=$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tai
 for p in 3210 3211 6791; do "$TS" serve --https=$p off 2>/dev/null; done
 
 rm -rf "$HOME/Applications/Threadbear.app" "$HOME/Applications/Threadbear Runner.app" \
-  "$DATA" "$HOME/threadbear" "$HOME/ThreadbearThreads" "$HOME/install-threadbear" "$HOME/.local/bin/threadbear" \
+  "$DATA" "$HOME/Library/Application Support/.asked-Threadbear" "$HOME/threadbear" "$HOME/ThreadbearThreads" "$HOME/install-threadbear" "$HOME/.local/bin/threadbear" \
   "$HOME/Library/Caches/Threadbear" "$HOME/Library/Logs/Threadbear" \
   "$HOME/Library/Logs/threadbear-runner.log" "$HOME/Library/Logs/threadbear-update.log"
 # Only the tb install-runner.sh wrote (runner/scripts/link-tb.sh), never one of the Mac's own.

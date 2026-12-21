@@ -1,0 +1,69 @@
+{
+  "release": "2026-12-10",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Claude models on a Google plan",
+      "text": "With Google's agy tool installed, an Antigravity login on Google AI Ultra offers Claude Opus 5.5 and Sonnet 5.5 beside the Gemini models in the model picker.",
+      "credit": "しまぶー",
+      "media": {
+        "type": "image",
+        "src": "antigravity-claude-models.webp",
+        "width": 900,
+        "height": 760,
+        "alt": "The model picker on a Google AI Ultra login lists Gemini 4 Carbon, Gemini 4 Neon, Claude Opus 5.5 and Claude Sonnet 5.5. Claude Opus 5.5 is ticked, and the chip under it reads Gemini, Claude Opus."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "A row for each Google quota",
+      "text": "A Gemini login in Usage shows Gemini models and Claude and GPT models as rows of their own, each with its own 5-hour and weekly room. One running out leaves the other's models running.",
+      "media": {
+        "type": "image",
+        "src": "gemini-usage-rows.webp",
+        "width": 560,
+        "height": 340,
+        "alt": "The Usage panel's Gemini card with two rows: Gemini models with a ring at 55%, and Claude and GPT models with a ring at 82%, each saying when it will run out."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "The path bar remembers the way back",
+      "text": "Going up a file's path bar leaves where you came from in faint grey, to click to go back down. Back and Forward now sit at the start of the bar.",
+      "media": {
+        "type": "clip",
+        "src": "path-bar-trail.mp4",
+        "poster": "path-bar-trail.webp",
+        "width": 660,
+        "height": 1640,
+        "alt": "A file open in the side pane. Clicking site in its path bar shows the site folder, with docs and copy-review.md left in faint grey after it. Clicking docs goes back down, then Back and Forward at the start of the bar step between site and docs, and clicking copy-review.md opens the file again."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    {
+      "text": "Starting a cloud thread in a folder git refuses now says git's reason, rather than that it isn't a git repo.",
+      "credit": "Andres Gutierrez"
+    },
+    {
+      "text": "Codex's warning that its multi-agent setting is going away shows in the thread that hit it, not as a banner over everything.",
+      "credit": "jayehzzz"
+    }
+  ],
+  "fixed": [
+    "Going up a file's path bar to a folder whose panel was already open crashed the app.",
+    "On the Mac, an open Done or Needs you card now sits below the notes that follow its turn, as it does on the phone and the web.",
+    "A message an agent sends to a thread on another Mac now shows as the agent's, not yours.",
+    "On the phone, the working timer counts from the start of the turn, not from when you opened the thread.",
+    {
+      "text": "Weekly usage pace no longer resets when a quota refills a little early.",
+      "credit": "jayehzzz"
+    },
+    {
+      "text": "A resume Claude Code turned down no longer counts as a failed start, a new Mac's first-day upload no longer sets off a Convex Free plan warning, and CodeRabbit's settings in a repo no longer stop git working there.",
+      "credit": "Andres Gutierrez"
+    },
+    "Security: a review's web pages could freeze the review pane or keep the Mac's processor and memory busy for good. A page that does that is now stopped within seconds."
+  ]
+}

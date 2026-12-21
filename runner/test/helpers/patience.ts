@@ -43,10 +43,10 @@ export async function noFileWatches(t: TestContext): Promise<boolean> {
   return true;
 }
 
-// Waits until cond holds or PATIENCE_MS is up. It doesn't throw: the assert
+// Waits until cond holds or `ms` is up. It doesn't throw: the assert
 // after it says what went wrong better than "timed out" would.
-export async function patiently(cond: () => boolean, pollMs = 20): Promise<void> {
-  const end = Date.now() + PATIENCE_MS;
+export async function patiently(cond: () => boolean, pollMs = 20, ms = PATIENCE_MS): Promise<void> {
+  const end = Date.now() + ms;
   while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, pollMs));
 }
 

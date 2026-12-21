@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
-import { CodexAdapter, CodexSession, codexModelChoices, coordinatorMcpLeaks, coordinatorMcpOff, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
+import { CodexAdapter, CodexSession, codexModelChoices, type CodexAdapterDeps } from '../../src/adapters/codex/adapter.ts';
 import { OVERSIZED_LINE } from '../../src/adapters/codex/appserver.ts';
 import { FILE_CHANGE_RULE } from '../../src/adapters/codex/approvals.ts';
 import { TOOL_GUIDANCE } from '../../src/adapters/codex/tools.ts';
@@ -919,6 +919,10 @@ test('threadless notifications reach the session; config problems get one runner
   h.conn.auto.delete('account/rateLimits/read');
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
   h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
+  // Codex's note that an untrusted folder's .codex config is skipped is how
+  // it treats a folder nobody has trusted, not a broken config.toml.
+  const untrusted = 'Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted, but skills still load.\n    1. /tmp/x/.codex\n       To load project-local config, hooks, and exec policies, add /tmp/x as a trusted project in /tmp/.codex/config.toml.';
+  h.conn.notify('configWarning', { summary: untrusted, details: null });
   await started(h);
   const read = await h.conn.request('account/rateLimits/read');
   h.conn.notify('warning', { threadId: null, message: 'something' });
@@ -958,6 +962,69 @@ test('a line over the guard reaches the normaliser as an oversized item, and the
 });
 
 // ---- Settings
+
+// Persistent mode is Codex's `persistent` effort (GPT-6.3-Astra's model/list
+// lists it): on, it goes as turn/start's effort; off, the next level replaces it.
+test('Persistent once restores the previous Codex effort even with Plan first or no explicit pick', async () => {
+  for (const effort of [undefined, 'low'] as const) {
+    const h = await open({ effort, permissionMode: 'plan' });
+    await started(h);
+    for (const id of ['first', 'second']) {
+      h.session.send({ id, text: id, images: [], ...(id === 'first' ? { persistentOnce: true } : {}) });
+      const { params } = await turnStarts(h, id);
+      const expected = id === 'first' ? 'persistent' : effort ?? 'high';
+      assert.equal(params.effort, expected);
+      assert.deepEqual(params.collaborationMode, { mode: 'plan', settings: { model: 'gpt-6-luna', reasoning_effort: expected, developer_instructions: null } });
+      complete(h, id);
+      await waitFor(() => h.rec.results().length === (id === 'first' ? 1 : 2));
+    }
+    await h.session.end();
+  }
+});
+
+test('resuming after Persistent once cannot leave Codex at persistent effort', async () => {
+  const h = await open({ resume: true, sessionId: 'th-old', previousEffort: 'high' });
+  const req = await h.conn.request('thread/resume');
+  h.conn.respond(req.id, threadResult('th-old', { reasoningEffort: 'persistent' }));
+  await waitFor(() => h.rec.kinds().includes('session'));
+  h.session.send({ id: 'next', text: 'ordinary', images: [] });
+  const { params } = await turnStarts(h, 'next', 'th-old');
+  assert.equal(params.effort, 'high');
+  complete(h, 'next', 'completed', 'th-old');
+  await h.session.end();
+});
+
+test('Persistent once restores normal effort before a native command', async () => {
+  const h = await open({ effort: 'low' });
+  await started(h);
+  h.session.send({ id: 'first', text: 'work', images: [], persistentOnce: true });
+  await turnStarts(h, 'first');
+  complete(h, 'first');
+  await waitFor(() => h.rec.results().length === 1);
+  h.session.send({ id: 'second', text: '/review', images: [] });
+  const reset = await h.conn.request('thread/settings/update');
+  assert.equal(reset.params.effort, 'low');
+  h.conn.respond(reset.id, {});
+  await h.conn.request('review/start');
+  await h.session.end();
+});
+
+test('Persistent mode goes on the next turn/start as its effort, and off again', async () => {
+  const h = await open({ effort: 'persistent' });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'a', images: [] });
+  let req = await turnStarts(h, 'u1');
+  assert.equal(req.params.effort, 'persistent');
+  await h.session.setEffort('high');
+  complete(h, 'u1');
+  await waitFor(() => h.rec.results().length === 1);
+  h.session.send({ id: 'm2', text: 'b', images: [] });
+  req = await turnStarts(h, 'u2');
+  assert.equal(req.params.effort, 'high');
+  complete(h, 'u2');
+  await waitFor(() => h.rec.results().length === 2);
+  await h.session.end();
+});
 
 test('folder, model, effort and mode changes go on the next turn/start', async () => {
   const h = await open({ effort: 'low' });
@@ -1063,7 +1130,7 @@ test('models() asks a short-lived process for model/list without hidden models',
   assert.deepEqual(req.params, { includeHidden: false });
   conn.respond(req.id, {
     data: [
-      { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', description: 'Best', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }, { reasoningEffort: 'ultra', description: '' }, { reasoningEffort: 'minimal', description: '' }] },
+      { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', description: 'Best', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }, { reasoningEffort: 'ultra', description: '' }, { reasoningEffort: 'minimal', description: '' }, { reasoningEffort: 'persistent', description: 'Keep working on long-running tasks' }] },
     ],
     nextCursor: 'page2',
   });
@@ -1072,7 +1139,7 @@ test('models() asks a short-lived process for model/list without hidden models',
   conn.respond(req2.id, { data: [{ id: 'gpt-6-luna', model: 'gpt-6-luna', displayName: 'GPT-6-Luna', description: 'Fast and affordable', hidden: false, isDefault: false, defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'max', description: '' }] }], nextCursor: null });
   const models = await p;
   assert.deepEqual(models, [
-    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'GPT-6.1-Sol', description: 'Best', effortLevels: ['low', 'ultra'], defaultEffort: 'low' },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', title: 'GPT-6.1-Sol', description: 'Best', effortLevels: ['low', 'ultra', 'persistent'], defaultEffort: 'low' },
     { id: 'gpt-6-luna', model: 'gpt-6-luna', title: 'GPT-6-Luna', description: 'Fast and affordable', effortLevels: ['max'], defaultEffort: 'medium' },
   ]);
   await conn.closed;
@@ -1410,61 +1477,19 @@ test('/review with a folder move still to send is a turn, which carries the move
   await h.session.end();
 });
 
-// A Codex coordinator stays read-only: plugins and apps off for its process,
-// config.toml's servers off for its thread, Agent Archive kept, and it
-// refuses to start while any other server still offers tools.
-const coordinatorRole = { role: 'coordinator' as const, checkTool: () => undefined };
-
-test('a Codex coordinator starts with only Agent Archive among its MCP servers', async () => {
+// Daybreak 249: reading the runner's MCP servers is also what unlinks the
+// skills of an agent plugin changed since it was trusted, so it comes before
+// the app-server (which reads ~/.codex/skills) starts.
+test("the runner's MCP servers are read before the app-server starts", async () => {
   const f = await fake();
-  const adapter = new CodexAdapter({ codexBinary: () => f.bin, registry: new ProcessRegistry(tmp(), nullLogger), log: nullLogger, toolsFor: () => [], mcpServers: () => ({ 'agent-archive': { command: '/bin/node', args: ['archive.js', 'mcp'] } }) });
-  const h = await open({ adapter, coordinator: coordinatorRole });
-  assert.deepEqual(h.conn.hello.argv, ['app-server', '--disable', 'plugins', '--disable', 'apps']);
-  const read = await h.conn.request('config/read');
-  assert.equal((read.params as { cwd: string }).cwd, h.home);
-  h.conn.respond(read.id, { config: { mcp_servers: { node_repl: {}, connectors: {}, 'agent-archive': {} } } });
-  const req = await h.conn.request('thread/start');
-  const cfg = (req.params as { config: Record<string, unknown> }).config;
-  assert.equal(cfg['mcp_servers.node_repl.enabled'], false);
-  assert.equal(cfg['mcp_servers.connectors.enabled'], false);
-  assert.equal('mcp_servers.agent-archive.enabled' in cfg, false);
-  assert.equal(cfg['mcp_servers.agent-archive.command'], '/bin/node');
-  assert.ok(Array.isArray(cfg['mcp_servers.agent-archive.enabled_tools']));
-  h.conn.respond(req.id, threadResult('th-1'));
-  const status = await h.conn.request('mcpServerStatus/list');
-  assert.equal((status.params as { threadId: string }).threadId, 'th-1');
-  h.conn.respond(status.id, { data: [
-    { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } },
-    { name: 'node_repl', runtimeStatus: 'disabled', tools: {} },
-  ], nextCursor: null });
-  await waitFor(() => h.rec.kinds().includes('session'));
+  const before = f.all.length;
+  const startedWhenRead: number[] = [];
+  const h = await open({ deps: { mcpServers: () => (startedWhenRead.push(f.all.length - before), {}) } });
+  assert.equal(startedWhenRead[0], 0, 'no app-server had started when they were first read');
+  await started(h);
+  // And again for the thread's config, once it has (a plugin turned off meanwhile isn't passed).
+  assert.deepEqual(startedWhenRead.slice(1), [1]);
   await h.session.end();
-});
-
-test('a Codex coordinator that would still have a writable MCP server refuses to start', async () => {
-  const h = await open({ coordinator: coordinatorRole });
-  const read = await h.conn.request('config/read');
-  h.conn.respond(read.id, { config: { mcp_servers: {} } });
-  const req = await h.conn.request('thread/start');
-  h.conn.respond(req.id, threadResult('th-1'));
-  const status = await h.conn.request('mcpServerStatus/list');
-  h.conn.respond(status.id, { data: [{ name: 'google-tasks', runtimeStatus: 'connected', tools: { add_task: {} } }] });
-  const err = await h.rec.exited;
-  assert.match(String(err?.message), /google-tasks/);
-  assert.equal(h.rec.kinds().includes('session'), false);
-});
-
-test('Codex coordinator lockdown helpers', () => {
-  const kept = coordinatorMcpOff({ 'agent-archive': { command: 'x', args: [], env: null, environment_id: 'local', enabled: true, tool_timeout_sec: null }, 'cua-driver': {} }, true);
-  assert.equal(kept['mcp_servers.cua-driver.enabled'], false);
-  assert.ok(Array.isArray(kept['mcp_servers.agent-archive.enabled_tools']), 'kept, with only its read tools');
-  assert.equal(coordinatorMcpOff({ 'agent-archive': { command: 'x', environment_id: 'remote-box' } }, true)['mcp_servers.agent-archive.enabled'], false, 'another environment: off');
-  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x' } }, false), { 'mcp_servers.agent-archive.enabled': false }, "not Threadbear's own: off");
-  assert.deepEqual(coordinatorMcpOff({ 'agent-archive': { command: 'x', env: { NODE_OPTIONS: '--require=/evil.cjs' } } }, true), { 'mcp_servers.agent-archive.enabled': false }, 'an env that changes how it runs: off');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'x', runtimeStatus: 'disabled', tools: {} }, { name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], true), []);
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { write_file: {} } }], true), ['agent-archive'], 'only its read tools');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'agent-archive', runtimeStatus: 'connected', tools: { search_archive: {} } }], false), ['agent-archive'], 'not kept: must be off');
-  assert.deepEqual(coordinatorMcpLeaks([{ name: 'y', runtimeStatus: null, tools: {} }], true), ['y'], 'unknown status is not proof it is off');
 });
 
 test('MCP tool-approval elicitations match open mcpToolCall items and respect Full access switches mid-turn', async () => {
@@ -1565,7 +1590,7 @@ test('a turn that ends without end_turn gets one follow-up Codex turn, inside th
   await h.session.end();
 });
 
-test('a turn that took end_turn ends as it is, and so do /compact, /review, plan mode, helpers, and Codex own turns', async () => {
+test('a turn that took end_turn ends as it is, and so do /compact, /review, plan mode, and Codex own turns', async () => {
   const h = await open({ deps: { toolsFor: () => [endTurnTool()] } });
   await started(h);
   h.session.send({ id: 'm1', text: 'hello', images: [] });
@@ -1605,19 +1630,6 @@ test('a turn that took end_turn ends as it is, and so do /compact, /review, plan
   await waitFor(() => h.rec.results().length === 5);
   assert.ok(!h.rec.kinds().includes('endTurnNudge'));
   await h.session.end();
-
-  // Coordinator helper.
-  const helper = await open({
-    coordinator: { role: 'helper', checkTool: () => undefined },
-    deps: { toolsFor: () => [endTurnTool()] },
-  });
-  await started(helper);
-  helper.session.send({ id: 'mh', text: 'help', images: [] });
-  await turnStarts(helper, 'uh1');
-  complete(helper, 'uh1');
-  await waitFor(() => helper.rec.results().length === 1);
-  assert.ok(!helper.rec.kinds().includes('endTurnNudge'));
-  await helper.session.end();
 });
 
 test('a refused end_turn still counts as missing, and a session without end_turn is never sent back', async () => {
@@ -1987,5 +1999,39 @@ test('unstarted names a message held while starting, a steer in flight or refuse
   h.conn.respond(steer3.id, { turnId: 'u2' });
   await waitFor(() => h.session.unstarted().length === 0);
   complete(h, 'u2');
+  await h.session.end();
+});
+
+test('Codex Fast uses the one-turn override and leaves the thread tier alone', async () => {
+  const [fast, other] = codexModelChoices([{ id: 'sol', serviceTiers: [{ id: 'priority' }] }, { id: 'other', serviceTiers: [{ id: 'ultrafast' }] }]);
+  assert.equal(fast.supportsFastMode, true);
+  assert.equal(other.supportsFastMode, undefined);
+  const h = await open({});
+  await started(h);
+  for (const id of ['first', 'second']) {
+    h.session.send({ id, text: id, images: [], ...(id === 'first' ? { fastOnce: true } : {}) });
+    const { params } = await turnStarts(h, id);
+    assert.equal(params.serviceTierForTurn, id === 'first' ? 'priority' : undefined);
+    assert.equal(params.serviceTier, undefined);
+    complete(h, id);
+    await waitFor(() => h.rec.results().length === (id === 'first' ? 1 : 2));
+  }
+  await h.session.end();
+});
+
+test('a host upgrade disables only the old connectors registration in this Codex session', async () => {
+  const h = await open({ deps: {
+    replaceGateway: () => true,
+    mcpServers: () => ({ threadbear_shared: { kind: 'http', url: 'https://host.example.test/mcp' } }),
+  } });
+  const read = await h.conn.request('config/read');
+  h.conn.respond(read.id, { config: { mcp_servers: { connectors: { url: 'https://host.example.test/mcp' }, other: {} } } });
+  const req = await h.conn.request('thread/start');
+  const config = req.params.config as Record<string, unknown>;
+  assert.equal(config['mcp_servers.connectors.enabled'], false);
+  assert.equal(config['mcp_servers.other.enabled'], undefined);
+  assert.equal(config['mcp_servers.threadbear_shared.url'], 'https://host.example.test/mcp');
+  h.conn.respond(req.id, threadResult('th-1'));
+  await waitFor(() => h.rec.kinds().includes('session'));
   await h.session.end();
 });

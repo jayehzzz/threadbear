@@ -1,6 +1,6 @@
 // Relay calls keep one deadline through headers and body consumption.
-export const RELAY_RESPONSE_MS = 5000;
-export const RELAY_RESPONSE_BYTES = 8192;
+const RELAY_RESPONSE_MS = 5000;
+const RELAY_RESPONSE_BYTES = 8192;
 export type RelayAnswer = { ok?: boolean; gone?: boolean; status?: number; reason?: string; error?: string; installId?: string; installKey?: string };
 
 export async function relayResponse(url: string, init: RequestInit, fetcher: typeof fetch = fetch, timeoutMs = RELAY_RESPONSE_MS, maxBytes = RELAY_RESPONSE_BYTES): Promise<{ status: number; body: RelayAnswer; valid: boolean }> {

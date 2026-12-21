@@ -11,11 +11,11 @@ import { DEVICE_KINDS } from './sync.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import { localOnly } from './convex-admin.ts';
 
-export const DEFAULT_DAYS = 90;
-export const MAX_DAYS = 365;
+const DEFAULT_DAYS = 90;
+const MAX_DAYS = 365;
 
-export type DeviceList = { devices: Device[]; site?: string; reason?: string };
-export type Pairing = { device: Device; pairingLink?: string; signInLink?: string };
+type DeviceList = { devices: Device[]; site?: string; reason?: string };
+type Pairing = { device: Device; pairingLink?: string; signInLink?: string };
 
 // The website is served from the deployment's .convex.site host
 // (docs/website.md), or a self-hosted backend's sync.site; a local or odd
@@ -37,7 +37,7 @@ export { siteOf } from './convex-admin.ts';
 // ten minutes and once, which the phone's own scanner trades for its token
 // (convex/tokens.ts, claim). `_`, letters and digits only, so the frozen
 // Swift app's URL decoding of `pairingLink` still takes it as it is.
-export const PAIRING_PREFIX = 'TBPAIR1_';
+const PAIRING_PREFIX = 'TBPAIR1_';
 
 export function pairingText(url: string, code: string, keys: { runnerId: string; key: string }[] = []): string {
   const q = new URLSearchParams();
@@ -137,7 +137,7 @@ export function devicesMethods(sync: ConvexSync, onPaired?: (kind: DeviceKind) =
   };
 }
 
-export const LOCAL_ONLY_PHONE = "Your backend is on this Mac only (setup --self-hosted --local), so a phone can't reach it. To use the iPhone app, run ./threadbear setup --self-hosted --tailnet (with Tailscale), or --self-hosted --url and --site-url if you reach this Mac your own way (docs/self-hosting.md).";
+const LOCAL_ONLY_PHONE = "Your backend is on this Mac only (setup --self-hosted --local), so a phone can't reach it. To use the iPhone app, run ./threadbear setup --self-hosted --tailnet (with Tailscale), or --self-hosted --url and --site-url if you reach this Mac your own way (docs/self-hosting.md).";
 
 function defaultName(kind: DeviceKind): string {
   return kind === 'phone' ? 'iPhone' : 'Browser';

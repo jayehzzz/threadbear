@@ -23,6 +23,11 @@ import { PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { QuestionAnswer, QuestionRequest, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import type { CommandExecutionRequestApprovalParams } from '../../src/adapters/codex/types.ts';
+import { shellSegments, shellTargetsBound, targetsBound } from '../../src/command-targets.ts';
+
+// A real folder: a rule only answers a command whose folder is there, as
+// its own path (command-targets.ts).
+const WORK = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-approvals-')));
 
 // ---- Parsing commands
 
@@ -103,7 +108,7 @@ const req = (command: string, extra: Partial<CommandExecutionRequestApprovalPara
   ...extra,
 });
 
-const CWD = '/work/proj';
+const CWD = WORK;
 
 test('rules: exactly the command shown, in its folder, never Codex\'s proposed prefix', () => {
   assert.equal(ruleFor(req('grep TODO b.txt', { proposedExecpolicyAmendment: ['grep', 'TODO', 'b.txt'] }), CWD), commandRule(['grep', 'TODO', 'b.txt'], CWD));
@@ -114,7 +119,10 @@ test('rules: exactly the command shown, in its folder, never Codex\'s proposed p
   assert.equal(ruleFor(req('rm -rf build', { proposedExecpolicyAmendment: ['rm'] }), CWD), ruleMayCover(['rm']) ? commandRule(['rm', '-rf', 'build'], CWD) : null);
   assert.equal(ruleFor(req('grep -n TODO src', { proposedExecpolicyAmendment: ['rm', '-rf'] }), CWD), commandRule(['grep', '-n', 'TODO', 'src'], CWD));
   // The request's own folder when it names one, as the card shows.
-  assert.equal(ruleFor(req('grep TODO b.txt', { cwd: '/elsewhere' }), CWD), commandRule(['grep', 'TODO', 'b.txt'], '/elsewhere'));
+  const elsewhere = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-elsewhere-')));
+  assert.equal(ruleFor(req('grep TODO b.txt', { cwd: elsewhere }), CWD), commandRule(['grep', 'TODO', 'b.txt'], elsewhere));
+  // A folder that isn't there, or isn't its own real path, gets no rule.
+  assert.equal(ruleFor(req('grep TODO b.txt', { cwd: '/elsewhere' }), CWD), null);
   // Nothing that runs other commands or code, and nothing that isn't plain.
   for (const cmd of [
     'bash x.sh', 'sudo ls', 'python3 x.py', 'node x.js', 'npx thing', 'uv run x', 'awk 1 f', 'find . -name x', 'make', 'xargs echo', 'env A=1 ls', 'timeout 5 ls', 'osascript x', 'perl x', 'bunx y', 'deno run x',
@@ -174,7 +182,7 @@ test('refusals: cancel for approvals, decline for elicitations, -32601 otherwise
 
 // ---- The handler
 
-function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls']; coordinatorRole?: ApprovalsDeps['coordinatorRole']; checkCoordinator?: ApprovalsDeps['checkCoordinator'] } = {}) {
+function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls'] } = {}) {
   const replies: { id: unknown; result?: unknown; error?: { code: number; message: string } }[] = [];
   const asked: ToolApprovalRequest[] = [];
   const questions: QuestionRequest[] = [];
@@ -202,16 +210,14 @@ function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: ()
       r.forEach((x) => set.add(x));
     },
     note: (t) => notes.push(t),
-    cwd: () => '/work/proj',
-    itemPaths: (id) => (id === 'fc-3' ? ['/work/proj/a.ts', '/work/proj/b.ts', '/work/proj/c.ts'] : id === 'fc-1' ? ['/work/proj/a.txt'] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : id === 'fc-c' ? ['.claude/settings.json'] : undefined),
+    cwd: () => WORK,
+    itemPaths: (id) => (id === 'fc-3' ? [`${WORK}/a.ts`, `${WORK}/b.ts`, `${WORK}/c.ts`] : id === 'fc-1' ? [`${WORK}/a.txt`] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : id === 'fc-c' ? ['.claude/settings.json'] : undefined),
     runsAsCode: (f) => f.includes('/.threadbear/') || f.includes('/.claude/'),
     callTool: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }),
     now: () => 1_793_000_000_000,
     ...(o.full ? { fullAccess: o.full } : {}),
     ...(o.planFirst ? { planFirst: o.planFirst } : {}),
     ...(o.openMcpCalls ? { openMcpCalls: o.openMcpCalls } : {}),
-    ...(o.coordinatorRole ? { coordinatorRole: o.coordinatorRole } : {}),
-    ...(o.checkCoordinator ? { checkCoordinator: o.checkCoordinator } : {}),
   };
   const a = new CodexApprovals(deps);
   return {
@@ -237,7 +243,7 @@ test('command approvals: allow, deny and expire map to accept, decline and cance
   const h = harness();
   h.a.handle(0, 'item/commandExecution/requestApproval', req('grep TODO b.txt', { reason: 'Allow searching b.txt?', commandActions: [{ type: 'unknown', command: 'grep TODO b.txt' }] }), { fromChild: false });
   await flush();
-  assert.deepEqual(h.asked[0].input, { command: 'grep TODO b.txt', cwd: '/work/proj', reason: 'Allow searching b.txt?' });
+  assert.deepEqual(h.asked[0].input, { command: 'grep TODO b.txt', cwd: WORK, reason: 'Allow searching b.txt?' });
   assert.equal(h.asked[0].name, 'shell');
   assert.equal(h.asked[0].title, 'grep TODO b.txt');
   assert.equal(h.asked[0].toolUseId, 'exec-1');
@@ -264,7 +270,7 @@ test('on Full access Codex never gets a card: commands, edits (code files too) a
   full = true;
   h.a.handle(1, 'item/commandExecution/requestApproval', req('git diff --stat'), { fromChild: true });
   h.a.handle(2, 'item/fileChange/requestApproval', { threadId: 'th', turnId: 'tu', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
-  h.a.handle(3, 'item/permissions/requestApproval', { threadId: 'th', turnId: 'tu', itemId: 'p-1', cwd: '/work/proj', reason: 'network', permissions: { network: { enabled: true } } }, { fromChild: false });
+  h.a.handle(3, 'item/permissions/requestApproval', { threadId: 'th', turnId: 'tu', itemId: 'p-1', cwd: WORK, reason: 'network', permissions: { network: { enabled: true } } }, { fromChild: false });
   await flush();
   assert.equal(h.asked.length, 1);
   assert.deepEqual(h.replies.slice(1).map((r) => r.result), [{ decision: 'accept' }, { decision: 'accept' }, { permissions: { network: { enabled: true } }, scope: 'turn' }]);
@@ -291,7 +297,7 @@ test('"Always allow" keeps a runner rule, answers the next match itself, and ask
   h.answerWith(async () => ({ decision: 'allowAlways' }));
   h.a.handle(0, 'item/commandExecution/requestApproval', req('grep TODO b.txt', { proposedExecpolicyAmendment: ['grep', 'TODO', 'b.txt'], availableDecisions: ['accept', { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['grep', 'TODO', 'b.txt'] } }, 'cancel'] }), { fromChild: false });
   await flush();
-  assert.deepEqual(h.added, [[commandRule(['grep', 'TODO', 'b.txt'], '/work/proj')]]);
+  assert.deepEqual(h.added, [[commandRule(['grep', 'TODO', 'b.txt'], WORK)]]);
   assert.equal(h.asked.length, 1);
   h.a.handle(1, 'item/commandExecution/requestApproval', req('grep TODO b.txt'), { fromChild: true });
   await flush();
@@ -318,7 +324,7 @@ test('"Always allow" keeps a runner rule, answers the next match itself, and ask
 // card in Plan first, and none is saved there.
 test('Plan first: saved command and edit rules ask, and Always allow is neither offered nor kept', async () => {
   let plan = true;
-  const rule = commandRule(['grep', 'TODO', 'b.txt'], '/work/proj');
+  const rule = commandRule(['grep', 'TODO', 'b.txt'], WORK);
   const h = harness([rule, FILE_CHANGE_RULE], { planFirst: () => plan });
   h.answerWith(async () => ({ decision: 'allowAlways' }));
   h.a.handle(0, 'item/commandExecution/requestApproval', req('grep TODO b.txt'), { fromChild: false });
@@ -332,6 +338,335 @@ test('Plan first: saved command and edit rules ask, and Always allow is neither 
   h.a.handle(2, 'item/commandExecution/requestApproval', req('grep TODO b.txt'), { fromChild: false });
   await flush();
   assert.equal(h.asked.length, 2);
+});
+
+// Daybreak 252 (13 Dec 2026): a rule is words, and a pull can make the same
+// words reach another file: a link where the file was (cat reads the link's
+// target) or where a folder on the way was (rm deletes through it). Each
+// match walks every word on the disk again, so it holds across turns, a
+// hibernated or restarted CLI and a restarted runner alike: the rule is the
+// same saved string, and nothing about it is remembered in between.
+function repo(): { dir: string; outside: string; sentinel: string } {
+  const dir = fs.mkdtempSync(path.join(WORK, 'repo-'));
+  const outside = fs.mkdtempSync(path.join(WORK, 'outside-'));
+  fs.mkdirSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docs', 'summary.txt'), 'notes');
+  fs.writeFileSync(path.join(dir, 'docs', 'sub', 'x'), 'x');
+  const sentinel = path.join(outside, 'x');
+  fs.writeFileSync(sentinel, 'secret');
+  return { dir, outside, sentinel };
+}
+
+test('Daybreak 252: an Always allow on cat asks again once its file is a link out of the folder, in this session and a restarted one', async () => {
+  const { dir, sentinel } = repo();
+  const h = harness();
+  h.answerWith(async () => ({ decision: 'allowAlways' }));
+  h.a.handle(0, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.deepEqual(h.added, [[commandRule(['cat', 'docs/summary.txt'], dir)]]);
+  h.a.handle(1, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 1, 'the plain file: answered by the rule');
+  // A pull swaps the file for a link to a file outside.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.symlinkSync(sentinel, path.join(dir, 'docs', 'summary.txt'));
+  h.answerWith(async () => ({ decision: 'deny' }));
+  h.a.handle(2, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 2, 'asks again');
+  assert.equal(h.asked[1].canAlwaysAllow, false, 'and offers no rule for a link');
+  assert.deepEqual(h.replies.at(-1)?.result, { decision: 'decline' });
+  // The next turn, or a new CLI or runner with the thread's saved rules.
+  const later = harness([...h.rules]);
+  later.answerWith(async () => ({ decision: 'deny' }));
+  later.a.handle(3, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  later.a.handle(4, 'execCommandApproval', { conversationId: 't', callId: 'c1', command: ['cat', 'docs/summary.txt'], cwd: dir, reason: null }, { fromChild: false });
+  await flush();
+  assert.equal(later.asked.length, 2, 'both request kinds ask');
+  assert.deepEqual(later.replies[0]?.result, { decision: 'decline' });
+  assert.notDeepEqual(later.replies[1]?.result, { decision: 'approved' });
+  // Put back as a plain file (a new inode, as an editor's save makes): the
+  // same place in the folder, so the rule answers again.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.writeFileSync(path.join(dir, 'docs', 'summary.txt'), 'rewritten');
+  later.a.handle(5, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.equal(later.asked.length, 2);
+  assert.deepEqual(later.replies.at(-1)?.result, { decision: 'accept' });
+});
+
+test('Daybreak 252: an Always allow on rm asks again once a folder on the way is a link, and the file outside is never accepted for removal', async (t) => {
+  if (!ruleMayCover(['rm'])) return t.skip('rm is not the system\'s own here');
+  const { dir, outside, sentinel } = repo();
+  const rule = commandRule(['rm', 'docs/sub/x'], dir);
+  assert.equal(commandAllowed(req('rm docs/sub/x', { cwd: dir }), [rule], dir), true, 'a real folder: the rule covers it');
+  fs.rmSync(path.join(dir, 'docs', 'sub'), { recursive: true });
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'sub'));
+  const h = harness([rule]);
+  h.answerWith(async () => ({ decision: 'deny' }));
+  h.a.handle(0, 'item/commandExecution/requestApproval', req('rm docs/sub/x', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 1, 'asks again');
+  assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'decline' }]);
+  assert.ok(fs.existsSync(sentinel));
+  // A link higher up, or `..` taken after one, the same.
+  fs.rmSync(path.join(dir, 'docs', 'sub'));
+  fs.mkdirSync(path.join(dir, 'docs', 'sub'));
+  assert.equal(commandAllowed(req('rm docs/sub/x', { cwd: dir }), [rule], dir), true);
+  fs.renameSync(path.join(dir, 'docs'), path.join(dir, 'docs-real'));
+  fs.symlinkSync(outside, path.join(dir, 'docs'));
+  assert.equal(commandAllowed(req('rm docs/sub/x', { cwd: dir }), [rule], dir), false, 'an ancestor link');
+  fs.rmSync(path.join(dir, 'docs'));
+  fs.symlinkSync(path.join(outside), path.join(dir, 'link'));
+  assert.equal(commandAllowed(req('rm link/../x', { cwd: dir }), [commandRule(['rm', 'link/../x'], dir)], dir), false, '.. after a link');
+});
+
+test('Daybreak 252: a shell command splits into words every shell would agree on, or none', () => {
+  const words = (cmd: string) => shellSegments(cmd)?.map((s) => [s.words, s.targets]);
+  assert.deepEqual(words(`cd 'a b' && rm -f "c d" e\\ f; cat <x >>y 2>&1 | tail -n 5`), [[['cd', 'a b'], []], [['rm', '-f', 'c d', 'e f'], []], [['cat'], ['x', 'y', '1']], [['tail', '-n', '5'], []]]);
+  // Redirections' files are never taken for the program, wherever they are.
+  assert.deepEqual(words('<in cat &>out; echo hi >|f'), [[['cat'], ['in', 'out']], [['echo', 'hi'], ['f']]]);
+  // A comment is skipped, quotes in it and all.
+  assert.deepEqual(words("ls # it's\nls x"), [[['ls'], []], [['ls', 'x'], []]]);
+  // What no shell expands mid-word.
+  assert.deepEqual(words('git diff HEAD~1 stash@{0} a#b'), [[['git', 'diff', 'HEAD~1', 'stash@{0}', 'a#b'], []]]);
+  // Claude's commit message idiom is a word.
+  assert.deepEqual(words(`git commit -m "$(cat <<'EOF'\nFix it's thing\n\nCo-Authored-By: x\nEOF\n)"`), [[['git', 'commit', '-m', "Fix it's thing\n\nCo-Authored-By: x"], []]]);
+  for (const cmd of ['cat $HOME/x', 'cat "$x"', 'cat `id`', 'cat $(id)', 'rm *.tmp', 'rm a?', 'rm [ab]', 'cat ~/x', 'A=~/x ls', 'cat {a,b}', 'cat x{1..3}', "cat 'open", 'cat "open', '=ls', 'cat <<EOF\nx\nEOF', 'diff <(ls) x', 'cat docs/!(x)', 'cat >']) assert.equal(shellSegments(cmd), null, cmd);
+  const { dir } = repo();
+  assert.equal(shellTargetsBound('cat docs/summary.txt', dir), 'bound');
+  assert.equal(shellTargetsBound('cd - && cat x', dir), 'unknown', 'a cd that says no folder');
+  assert.equal(shellTargetsBound('popd; cat x', dir), 'unknown');
+  assert.equal(shellTargetsBound('cat x', `${dir}/docs/..`), 'unknown', 'a folder not given as its own path');
+});
+
+// Gemini's review of the third round (13 Dec 2026).
+test('Daybreak 252: heredoc and brace tricks, wrappers, options that run programs and stray program names', () => {
+  const { dir, outside } = repo();
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'out'));
+  const sb = (cmd: string) => shellTargetsBound(cmd, dir);
+  // The commit idiom ends at its first delimiter line, as the shell's does.
+  assert.notEqual(sb(`git commit -m "$(cat <<'EOF'\nmsg\nEOF\ncat docs/out/x >&2; : <<'EOF'\nEOF\n)"`), 'bound');
+  assert.equal(sb(`git commit -m "$(cat <<'EOF'\nmsg\nEOF\n)"`), 'bound');
+  // Only where a word starts outside quotes.
+  assert.notEqual(sb(`echo '"$(cat <<'EOF'\n' "\nEOF\n)"" # " ; cat docs/out/x`), 'bound');
+  // A brace with quotes or separators in it isn't a word.
+  assert.equal(shellSegments(`echo a{'} # ' ; cat docs/out/x`), null);
+  assert.equal(shellSegments('echo a{;cat<docs/out/x;x=}'), null);
+  // A path with a space after an option.
+  fs.mkdirSync(path.join(dir, 'my dir'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, 'my dir', 'pats'));
+  assert.equal(targetsBound(['grep', '--file=my dir/pats', 'docs/summary.txt'], dir), 'link');
+  assert.equal(targetsBound(['grep', '-fmy dir/pats', 'docs/summary.txt'], dir), 'link');
+  // A tree changer behind a wrapper or an fd number still stops what follows.
+  assert.equal(sb('1>/dev/null ln -sf x docs/summary.txt && cat docs/summary.txt'), 'unknown');
+  assert.equal(sb('timeout 10 git pull && cat docs/summary.txt'), 'unknown');
+  assert.equal(sb('git worktree add docs/w b && cat docs/w/x'), 'unknown');
+  assert.equal(sb('git config core.fsmonitor x && git status'), 'unknown');
+  // `cd` through `..`, and zsh's chdir.
+  assert.equal(sb('cd docs/sub/.. && cat summary.txt'), 'unknown');
+  assert.equal(sb('chdir docs && cat out/x'), 'link');
+  // Interpreters with an option before the code on stdin, env -iS, sed -f.
+  assert.equal(sb(`python3 -W ignore <<< 'print(1)'`), 'unknown');
+  assert.equal(sb('node --max-old-space-size 512 x.js'), 'unknown');
+  assert.equal(sb('bun -pe 1'), 'unknown');
+  assert.equal(sb('python3 -m pytest docs'), 'bound');
+  assert.equal(sb('node scripts/x.js'), 'bound');
+  assert.equal(sb(`env -iS 'sh -c x'`), 'unknown');
+  assert.equal(sb('sed -f evil.sed -e p docs/summary.txt'), 'unknown');
+  if (process.platform === 'darwin') assert.equal(sb(`sed -i p 'r /etc/hosts' docs/summary.txt`), 'unknown', "BSD -i's suffix");
+  assert.equal(sb(`sed -i '' 's/a/b/' docs/summary.txt`), 'bound');
+  assert.equal(sb('find -xL docs'), 'unknown');
+  assert.equal(sb(`sed -n '/TODO/p' docs/summary.txt`), 'bound');
+  assert.notEqual(sb(`sed '/TODO/w docs/out/x' docs/summary.txt`), 'bound');
+  // Options and settings that have a program run another.
+  assert.equal(sb(`git -c core.pager=x log`), 'unknown');
+  assert.equal(sb('GIT_PAGER=x git log'), 'unknown');
+  assert.equal(sb('rg --pre=x TODO docs'), 'unknown');
+  assert.equal(sb('fd -x cat . docs'), 'unknown');
+  assert.equal(sb('rsync -e x docs y'), 'unknown');
+  assert.equal(sb('bsdtar -Lcf o.tar docs'), 'unknown');
+  assert.equal(sb('sh.exe -c x'), 'unknown');
+  // Ordinary words that are only named like programs.
+  assert.equal(sb('ls -la .'), 'bound');
+  assert.equal(sb('grep -rn TODO .'), 'bound');
+  assert.equal(sb('ls src/node'), 'bound');
+  assert.equal(targetsBound(['ls', '.'], dir), 'bound');
+  assert.equal(sb('command . x'), 'unknown');
+});
+
+// Opus's review of the third round (13 Dec 2026).
+test('Daybreak 252: files a program names by itself, remote lookups, long words, zsh patterns and messages', () => {
+  const { dir, outside } = repo();
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'out'));
+  const sb = (cmd: string) => shellTargetsBound(cmd, dir);
+  // cp into a folder writes dest/<name>: through a link there.
+  fs.mkdirSync(path.join(dir, 'dist'));
+  fs.writeFileSync(path.join(dir, 'app.js'), 'x');
+  assert.equal(sb('cp app.js dist/'), 'bound');
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, 'dist', 'app.js'));
+  assert.equal(sb('cp app.js dist/'), 'link');
+  assert.equal(sb('cp -R assets/ dist/'), 'unknown', 'names no word shows');
+  assert.equal(sb('curl -O https://example.invalid/x'), 'unknown');
+  // A path that reaches an automount however it's written is never looked up.
+  if (process.platform === 'darwin') {
+    assert.equal(targetsBound(['cat', '//net/example.invalid/x'], dir), 'unknown');
+    assert.equal(targetsBound(['cat', '/usr/../net/example.invalid/x'], dir), 'unknown');
+  }
+  // A long word of many parts stops early.
+  const t0 = Date.now();
+  assert.equal(targetsBound(['cat', `-${'a/'.repeat(8000)}`], dir), 'unknown');
+  assert.ok(Date.now() - t0 < 5000, 'quickly');
+  // zsh's patterns aren't redirections or subshells.
+  assert.equal(shellSegments('cat log<1-3>.txt'), null);
+  assert.equal(shellSegments('cat (do|xx)cs/summary.txt'), null);
+  assert.ok(shellSegments('(cd docs && ls)'));
+  // A message's words aren't paths; a link named in other text isn't Mike's alone.
+  fs.symlinkSync('docs/summary.txt', path.join(dir, 'CLAUDE.md'));
+  assert.equal(sb('git commit -m "Point CLAUDE.md at the new rules"'), 'bound');
+  assert.equal(sb('echo "see CLAUDE.md for more"'), 'unknown');
+  // rm acts on the link itself, not where it goes (a worktree's node_modules).
+  assert.equal(sb('rm CLAUDE.md'), 'bound');
+  assert.equal(sb('rm -rf docs/out/'), 'link', 'with a / it goes through');
+  assert.equal(sb('echo hi > /dev/stderr'), 'bound');
+  // A keyword before a builtin, and a link in a command that can't be read.
+  assert.equal(sb(`if eval 'cat x'; then :; fi`), 'unknown');
+  assert.equal(sb('cat docs/out/x; ls *'), 'link');
+});
+
+// Opus's review of the fourth round (13 Dec 2026).
+test('Daybreak 252: quoted numbers, .. paths, builtins after options, sed and git options, gh values, cp abbreviations', () => {
+  const { dir, outside } = repo();
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'out'));
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, '1'));
+  const sb = (cmd: string) => shellTargetsBound(cmd, dir);
+  // Only unquoted digits right before < or > are a file number.
+  assert.equal(sb('cp payload 1&>/dev/null'), 'link');
+  assert.equal(sb(`cat '1'>out`), 'link');
+  assert.equal(sb('cat docs/summary.txt 2>/dev/null'), 'bound');
+  // A program reached through .. is a program, not a file of the folder's.
+  assert.equal(sb(`timeout 5 ../../../../../../bin/sh -c 'cat x'`), 'unknown');
+  assert.equal(sb('ls src/node'), 'bound');
+  // eval anywhere, a builtin after a start word's options, coproc, repeat.
+  assert.equal(sb(`time -p eval 'cat x'`), 'unknown');
+  assert.equal(sb('command -p . ./x'), 'unknown');
+  assert.equal(sb(`coproc eval 'cat x'`), 'unknown');
+  assert.equal(sb(`repeat 2 cat x`), 'unknown');
+  // sed: only the options it knows.
+  if (process.platform === 'darwin') assert.equal(sb(`sed -I '' 's/^/x/w docs/y' docs/summary.txt`), 'unknown');
+  assert.equal(sb(`sed --e='1e id' docs/summary.txt`), 'unknown');
+  assert.equal(sb('sed --fi=evil.sed docs/summary.txt'), 'unknown');
+  assert.equal(sb(`sed -l 5 '1e id' docs/summary.txt`), 'unknown');
+  assert.equal(sb(`sed -n 's/a/b/p' docs/summary.txt`), 'bound');
+  if (process.platform === 'darwin') assert.equal(sb(`sed -i .bak 's/a/b/' docs/summary.txt`), 'bound');
+  // git: -c after a global option's value, options that run programs.
+  assert.equal(sb(`git -C . -c core.fsmonitor=x status`), 'unknown');
+  assert.equal(sb(`git fetch --upload-pack=x .`), 'unknown');
+  assert.equal(sb(`git grep -Ox foo`), 'unknown');
+  assert.equal(sb('rg --hostname-bin=x foo'), 'unknown');
+  // A gh option's value that's itself the value of another isn't a message.
+  fs.symlinkSync(path.join(outside, 'x'), path.join(dir, 'notes.txt'));
+  assert.equal(sb('gh release create v1 -t -t notes.txt'), 'link');
+  assert.equal(sb('gh pr create -t notes.txt'), 'bound', 'a title');
+  // cp's long options by any prefix.
+  fs.mkdirSync(path.join(dir, 'build'));
+  assert.equal(sb('cp --targ=build docs/summary.txt'), 'unknown');
+  assert.equal(sb('cp --rec docs build'), 'unknown');
+  // A carriage return is part of a word.
+  assert.deepEqual(shellSegments('cat a\rb')?.map((g) => g.words), [['cat', 'a\rb']]);
+});
+
+// Gemini's review of the first round (13 Dec 2026).
+test('Daybreak 252: a missing folder before .., clustered options and links followed inside a folder all stop a rule', () => {
+  const { dir, outside } = repo();
+  fs.symlinkSync(outside, path.join(dir, 'docs', 'out'));
+  assert.equal(targetsBound(['mkdir', '-p', 'docs/tmp/../out/pwn'], dir), 'link', 'mkdir -p makes docs/tmp, then goes through the link');
+  assert.equal(targetsBound(['mkdir', '-p', 'docs/tmp/../sub/new'], dir), 'bound');
+  assert.equal(targetsBound(['base64', '-Dodocs/out/x', '-i', 'docs/summary.txt'], dir), 'link', '-D and -o clustered');
+  assert.equal(targetsBound(['grep', '-ifdocs/out/x', 'docs/summary.txt'], dir), 'link');
+  assert.equal(targetsBound(['curl', '-F', 'f=@docs/out/x;type=text/plain'], dir), 'link');
+  assert.equal(targetsBound(['file', '-m', 'docs/out:other', 'docs/summary.txt'], dir), 'link', 'what comes before a :');
+  assert.equal(targetsBound(['grep', '-Rn', 'TODO', 'docs/sub'], dir), 'unknown', 'grep -R follows links inside');
+  assert.equal(targetsBound(['grep', '--deref', 'TODO', 'docs/sub'], dir), 'unknown', "getopt's abbreviation");
+  assert.equal(targetsBound(['grep', '-rn', 'TODO', 'docs/sub'], dir), 'bound');
+  assert.equal(targetsBound(['du', '-L', 'docs/sub'], dir), 'unknown');
+  assert.equal(targetsBound(['tree', '-l', 'docs/sub'], dir), 'unknown');
+  assert.equal(targetsBound(['ls', '-la', 'docs/sub'], dir), 'bound');
+  // The program itself can have second names (grep, egrep and fgrep are
+  // one file): the system made those.
+  assert.equal(targetsBound(['/usr/bin/grep', 'x', 'docs/summary.txt'], dir), 'bound');
+  // A link that stays in the folder too: pointed at .env or .git/hooks, it
+  // reaches a file the rule was never for (the final verify-fix run).
+  fs.symlinkSync('../.env', path.join(dir, 'docs', 'alias.txt'));
+  assert.equal(targetsBound(['cat', 'docs/alias.txt'], dir), 'link');
+  // Another machine's path is never looked up.
+  assert.equal(targetsBound(['touch', '/net/example.invalid/x'], dir), 'unknown');
+});
+
+test('Daybreak 252: the card after a held rule is Mike\'s alone, and a link made while it waits stops the command', async () => {
+  const { dir, sentinel } = repo();
+  const rule = commandRule(['cat', 'docs/summary.txt'], dir);
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.symlinkSync(sentinel, path.join(dir, 'docs', 'summary.txt'));
+  const h = harness([rule]);
+  h.answerWith(async () => ({ decision: 'deny' }));
+  h.a.handle(0, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  h.a.handle(1, 'execCommandApproval', { conversationId: 't', callId: 'c1', command: ['cat', 'docs/summary.txt'], cwd: dir, reason: null }, { fromChild: false });
+  await flush();
+  assert.deepEqual(h.asked.map((a) => a.noReview), [true, true], "never Auto's reviewer");
+  assert.match(h.notes[0] ?? '', /Always allow rule covers "cat docs\/summary\.txt"/);
+  // A plain file when the card showed it, a link by the time it's answered.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.writeFileSync(path.join(dir, 'docs', 'summary.txt'), 'notes');
+  const w = harness();
+  let release!: (a: ToolApprovalAnswer) => void;
+  w.answerWith(() => new Promise((r) => (release = r)));
+  w.a.handle(2, 'item/commandExecution/requestApproval', req('cat docs/summary.txt', { cwd: dir }), { fromChild: false });
+  await flush();
+  assert.equal(w.asked[0]?.canAlwaysAllow, true);
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.symlinkSync(sentinel, path.join(dir, 'docs', 'summary.txt'));
+  release({ decision: 'allowAlways' });
+  await flush();
+  assert.deepEqual(w.replies.map((r) => r.result), [{ decision: 'decline' }]);
+  assert.deepEqual(w.added, [], 'and no rule kept');
+});
+
+test('Daybreak 252: a changed folder, a hard link, a link in an option or behind -f, and a folder that is not its own path all stop a rule', async (t) => {
+  const { dir, outside, sentinel } = repo();
+  const catRule = commandRule(['cat', 'docs/summary.txt'], dir);
+  // The folder the rule was for, reached another way, is another folder.
+  fs.symlinkSync(dir, path.join(WORK, `alias-${path.basename(dir)}`));
+  const alias = path.join(WORK, `alias-${path.basename(dir)}`);
+  assert.equal(commandAllowed(req('cat docs/summary.txt', { cwd: alias }), [commandRule(['cat', 'docs/summary.txt'], alias)], alias), false, 'a rule saved under a link to the folder');
+  // The command's folder now leads somewhere else.
+  const h = harness([commandRule(['cat', 'summary.txt'], path.join(dir, 'docs'))]);
+  h.answerWith(async () => ({ decision: 'deny' }));
+  fs.renameSync(path.join(dir, 'docs'), path.join(dir, 'docs-old'));
+  fs.writeFileSync(path.join(outside, 'summary.txt'), 'secret');
+  fs.symlinkSync(outside, path.join(dir, 'docs'));
+  h.a.handle(0, 'item/commandExecution/requestApproval', req('cat summary.txt', { cwd: path.join(dir, 'docs') }), { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 1, 'a changed cwd asks');
+  fs.rmSync(path.join(dir, 'docs'));
+  fs.renameSync(path.join(dir, 'docs-old'), path.join(dir, 'docs'));
+  // A hard link to a file outside, where the file was.
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.linkSync(sentinel, path.join(dir, 'docs', 'summary.txt'));
+  assert.equal(commandAllowed(req('cat docs/summary.txt', { cwd: dir }), [catRule], dir), false, 'a hard link');
+  assert.equal(ruleFor(req('cat docs/summary.txt', { cwd: dir }), dir), null, 'and no rule is made for one');
+  fs.rmSync(path.join(dir, 'docs', 'summary.txt'));
+  fs.writeFileSync(path.join(dir, 'docs', 'summary.txt'), 'notes');
+  assert.equal(commandAllowed(req('cat docs/summary.txt', { cwd: dir }), [catRule], dir), true);
+  // A link named in an option's value, or right after a one-letter option.
+  fs.symlinkSync(sentinel, path.join(dir, 'pats'));
+  assert.equal(commandAllowed(req('grep --file=pats docs/summary.txt', { cwd: dir }), [commandRule(['grep', '--file=pats', 'docs/summary.txt'], dir)], dir), false);
+  assert.equal(commandAllowed(req('grep -fpats docs/summary.txt', { cwd: dir }), [commandRule(['grep', '-fpats', 'docs/summary.txt'], dir)], dir), false);
+  // Words that name nothing there, and the system's own links, are fine.
+  assert.equal(commandAllowed(req('cat docs/missing/new.txt', { cwd: dir }), [commandRule(['cat', 'docs/missing/new.txt'], dir)], dir), true);
+  const etc = fs.lstatSync('/etc', { throwIfNoEntry: false });
+  if (etc?.isSymbolicLink() && etc.uid === 0) assert.equal(commandAllowed(req('cat /etc/hosts', { cwd: dir }), [commandRule(['cat', '/etc/hosts'], dir)], dir), true, "the system's own /etc link");
+  else t.diagnostic('/etc is no link of the system\'s here');
 });
 
 // F6/F16 (Claude Security scan, 6 Nov 2026): "Always allow" on a harmless
@@ -471,9 +806,9 @@ test('file changes to a file that runs as code ask every time, past an "Always a
   const h = harness([FILE_CHANGE_RULE]);
   h.answerWith(async () => ({ decision: 'allowAlways' }));
   h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-c', reason: null, grantRoot: null }, { fromChild: false });
-  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/work/proj/.claude/settings.local.json': {} }, reason: null }, { fromChild: false });
+  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { [`${WORK}/.claude/settings.local.json`]: {} }, reason: null }, { fromChild: false });
   // A legacy rename into a file that runs as code: the destination counts.
-  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.json': { type: 'update', unified_diff: '', move_path: '/work/proj/.claude/settings.json' } }, reason: null }, { fromChild: false });
+  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { [`${WORK}/notes.json`]: { type: 'update', unified_diff: '', move_path: `${WORK}/.claude/settings.json` } }, reason: null }, { fromChild: false });
   // Paths it never saw: asked, as it can't tell.
   h.a.handle(2, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'unseen', reason: null, grantRoot: null }, { fromChild: false });
   await flush();
@@ -495,7 +830,7 @@ test('below Full a file change into any .threadbear folder is declined without a
   h.answerWith(async () => ({ decision: 'allowAlways' }));
   h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
   h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/home/me/.threadbear/patches/mine.ts': {} }, reason: null }, { fromChild: false });
-  h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.ts': { type: 'update', unified_diff: '', move_path: '/work/proj/.Threadbear/patches/notes.ts' } }, reason: null }, { fromChild: false });
+  h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { [`${WORK}/notes.ts`]: { type: 'update', unified_diff: '', move_path: `${WORK}/.Threadbear/patches/notes.ts` } }, reason: null }, { fromChild: false });
   await flush();
   assert.equal(h.asked.length, 0);
   assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'decline' }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }]);
@@ -1119,17 +1454,7 @@ test('MCP tool-approval elicitations mark noReview when tool input is missing, u
     { action: 'decline', content: null, _meta: null },
   ]);
 
-  // 7. Read-only coordinator and paused helper decline MCP tool approvals even on Full.
-  const h7 = harness([], { full: () => true, coordinatorRole: 'coordinator' });
-  h7.a.handle(0, 'mcpServer/elicitation/request', callMeta('A'), { fromChild: false });
-  assert.deepEqual(h7.replies[0], { id: 0, result: { action: 'decline', content: null, _meta: null } });
-  assert.match(h7.notes[0], /read-only/);
-
-  const h8 = harness([], { full: () => true, coordinatorRole: 'helper', checkCoordinator: () => 'paused' });
-  h8.a.handle(0, 'mcpServer/elicitation/request', callMeta('A'), { fromChild: false });
-  assert.deepEqual(h8.replies[0], { id: 0, result: { action: 'decline', content: null, _meta: null } });
-
-  // 8. Opaque MCP cards are never remote-allowable (even when tool_params is null or empty string).
+  // 7. Opaque MCP cards are never remote-allowable (even when tool_params is null or empty string).
   const h9 = harness([], {
     openMcpCalls: () => [{ itemId: 'exec-secret', server: 'connectors', tool: 'read_secret', arguments: { path: '/sensitive/file' } }],
   });

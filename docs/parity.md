@@ -28,6 +28,7 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Reading a design review | `reviews.get` | Yes | Yes | Yes | Yes |
 | Answering a design review | `reviews.respond` | Yes | Yes | Yes | Yes |
 | Hibernate until something happens | `threads.hibernateWhen` | Yes | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. |
+| Change the sources of an event watch | `threads.editWatch` | No: Watches run on the computer with the thread. | No: Local desktop experiment. | No: Local desktop experiment. | No: Local desktop experiment. |
 | What fills its context | `threads.contextUsage` | No: Asked of the CLI on that Mac; the ring's popover there shows the totals only. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Ticking an ask on the card | `threads.tickAsk` | No: Ticks stay on that Mac. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. |
 | Editing a message | `threads.edit` | No: It undoes file changes on that Mac, so it waits for a way to show what it undid. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
@@ -45,7 +46,7 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | The Convex panel's deployments | `panels.convexDeployments` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | The Convex panel's login | `panels.convexLogin` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | An action chip | `actions.run` | No: Patches run on that Mac. | No: No action chips on the phone. | No: No action chips on the phone. | No: No action chips on the phone. |
-| Landing a worktree outside a sandbox after approval | `threads.land` | No: Landing runs on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. |
+| Landing a worktree from a thread without Full access, after approval | `threads.land` | No: Landing runs on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. |
 | Trusting a repo's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | No longer trusting a repo's patches | `patches.untrust` | No: Trust is kept on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Approving a plan | `plans.approve` | No: Not sent through Convex from the Mac yet. | No: Not on the phone yet. | No: Not on the phone yet. | No: Not on the phone yet. |
@@ -59,6 +60,14 @@ Made from `runner/src/draw-parity.ts` with the table above. `runner/test/unit/dr
 reads every kind of thing the desktop draws from `desktop/core` and fails when one has no row
 (printing the line to paste), and checks each Yes against that app's code. A row still as
 pasted (`Desktop only for now.` for all three) is left out of this table.
+
+## Task activity inside a thread (Tasks experiment)
+
+| What | Kind | iPhone | Android | Website |
+|---|---|---|---|---|
+| A task a reply names or changed, as a pill | `task.receipt` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
+| A task ready after a message | `task.suggestion` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
+| Open tasks in the current thread | `task.tasks` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
 
 ## Transcript rows and cards (RowKind, reducer/row.rs)
 
@@ -123,7 +132,8 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Why it asks | `ask.why` | Yes | Yes | Yes |
 | Links to go and do it | `ask.links` | Yes | Yes | Yes |
 | A ticked ask | `ask.ticked` | Yes | Yes | No: Not drawn yet. |
-| The decision task for an open coordinator ask | `ask.taskId` | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. |
+| The task an ask was for, in a transcript from before project coordinators were removed | `ask.taskId` | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. |
+| A rule card's change in a block of its own (the old rule struck through, the new one under it) | `ask.rule` | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. | No: Not drawn yet: the ask's own words say the same change, whole, as one sentence. |
 | Where to do it | `ask.where` | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. | No: The runner leaves where out of what the backend sends, as the ask's paragraph already says it. |
 
 ## A turn's end: the footer, the needs-you and done cards (TurnCompletion, reducer/event.rs)
@@ -143,7 +153,8 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Fix for a known failure (usage limit, context, sign-in, network) | `turn.errorKind` | No: Not drawn yet. | Yes | No: Not drawn yet. |
 | A failed turn's error | `turn.error` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
 | Tokens used | `turn.usage` | No: Not drawn yet. | No: Not drawn yet. | No: Not drawn yet. |
-| Keep an unchanged coordinator card open across a background wake | `turn.carriedAsks` | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. |
+| A card kept open across a background wake, in a transcript from before project coordinators were removed | `turn.carriedAsks` | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. | No: These clients show the current mirrored card. The Mac uses this field to keep the card in place on a background wake. |
+| Event watch and source controls | `turn.eventWatch` | No: Local desktop experiment. | No: Local desktop experiment. | No: Local desktop experiment. |
 
 ## Inbox sections (inbox.rs)
 

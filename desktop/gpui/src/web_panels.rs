@@ -76,6 +76,9 @@ struct ConvexState {
     key: Option<Key>,
     /// The deployment a key is being asked for.
     fetching: Option<String>,
+    /// How many times a key has been asked for: only the latest answer
+    /// counts (a Reload while the one before is still on its way).
+    asked: u64,
     /// Why there's no key: the runner's words and its error code.
     failure: Option<(String, i64)>,
     sign_in: Option<Login>,
@@ -413,12 +416,7 @@ fn sweep(
     let mut kit_covered = false;
     let mut story_flipped = false;
     for kept in &panels.read(cx).pages {
-        let (mut stamp, mut b) = kept.drawn.get();
-        if stamp != frame {
-            if let Some(at) = card_replayed(&kept.drawn, frame) {
-                (stamp, b) = (frame, at);
-            }
-        }
+        let (stamp, b) = kept.drawn.get();
         // A menu opens down and to the right of where it was asked for, about
         // this wide: one reaching the page's column covers it.
         let menu_over = menu_at
@@ -682,7 +680,17 @@ pub(crate) fn reload_requested(thread: &ThreadSummary, panel_id: &str, cx: &mut 
     };
     let Some(panels) = panels(cx) else { return };
     let key = match &panel.convex {
-        Some(configured) => format!("convex:{}", panels.read(cx).selected(configured)),
+        Some(configured) => {
+            let selected = panels.read(cx).selected(configured);
+            let key = convex_page_key(configured, &selected);
+            // A local deployment's is asked for again, as its bar's Reload
+            // does: it may have been stopped, or started since.
+            if shows_local(configured, &selected) {
+                panels.update(cx, |p, cx| p.renew(&selected, &key, cx));
+                return;
+            }
+            key
+        }
         None => match panel.url.clone().filter(|u| !u.trim().is_empty()) {
             Some(url) => url,
             None => return,
@@ -693,6 +701,26 @@ pub(crate) fn reload_requested(thread: &ThreadSummary, panel_id: &str, cx: &mut 
         if let Some(page) = panels.read(cx).page(&key).cloned() {
             page.reload();
         }
+    }
+}
+
+/// Whether the deployment a panel shows is a local one, on this Mac: its key
+/// is the Convex CLI's own, so there's none to make. Only ever the panel's
+/// configured one: the others the runner lists are the project's cloud ones.
+fn shows_local(configured: &Deployment, selected: &str) -> bool {
+    configured.deployment == selected && convex::is_local(&configured.deployment_url)
+}
+
+/// What a Convex dashboard's page is kept under: its deployment's name, and
+/// for a local one its address too. Two checkouts of one project have local
+/// deployments of the same name, each on a port of its own with a key of its
+/// own, and a page keeps the key and address it was made with (Gemini
+/// review, 11 Dec 2026).
+fn convex_page_key(configured: &Deployment, selected: &str) -> String {
+    if shows_local(configured, selected) {
+        format!("convex:{selected}@{}", configured.deployment_url)
+    } else {
+        format!("convex:{selected}")
     }
 }
 
@@ -751,168 +779,55 @@ thread_local! {
 /// A local web page in the pane (`file.htmlpreview`), sealed: a page of the
 /// pool like a panel's, but in the sealed context, reading only its own
 /// folder's named assets (threadbear_web::preview_rules), with its scripts on
-/// only for `scripts_for`'s bytes. `real` is the file the open gate found;
-/// `opened` makes opening it again a fresh page, read again.
+/// only for `scripts_for`'s bytes. When `live_digest` is `Some` (opened from a
+/// live page bar in the transcript), it is sealed to that single file alone
+/// (`Site::page_only`) and may start blob workers when its scripts run.
+/// `real` is the file the open gate found; `opened` makes opening it again a
+/// fresh page, read again.
 pub(crate) fn local_page(
     real: &str,
     scripts_for: Option<&str>,
+    live_digest: Option<&str>,
     opened: u64,
     main: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     sealed_page(
-        &preview_key(real, scripts_for, opened),
-        real,
-        scripts_for,
-        false,
-        false,
-        main,
-        window,
-        cx,
-    )
-}
-
-/// A live page's card in the transcript (live_pages.rs): the same sealed
-/// page with its scripts on for `digest`'s bytes, a fresh one for each Run
-/// (`run`). Shown only while the whole card is inside the transcript: its
-/// native view can't be cut to the scrolled list, so partly out it hides,
-/// and Chromium pauses a hidden page. `in_pane`: the same page opened big in
-/// the side pane (Full size), placed whole as the pane's other pages are.
-pub(crate) fn live_page(
-    real: &str,
-    digest: &str,
-    run: u64,
-    in_pane: bool,
-    main: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    sealed_page(
-        &live_key(real, digest, run),
-        real,
-        Some(digest),
-        !in_pane,
-        true,
-        main,
-        window,
-        cx,
-    )
-}
-
-thread_local! {
-    /// The height, in points, each transcript last showed a running live
-    /// page's card in, by the transcript's list, and the transcript being
-    /// laid out now (`transcript_mark`). Each its own: two transcripts with a
-    /// card for one page (the thread and one in a panel beside it) would
-    /// otherwise overwrite one number with theirs each frame, each asking for
-    /// a fresh layout, every frame (Codex's and Gemini's review, 25 Nov).
-    static LIVE_ROOM: std::cell::RefCell<HashMap<EntityId, f32>> =
-        std::cell::RefCell::new(HashMap::new());
-    static TRANSCRIPT: Cell<Option<EntityId>> = const { Cell::new(None) };
-    /// The main panel's frames (shell.rs, a cached view), from `main_panel_mark`.
-    static MAIN: Cell<MainFrames> = const { Cell::new(MainFrames { laid_out: 0, drawn: 0, opaque: false, inside: false, ghost: false }) };
-    /// The running live page's card as the main panel's last layout painted
-    /// it: its page, that layout's frame, and where.
-    static CARD: std::cell::RefCell<Option<(Rc<Cell<(u64, Bounds<Pixels>)>>, u64, Bounds<Pixels>)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[derive(Clone, Copy)]
-struct MainFrames {
-    /// The last frame it was laid out afresh, and the last it was drawn at
-    /// all (afresh or replayed from GPUI's cache), and whether fully opaque
-    /// then (a drag dims it).
-    laid_out: u64,
-    drawn: u64,
-    opaque: bool,
-    /// Between its start and end marks as it's laid out, and inside the
-    /// drag ghost's copy of it.
-    inside: bool,
-    ghost: bool,
-}
-
-/// Where `main_panel_mark` goes.
-#[derive(Clone, Copy)]
-pub(crate) enum MainMark {
-    /// First and last inside the main panel's cached view, so they run only
-    /// when it's laid out afresh.
-    Start,
-    End,
-    /// Beside the cached view, so it runs whenever the panel's drawn.
-    Drawn,
-    /// Around the drag ghost's copy, which places nothing.
-    GhostStart,
-    GhostEnd,
-}
-
-/// Marks for the main panel's frames. On a frame that only redraws something
-/// else (a running thread's spinner, the sidebar's ticking "20s") GPUI replays
-/// the cached panel as it was, so a live page's card never places its page;
-/// `sweep` then leaves the page where that layout painted it rather than
-/// hiding it. Without this the page blinked on and off (Mike, 25 Nov).
-pub(crate) fn main_panel_mark(mark: MainMark) -> AnyElement {
-    canvas(
-        move |_, window, _| {
-            let frame = frame_now();
-            let mut m = MAIN.with(Cell::get);
-            match mark {
-                MainMark::Start => {
-                    m.laid_out = frame;
-                    m.inside = true;
-                    CARD.with(|c| c.borrow_mut().take());
-                }
-                MainMark::End => m.inside = false,
-                MainMark::Drawn => {
-                    m.drawn = frame;
-                    m.opaque = window.element_opacity() >= 0.999;
-                }
-                MainMark::GhostStart => m.ghost = true,
-                MainMark::GhostEnd => m.ghost = false,
+        &preview_key(real, scripts_for, live_digest.is_some(), opened),
+        || {
+            // The file may have moved while the web runtime was installing.
+            if !std::path::Path::new(real).is_file() {
+                return None;
             }
-            MAIN.with(|c| c.set(m));
+            match live_digest {
+                Some(digest) => threadbear_core::local_preview::Site::page_only(
+                    std::path::Path::new(real),
+                    digest.to_owned(),
+                ),
+                None => threadbear_core::local_preview::Site::new(
+                    std::path::Path::new(real),
+                    scripts_for.map(str::to_owned),
+                ),
+            }
+            .map(Arc::new)
         },
-        |_, _, _, _| {},
+        scripts_for.is_some(),
+        live_digest.is_some(),
+        main,
+        window,
+        cx,
     )
-    .absolute()
-    .size_0()
-    .into_any_element()
 }
 
-/// Where `drawn`'s card was painted in the main panel's last layout, if this
-/// frame drew that layout again from GPUI's cache, fully opaque.
-fn card_replayed(drawn: &Rc<Cell<(u64, Bounds<Pixels>)>>, frame: u64) -> Option<Bounds<Pixels>> {
-    let m = MAIN.with(Cell::get);
-    if m.drawn != frame || !m.opaque || m.laid_out == frame {
-        return None;
-    }
-    CARD.with(|c| match &*c.borrow() {
-        Some((card, at, bounds)) if *at == m.laid_out && Rc::ptr_eq(card, drawn) => Some(*bounds),
-        _ => None,
-    })
-}
-
-/// How tall the transcript is where a live page last ran, if one has.
-pub(crate) fn live_room() -> Option<f32> {
-    let transcript = TRANSCRIPT.with(Cell::get)?;
-    LIVE_ROOM.with(|r| r.borrow().get(&transcript).copied())
-}
-
-/// Drawn just before a transcript's list (`Some`, its id) and just after
-/// (`None`): the list lays its rows out, cards and all, in between, so a
-/// card reads and measures its own transcript's room.
-pub(crate) fn transcript_mark(transcript: Option<EntityId>) -> AnyElement {
-    canvas(
-        move |_, _, _| TRANSCRIPT.with(|t| t.set(transcript)),
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_0()
-    .into_any_element()
-}
-
-fn preview_key(real: &str, scripts_for: Option<&str>, opened: u64) -> String {
-    format!("preview:{opened}:{}:{real}", scripts_for.unwrap_or(""))
+fn preview_key(real: &str, scripts_for: Option<&str>, live: bool, opened: u64) -> String {
+    let mode = match (live, scripts_for) {
+        (true, Some(digest)) => format!("live+{digest}"),
+        (true, None) => "live".to_owned(),
+        (false, Some(digest)) => digest.to_owned(),
+        (false, None) => String::new(),
+    };
+    format!("preview:{opened}:{mode}:{real}")
 }
 
 /// Whether `other` is an earlier opening of the local page `key` opens (the
@@ -928,6 +843,16 @@ fn preview_file(key: &str) -> Option<&str> {
     key.strip_prefix("preview:")?.splitn(3, ':').nth(2)
 }
 
+/// The Live pages viewer can use a saved copy if the local site failed to start.
+pub(crate) fn local_page_failed(real: &str, cx: &App) -> bool {
+    panels(cx).is_some_and(|p| {
+        p.read(cx)
+            .failed
+            .keys()
+            .any(|key| preview_file(key) == Some(real))
+    })
+}
+
 /// Closes every opening of the local page `real` (its file panel closed):
 /// none waits in the pool, holding its share of the app's picture budget
 /// (Gemini's third review, Daybreak 238).
@@ -936,6 +861,7 @@ pub(crate) fn close_local_pages(real: &str, cx: &mut App) {
     panels.update(cx, |p, _| {
         // One asked for this frame isn't made after all.
         p.making.retain(|k| preview_file(k) != Some(real));
+        p.failed.retain(|k, _| preview_file(k) != Some(real));
         let gone: Vec<String> = p
             .pages
             .iter()
@@ -948,125 +874,45 @@ pub(crate) fn close_local_pages(real: &str, cx: &mut App) {
     });
 }
 
-fn live_key(real: &str, digest: &str, run: u64) -> String {
-    format!("live:{run}:{digest}:{real}")
-}
-
-/// Whether the live page made for this Run has its view hidden now (the
-/// sweep hides it each frame its card isn't wholly in sight), or None
-/// before it's made.
-pub(crate) fn live_page_hidden(real: &str, digest: &str, run: u64, cx: &App) -> Option<bool> {
-    let key = live_key(real, digest, run);
-    panels(cx)?.read(cx).page(&key).map(|page| page.hidden())
-}
-
-/// Closes every live page's view but the one running now, if any: a
-/// stopped page doesn't wait in the pool, running hidden.
-pub(crate) fn close_live_pages(keep: Option<(&str, &str, u64)>, cx: &mut App) {
-    let Some(panels) = panels(cx) else { return };
-    let keep = keep.map(|(real, digest, run)| live_key(real, digest, run));
-    panels.update(cx, |p, _| {
-        // Nor is one asked for this frame made after all (Gemini's fifth review).
-        p.making
-            .retain(|k| !k.starts_with("live:") || Some(k) == keep.as_ref());
-        let gone: Vec<String> = p
-            .pages
-            .iter()
-            .map(|k| k.key.clone())
-            .filter(|k| k.starts_with("live:") && Some(k) != keep.as_ref())
-            .collect();
-        for key in gone {
-            p.forget(&key);
-        }
-    });
-}
-
-/// What a placement's paint does to `CARD`.
-#[derive(Clone, Copy)]
-enum Painted {
-    /// Placed whole in the main panel's layout: where a replayed frame leaves it.
-    Record,
-    /// Placed in the side pane (Full size): no card of it to replay.
-    Clear,
-    Leave,
-}
-
-/// Placed this frame: whole, or (`clip`, a card in a transcript) only if
-/// all of it is inside what the window shows of its scrolled parent.
-fn placed(drawn: Rc<Cell<(u64, Bounds<Pixels>)>>, clip: bool) -> AnyElement {
+/// Placed whole in the pane this frame, unless dimmed under a drag.
+fn placed(drawn: Rc<Cell<(u64, Bounds<Pixels>)>>) -> AnyElement {
     canvas(
-        {
-            let drawn = drawn.clone();
-            move |bounds, window, _| {
-                let frame = frame_now();
-                let m = MAIN.with(Cell::get);
-                // The drag ghost's small copy of the panel, and a panel
-                // dimmed under a drag, place nothing and measure nothing: an
-                // opaque page over either would hide the drag.
-                if window.element_opacity() < 0.999 || (clip && m.ghost) {
-                    return Painted::Leave;
-                }
-                if !clip {
-                    drawn.set((frame, bounds));
-                    return Painted::Clear;
-                }
-                // How tall the transcript shows, in points, for the card to
-                // fit next frame (`live_room`): the answer card under the
-                // reply can leave less room than the card's own height, and
-                // then it would never show. Laid out again on the next frame,
-                // as asking now, mid-draw, does nothing.
-                let mask = window.content_mask().bounds;
-                let room = f32::from(mask.size.height) / style::zoom_scale();
-                if let Some(transcript) = TRANSCRIPT.with(Cell::get) {
-                    let was = LIVE_ROOM.with(|r| r.borrow_mut().insert(transcript, room));
-                    if was.is_none_or(|was| (was - room).abs() > 1.) {
-                        window.on_next_frame(|window, _| window.refresh());
-                    }
-                }
-                // Partly out of sight it isn't placed. Another card for the
-                // same file may be, so this one leaves the page alone.
-                if mask.intersect(&bounds) != bounds {
-                    return Painted::Leave;
-                }
-                drawn.set((frame, bounds));
-                if m.inside {
-                    Painted::Record
-                } else {
-                    Painted::Leave
-                }
+        move |bounds, window, _| {
+            if window.element_opacity() < 0.999 {
+                return;
             }
+            drawn.set((frame_now(), bounds));
         },
-        // Painted only for the layout GPUI kept: the place a replayed frame
-        // leaves the page (`card_replayed`).
-        move |bounds, painted, _, _| {
-            CARD.with(|c| {
-                let mut c = c.borrow_mut();
-                match painted {
-                    Painted::Record => *c = Some((drawn.clone(), frame_now(), bounds)),
-                    Painted::Clear
-                        if c.as_ref()
-                            .is_some_and(|(card, _, _)| Rc::ptr_eq(card, &drawn)) =>
-                    {
-                        *c = None;
-                    }
-                    _ => {}
-                }
-            });
-        },
+        |_, _, _, _| {},
     )
     .size_full()
     .into_any_element()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
-)]
+/// A saved copy uses the same sealed runtime and script policy as a local live page.
+pub(crate) fn saved_page(
+    key: &str,
+    site: Arc<threadbear_core::local_preview::Site>,
+    main: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let scripts = web_runtime::pages_may_run();
+    sealed_page(
+        &preview_key(key, scripts.then_some("saved"), true, 0),
+        || Some(site),
+        scripts,
+        true,
+        main,
+        window,
+        cx,
+    )
+}
+
 fn sealed_page(
     key: &str,
-    real: &str,
-    scripts_for: Option<&str>,
-    clip: bool,
+    make_site: impl FnOnce() -> Option<Arc<threadbear_core::local_preview::Site>>,
+    scripts: bool,
     live: bool,
     main: bool,
     window: &mut Window,
@@ -1085,30 +931,19 @@ fn sealed_page(
     LOCAL_PAGE.with(|l| *l.borrow_mut() = "running".into());
     let key = key.to_owned();
     if let Some(drawn) = panels.update(cx, |p, _| p.touch(&key)) {
-        return placed(drawn, clip);
+        return placed(drawn);
     }
     if let Some(why) = panels.read(cx).failed.get(&key).cloned() {
         return note(&format!("Couldn't show this page: {why}"), cx);
     }
     if panels.update(cx, |p, _| p.making.insert(key.clone())) {
         // A live page gets its own bytes and nothing beside it.
-        let site = match (live, scripts_for) {
-            (true, Some(digest)) => threadbear_core::local_preview::Site::page_only(
-                std::path::Path::new(real),
-                digest.to_owned(),
-            ),
-            _ => threadbear_core::local_preview::Site::new(
-                std::path::Path::new(real),
-                scripts_for.map(str::to_owned),
-            ),
-        };
-        match site {
+        match make_site() {
             Some(site) => {
-                let site = Arc::new(site);
-                let preview = if live {
+                let preview = if live && scripts {
                     threadbear_web::PreviewSite::live(site)
                 } else {
-                    threadbear_web::PreviewSite::new(site, scripts_for.is_some())
+                    threadbear_web::PreviewSite::new(site, scripts)
                 };
                 let (panels, url) = (panels.clone(), preview.page_url());
                 // After this frame, as a panel's page is made.
@@ -1134,7 +969,8 @@ fn sealed_page(
             None => {
                 panels.update(cx, |p, cx| {
                     p.making.remove(&key);
-                    p.failed.insert(key, "its folder couldn't be read".into());
+                    p.failed
+                        .insert(key, "the file or its folder couldn't be read".into());
                     cx.notify();
                 });
             }
@@ -1393,31 +1229,42 @@ pub(crate) fn bar_buttons(app: &Threadbear, panel_id: &str, cx: &mut App) -> Opt
     let mut row = h_flex().flex_none().items_center().pr(px(4.));
     if let Some(configured) = &panel.convex {
         let selected = panels.read(cx).selected(configured);
-        let key = page_key(format!("convex:{selected}"), pinned);
+        let kept_as = convex_page_key(configured, &selected);
+        let key = page_key(kept_as.clone(), pinned);
         let page = panels.read(cx).page(&key).cloned();
         // A key and a reload only mean something with the dashboard here.
         let here = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).engine == Engine::Running);
+        // A local deployment's key is the Convex CLI's own: none to make.
+        // Its Reload asks the runner again instead, which looks at whether
+        // it's running and reads its key afresh.
+        let local = shows_local(configured, &selected);
         if here {
             let (renew, reload) = (panels, page.clone());
             let deployment = selected.clone();
-            row = row.child(bar_button(
-                "web-bar-key",
-                "key",
-                format!("Make a new deploy key for {selected}, if the old one was revoked"),
-                false,
-                p,
-                move |cx| {
-                    renew.update(cx, |p, cx| p.renew(&deployment, cx));
-                },
-            ));
+            if !local {
+                let (renew, deployment, kept_as) =
+                    (renew.clone(), deployment.clone(), kept_as.clone());
+                row = row.child(bar_button(
+                    "web-bar-key",
+                    "key",
+                    format!("Make a new deploy key for {selected}, if the old one was revoked"),
+                    false,
+                    p,
+                    move |cx| {
+                        renew.update(cx, |p, cx| p.renew(&deployment, &kept_as, cx));
+                    },
+                ));
+            }
             row = row.child(bar_button(
                 "web-bar-reload",
                 "arrow.clockwise",
                 "Reload panel".into(),
                 page.as_ref().is_some_and(|pg| pg.loading()),
                 p,
-                move |_| {
-                    if let Some(page) = &reload {
+                move |cx| {
+                    if local {
+                        renew.update(cx, |p, cx| p.renew(&deployment, &kept_as, cx));
+                    } else if let Some(page) = &reload {
                         page.reload();
                     }
                 },
@@ -1579,6 +1426,22 @@ impl WebPanels {
         keys: bool,
         cx: &mut Context<Self>,
     ) {
+        // The project's env file changed under an open panel (another
+        // deployment, or a local one back on another port): what's held is
+        // the old one's, and so is its page, with its key and address in it.
+        if let Some(old) = self
+            .convex
+            .get(state_key)
+            .filter(|s| s.configured != *configured)
+            .map(|s| s.configured.clone())
+        {
+            self.convex.remove(state_key);
+            for of in [&old, configured] {
+                let key = convex_page_key(of, &of.deployment);
+                self.forget(&pinned_key(&key));
+                self.forget(&key);
+            }
+        }
         if !self.convex.contains_key(state_key) {
             self.convex.insert(
                 state_key.to_owned(),
@@ -1613,12 +1476,19 @@ impl WebPanels {
         state.loading_choices = true;
         let params =
             json!({ "threadId": state.thread, "panelId": state.panel, "refresh": refresh });
+        let asked_for = state.configured.clone();
         let state_key = state_key.to_owned();
         cx.spawn(async move |this, cx| {
             let answer = crate::call(client, "panels.convexDeployments", params).await;
             this.update(cx, |p, cx| {
                 let selected = p.convex.get(&state_key).map(|s| p.selected(&s.configured));
-                let Some(state) = p.convex.get_mut(&state_key) else {
+                // The panel's deployment changed while this was on its way
+                // (ensure_convex): it's the old one's answer.
+                let Some(state) = p
+                    .convex
+                    .get_mut(&state_key)
+                    .filter(|s| s.configured == asked_for)
+                else {
                     return;
                 };
                 match answer
@@ -1668,13 +1538,21 @@ impl WebPanels {
         }
         state.failure = None;
         state.fetching = Some(target.clone());
+        state.asked += 1;
+        let asked = state.asked;
         let params = json!({ "threadId": state.thread, "panelId": state.panel, "deployment": target, "renew": renew });
         let state_key = state_key.to_owned();
         cx.spawn(async move |this, cx| {
             let answer = crate::call(client, "panels.convexKey", params).await;
             this.update(cx, |p, cx| {
                 let now = p.convex.get(&state_key).map(|s| p.selected(&s.configured));
-                let Some(state) = p.convex.get_mut(&state_key) else {
+                // As load_choices: not an answer for a deployment the panel
+                // has since moved off, or the same one at its old address.
+                let Some(state) = p
+                    .convex
+                    .get_mut(&state_key)
+                    .filter(|s| s.configured == configured && s.asked == asked)
+                else {
                     return;
                 };
                 // A newer choice was made while this was on its way.
@@ -1705,15 +1583,20 @@ impl WebPanels {
         cx.notify();
     }
 
-    /// New deploy key: drops the page with the old key and asks for a fresh one.
-    fn renew(&mut self, deployment: &str, cx: &mut Context<Self>) {
-        self.forget(&format!("convex:{deployment}"));
-        self.forget(&pinned_key(&format!("convex:{deployment}")));
+    /// New deploy key (or a local deployment's Reload): drops the page kept
+    /// as `kept_as`, with the old key in it, and asks the runner again for
+    /// every panel showing that page.
+    fn renew(&mut self, deployment: &str, kept_as: &str, cx: &mut Context<Self>) {
+        self.forget(&pinned_key(kept_as));
+        self.forget(kept_as);
         self.renewing.insert(deployment.to_owned());
         let states: Vec<String> = self
             .convex
             .iter()
-            .filter(|(_, s)| self.selected(&s.configured) == deployment)
+            .filter(|(_, s)| {
+                self.selected(&s.configured) == deployment
+                    && convex_page_key(&s.configured, deployment) == kept_as
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for key in states {
@@ -2084,10 +1967,15 @@ fn convex_body(
         let origin = convex::origin_of(&url);
         let script = move || PanelKind::Convex {
             credentials_script: convex::credentials_script(&key, &origin),
+            local: convex::is_local(&key.deployment_url),
         };
+        let kept_as = panels.read(cx).convex.get(state_key).map_or_else(
+            || format!("convex:{selected}"),
+            |s| convex_page_key(&s.configured, selected),
+        );
         return slot(
             panels,
-            &page_key(format!("convex:{selected}"), pinned),
+            &page_key(kept_as, pinned),
             &url,
             script,
             parent,
@@ -2278,6 +2166,7 @@ fn page_dump(key: &str, kept: Option<&Kept>, frame: u64) -> Value {
                 "title": k.page.title(),
                 "loading": k.page.loading(),
                 "loads": k.page.loads(),
+                "reachesThisMac": k.page.reaches_this_mac(),
                 "canGoBack": k.page.can_go_back(),
                 "hidden": k.page.hidden(),
                 "muted": k.page.muted(),
@@ -2354,7 +2243,7 @@ pub(crate) fn fill_pane_dump(
     let mut buttons: Vec<String> = Vec::new();
     if let Some(configured) = &panel.convex {
         let selected = p.selected(configured);
-        page_key = format!("convex:{selected}");
+        page_key = convex_page_key(configured, &selected);
         let state = p.convex.get(&format!("{}/{}", thread.id, panel.id));
         let choices = state.map(|s| s.choices.clone()).unwrap_or_default();
         let shows = match (blocked.as_ref(), state) {
@@ -2390,9 +2279,11 @@ pub(crate) fn fill_pane_dump(
             }),
         );
         if ready {
-            buttons.push(format!(
-                "Make a new deploy key for {selected}, if the old one was revoked"
-            ));
+            if !shows_local(configured, &selected) {
+                buttons.push(format!(
+                    "Make a new deploy key for {selected}, if the old one was revoked"
+                ));
+            }
             buttons.push("Reload panel".into());
         }
         if convex::browser_url(&selected).is_some() {
@@ -2687,18 +2578,29 @@ mod preview_tests {
 
     #[test]
     fn opening_a_local_page_again_lets_go_of_its_earlier_openings() {
-        let now = preview_key("/r/a:b.html", Some("d1"), 3);
-        assert!(earlier_preview(&now, &preview_key("/r/a:b.html", None, 2)));
+        let now = preview_key("/r/a:b.html", Some("d1"), false, 3);
+        let live_now = preview_key("/r/a:b.html", Some("d1"), true, 4);
         assert!(earlier_preview(
             &now,
-            &preview_key("/r/a:b.html", Some("d1"), 1)
+            &preview_key("/r/a:b.html", None, false, 2)
+        ));
+        assert!(earlier_preview(
+            &now,
+            &preview_key("/r/a:b.html", Some("d1"), false, 1)
+        ));
+        assert!(earlier_preview(&live_now, &now));
+        assert!(earlier_preview(
+            &live_now,
+            &preview_key("/r/a:b.html", None, true, 2)
         ));
         assert!(!earlier_preview(&now, &now));
-        assert!(!earlier_preview(&now, &preview_key("/r/a.html", None, 2)));
-        assert!(!earlier_preview(&now, "live:2:d1:/r/a:b.html"));
+        assert!(!earlier_preview(
+            &now,
+            &preview_key("/r/a.html", None, false, 2)
+        ));
         assert!(!earlier_preview(&now, "/r/a:b.html"));
         assert_eq!(super::preview_file(&now), Some("/r/a:b.html"));
-        assert_eq!(super::preview_file("live:2:d1:/r/a.html"), None);
+        assert_eq!(super::preview_file(&live_now), Some("/r/a:b.html"));
     }
 }
 

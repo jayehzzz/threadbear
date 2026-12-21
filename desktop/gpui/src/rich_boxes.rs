@@ -36,13 +36,11 @@ use threadbear_core::web_runtime::State;
 const NODE: &str = "rich-box";
 
 /// The box's measures, in points at 100% (RichBlockCell's).
-const HEADER: f32 = 34.;
+const TOOLBAR: f32 = 30.;
 const PAD: f32 = INLINE_PAD;
 const RADIUS: f32 = 8.;
 /// Height of the bottom drag-to-resize handle.
 const RESIZE_BAR: f32 = 14.;
-/// Minimum card height at which the floating zoom pill shows even without hover.
-const ALWAYS_SHOW_PILL_HEIGHT: f32 = 220.;
 /// Wheel lines converted to points when panning with a notched scroll wheel.
 const WHEEL_LINE: f32 = 16.;
 
@@ -1257,11 +1255,10 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         _ => None,
     };
 
-    let (fill, edge, hairline) = (
-        style::code_background(cx),
-        style::card_border(cx),
-        style::hairline(cx),
-    );
+    let (fill, edge) = (style::code_background(cx), style::card_border(cx));
+    // The frame and its controls show only while the pointer's over the box
+    // or it's in use; at rest the page sits in the reply on its own.
+    let chrome = is_hovered || is_active || is_panning || is_dragging;
     let active_edge = drawn
         .as_ref()
         .is_some_and(|(_, info)| info.is_active)
@@ -1269,14 +1266,16 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
     let target_width = drawn
         .as_ref()
         .map_or(style::MAX_CONTENT_WIDTH, |(_, info)| info.target_width);
-    let header = box_header(
-        block,
-        shows_source,
-        copied,
-        drawn.as_ref().map(|(_, info)| info),
-        &store,
-        cx,
-    );
+    let toolbar = chrome.then(|| {
+        box_toolbar(
+            block,
+            shows_source,
+            copied,
+            drawn.as_ref().map(|(_, info)| info),
+            &store,
+            cx,
+        )
+    });
     let id = block.id.clone();
     let hover_store = store.clone();
     let hover_id = id.clone();
@@ -1294,7 +1293,7 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
     let card_slot_paint = card_slot;
     let (body, resize) = match drawn {
         Some((picture, info)) => {
-            let resize = resize_bar(block, info.viewport_height, &store, cx);
+            let resize = resize_bar(block, info.viewport_height, chrome, &store, cx);
             let body = picture_body(block, &info, picture, &store, cx);
             (body, Some(resize))
         }
@@ -1309,7 +1308,7 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         .rounded(px(RADIUS))
         .bg(fill)
         .border(gpui_kit::px(if active_edge.is_some() { 1. } else { 0.5 }))
-        .border_color(active_edge.unwrap_or(edge))
+        .border_color(active_edge.unwrap_or(if chrome { edge } else { edge.opacity(0.) }))
         .overflow_hidden()
         .on_hover(move |on, _, cx| {
             hover_store.update(cx, |s, cx| s.set_hovered(&hover_id, *on, cx))
@@ -1326,10 +1325,9 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
             .size_full(),
         )
         .children(watch)
-        .child(header)
-        .child(div().h(gpui_kit::px(0.5)).w_full().bg(hairline))
         .child(body)
-        .children(resize);
+        .children(resize)
+        .children(toolbar);
     h_flex()
         .w_full()
         .justify_center()
@@ -1337,9 +1335,10 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         .into_any_element()
 }
 
-/// The box's header: language, subtle interaction hint when relevant, the
-/// Preview/Source switch, Copy, Widen toggle, and Open full size.
-fn box_header(
+/// The box's toolbar, floating over its top-right corner while the pointer's
+/// over the box: the language, the Preview/Source switch, Copy, the widen
+/// toggle and Open full size.
+fn box_toolbar(
     block: &RichBlock,
     shows_source: bool,
     copied: bool,
@@ -1348,31 +1347,8 @@ fn box_header(
     cx: &App,
 ) -> AnyElement {
     let secondary = style::secondary_label(cx);
-    let accent = style::accent(cx);
+    let float = floating(cx);
     let id = block.id.clone();
-    let hint = info.and_then(|i| {
-        if i.is_active || i.view.is_zoomed() {
-            Some(("Drag to pan · Pinch or ⌘-scroll to zoom", true))
-        } else {
-            let vp = i
-                .vp_slot
-                .get()
-                .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
-                .filter(|(w, h)| *w > 1. && *h > 1.)
-                .unwrap_or((
-                    style::zoomed(i.target_width),
-                    style::zoomed(i.viewport_height),
-                ));
-            let placed = i.view.place(
-                block.kind,
-                RichStore::natural_window(i.natural),
-                vp,
-                style::zoomed(PAD),
-            );
-            (placed.overflows_x || placed.overflows_y || i.clipped)
-                .then_some(("Drag to pan · Drag bottom edge to resize", false))
-        }
-    });
     let wide_btn = info.map(|i| {
         let store = store.clone();
         let id = id.clone();
@@ -1388,32 +1364,30 @@ fn box_header(
         )
     });
     h_flex()
-        .h(px(HEADER))
-        .flex_none()
-        .items_center()
-        .pl(px(PAD))
-        .pr(px(8.))
+        .id(SharedString::from(format!("rich-toolbar-{id}")))
+        .absolute()
+        .top(px(6.))
+        .right(px(6.))
+        .h(px(TOOLBAR))
+        .pl(px(10.))
+        .pr(px(3.))
         .gap(px(4.))
+        .items_center()
+        .rounded(px(8.))
+        .bg(float.bg)
+        .border(gpui_kit::px(0.5))
+        .border_color(float.border)
+        .shadow_md()
+        // Not a pan of the page under it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
             div()
                 .flex_none()
+                .pr(px(4.))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(size::DETAIL))
                 .text_color(secondary)
                 .child(block.label()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pl(px(6.))
-                .truncate()
-                .text_size(px(11.))
-                .text_color(match hint {
-                    Some((_, true)) => accent,
-                    _ => secondary,
-                })
-                .when_some(hint, |d, (text, _)| d.child(text)),
         )
         .child(switch(block, shows_source, store, cx))
         .child(div().w(px(4.)))
@@ -1663,10 +1637,7 @@ fn picture_body(
         linear_color_stop(box_fill_opaque(cx).opacity(0.), 0.),
         linear_color_stop(box_fill_opaque(cx), 1.),
     );
-    let show_pill = info.viewport_height >= ALWAYS_SHOW_PILL_HEIGHT
-        || info.is_hovered
-        || info.is_active
-        || !info.view.is_default_transform();
+    let show_pill = info.is_hovered || info.is_active || info.is_panning || info.is_dragging;
     let fit_tip = if info.view.is_default_transform() && placed.overflows_y {
         FIT_ALL_TIP
     } else {
@@ -1739,6 +1710,33 @@ fn picture_body(
         .into_any_element()
 }
 
+/// The frosted look of what floats over a box's page (the toolbar and the
+/// zoom pill).
+struct Floating {
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+}
+
+fn floating(cx: &App) -> Floating {
+    if dark(cx) {
+        Floating {
+            bg: hsla(0., 0., 0.11, 0.90),
+            border: hsla(0., 0., 1., 0.14),
+            fg: rgb(0xe5e5e7).into(),
+            muted: rgb(0xd1d1d6).into(),
+        }
+    } else {
+        Floating {
+            bg: hsla(0., 0., 1., 0.92),
+            border: hsla(0., 0., 0., 0.12),
+            fg: rgb(0x1d1d1f).into(),
+            muted: rgb(0x48484a).into(),
+        }
+    }
+}
+
 /// Floating frosted zoom pill anchored in the viewport's bottom-right corner.
 fn zoom_pill(
     block: &RichBlock,
@@ -1747,24 +1745,13 @@ fn zoom_pill(
     store: &Entity<RichStore>,
     cx: &App,
 ) -> AnyElement {
-    let (pill_bg, pill_border, pill_fg, pill_muted, pill_sep): (Hsla, Hsla, Hsla, Hsla, Hsla) =
-        if dark(cx) {
-            (
-                hsla(0., 0., 0.11, 0.90),
-                hsla(0., 0., 1., 0.14),
-                rgb(0xe5e5e7).into(),
-                rgb(0xd1d1d6).into(),
-                hsla(0., 0., 1., 0.14),
-            )
-        } else {
-            (
-                hsla(0., 0., 1., 0.92),
-                hsla(0., 0., 0., 0.12),
-                rgb(0x1d1d1f).into(),
-                rgb(0x48484a).into(),
-                hsla(0., 0., 0., 0.12),
-            )
-        };
+    let Floating {
+        bg: pill_bg,
+        border: pill_border,
+        fg: pill_fg,
+        muted: pill_muted,
+    } = floating(cx);
+    let pill_sep = pill_border;
     let (id, kind, natural) = (block.id.clone(), block.kind, info.natural);
     let (out_store, out_id) = (store.clone(), id.clone());
     let (in_store, in_id) = (store.clone(), id.clone());
@@ -1860,10 +1847,12 @@ fn pill_button(
 }
 
 /// Bottom drag handle to resize the viewport height (and grow wider
-/// symmetrically past the reading column when dragged taller).
+/// symmetrically past the reading column when dragged taller). Away from the
+/// box it's only the box's own colour, still there to drag.
 fn resize_bar(
     block: &RichBlock,
     viewport_height: f32,
+    shown: bool,
     store: &Entity<RichStore>,
     cx: &App,
 ) -> AnyElement {
@@ -1891,9 +1880,13 @@ fn resize_bar(
         .h(px(RESIZE_BAR))
         .w_full()
         .flex_none()
-        .bg(bar_bg)
+        .when(shown, |d| d.bg(bar_bg))
         .border_t(gpui_kit::px(0.5))
-        .border_color(hairline)
+        .border_color(if shown {
+            hairline
+        } else {
+            hairline.opacity(0.)
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -1905,7 +1898,9 @@ fn resize_bar(
                 s.start_resize(&id, ev.position.y, viewport_height, ev.click_count, cx)
             });
         })
-        .child(div().w(px(36.)).h(px(3.)).rounded(px(2.)).bg(grip));
+        .when(shown, |d| {
+            d.child(div().w(px(36.)).h(px(3.)).rounded(px(2.)).bg(grip))
+        });
     crate::highlights::tipped(bar, RESIZE_TIP).into_any_element()
 }
 
@@ -1981,6 +1976,14 @@ pub(crate) fn dump(text: &str, cx: &App) -> Option<Value> {
                 "asks": asks && !drawn,
                 "copy": if s.just_copied(block) { "Copied" } else { "Copy" },
             });
+            // Its middle in the window, for a script to point at it: its
+            // toolbar only shows while the pointer's over it.
+            if let Some(card) = s.card_bounds.get(&block.id).and_then(|c| c.get()) {
+                item["at"] = json!({
+                    "x": f32::from(card.center().x).round(),
+                    "y": f32::from(card.center().y).round(),
+                });
+            }
             if let Some(Drawing::Drawn { width, height, .. }) = state {
                 let view = s.view(&block.id);
                 let natural = (*width, *height);

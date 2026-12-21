@@ -1,0 +1,98 @@
+<!doctype html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box;margin:0}
+body{background:#1e1e1e;font:15px/1.5 -apple-system,"SF Pro Text",system-ui;color:#e6e4e1;padding:24px;width:940px}
+.win{background:#262626;border:1px solid #333;border-radius:12px;padding:22px 26px 20px}
+.title{font-weight:600;font-size:14px;color:#b5b2ad;margin-bottom:16px;display:flex;gap:8px;align-items:center}
+.user{background:#333;border-radius:14px;padding:10px 14px;margin:0 0 16px 220px;font-size:14.5px}
+.work{color:#9a9894;font-size:14px;margin-bottom:12px}
+.work .ch{color:#6f6d69;margin-left:6px}
+.msg p{margin-bottom:12px}
+.card{border:1px solid #3a3a3a;border-radius:12px;padding:14px 18px 12px;background:#282828;margin:0 0 14px}
+.card.blue{border-color:#3d5fae}
+.head{display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:14px;margin-bottom:10px}
+.dim{color:#8a8782;font-weight:400;font-size:12.5px}
+.row{display:grid;grid-template-columns:118px 1fr;gap:10px;padding:8px 0;border-top:1px solid #333;font-size:14.5px}
+.row .k{font-weight:600;font-size:13px}
+.k.ok{color:#7cc78a}.k.split{color:#e0b36b}.k.one{color:#b99cf0}
+.foot{border-top:1px solid #333;padding-top:10px;margin-top:2px;font-size:13px;color:#9a9894;display:flex;justify-content:space-between;align-items:center;gap:10px}
+a{color:#8fb4ff;text-decoration:none}
+.av{display:inline-flex;width:20px;height:20px;border-radius:6px;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#1b1b1b;vertical-align:-4px;margin-right:4px}
+.av.c{background:#d97757}.av.o{background:#e8e6e3}.av.g{background:#6ea0ff}.av.x{background:#9a9894}.av.f{background:#b99cf0}
+.b{display:inline-block;background:#383838;border:1px solid #474747;border-radius:8px;padding:5px 12px;font-size:13.5px;box-shadow:0 1px 2px rgba(0,0,0,.35);white-space:nowrap}
+.b.pri{background:#3478f6;border-color:#3478f6;color:#fff}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+.composer{margin-top:16px;background:#2d2d2d;border:1px solid #3a3a3a;border-radius:14px;padding:12px 14px;color:#77746f;font-size:14px;display:flex;justify-content:space-between;align-items:center}
+.pick{display:inline-flex;gap:4px;align-items:center;background:#333;border:1px solid #474747;border-radius:8px;padding:3px 9px;color:#d8d6d2;font-size:13px}
+.note{color:#8a8782;font-size:12.5px;margin-top:14px}
+.cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:12px}
+.col{border:1px solid #3a3a3a;border-radius:12px;background:#282828;padding:12px 14px;font-size:14px;display:flex;flex-direction:column}
+.col .who{font-weight:600;font-size:13.5px;margin-bottom:8px;display:flex;justify-content:space-between}
+.col p{margin-bottom:8px}
+.col .btns{margin-top:auto}
+.bar{border:1px dashed #474747;border-radius:12px;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;font-size:14px;color:#b5b2ad}
+.rd{font-size:12px;letter-spacing:.02em;color:#8a8782;font-weight:600;margin:16px 0 6px;display:flex;align-items:center;gap:10px}
+.rd:after{content:"";flex:1;border-top:1px solid #353535}
+.turn{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:6px 0;font-size:14.5px}
+.turn .w{font-weight:600;font-size:13.5px}
+.to{color:#8a8782;font-size:12.5px;font-weight:400}
+.chg{color:#7cc78a;font-size:12.5px}.hold{color:#e0b36b;font-size:12.5px}
+
+.off{display:none!important}
+.play{position:fixed;top:12px;right:16px;background:#3478f6;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:600 13px -apple-system,system-ui;cursor:pointer;z-index:9}
+.live{display:inline-flex;align-items:center;gap:6px;color:#e0726b;font-size:12.5px;font-weight:600}
+.live i{width:7px;height:7px;border-radius:50%;background:#e0726b;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.chat{display:flex;flex-direction:column;gap:8px}
+.bub{display:grid;grid-template-columns:28px 1fr;gap:8px;align-items:start}
+.bub .av{width:26px;height:26px;border-radius:8px;font-size:12px;margin:2px 0 0}
+.bub .bx{background:#2f2f2f;border:1px solid #3a3a3a;border-radius:4px 14px 14px 14px;padding:7px 12px;font-size:14.5px;max-width:560px;justify-self:start}
+.bub .nm{font-size:12px;font-weight:600;color:#b5b2ad;margin-bottom:1px}
+.bub .nm .to{margin-left:4px}
+.bub.me{grid-template-columns:1fr}
+.bub.me .bx{justify-self:end;background:#3a3f4b;border-color:#4a5163;border-radius:14px 4px 14px 14px}
+.dots{display:inline-flex;gap:4px;padding:4px 0}
+.dots i{width:6px;height:6px;border-radius:50%;background:#8a8782;animation:bop 1s infinite}
+.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes bop{50%{transform:translateY(-3px);opacity:.5}}
+.rdv{font-size:12px;color:#8a8782;font-weight:600;margin:8px 0 2px;display:flex;align-items:center;gap:10px}
+.rdv:before,.rdv:after{content:"";flex:1;border-top:1px solid #353535}
+.fold{color:#9a9894;font-size:14px;margin:0 0 12px}
+.two{display:grid;grid-template-columns:390px 1fr;gap:0;margin:-22px -26px -20px}
+.two>.l{padding:22px 20px 20px 26px;border-right:1px solid #333}
+.two>.r{padding:16px 20px 20px;background:#232323;border-radius:0 12px 12px 0}
+.two .user{margin-left:60px}
+.pane{font-weight:600;font-size:13.5px;color:#b5b2ad;display:flex;justify-content:space-between;margin-bottom:12px}
+.seat{display:flex;justify-content:space-between;font-size:13.5px;padding:5px 0;border-top:1px solid #333}
+.st{font-size:12.5px;color:#8a8782}.st.ok{color:#7cc78a}
+.board{position:relative;height:322px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:12px}
+.camp{border:1px dashed #474747;border-radius:12px;padding:10px 12px;font-size:13px;font-weight:600;color:#b5b2ad;text-align:center}
+.camp.win{border:1px solid #4d8a5a;background:rgba(124,199,138,.06);color:#7cc78a}
+.tok{position:absolute;width:250px;transition:left .9s cubic-bezier(.3,1.3,.5,1),top .9s;background:#2f2f2f;border:1px solid #474747;border-radius:10px;padding:5px 9px;font-size:12.5px;line-height:1.35;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+.tok b{font-size:12.5px}
+.c0{left:11px}.c1{left:294px}.c2{left:577px}
+.r0{top:38px}.r1{top:107px}.r2{top:176px}.r3{top:245px}
+.tok.moved{border-color:#4d8a5a}
+
+.lab{font-size:12px;font-weight:600;color:#8a8782;margin:22px 0 8px}
+.lab:first-child{margin-top:0}
+.ask{font-weight:600;font-size:15px}
+.why{color:#a3a09b;font-size:12.5px;margin-top:3px}
+.b.pan{border-color:#6f5fb0;color:#d9cffa}
+.pal{border:1px solid #474747;border-radius:10px;background:#2a2a2a;font-size:13.5px;overflow:hidden;width:520px}
+.pal div{padding:7px 12px;display:flex;gap:14px}.pal .on{background:#31405f}
+.pal code{background:none;color:#dfe8ff;padding:0}
+.acts{display:flex;gap:8px;margin-bottom:8px}
+.sys{color:#9a9894;font-size:14px;margin-bottom:10px}
+</style></head><body><div class="win">
+<div class="lab">1 · OFFERED ON A DECISION CARD (YOU SAY YES)</div>
+<div class="card blue"><div class="ask">Where should the archive's search index live?</div><div class="why">This sets the storage layout and is hard to change later.</div>
+<div class="btns"><span class="b pri">On each Mac</span><span class="b">In Convex</span><span class="b pan">◎ Ask the council first</span><span class="b">Something else…</span></div></div>
+
+<div class="lab">2 · THE AGENT STARTS ONE ITSELF, MID-WORK</div>
+<div class="sys">◎ Claude asked the council: “Where should the archive's search index live?” &nbsp;<span class="dim">Why: hard to undo, and I'm split between two designs.</span></div>
+<div class="chat"><div class="bub"><span class="av o">C</span><div class="bx"><div class="nm">Codex</div><div style="font-size:13px;color:#9a9894">Reading the archive plan…</div></div></div></div>
+
+<div class="lab">3 · YOU START ONE: TYPE IT, OR PRESS A BUTTON ABOVE THE BOX</div>
+<div class="pal"><div class="on"><code>/council</code><span>Ask several models and have them debate it</span></div><div><code>/model</code><span class="dim">Change this thread's model</span></div></div>
+<div class="acts" style="margin-top:12px"><span class="b">▶ Run tests</span><span class="b pan">◎ Ask the council</span></div>
+<div class="composer" style="margin-top:0"><span>Message</span><span>↑</span></div>
+</div></body></html>

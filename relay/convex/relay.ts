@@ -131,47 +131,50 @@ export const mayRegister = internalQuery({
   },
 });
 
-// The call-backs /register makes (Codex Security, 21 Nov 2026, finding
-// 156). /register is open to anyone, and each call-back is an outbound
-// request that can take VERIFY_TIMEOUT_MS, so they're charged before they
-// start, to the relay's own budget, never to a deployment's registrations
-// or the day's new installs (a call-back that says no charges nothing of
-// those, so nobody can use up a real backend's allowance by naming it):
+// The call-backs /register makes. /register is open to anyone, and each
+// call-back is an outbound request the relay waits on for up to
+// VERIFY_TIMEOUT_MS, so each is charged to the relay's own budget before it
+// starts (Codex Security, 21 Nov 2026, finding 156), never to a
+// deployment's registrations or the day's new installs. And whatever a
+// call-back answers, nothing is kept about it (finding 251, 12 Dec 2026: a
+// no used to hold the deployment off for 30 seconds, so someone sending
+// one for a backend's name every 30 seconds could keep it from registering
+// again for as long as they liked; and the budget went by the hour, so
+// made-up names using it up held new backends off until the hour turned).
 //
-// - Deployments without an established install here (one at least
-//   NEW_INSTALL_MS old: anyone can make up names, or make deployments and
-//   register them): at most MAX_NEW_CHECKS_IN_FLIGHT at once and
-//   NEW_CHECKS_PER_HOUR an hour, relay-wide.
-// - Established ones: at most MAX_KNOWN_CHECKS_IN_FLIGHT at once and
-//   KNOWN_CHECKS_PER_HOUR an hour, relay-wide, counted apart from the
-//   made-up names (their own index range and row, so a flood of those
-//   neither uses their allowance nor contends with their writes). Past the
-//   hour's pool, each established deployment still gets its first
-//   RESERVED_CHECKS_PER_HOUR of the hour, so someone naming others to drain
-//   the pool can't stop one they didn't name registering again.
-// - One at a time to any one deployment, and none to it for NO_COOLDOWN_MS
-//   after it said no.
+// Two lanes, kept apart (their own index range and row, so neither uses
+// the other's budget or contends with its writes): deployments without an
+// established install here (one at least NEW_INSTALL_MS old: anyone can
+// make up names), and established ones. Each lane gets at most
+// MAX_NEW_CHECKS_IN_FLIGHT or MAX_KNOWN_CHECKS_IN_FLIGHT at once and
+// NEW_CHECKS_PER_MINUTE or KNOWN_CHECKS_PER_MINUTE a UTC minute, and any one
+// deployment CHECKS_IN_FLIGHT_PER_DEPLOYMENT at once (more than one, so a
+// call-back someone else started to it, with a nonce it never made, never
+// stands in the way of its own).
 //
-// Real use is far below all of these (16 Nov: at most 11 registrations a
-// day, relay-wide). What's left: someone who knows a deployment's name can
-// keep it from registering again (not from sending: a working install
-// never calls /register) while they keep sending a no for it at least
-// every NO_COOLDOWN_MS, and, if they drain the established pool as well,
-// for the rest of that hour; made-up names can hold back new installs (and
-// an install under a week old registering again) for the hour, as made-up
-// deployments already could the day's new installs (NEW_INSTALLS_PER_DAY);
-// and established deployments someone registered and kept a week can hold
-// the established slots while they keep answering slowly.
-export const MAX_NEW_CHECKS_IN_FLIGHT = 15;
-export const MAX_KNOWN_CHECKS_IN_FLIGHT = 10;
-export const NO_COOLDOWN_MS = 30_000;
-export const NEW_CHECKS_PER_HOUR = 600;
-export const KNOWN_CHECKS_PER_HOUR = 1_200;
-export const RESERVED_CHECKS_PER_HOUR = 5;
+// So the relay never waits on more than the two lanes' caps at once, nor
+// makes more than their minutes' worth (5,400 an hour, where the hourly
+// budget before allowed 1,800), and real use is far below all of it (16
+// Nov: at most 11 registrations a day, relay-wide). What's left: anyone
+// sending /register a request every couple of seconds (made-up names, or
+// established names they know) keeps that lane's registrations waiting
+// while they keep it up and for at most a minute after (a backend told 429
+// tries again a minute later, convex/relayInstallMachine.ts), never its
+// sends. Telling a first-time backend from a made-up name before calling
+// it back, or an established one from someone naming it, would take
+// something the caller holds (a key from its last registration), which
+// backends don't send yet.
+export const MAX_NEW_CHECKS_IN_FLIGHT = 30;
+export const MAX_KNOWN_CHECKS_IN_FLIGHT = 20;
+export const NEW_CHECKS_PER_MINUTE = 30;
+export const KNOWN_CHECKS_PER_MINUTE = 60;
+export const CHECKS_IN_FLIGHT_PER_DEPLOYMENT = 2;
 // How long a started call-back counts as still going: past verify.ts's
-// VERIFY_TIMEOUT_MS with room to spare, for one whose action died before
-// endCheck.
-export const CHECK_LEASE_MS = 30_000;
+// VERIFY_TIMEOUT_MS with room to spare, for one whose action died (or
+// whose endCheck didn't go through) before endCheck.
+export const CHECK_LEASE_MS = 15_000;
+
+const minuteOf = (ms: number) => new Date(ms).toISOString().slice(0, 16);
 
 // Charges one call-back to `deployment`, or says why not: { check } to
 // hand to endCheck once it's answered, or 'limited'.
@@ -181,59 +184,43 @@ export const startCheck = internalMutation({
   handler: async (ctx, { deployment }) => {
     const now = Date.now();
     const live = now - CHECK_LEASE_MS;
-    const hour = hourOf(now);
-    if (await ctx.db.query('checks').withIndex('by_deployment', (q) => q.eq('deployment', deployment).gt('startedAt', live)).first()) return 'limited';
-    const hold = await ctx.db
-      .query('checkHolds')
-      .withIndex('by_deployment', (q) => q.eq('deployment', deployment))
-      .unique();
-    if (hold?.noUntil !== undefined && hold.noUntil > now) return 'limited';
+    const minute = minuteOf(now);
+    const mine = await ctx.db
+      .query('checks')
+      .withIndex('by_deployment', (q) => q.eq('deployment', deployment).gt('startedAt', live))
+      .take(CHECKS_IN_FLIGHT_PER_DEPLOYMENT);
+    if (mine.length >= CHECKS_IN_FLIGHT_PER_DEPLOYMENT) return 'limited';
     const install = await ctx.db
       .query('installs')
       .withIndex('by_deployment', (q) => q.eq('deployment', deployment))
       .first();
     const known = install !== null && now - install.createdAt >= NEW_INSTALL_MS;
+    const cap = known ? MAX_KNOWN_CHECKS_IN_FLIGHT : MAX_NEW_CHECKS_IN_FLIGHT;
     const going = await ctx.db
       .query('checks')
       .withIndex('by_known', (q) => q.eq('known', known).gt('startedAt', live))
-      .take(known ? MAX_KNOWN_CHECKS_IN_FLIGHT : MAX_NEW_CHECKS_IN_FLIGHT);
-    if (going.length >= (known ? MAX_KNOWN_CHECKS_IN_FLIGHT : MAX_NEW_CHECKS_IN_FLIGHT)) return 'limited';
+      .take(cap);
+    if (going.length >= cap) return 'limited';
     const pool = await ctx.db
-      .query('checkHours')
-      .withIndex('by_hour', (q) => q.eq('hour', hour).eq('known', known))
+      .query('checkMinutes')
+      .withIndex('by_minute', (q) => q.eq('minute', minute).eq('known', known))
       .unique();
     const used = pool?.checks ?? 0;
-    const mine = hold?.hour === hour ? (hold.count ?? 0) : 0;
-    const reserved = known && mine < RESERVED_CHECKS_PER_HOUR;
-    if (used >= (known ? KNOWN_CHECKS_PER_HOUR : NEW_CHECKS_PER_HOUR) && !reserved) return 'limited';
-    if (pool) await ctx.db.patch('checkHours', pool._id, { checks: used + 1 });
-    else await ctx.db.insert('checkHours', { hour, known, checks: 1 });
-    if (hold) await ctx.db.patch('checkHolds', hold._id, { at: now, hour, count: mine + 1 });
-    else await ctx.db.insert('checkHolds', { deployment, at: now, hour, count: 1 });
+    if (used >= (known ? KNOWN_CHECKS_PER_MINUTE : NEW_CHECKS_PER_MINUTE)) return 'limited';
+    if (pool) await ctx.db.patch('checkMinutes', pool._id, { checks: used + 1 });
+    else await ctx.db.insert('checkMinutes', { minute, known, checks: 1 });
     return { check: await ctx.db.insert('checks', { deployment, known, startedAt: now }) };
   },
 });
 
-// A call-back answered: it stops counting as going, and a no keeps the
-// deployment from being called back for NO_COOLDOWN_MS (a yes lifts that).
-// One answered after its lease ran out (a later call-back may have been
-// made and answered since) only stops counting.
+// A call-back answered: it stops counting as going. That's all: what it
+// answered leaves nothing behind. (`vouched` is what an /register from
+// before 12 Dec 2026, still going as this deployed, hands over; ignored.)
 export const endCheck = internalMutation({
-  args: { check: v.id('checks'), vouched: v.boolean() },
+  args: { check: v.id('checks'), vouched: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (ctx, { check, vouched }) => {
-    const row = await ctx.db.get('checks', check);
-    if (!row) return null;
-    await ctx.db.delete('checks', check);
-    const now = Date.now();
-    if (row.startedAt <= now - CHECK_LEASE_MS) return null;
-    const hold = await ctx.db
-      .query('checkHolds')
-      .withIndex('by_deployment', (q) => q.eq('deployment', row.deployment))
-      .unique();
-    const noUntil = vouched ? undefined : now + NO_COOLDOWN_MS;
-    if (hold) await ctx.db.patch('checkHolds', hold._id, { at: now, noUntil });
-    else if (noUntil !== undefined) await ctx.db.insert('checkHolds', { deployment: row.deployment, at: now, noUntil });
+  handler: async (ctx, { check }) => {
+    if (await ctx.db.get('checks', check)) await ctx.db.delete('checks', check);
     return null;
   },
 });
@@ -404,8 +391,9 @@ export const expire = internalMutation({
       .withIndex('by_hour', (q) => q.lt('hour', hourOf(now - 2 * 86_400_000)))
       .take(EXPIRE_BATCH);
     for (const row of old) await ctx.db.delete(row._id);
-    // Call-back records (startCheck, endCheck): a deployment's a day after
-    // it was last touched, hourly counts after two days, and any left going by an action
+    // Call-back records (startCheck, endCheck): old per-deployment rows a
+    // day after they were last touched, the old hourly counts after two
+    // days, minute counts after an hour, and any left going by an action
     // that died.
     const holds = await ctx.db
       .query('checkHolds')
@@ -417,13 +405,18 @@ export const expire = internalMutation({
       .withIndex('by_hour', (q) => q.lt('hour', hourOf(now - 2 * 86_400_000)))
       .take(EXPIRE_BATCH);
     for (const row of checkHours) await ctx.db.delete('checkHours', row._id);
-    const checked = [...holds, ...checkHours];
+    const checkMinutes = await ctx.db
+      .query('checkMinutes')
+      .withIndex('by_minute', (q) => q.lt('minute', minuteOf(now - 3_600_000)))
+      .take(EXPIRE_BATCH);
+    for (const row of checkMinutes) await ctx.db.delete('checkMinutes', row._id);
+    const checked = [...holds, ...checkHours, ...checkMinutes];
     const stuck = await ctx.db
       .query('checks')
       .withIndex('by_startedAt', (q) => q.lt('startedAt', now - CHECK_LEASE_MS))
       .take(EXPIRE_BATCH);
     for (const row of stuck) await ctx.db.delete('checks', row._id);
-    if ([idle, gone, old, holds, checkHours, stuck].some((b) => b.length === EXPIRE_BATCH)) await ctx.scheduler.runAfter(0, internal.relay.expire, {});
+    if ([idle, gone, old, holds, checkHours, checkMinutes, stuck].some((b) => b.length === EXPIRE_BATCH)) await ctx.scheduler.runAfter(0, internal.relay.expire, {});
     return { installs: idle.length, removed: gone.length, hours: old.length, checks: checked.length + stuck.length };
   },
 });

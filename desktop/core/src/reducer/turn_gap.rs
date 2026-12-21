@@ -14,7 +14,7 @@ pub struct TurnGap {
     /// from a runner too old to say.
     pub woke_by: Vec<BackgroundTask>,
     /// What the runner said woke it, when its own message started the turn
-    /// ("The Threadbear GPUI app restarted onto 1f103ac18"): a thread that
+    /// ("The Threadbear app restarted onto 1f103ac18"): a thread that
     /// hibernated for the app to restart sat 14 hours under its last reply
     /// with nothing to say so (Mike, 19 Nov). Empty: "Threadbear woke it".
     pub runner_wake: Option<String>,

@@ -74,8 +74,8 @@ const LOOKUP_MS = 6000;
 // AmbiguousPeer), and the server closes the connection: never "the owner"
 // for want of an answer (Daybreak finding 175).
 export type PeerCaller = { kind: 'thread'; threadId: string } | { kind: 'owner'; pids?: number[] };
-export const OWNER_PEER: PeerCaller = Object.freeze({ kind: 'owner' });
-export const threadPeer = (threadId: string): PeerCaller => ({ kind: 'thread', threadId });
+const OWNER_PEER: PeerCaller = Object.freeze({ kind: 'owner' });
+const threadPeer = (threadId: string): PeerCaller => ({ kind: 'thread', threadId });
 
 // A process as the lookup sees it. created (Windows only, a FILETIME) is
 // when it started: Windows keeps a process's parent id after the parent
@@ -280,7 +280,7 @@ export async function procTable(root = '/proc'): Promise<ProcRow[]> {
 
 // The inodes of established sockets (state 01) in a /proc/net/tcp table
 // whose local end is `local`:`lport` and far end `remote`:`rport`.
-export function socketInodes(table: string, local: Uint8Array, lport: number, remote: Uint8Array, rport: number, little = os.endianness() === 'LE'): string[] {
+function socketInodes(table: string, local: Uint8Array, lport: number, remote: Uint8Array, rport: number, little = os.endianness() === 'LE'): string[] {
   const out: string[] = [];
   for (const line of table.split('\n').slice(1)) {
     const f = line.trim().split(/\s+/);
@@ -309,7 +309,7 @@ function procAddr(field: string, little: boolean): { ip: Uint8Array; port: numbe
 }
 
 // An address as bytes: 4 for IPv4 (and IPv4-mapped IPv6), 16 for IPv6.
-export function addrBytes(addr: string): Uint8Array | undefined {
+function addrBytes(addr: string): Uint8Array | undefined {
   const v4 = (s: string) => {
     const parts = s.split('.');
     if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) < 256)) return undefined;
@@ -581,7 +581,7 @@ function realEnvsOf(platform: NodeJS.Platform, procRoot: string | undefined, ms:
 // its own, its pid first. One of another user's, or one of Apple's own
 // programs (a shell), shows no environment, and has no thread key: a
 // thread's CLI is neither. ps exits 1 only when none of them is there.
-export async function psEnvs(pids: number[], ms = LOOKUP_MS): Promise<Map<number, string>> {
+async function psEnvs(pids: number[], ms = LOOKUP_MS): Promise<Map<number, string>> {
   const run = (args: string[]) =>
     new Promise<string>((resolve, reject) => {
       execFile('/bin/ps', [...args, '-o', 'pid=,command=', '-p', pids.join(',')], { encoding: 'utf8', timeout: ms, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
@@ -626,7 +626,7 @@ export function psEnvLines(out: string, pids: number[], argsOut?: string): Map<n
 // process does) reads as empty: no thread's CLI is either, and what a
 // thread's own process hides is only its own environment. One that's gone
 // is left out.
-export async function procEnvs(pids: number[], root = '/proc'): Promise<Map<number, string>> {
+async function procEnvs(pids: number[], root = '/proc'): Promise<Map<number, string>> {
   const envs = new Map<number, string>();
   for (const pid of pids) {
     try {
@@ -651,7 +651,7 @@ const MAX_LOOKED_AT = 256;
 // ids). A leader that has gone is passed over: on Linux threadOfPid has
 // already refused a holder whose session's leader has gone; on a Mac
 // nothing is left to say whose group it was (SECURITY.md).
-export function lookedAt(start: number, table: ProcRow[], platform: NodeJS.Platform): number[] {
+function lookedAt(start: number, table: ProcRow[], platform: NodeJS.Platform): number[] {
   const rows = new Map(table.map((r) => [r.pid, r]));
   const seen = new Set<number>();
   const windows = platform === 'win32';

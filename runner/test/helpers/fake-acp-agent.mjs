@@ -86,7 +86,7 @@ const configOptions = () =>
         { id: 'reasoning_effort', name: 'Reasoning Effort', category: 'thought_level', type: 'select', currentValue: effort, options: [{ value: 'xhigh' }, { value: 'high' }, { value: 'medium' }, { value: 'low' }] },
       ]
     : [
-        { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model, options: [{ value: 'fake/one', name: 'Fake One' }, { value: 'fake/two', name: 'Fake Two' }] },
+        { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model, options: [{ value: 'fake/one', name: 'Fake One' }, { value: 'fake/two', name: 'Fake Two' }, ...(env.FAKE_ACP_EXIT_ON_TWO ? [{ value: 'fake/three', name: 'Fake Three' }] : [])] },
         ...opencodeEffortOption(),
         { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: mode, options: [{ value: 'build', name: 'build' }, { value: 'plan', name: 'plan' }, { value: 'ask', name: 'ask' }, { value: 'agent', name: 'agent' }] },
       ];
@@ -131,11 +131,11 @@ function grokPlugin(cwd) {
 }
 
 // Grok reports the hooks it ran for an event, by name.
-function reportHooks(sessionId, event, plugin) {
+function reportHooks(sessionId, event, plugin, promptId) {
   const runs = [{ name: 'global/settings:x[0].hooks[0]', status: { status: 'success' } }];
   const key = event === 'user_prompt_submit' ? 'UserPromptSubmit' : 'PreToolUse';
   if (plugin?.hooks[key]?.length) runs.push({ name: `plugin/${plugin.name}/hooks:${event}[0].hooks[0]`, status: { status: 'success' } });
-  send({ method: '_x.ai/session_notification', params: { sessionId, update: { sessionUpdate: 'hook_execution', event_name: event, runs } } });
+  send({ method: '_x.ai/session_notification', params: { sessionId, update: { sessionUpdate: 'hook_execution', event_name: event, runs, prompt_id: promptId } } });
 }
 
 // Grok's PreToolUse hooks from --plugin-dir: the first deny wins, then ask.
@@ -206,7 +206,7 @@ const GROK_OUT_OF_BALANCE = {
 };
 
 async function grokPrompt(id, p, s, word, rest) {
-  reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd));
+  if (word !== 'no-submit') reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd));
   if (word === 'broke') {
     const note = (update) => send({ method: '_x.ai/session_notification', params: { sessionId: p.sessionId, update } });
     note(GROK_OUT_OF_BALANCE.retry);
@@ -223,6 +223,19 @@ async function grokPrompt(id, p, s, word, rest) {
   else if (word === 'read') rejected = await grokTool(p.sessionId, s.cwd, 'read', `Read \`${rest[0]}\``, 'read_file', { target_file: rest[0] }, () => log({ read: rest[0] }));
   else if (word === 'mcp') rejected = await grokTool(p.sessionId, s.cwd, 'other', rest[0], 'use_tool', { tool_name: rest[0], tool_input: {} }, () => log({ mcp: rest[0] }));
   update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'done' } });
+  // Grok can wake to handle a completed command while the client is idle.
+  if (word === 'grok-wake') {
+    process.stdout.cork(); // result and wake in the same stdout write
+    send({ id, result: { stopReason: 'end_turn' } });
+    const promptId = 'task-completed-123';
+    reportHooks(p.sessionId, 'user_prompt_submit', grokPlugin(s.cwd), promptId);
+    update(p.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'wake started' } });
+    process.stdout.uncork();
+    await waitWakeGate('finish-task');
+    update(p.sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'wake finished' } });
+    send({ method: '_x.ai/session_notification', params: { sessionId: p.sessionId, update: { sessionUpdate: 'turn_completed', prompt_id: promptId } } });
+    return;
+  }
   // A rejected call ends Grok's turn, as the real one does.
   send({ id, result: { stopReason: rejected ? 'cancelled' : 'end_turn' } });
 }
@@ -1030,6 +1043,7 @@ const handlers = {
     if (p.configId === 'mode' && !env.FAKE_ACP_IGNORE_MODE) mode = p.value;
     if (p.configId === 'model') {
       log({ asked: { model: p.value } });
+      if (env.FAKE_ACP_EXIT_ON_TWO && p.value === 'fake/two') process.exit(1);
       // OpenCode refuses a model it doesn't know, the empty one included.
       if (!p.value) throw new Error('Invalid params: model not found: ');
       model = p.value;
@@ -1161,6 +1175,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         const mcpRes = server ? await callHttpMcp(server, p.mcpCall.name, p.mcpCall.args ?? {}) : undefined;
         log({ wakeOwnMcpRes: mcpRes });
       }
+      // A model thinking with nothing to stream after its tool result.
+      if (p.textGate) await waitWakeGate(p.textGate);
       if (p.text) update(sid, { sessionUpdate: 'agent_message_chunk', messageId: p.messageId ?? 'bg-m1', content: { type: 'text', text: p.text } });
       if (p.endTurnGate) await waitWakeGate(p.endTurnGate);
       if (p.endTurn) {

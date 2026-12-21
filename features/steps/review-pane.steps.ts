@@ -59,6 +59,10 @@ Then('the message box holds the pick {string}', async function (this: Threadbear
   await this.until(`the pick "${pick}" over the message box`, (d) => JSON.stringify(box(d).reviewPicks ?? []) === JSON.stringify([pick]));
 });
 
+Then('the message box holds both {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  await this.until('both answers above the box', (d) => JSON.stringify(box(d).reviewPicks) === JSON.stringify([first, second]));
+});
+
 Then('the message box holds no picks', async function (this: ThreadbearWorld) {
   await this.until('no picks over the message box', (d) => (box(d).reviewPicks ?? []).length === 0);
 });

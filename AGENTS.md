@@ -66,9 +66,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   `git worktree add`) and gives it back with `--give-back <dir>` once landed. In a shared
   checkout, stage your own paths by name, never `git add -A`.
 - Land through `tb land` in your worktree (`runner/bin/tb` if `tb` isn't found), in the
-  background with a 2-hour timeout (7200000 ms: a landing waiting in the queue outlasts
-  30 minutes). Never push main or merge by hand. If it refuses,
-  it says what to fix (docs/thread-worktrees.md).
+  background with a 7200000 ms timeout (the queue outlasts 30 minutes). Never push
+  main (git refuses) or merge by hand. Refusals say what to fix (docs/thread-worktrees.md).
 - On Mike's Hetzner Cloud runner git may push only `cloud/**` branches: push your work as
   `cloud/<topic>` and say so. Landing happens from the main Mac.
 - The live runner and installed apps follow main by themselves. After landing an app
@@ -117,8 +116,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
 - A branch from before a format commit (`.git-blame-ignore-revs`) lands across it by
   itself; on a real conflict, `scripts/replay-over-format.sh`.
 - TypeScript: a promise is awaited, ends in `.catch`, or is marked `void` only when its
-  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json`: `npx eslint
-  <files> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
+  failure truly doesn't matter. Don't hand-edit `eslint-suppressions.json` (lint fails
+  wrong counts): `npx eslint <file> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
 - When Mike asks for a button or panel for a project, write a `.threadbear/patches/*.ts`
   patch (docs/protocol/patches.md, "Patches") with Edit or Write, not the shell, so it's trusted.
 

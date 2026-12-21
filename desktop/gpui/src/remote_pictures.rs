@@ -153,7 +153,9 @@ fn asked(
                         turn.read(read.data.len() as u64);
                         let kept = kept_key(&key.0, &key.1);
                         let bytes: crate::fit_picture::Bytes = Arc::new(read.data);
-                        match crate::fit_picture::decode_kept(kept, bytes, false, turn, cx).await {
+                        match crate::fit_picture::decode_kept(kept, bytes, false, None, turn, cx)
+                            .await
+                        {
                             Ok(()) => State::Ready,
                             // Asked again once there may be room (fit_picture.rs).
                             Err(crate::fit_picture::Refused::Busy) => State::Busy,

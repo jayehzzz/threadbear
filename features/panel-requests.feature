@@ -55,6 +55,16 @@ Feature: An agent shows Mike a panel
     And I wait a moment
     Then the runner still has the request waiting
 
+  # Connectors was a panel until 11 Dec 2026, and agents still ask for it by
+  # that name.
+  @panel.requests
+  Scenario: Asking for Connectors opens its section of Settings
+    When I open the thread "Morning brief"
+    And I'm looking at the app
+    And the agent asks to show the "connectors" panel
+    Then Settings shows "connectors"
+    And the runner heard the panel was shown
+
   # A panel button's panel can reach the app a summary after the request to
   # show it. The app spent the request on the first summary, and the
   # Daily brief's Go through comments never opened (23 Nov 2026).

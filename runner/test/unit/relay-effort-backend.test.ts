@@ -27,12 +27,32 @@ async function setup() {
   return b;
 }
 
+test('commandArgs keeps what holds the asking thread back on a create, cut to 40 characters', () => {
+  assert.deepEqual(commandArgs('create', { text: 'hi', cwd: '/x', permissionMode: 'auto', outside: 'x'.repeat(60) }), { text: 'hi', cwd: '/x', permissionMode: 'auto', outside: 'x'.repeat(40) });
+  assert.deepEqual(commandArgs('create', { text: 'hi', outside: '' }), { text: 'hi' });
+  assert.deepEqual(commandArgs('create', { text: 'hi', outside: true }), { text: 'hi' });
+});
+
 test("commandArgs keeps an agent's mark, ceiling and outside source on a send, never its answers, and none of them on the user's own", () => {
   assert.deepEqual(commandArgs('send', { text: 'hi', by: 'agent', ceiling: 'ask', outside: 'x'.repeat(60), answers: [{ action: 'a', answer: 'b' }], notOwner: true }), { text: 'hi', by: 'agent', ceiling: 'ask', outside: 'x'.repeat(40) });
   assert.deepEqual(commandArgs('send', { text: 'hi', by: 'agent' }), { text: 'hi', by: 'agent' });
   assert.deepEqual(commandArgs('send', { text: 'hi', ceiling: 'ask', outside: 'gmail', answers: [{ action: 'a', answer: 'b' }] }), { text: 'hi', answers: [{ action: 'a', answer: 'b' }] });
   assert.deepEqual(commandArgs('send', { text: 'hi', by: 'mike' }), { text: 'hi' });
   assert.throws(() => commandArgs('send', { text: 'hi', by: 'agent', ceiling: 'root' }), /ceiling must be one of/);
+});
+
+test("commandArgs keeps an archive or unarchive's why, cut to 300 characters, and no other update's", () => {
+  assert.deepEqual(commandArgs('update', { unarchive: true, by: 'agent', why: ' from "Check-in" ' }), { unarchive: true, by: 'agent', why: 'from "Check-in"' });
+  assert.deepEqual(commandArgs('update', { archive: true, why: 'x'.repeat(400) }), { archive: true, why: 'x'.repeat(300) });
+  assert.deepEqual(commandArgs('update', { star: true, why: 'x' }), { star: true });
+  assert.deepEqual(commandArgs('update', { unarchive: true, why: 42 }), { unarchive: true });
+});
+
+test("commandArgs keeps Quiet inbox's shouldHaveShown verdict on an unarchive (API 156), and an archive's verdicts only on an archive", () => {
+  assert.deepEqual(commandArgs('update', { unarchive: true, verdict: 'shouldHaveShown' }), { unarchive: true, verdict: 'shouldHaveShown' });
+  assert.deepEqual(commandArgs('update', { unarchive: true, verdict: 'worked' }), { unarchive: true });
+  assert.deepEqual(commandArgs('update', { archive: true, verdict: 'shouldHaveShown' }), { archive: true });
+  assert.deepEqual(commandArgs('update', { archive: true, verdict: 'worked' }), { archive: true, verdict: 'worked' });
 });
 
 test('commandArgs accepts effort (and null) on update commands and rejects invalid or mixed ones', () => {

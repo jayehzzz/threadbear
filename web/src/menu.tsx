@@ -34,9 +34,10 @@ export function Pop({ title, icon, lit, children }: { title: string; icon: React
 
 // A menu row that's one of a set: its icon, its words, and a tick on the one
 // in force.
-export function MenuChoice({ icon, label, note, on, pick }: { icon: ReactNode; label: string; note?: ReactNode; on: boolean; pick: () => void }) {
+// `toggle`: a switch of its own rather than one of a set.
+export function MenuChoice({ icon, label, note, on, pick, toggle }: { icon: ReactNode; label: string; note?: ReactNode; on: boolean; pick: () => void; toggle?: boolean }) {
   return (
-    <button className="menu-choice" role="menuitemradio" aria-checked={on} title={label} onClick={pick}>
+    <button className="menu-choice" role={toggle ? 'menuitemcheckbox' : 'menuitemradio'} aria-checked={on} title={label} onClick={pick}>
       {icon}
       <span className="menu-label">{label}</span>
       {note !== undefined ? <span className="menu-note">{note}</span> : null}

@@ -13,17 +13,19 @@ export function reviewHeading(r: LabReviewLedger): string {
   const who = r.independent ? `Reviewed by ${name}` : `Reviewed by a fresh ${name} session`;
   const rounds = r.rounds > 1 ? `, ${r.rounds} rounds` : '';
   const open = r.findings.filter((f) => !f.outcome || f.outcome === 'left').length;
-  const result = r.unstructured
-    ? 'see its reply'
-    : r.unchecked
-      ? 'last fixes not re-reviewed'
-      : r.passed
-        ? r.findings.length
-          ? 'passed'
-          : 'nothing found'
-        : open > 0
-          ? `${open} open`
-          : 'all answered';
+  if (r.unstructured) {
+    if (!r.findings.length) return 'Not reviewed · No verdict received';
+    return 'Review incomplete · Missing verdict' + (open ? ` · ${open} open` : '');
+  }
+  const result = r.unchecked
+    ? 'last fixes not re-reviewed'
+    : r.passed
+      ? r.findings.length
+        ? 'passed'
+        : 'nothing found'
+      : open > 0
+        ? `${open} open`
+        : 'all answered';
   return `${who}${rounds}: ${result}`;
 }
 

@@ -14,6 +14,7 @@ import { loadConfig } from '../../src/config.ts';
 import { HAIKU, OPUS } from '../../src/models/index.ts';
 import { pickInPool } from '../../src/pools.ts';
 import type { Account, Pool } from '../../src/protocol.ts';
+import { useYearTokenHome } from '../../src/year-token.ts';
 import { RULE_TOPICS, RULE_TOPICS_FOLDER, RULES_PATH, stripGenerated, type RuleTopic } from '../../src/vault-rules.ts';
 
 const RUNNER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -33,6 +34,10 @@ function tbJson(args: string[]): unknown {
 /** A Claude login with room in the small-model pool, or `accountId` when given. */
 export function claudeLab(accountId?: string, exclude: string[] = []): ClaudeLab | undefined {
   const cfg = loadConfig(process.env, { readOnly: true });
+  // Where the runner keeps each login's year-long token (year-token.ts):
+  // read there, moving nothing. Without it the CLI falls back to the
+  // folder's own sign-in, which has usually run out.
+  useYearTokenHome(cfg, false);
   let accounts = discoverAccounts(cfg);
   let pools: Pool[] = [];
   try {

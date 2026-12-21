@@ -1,7 +1,7 @@
 // The GPUI app: the debug build with the `automation` feature, on the mock
 // runner, driven over a local socket that only that build opens. On a Linux
 // server with no display it gets a virtual one.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -98,6 +98,13 @@ export class GpuiDriver implements Driver {
   /** This driver's folder on the home disk, on a remote.sh run (launchApp). */
   private homeDisk?: string;
 
+  // A temporary drop has to come from the app's own TMPDIR. On remote.sh
+  // the driver and app have different ones, so a file in Node's temp folder
+  // looks like an ordinary file that can be opened after the drop returns.
+  getAppTempDir(): string {
+    return this.homeDisk ? path.join(this.homeDisk, 'tmp') : os.tmpdir();
+  }
+
   private child(cmd: string, args: string[], env: NodeJS.ProcessEnv): ChildProcess {
     // A process group of its own: `dbus-run-session`'s bus and the portals it
     // starts are grandchildren that outlive a plain kill, and the cloud box
@@ -147,6 +154,8 @@ export class GpuiDriver implements Driver {
     const env: NodeJS.ProcessEnv = {
       THREADBEAR_HOME: this.home,
       THREADBEAR_AUTOMATION: file,
+      // Stand in for the OS picker, which the driver can't dismiss.
+      THREADBEAR_TEST_ATTACHMENT: path.join(root, 'features/support/sample.png'),
       // Motion plays whatever the machine's Reduce Motion switch says:
       // GitHub's Macs have it on, and the scenarios about the panels gliding
       // and the archive flight failed only there (12 Nov). TB_REDUCE_MOTION=on
@@ -154,6 +163,8 @@ export class GpuiDriver implements Driver {
       THREADBEAR_REDUCE_MOTION: process.env.TB_REDUCE_MOTION ?? 'off',
       ...specShell(),
     };
+    // Without TMPDIR, Node and macOS can choose different temp folders.
+    if (process.platform === 'darwin' && !process.env.TMPDIR) env.TMPDIR = this.getAppTempDir();
     // On a remote.sh run, the app's temp folder and (unless the run chose
     // one) web runtime go on the home disk: the Chromium helpers it starts
     // run from the runtime and inherit the temp folder, and on Tinker Desk
@@ -163,7 +174,7 @@ export class GpuiDriver implements Driver {
     // share a Chromium profile.
     if (process.env.THREADBEAR_WEB_RUNTIME_PARENT) {
       this.homeDisk ??= fs.mkdtempSync(path.join(runtimeParent(), 'tb-driver-'));
-      env.TMPDIR = path.join(this.homeDisk, 'tmp');
+      env.TMPDIR = this.getAppTempDir();
       fs.mkdirSync(env.TMPDIR, { recursive: true });
       if (!process.env.THREADBEAR_WEB_RUNTIME_DIR) env.THREADBEAR_WEB_RUNTIME_DIR = path.join(this.homeDisk, 'web-runtime');
     }
@@ -263,7 +274,11 @@ export class GpuiDriver implements Driver {
     const fixtures = process.env.TB_MOCK_FIXTURES ? ['--fixtures', process.env.TB_MOCK_FIXTURES] : [];
     if (!process.env.TB_RUNNER_HOME) {
       this.child(process.execPath, [path.join(root, 'mock-runner/server.mjs'), '--data-dir', this.home, '--port', '0', '--quiet', '--ready-file', ready, ...fixtures], { TB_MOCK_NO_REMOTE: process.env.TB_MOCK_REMOTE ? '' : '1' });
-      await waitForFile(ready, 'The mock runner', 15_000);
+      try {
+        await waitForFile(ready, 'The mock runner', 15_000);
+      } catch (error) {
+        throw new Error(`${(error as Error).message}. It said:\n${printed(this.log).slice(-4000)}`);
+      }
     }
     await this.launchApp();
   }
@@ -300,6 +315,9 @@ export class GpuiDriver implements Driver {
   }
 
   async do(cmd: Record<string, unknown>, timeoutSeconds = 30): Promise<string> {
+    // A covered viewer gets no display ticks. Its image can be loaded
+    // before a frame has laid it out and measured the zoom.
+    if (cmd.cmd === 'viewer' && cmd.zoom) await this.ask({ cmd: 'motion' }, timeoutSeconds);
     if (clicks(cmd)) await this.settle();
     const r = await this.ask(cmd, timeoutSeconds);
     if (r.error) throw new Error(`${cmd.cmd}: ${r.error as string}${await this.evidenceFor(r)}`);
@@ -424,6 +442,22 @@ export class GpuiDriver implements Driver {
     const r = await this.ask({ cmd: 'dump' }, 30);
     if (r.error) throw new Error(`dump: ${r.error as string}${(await this.evidenceFor(r)) || `\n${this.log.slice(-3000)}`}`);
     return r.result as Dump;
+  }
+
+  // tools/shot.ts wants the visible window. Linux GPUI can't render to an
+  // image, so use desktop/scripts/shot.sh's window capture on our own Xvfb.
+  // Leave the specs' shot() testing the app's screenshot command itself.
+  async saveWindowShot(file: string): Promise<void> {
+    if (!this.display) return this.shot(file);
+    const server = this.children.find(c => this.commands.get(c) === 'Xvfb');
+    if (!server?.pid || server.exitCode !== null || server.signalCode !== null) {
+      throw new Error('The private display stopped before the screenshot.');
+    }
+    const env = { ...process.env, DISPLAY: this.display };
+    const id = execFileSync('xdotool', ['search', '--onlyvisible', '--class', '^threadbear$'], { env, encoding: 'utf8' }).trim();
+    if (!/^\d+$/.test(id)) throw new Error('Expected one visible Threadbear window on the private display.');
+    const png = execFileSync('import', ['-window', id, 'png:-'], { env, maxBuffer: 16 * 1024 * 1024 });
+    fs.writeFileSync(file, png);
   }
 
   async shot(file: string): Promise<void> {

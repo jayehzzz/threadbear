@@ -146,8 +146,9 @@ static NSString *const TBMainFrameBridgeRelay =
 
 // Subframe-only guard in .defaultClientWorld (untrusted page scripts cannot reach it):
 // stops link navigation out of tb-card:, drag-out, copy/cut/paste, context menus, and file inputs,
-// prevents overscroll chaining out of the card, and reports whether this card actually has
-// scrollable content so non-scrollable cards let mouse-wheel zoom the board instead of panning.
+// keeps card-boundary overscroll chaining into the review pane (so wheel and trackpad scrolling
+// over an HTML option card isn't trapped), draws usable scrollbars inside scaled card iframes,
+// and reports scrollability for card frame tracking.
 static NSString *const TBSubframeClientGuard =
     @"(() => {"
      "  if (window.top === window) return;"
@@ -177,15 +178,24 @@ static NSString *const TBSubframeClientGuard =
      "  }"
      "  const isDirectCard = (window.parent === window.top);"
      "  let lastScrollable = null, timer = 0, styled = false;"
-     "  const ensureOverscroll = () => {"
+     "  const ensureCardStyles = () => {"
      "    if (styled) return;"
      "    const host = document.head || document.documentElement;"
      "    if (!host) return;"
      "    styled = true;"
-     "    const s = document.createElement('style');"
-     "    s.textContent = 'html,body{overscroll-behavior:contain!important;}';"
-     "    host.appendChild(s);"
-     // WebKit's own scrollers draw a track but no thumb inside the board's scaled
+     // In the review pane (plain vertical scrolling), direct card iframes must chain
+     // unconsumed wheel and trackpad scroll out to the pane. The old pan/zoom
+     // comparison board injected `overscroll-behavior: contain !important` here,
+     // which made WebKit swallow vertical wheel events over any horizontally or
+     // vertically overflowing HTML card (Mike, 16 Dec 2026). Forcing `auto` on
+     // html/body also keeps cards that copy app-shell `overscroll-behavior: none`
+     // CSS from trapping the pane's scroll, without altering nested sub-iframes.
+     "    if (isDirectCard) {"
+     "      const s = document.createElement('style');"
+     "      s.textContent = 'html,body{overscroll-behavior:auto!important;}';"
+     "      host.appendChild(s);"
+     "    }"
+     // WebKit's own scrollers draw a track but no thumb inside scaled card
      // iframes (Mike, 1 Dec 2026), so draw one in the page. Always: overlay
      // scrollers (Mike's Mac) come out just as broken, a white track with no
      // handle, so leaving them be wasn't the fix (1 Dec). Put first, so a card's
@@ -233,7 +243,7 @@ static NSString *const TBSubframeClientGuard =
      "  };"
      "  const report = () => {"
      "    timer = 0;"
-     "    ensureOverscroll();"
+     "    ensureCardStyles();"
      "    if (!isDirectCard) return;"
      "    const now = canScroll();"
      "    if (now === lastScrollable) return;"
@@ -584,10 +594,9 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 // Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
+// In the review pane (plain scrolling) it zooms the picture under the fingers
+// (review-pane-host.tsx's `zoomAt`), as the page itself never hears a pinch.
 - (void)magnifyWithEvent:(NSEvent *)event {
-  if (self.plainScroll) {
-    return;
-  }
   double mag = event.magnification;
   if (isfinite(mag) && mag != 0.0) {
     double factor = fmax(0.5, fmin(2.0, 1.0 + mag));

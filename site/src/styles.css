@@ -528,6 +528,26 @@ a.video-card:hover .video-play { scale: 1.06; }
 .doc-index a { display: block; padding: var(--s-100) 0; border-bottom: 1px solid var(--line); font-size: 16px; line-height: 24px; font-weight: 500; text-decoration: none; }
 .doc-next { margin-top: var(--s-500); padding-top: var(--s-200); border-top: 1px solid var(--line); font-size: 16px; line-height: 24px; font-weight: 500; }
 .doc-next a { text-decoration: none; }
+/* Search-focused guide pages (/guides and /guides/<slug>): same paper card as .legal.doc,
+   with a simple breadcrumb, related cards and an install block at the foot. */
+.guide-crumb { font-size: 14px; line-height: 20px; color: var(--ink-soft); margin-bottom: var(--s-200); display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-75); }
+.guide-crumb a { color: var(--ink-soft); text-decoration: none; }
+.guide-crumb a:hover { color: var(--honey-d); }
+.guide-cards { list-style: none; padding-left: 0; margin-top: var(--s-300); display: grid; gap: var(--s-200); }
+.doc .guide-cards { padding-left: 0; }
+.guide-cards li { margin-top: 0; }
+.guide-cards a { display: block; padding: var(--s-200) var(--s-300); border: 1px solid var(--line); border-radius: var(--r-xl); background: var(--page); text-decoration: none; transition: border-color 300ms var(--ease), transform 500ms var(--ease); }
+.guide-cards a:hover { border-color: var(--honey); transform: translateY(-1px); }
+.guide-cards b { display: block; font-size: 18px; line-height: 26px; font-weight: 600; color: var(--ink); }
+.guide-cards span { display: block; margin-top: var(--s-50); font-size: 15px; line-height: 22px; color: var(--body); }
+.guide-shot { margin: var(--s-300) 0; }
+.guide-shot .mac { display: block; width: 100%; height: auto; border-radius: var(--r-lg); }
+.guide-phones { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s-300); margin: var(--s-400) 0; }
+.guide-phones .phone { width: 220px; }
+.guide-cta { margin-top: var(--s-500); padding-top: var(--s-400); border-top: 1px solid var(--line); }
+.guide-cta .prompt-card { margin-top: var(--s-200); box-shadow: none; border: 1px solid var(--line); background: var(--page); }
+.guide-cta .store-badges { margin-top: var(--s-200); }
+.guide-links { margin-top: var(--s-300); }
 /* The docs search (src/docs-search.js): a button above the docs list that looks like a field, and
    the box it opens over the page, near the top like a command palette, with the results under it.
    A result's matched words are marked in honey, and the heading a result opens flashes once. */

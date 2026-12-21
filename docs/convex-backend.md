@@ -178,16 +178,9 @@ all meet. So:
   update to main (cut to fit from a runner key, dropped from a box's), which
   the main key reads the same way and fixes on the main Mac
   (docs/dev-tools.md).
-- Since API 132 it also takes `screen`, `{ state, needs?, message?, host? }`,
-  the runner's own screen (experiment runnerScreens, runner/src/screen.ts;
-  docs/protocol/types.md, `RunnerScreen`): a state it doesn't know drops the
-  whole field, `needs` keeps only `screen` and `input`, `message` is cut to
-  200 bytes, `host` kept only as a DNS name of at most 253 bytes and (from
-  API 133) `port` only as a whole number from 1 to 65535. Never
-  refused, like the rest of a runner key's heartbeat. `sync:runnersList` and
-  `sync:otherRunnersList` return it, and `relay:queueCommand` takes the
-  `screen.set` and `screen.token` calls (docs/protocol/runners.md, "A
-  runner's screen").
+- It also takes `screen` (API 132 and 133, the runner screens experiment,
+  taken out on 19 Dec 2026), so an older runner's heartbeat isn't refused,
+  and drops it: it isn't kept or listed any more.
 - `convex/version.ts` has `API_VERSION`, returned by `sync:heartbeat` and
   `phone:me`. Bump it when a client starts relying on something new, along
   with `BACKEND_API_VERSION` in `runner/src/sync.ts` (a unit test keeps them
@@ -195,15 +188,10 @@ all meet. So:
   says "Update it on the Mac" when the backend is below
   `BackendCompatibility.minimumAPIVersion` (ThreadbearKit).
 
-Project coordinators (API 102) add optional `coordinatorProjectId` to the
-phone thread and sidebar index rows so desktop knows which project home to open.
-Quiet coordinators sort through the ordinary sections (Hibernating when idle,
-Inbox when they need you, Running while working, Starred when starred). Older
-backends receive ordinary thread rows without the field; older apps still move
-idle coordinators to Hibernating via `waitState: "hibernating"` and
-`view: "hibernating"`. The phones and website can read and message a coordinator
-and answer its questions. The experiment's project home, editable project state
-and setup controls are initially in the Mac app.
+From API 102 the backend takes an optional `coordinatorProjectId` on thread
+and sidebar index rows. It was for project coordinators, removed on 16 Dec
+2026: runners no longer send it, and a row that still has one is an ordinary
+thread.
 
 ## 6. The phone's API
 
@@ -295,8 +283,10 @@ Queries:
   (`origin: "runner"`) carries `wakeReason` (API 98), why it sent it in a
   few words ("Codex answered"), so the phones and the website say it on
   the divider before the turn it started ("5 min later · Codex
-  answered"), as the Mac does. It reads Convex alone, so it works
-  while the Mac is asleep. The website watches only the newest 30 with it and
+  answered"), as the Mac does. A note carries `noteCard` (API 149), what
+  its pill shows (kind, `warning`, headline, detail, facts; docs/protocol/moves.md,
+  "Messages"); one without it is drawn as a plain pill of its words. It
+  reads Convex alone, so it works while the Mac is asleep. The website watches only the newest 30 with it and
   reads older pages once, with `beforeSeq` (`web/src/transcript.ts`). The
   iPhone does the same with an 80-row live page and chunks of 200
   (`MessageHistory.swift`), watching `phone:images` from the first row read
@@ -409,7 +399,9 @@ phone names must be one that has heartbeated (or `"any"`), else
   once the runner has finished it.
 - `phone:update({ token, threadId, change })` where `change` is one of
   `{ snooze: { until?, untilRestart? } }`, `{ wake: true }`, `{ archive:
-  true }`, `{ unarchive: true }`, `{ markSeen: true }`, `{ title }`,
+  true }`, `{ unarchive: true, verdict? }` (API 156: `verdict:
+  "shouldHaveShown"`, Quiet inbox's "Should've shown me" from an archive
+  note's button), `{ markSeen: true }`, `{ title }`,
   `{ star }`, or (API 107) `{ accountId?, poolId?, provider?, model?,
   effort? }`.
 - `phone:setViewing({ token, apnsToken, threadId, open })` (no API number):
@@ -624,6 +616,68 @@ For anything new that reads or writes Convex, from the I/O thread's report
 
 A machine's own threads stay on loopback, so most of Mike's reading costs
 nothing.
+
+## Archive text (API 151, 18 Dec 2026)
+
+Stage 2 of docs/archive-search-plan.md, behind the `archiveSearch`
+experiment. The runner uploads each thread's scrubbed text as files in
+`runner/src/archive-format.ts`'s format (`convex/archive.ts`,
+`convex/archiveFiles.ts`):
+
+- `archiveUploads`: one-hour tickets from `archive:textUploadUrl` for
+  the `/archive/upload` route, kept by hash for a day whatever becomes of
+  their file (the hourly count of 600 counts them); unattached files are
+  swept by `pruneTextUploads` from `pruneFiles`, or straight away by
+  `archive:discardText` when the rest of a stretch didn't go up. Each
+  says its `kind` (stage 3), `text` or `index`, set at the ticket (none,
+  stage 2's, is text); a discarded or swept one counts its own kind down.
+- `archiveText`: one row per file (thread, sequence range, part of
+  parts, rules and format versions, real size from `_storage`). In
+  `storageInUse`, cleared with the thread (`clearRows`, file and all),
+  carried by a move (`rehomeText`), purged with its runner. Stage 3:
+  `uploadedBy`, the runner that uploaded it (a move never changes it), and
+  `rev`, the deployment's `rev` counter when it was recorded (none, stage
+  2's, is 0).
+- `archiveMarks`: each thread's "uploaded up to" sequence number, rules
+  version and `holes` (stretches nobody will upload again; `mixed` on one
+  joined past 100, which may hold some stored text), and from API 152
+  `high`, how far the runner's stored text of it has reached (only a
+  stretch of its own with files raises it; a move clears it as it reaches
+  the thread's text, and files the move gives the new runner count as its
+  own after that). `addText` accepts
+  only a range starting just after it, or further with `gap`;
+  `archive:textThread` gives one thread's mark, or why it won't take any,
+  before a runner uploads anything of a thread with no mark. A drop with
+  `keep` (152) leaves the mark at -1 with its `high` instead of deleting it.
+  Stage 3: `rev`, that of the thread's last recorded stretch (files or
+  none), kept through a drop to -1 and a move.
+- `archiveCounters` (stage 3): `rev`, one more for every `addText`
+  stretch recorded, deployment-wide, and `num`, the last thread number
+  given. One document each, so two `addText` calls at once conflict and
+  Convex runs one again (all of it, so nothing is half done).
+- `archiveNums` (stage 3): each thread's number, given by `addText` or
+  `archive:nums` when it has none and never given to another thread. It's
+  the thread's, not the runner's: a move keeps it; deleted with the
+  thread's rows (`clearRows`) and its runner's purge.
+- `archiveUsage`: bytes (each file at least 4 KiB) and files per runner;
+  the deployment total is their sum, held to the text limit and 50,000
+  files. A runner key uploads only once `archive:allowTextUploads` (owner only)
+  allows it, up to 300 MiB and 20,000 files; a new, revoked or audited
+  key loses that. None of it counts against the picture allowance.
+  Stage 3: `indexBytes` and `indexFiles`, the runner's index uploads,
+  counted apart (`countArchive` with its kind) but summed with the text
+  against the limit; `usage.indexCeiling` is 1.1 times the limit.
+- `archiveSettings` (API 152, 19 Dec 2026): the owner's text limit `L`
+  (`archive:setLimits`, `archive:textLimits`, `tb archive limits`), 450 MiB
+  when there's no row: with the 64 MiB re-send margin, two runners'
+  150 MiB of pictures and a move's 120 MiB, 979,369,984 bytes, under the
+  free plan's 1 GB. New text stops at `L`; a re-send (a stretch past its
+  mark's `throughSeq` and up to its `high`, by the mark) may go 64 MiB and
+  2,000 files past it, one margin for the deployment, and its file is
+  deleted an hour after it came if nothing names it; drops are never
+  checked. The runner stops its backfill itself at 65%.
+
+Files are never served by URL. Box keys get none of these calls.
 
 ## Usage and the free plan (2 Nov 2026)
 

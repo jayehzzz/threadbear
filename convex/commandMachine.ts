@@ -41,7 +41,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
       sender: { QUEUE: {} },
       phone: { CANCEL: {} },
       runner: { TAKE: { attempt: v.optional(v.string()) }, FINISH: { ok: v.boolean() }, THREAD_ELSEWHERE: {}, SENDER_GONE: {} },
-      server: { EXPIRE: {}, LAPSE: {} },
+      server: { EXPIRE: {}, LAPSE: {}, WAKE_FAILED: {} },
     },
     guards: {
       worked: "Its runner said it didn't work.",
@@ -57,6 +57,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
         on: {
           TAKE: { to: 'taken', effect: 'take', description: 'Its runner takes it, once: any other take is refused.' },
           CANCEL: { to: 'failed', effect: 'cancel', description: 'The phone takes the message back before its runner has it.' },
+          WAKE_FAILED: { to: 'failed', effect: 'failed', description: 'The personal cloud runner could not be reached before it took this command.' },
           THREAD_ELSEWHERE: { to: 'failed', effect: 'elsewhere', description: 'Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.' },
           SENDER_GONE: { to: 'failed', effect: 'senderGone', description: 'The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.' },
           EXPIRED: { to: 'failed', effect: 'expire', description: 'Nobody took it in two weeks.' },

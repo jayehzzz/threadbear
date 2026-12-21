@@ -39,7 +39,7 @@ function isFullPath(dir: string): boolean {
 }
 
 // The folder itself, for comparing: links followed where it exists.
-export function sameFolderKey(dir: string): string {
+function sameFolderKey(dir: string): string {
   try {
     // The native one: Node's own collapses `..` before following links, so
     // `<link to ~/x>/..` would compare as the link's folder, not home.

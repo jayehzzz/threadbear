@@ -111,6 +111,15 @@ When('I pick {string} under Default in the menu of the link {string}', async fun
   await peek(this, words, { default: item });
 });
 
+Then('{string} in the menu of the link {string} lists {string}', async function (this: ThreadbearWorld, under: string, words: string, list: string) {
+  const items = JSON.parse(okValue(await peek(this, words, { menu: true, under }))) as string[];
+  assert.deepEqual(items, list.split(' | '));
+});
+
+When('I pick {string} under {string} in the menu of the link {string}', async function (this: ThreadbearWorld, item: string, under: string, words: string) {
+  await peek(this, words, { under, click: item });
+});
+
 When('I click the link {string}', async function (this: ThreadbearWorld, words: string) {
   await peek(this, words, { follow: true });
 });

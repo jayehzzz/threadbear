@@ -32,6 +32,7 @@ use threadbear_core::updates::{self as rules, AppSide, CliStatus, RunnerUpdates}
 /// The Updates panel's state in the app (`Threadbear::updates_panel`).
 #[derive(Default)]
 pub(crate) struct UpdatesPanelState {
+    pub(crate) tour: crate::release_tour::TourState,
     /// The view the dock shows it in, made the first time it's drawn.
     pub(crate) view: Option<Entity<crate::activity_panels::PanelView>>,
     /// The runner's own update (protocol "Runner updates"); None from a
@@ -542,6 +543,14 @@ impl Threadbear {
                 cx,
             ));
         }
+        let offers: Vec<_> = self
+            .release_replay(cx)
+            .into_iter()
+            .chain(self.shared_offer(cx))
+            .collect();
+        if !offers.is_empty() {
+            sections.push(section("What’s new", offers, cx));
+        }
         sections.push(section("App", app, cx));
         sections.push(section("Runner", self.render_runner_updates(cx), cx));
         let upstream = self
@@ -707,11 +716,15 @@ impl Threadbear {
                 cx.notify();
             }))
             .child(line)
-            .children(button.map(|b| h_flex().child(b)));
-        // Beside the icon, its foot level with the icon's, kept in the window.
+            .children(button.map(|b| h_flex().child(b)))
+            .child(self.left_bar_popover_foot(threadbear_core::left_bar::Button::Updates, cx));
+        // Beside the button, whatever its width (it has its name under it in
+        // a tall enough window), its foot level with the button's, kept in
+        // the window.
         div()
             .absolute()
-            .left(px(crate::rails::BUTTON + 8.))
+            .left_full()
+            .ml(px(8.))
             .bottom_0()
             .child(
                 deferred(
@@ -1096,6 +1109,18 @@ impl Threadbear {
     }
 
     /// Fetches a card's picture once, off the main thread.
+    pub(crate) fn release_picture(
+        &mut self,
+        url: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<Image>> {
+        self.want_picture(url, cx);
+        match self.updates_panel.pictures.get(url)? {
+            Picture::Ready(image) => Some(image.clone()),
+            _ => None,
+        }
+    }
+
     fn want_picture(&mut self, url: &str, cx: &mut Context<Self>) {
         if self.updates_panel.pictures.contains_key(url) {
             return;
@@ -1130,7 +1155,7 @@ impl Threadbear {
     }
 
     /// Each change: its subject, when and what, and Port this and Dismiss,
-    /// or a link to the thread already rebuilding it.
+    /// or a link to the thread already rebuilding it and Dismiss.
     fn render_swift_changes(
         &mut self,
         changes: &[rules::SwiftChange],
@@ -1146,9 +1171,10 @@ impl Threadbear {
                 .pt(px(2.))
                 .child(text_line(c.subject.clone(), 12., fg).line_clamp(2))
                 .child(text_line(rules::swift_change_detail(c), 11., secondary).truncate());
+            let mut buttons = Vec::new();
             if let Some(id) = c.thread_id.clone() {
                 let title = format!("Being rebuilt in {}", self.thread_title(&id));
-                row = row.child(text_button(
+                buttons.push(text_button(
                     SharedString::from(format!("updates-swift-open-{commit}")),
                     title,
                     "Open the thread rebuilding this change",
@@ -1160,16 +1186,20 @@ impl Threadbear {
                 ));
             } else {
                 let busy = self.updates_panel.porting.contains(&commit);
-                let (port, dismiss) = (commit.clone(), commit.clone());
-                row = row.child(button_row(
-                    vec![
-                        push_button(SharedString::from(format!("updates-swift-port-{commit}")), "Port this", "Start a thread that rebuilds this change in the new app. It asks before changing anything.", true, busy, cx, move |t, window, cx| t.port_swift_change(port.clone(), window, cx)),
-                        push_button(SharedString::from(format!("updates-swift-dismiss-{commit}")), "Dismiss", "Leave this change out of the new app and off this list", true, false, cx, move |t, _, cx| t.dismiss_swift_change(dismiss.clone(), cx)),
-                    ],
-                    false,
-                    cx,
-                ));
+                let port = commit.clone();
+                buttons.push(push_button(SharedString::from(format!("updates-swift-port-{commit}")), "Port this", "Start a thread that rebuilds this change in the new app. It asks before changing anything.", true, busy, cx, move |t, window, cx| t.port_swift_change(port.clone(), window, cx)));
             }
+            let dismiss = commit.clone();
+            buttons.push(push_button(
+                SharedString::from(format!("updates-swift-dismiss-{commit}")),
+                "Dismiss",
+                "Leave this change out of the new app and off this list",
+                true,
+                false,
+                cx,
+                move |t, _, cx| t.dismiss_swift_change(dismiss.clone(), cx),
+            ));
+            row = row.child(button_row(buttons, false, cx));
             out.push(row.into_any_element());
         }
         out
@@ -1389,7 +1419,7 @@ impl Threadbear {
 
     /// What the panel says, a line each, in the Swift app's dump shape.
     pub(crate) fn updates_dump(&self, cx: &App) -> Value {
-        let mut lines = Vec::new();
+        let mut lines = self.release_tour_lines();
         let swift = self
             .updates_panel
             .runner
@@ -1406,7 +1436,7 @@ impl Threadbear {
                     rules::swift_change_detail(c)
                 ));
                 lines.push(match &c.thread_id {
-                    Some(id) => format!("  > Being rebuilt in {}", self.thread_title(id)),
+                    Some(id) => format!("  > Being rebuilt in {} [Dismiss]", self.thread_title(id)),
                     None if self.updates_panel.porting.contains(&c.commit) => {
                         "  [Port this: starting] [Dismiss]".to_owned()
                     }

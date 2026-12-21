@@ -27,7 +27,7 @@ import type { PatchChanges } from './protocol.ts';
 export type TrustedVersion = { hash: string; at: string; files: FileShas; head?: string };
 
 export type { PatchChanges };
-export type ChangedFile = NonNullable<PatchChanges['files']>[number];
+type ChangedFile = NonNullable<PatchChanges['files']>[number];
 
 // Versions kept per patch: the last trusted is what a re-ask compares with.
 const KEPT = 5;

@@ -1193,7 +1193,7 @@ async fn user_actions_wait_for_a_restarting_runner_and_replay_in_order() {
     until_disconnected(&mut rx).await;
 
     let first_place = client.place_for("projects.update", &json!({ "projectId": "p1" }));
-    let second_place = client.place_for("coordinators.addTask", &json!({ "projectId": "p1" }));
+    let second_place = client.place_for("tasks.update", &json!({ "projectId": "p1" }));
     let approval_place = client.place_for("approvals.respond", &json!({ "threadId": "t1" }));
 
     let second = tokio::spawn({
@@ -1202,7 +1202,7 @@ async fn user_actions_wait_for_a_restarting_runner_and_replay_in_order() {
             client
                 .call_in_restart_order_at(
                     second_place,
-                    "coordinators.addTask",
+                    "tasks.update",
                     json!({ "projectId": "p1", "title": "Check logs" }),
                     progress().0,
                 )
@@ -1271,10 +1271,10 @@ async fn user_actions_wait_for_a_restarting_runner_and_replay_in_order() {
     let p1_order: Vec<&str> = seen
         .iter()
         .filter_map(|(m, _)| {
-            matches!(m.as_str(), "projects.update" | "coordinators.addTask").then_some(m.as_str())
+            matches!(m.as_str(), "projects.update" | "tasks.update").then_some(m.as_str())
         })
         .collect();
-    assert_eq!(p1_order, vec!["projects.update", "coordinators.addTask"]);
+    assert_eq!(p1_order, vec!["projects.update", "tasks.update"]);
     assert!(seen.iter().any(|(m, _)| m == "approvals.respond"));
     assert!(seen.iter().any(|(m, _)| m == "threads.create"));
 }

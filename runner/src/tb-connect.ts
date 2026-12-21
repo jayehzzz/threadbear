@@ -43,7 +43,7 @@ const options = (c: TbCredential, opts: RunnerClientOptions): RunnerClientOption
 // Budget for retrying transient runner hiccups (a busy event loop stalling
 // past AUTH_TIMEOUT_MS, a 4-17 s handover/startup, a 503 pending-auth cap or
 // a 4503 slow process lookup on a loaded Mac).
-export const CONNECT_RETRY_MS = 25_000;
+const CONNECT_RETRY_MS = 25_000;
 const CONNECT_RETRY_DELAY_MS = 250;
 const CONNECT_RETRY_MAX_DELAY_MS = 2_000;
 // A genuine slow lsof/ps lookup takes LOOKUP_MS (6 s) before 4503, so 3 tries
@@ -411,7 +411,7 @@ function linuxEnv(pid: number): string {
 // reading them, so a runner that proves this token is the real one, not
 // one a thread started on a copy that links to them (Codex's review of
 // finding 174). Threadbear never links its secrets itself.
-export function ownSecrets(home: string): boolean {
+function ownSecrets(home: string): boolean {
   const walk = (p: string, depth: number): boolean => {
     let st: fs.Stats;
     try {

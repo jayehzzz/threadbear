@@ -1,6 +1,7 @@
-// A message from a schedule or another thread's agent, folded to one line:
-// the clock and the schedule's name, or the sending thread's chip, then the
-// gist (what a check found, or the first sentence) and a chevron. A click
+// A message from another thread's agent, folded to one line: the sending
+// thread's chip, then the gist (its first sentence) and a chevron. A
+// schedule's message is a note's pill and box instead (rows/note.rs
+// `schedule_message_pill`, since 19 Dec 2026). A click
 // opens the whole card (rows.rs `message_card`), whose top line folds it
 // again. Mike asked on 3 Dec 2026, as email doorbell checks and threads
 // briefing each other each ran a card tall; he picked this over showing only
@@ -33,31 +34,10 @@ impl ThreadPane {
         message: &UserMessage,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (faint_icon, quiet, secondary) = (
-            style::faint_icon(cx),
-            style::quiet_text(cx),
-            style::secondary_label(cx),
-        );
+        let (faint_icon, secondary) = (style::faint_icon(cx), style::secondary_label(cx));
         let hover = style::hover_fill(cx);
-        let (symbol, sender) = match (message.scheduled_header(), message.agent_header()) {
-            (Some(h), _) => {
-                let name = if h.title.is_empty() {
-                    "Untitled".to_owned()
-                } else {
-                    h.title
-                };
-                (
-                    "clock",
-                    div()
-                        .flex_none()
-                        .max_w(relative(0.4))
-                        .truncate()
-                        .text_color(quiet)
-                        .child(name)
-                        .into_any_element(),
-                )
-            }
-            (None, Some(h)) => (
+        let (symbol, sender) = match message.agent_header() {
+            Some(h) => (
                 "arrow.turn.down.right",
                 div()
                     .flex_none()
@@ -66,7 +46,7 @@ impl ThreadPane {
                     .child(self.sender_chip(&format!("agent-{ix}"), &h, 16., cx))
                     .into_any_element(),
             ),
-            (None, None) => ("clock", div().into_any_element()),
+            None => ("clock", div().into_any_element()),
         };
         let gist = message.gist();
         let line = h_flex()

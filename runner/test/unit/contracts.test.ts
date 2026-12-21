@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { EFFORT_LEVELS, isEffortLevel, isProvider } from '../../src/protocol.ts';
 import { DEFAULT_ACCOUNT_NOTES, loadConfig } from '../../src/config.ts';
@@ -15,9 +16,10 @@ import { tmpDir } from '../helpers/tmp.ts';
 
 const ts = '2026-10-27T01:00:00.000Z';
 
-test('effort levels include ultra and providers include codex', () => {
-  assert.deepEqual(EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+test('effort levels include ultra and persistent, and providers include codex', () => {
+  assert.deepEqual(EFFORT_LEVELS, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
   assert.ok(isEffortLevel('ultra'));
+  assert.ok(isEffortLevel('persistent'));
   assert.ok(!isEffortLevel('extreme'));
   assert.ok(isProvider('codex') && isProvider('claude'));
   assert.ok(isProvider('grok') && !isProvider('gemini'));
@@ -28,8 +30,8 @@ test('config: the step 4 settings default safely', () => {
   const cfg = loadConfig({ THREADBEAR_HOME: home });
   assert.equal(cfg.codexPath, undefined, 'unset means Threadbear picks the binary');
   assert.deepEqual(cfg.codexArgs, []);
-  assert.ok(cfg.codexMainDir.endsWith('/.codex'));
-  assert.ok(cfg.tokenStatsLimitsFile.endsWith('/Token Stats/limits.json'));
+  assert.equal(cfg.codexMainDir, path.join(homedir(), '.codex'));
+  assert.equal(cfg.tokenStatsLimitsFile, path.join(homedir(), 'Library/Application Support/Token Stats/limits.json'));
   assert.deepEqual(cfg.cliUpdates, { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] });
   // Nobody's notes or pool folders by default: Alex's are in his runner.json.
   assert.deepEqual(cfg.accountNotes, {});
@@ -60,7 +62,7 @@ test('config: runner.json and env set the step 4 settings', () => {
   assert.equal(cfg.defaults.model, 'claude-haiku-5-5');
   assert.deepEqual(cfg.defaults.models, { codex: 'gpt-6-luna' }, 'blank values and unknown providers are dropped');
   assert.deepEqual(cfg.defaults.efforts, { codex: 'low' });
-  assert.ok(cfg.codexPath?.endsWith('/bin/codex') && !cfg.codexPath.startsWith('~'));
+  assert.equal(cfg.codexPath, path.join(homedir(), 'bin/codex'));
   assert.deepEqual(cfg.codexArgs, ['-c', 'features.memories=false']);
   assert.deepEqual(cfg.cliUpdates, { claude: 'auto', codex: 'notify', checkMinutes: 15, keepCodexVersions: 2, extra: [{ name: 'grok', command: ['grok', 'update'] }] });
   assert.deepEqual(cfg.accountNotes, { 'claude-3': 'Tests' }, "runner.json's notes replace the default ones");

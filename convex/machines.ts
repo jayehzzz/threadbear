@@ -27,6 +27,7 @@ import { artifactAccessRequest as artifactAccessRequestMachine } from './artifac
 import { steppingFor } from './stepping';
 import { wakeIfAsleep, wakeLevelOf } from './boxHooks';
 import { queuedByBackend } from './commandSender';
+import { readGrant, requestsCompute } from './cloudControl';
 
 // A machine whose backfill's stepping stone is being deployed is left out (stepping.ts).
 export const machines: Machines<typeof appSchema> = defineMachines(appSchema, [...(steppingFor('commandState') ? [] : [commandMachine]), ...(steppingFor('moveState') ? [] : [moveMachine]), ...(steppingFor('requestState') ? [] : [requestMachine]), ...(steppingFor('clearState') ? [] : [clearMachine]), boxMachine, ...(steppingFor('tokenState') ? [] : [cloudTokenMachine]), relayInstallMachine, boxTokenGrantMachine, artifactAccessRequestMachine] as never, {
@@ -62,6 +63,11 @@ export async function queued(ctx: MutationCtx, fields: Omit<WithoutSystemFields<
   const r = await command.create(ctx, { ...fields, state: 'pending', ...(wakeLevel ? { wakeLevel } : {}) } as never, { type: 'QUEUE' });
   if (r.status !== 'done') throw new ConvexError({ kind: 'conflict', message: `the command couldn't be queued: ${r.reasons.join(' ')}` });
   await wakeIfAsleep(ctx, fields.runnerId, fields.kind, fields.args, r.id as Id<'commands'>);
+  const grant = readGrant();
+  if (grant?.runnerId === fields.runnerId && requestsCompute(fields.kind, fields.args)) {
+    // Give a running machine a chance to take it without a Fly request.
+    await ctx.scheduler.runAfter(500, internal.cloudRunner.dispatch, { commandId: r.id as Id<'commands'>, machineId: grant.machineId, keyId: grant.keyId, attempt: 0 });
+  }
   return r.id as Id<'commands'>;
 }
 

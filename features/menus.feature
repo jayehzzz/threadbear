@@ -29,7 +29,7 @@ Feature: The menu bar's standard menus
 
   @menu.file
   Scenario: The File menu can close the window
-    Then the "File" menu lists "New Thread | Close"
+    Then the "File" menu lists "New Thread | New Tab | Close"
 
   @menu.window
   Scenario: The Window menu has Minimize, Zoom and Bring All to Front

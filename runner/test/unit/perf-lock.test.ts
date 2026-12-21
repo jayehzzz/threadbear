@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { root, helper, pause, until, host } from '../helpers/perf-lock-harness.ts';
+import { root, helper, pause, until, host, born, assertStopped } from '../helpers/perf-lock-harness.ts';
 import { test } from 'node:test';
 
 test('measurements wait, explain why, and keep both locks for their whole run', async (t) => {
@@ -121,13 +121,14 @@ for (const signal of ['SIGTERM', 'SIGKILL'] as const) test(`${signal} retains lo
   const first = h.run(['sh', '-c', 'trap "" TERM; echo $$ > "$1"; echo ready; while :; do sleep 1; done', 'sh', pidfile]);
   await until(() => first.output.includes('ready'), 'child did not start');
   const pid = Number(fs.readFileSync(pidfile, 'utf8'));
+  const firstBorn = born(String(pid));
   first.kill(signal);
   const second = h.run(['sh', '-c', 'echo next']);
   await until(() => second.output.includes('Waiting'), 'lock released before cleanup');
   assert.ok(!second.output.includes('next'));
   await first.done;
   assert.equal(await second.done, 0, second.output);
-  assert.throws(() => process.kill(pid, 0));
+  assertStopped(pid, firstBorn);
 });
 
 test('stdin closing cancels a queued measurement before its command starts', async (t) => {
@@ -227,10 +228,11 @@ test('a whole process-group TERM leaves the guard alive to stop its workload', a
   const first = h.run(['sh', '-c', 'trap "" TERM; echo $$ > "$1"; echo ready; while :; do sleep 1; done', 'sh', pidfile], {}, undefined, true);
   await until(() => first.output.includes('ready'), 'child did not start');
   const pid = Number(fs.readFileSync(pidfile, 'utf8'));
+  const firstBorn = born(String(pid));
   process.kill(-first.pid!, 'SIGTERM');
   const next = h.run(['sh', '-c', 'echo next']);
   await until(() => next.output.includes('Waiting'), 'turn released before cleanup');
   await first.done;
   assert.equal(await next.done, 0);
-  assert.throws(() => process.kill(pid, 0));
+  assertStopped(pid, firstBorn);
 });

@@ -160,10 +160,11 @@ export function scrubForSentry(text: string): string {
 export const ERROR_CLASSES: ReadonlySet<string> = new Set([
   'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError', 'URIError', 'AggregateError',
   'AbortError', 'TimeoutError', 'SystemError', 'DOMException',
-  'AcpExitedError', 'AcpRpcError', 'AmbiguousPeer', 'BoxBootRefused', 'BoxFolderBroken', 'Cancelled', 'CheckRefused', 'CodexExitedError', 'CodexRpcError',
-  'ConvexAdminError', 'CronError', 'ForeignPeer', 'GaveUp', 'HeldLocal', 'KeysBusy', 'ModelListsPending', 'NoSwitches', 'Refused', 'RewindRefusedError',
+  'AcpExitedError', 'AcpRpcError', 'AmbiguousPeer', 'AtLimit', 'BoxBootRefused', 'BoxFolderBroken', 'Cancelled', 'CheckRefused', 'CodexExitedError', 'CodexRpcError',
+  'ConvexAdminError', 'CronError', 'FlushFailed', 'ForeignPeer', 'GaveUp', 'HeldLocal', 'KeysBusy', 'MissingLoginError', 'ModelListsPending', 'NoSwitches', 'Refused', 'RewindRefusedError',
   'RpcClientError', 'RpcError', 'RunnerJsonError', 'RunnerNotProvedError', 'SessionNetworkError', 'SessionNotFoundError', 'SessionUsageLimitError',
-  'SetupError', 'SpawnRefused', 'SpecialFile', 'StaleProcess', 'TooBig', 'Unknown', 'UnresolvedPeer', 'Waiting',
+  'SetupError', 'SpawnRefused', 'SpecialFile', 'StaleProcess', 'ThreadFault', 'TooBig', 'Unknown', 'UnresolvedPeer', 'Waiting',
+  'ApprovalTooLargeError', 'ArgError', 'BlockedRequestError', 'GoogleApiError', 'GoogleTokenError', 'NeedsSetupError', 'NeedsSignInError', 'NotAllowed', 'SegmentError', 'TooSlow', 'UploadError',
 ]);
 const LEADING_CLASS = /^\s*(?:Uncaught\s+)?([A-Za-z][A-Za-z0-9]{0,40})\b/;
 // Codes only from the system's own errno list, so a capitals word from the

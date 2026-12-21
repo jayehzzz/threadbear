@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type EvalMode = 'habit' | 'reframer';
+type EvalMode = 'habit' | 'reframer';
 
 export type RecipeEvalCase = {
   id: string;

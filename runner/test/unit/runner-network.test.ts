@@ -179,6 +179,7 @@ test('a turn the CLI opens by itself during the wait is part of the same outage'
   assert.equal(h.store.load(thread.id)!.waitingForNetwork?.tries, 0);
   // Another wakes it once the line is back and gets through: no carry-on.
   s.out({ kind: 'cliTurn', note: 'Background command "npm test" completed (exit code 0)' });
+  s.text('m1', 'Tests passed.');
   s.result('completed');
   await tick();
   assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
@@ -280,6 +281,7 @@ test('one that does reach the API ends the wait with no carry-on', async () => {
   lose(s);
   await tick();
   s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  s.text('m1', 'Landed.');
   s.result('completed', undefined, undefined, SOME_TOKENS);
   await tick();
   assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);

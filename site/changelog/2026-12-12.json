@@ -1,0 +1,56 @@
+{
+  "release": "2026-12-12",
+  "highlights": [
+    {
+      "kind": "changed",
+      "title": "Diffs in colour",
+      "text": "An agent's edits and a pull request's diff now colour the code the way your editor does, mark the words that changed, and put a bar beside each changed line.",
+      "media": {
+        "type": "image",
+        "src": "diff-colours.webp",
+        "width": 490,
+        "height": 385,
+        "alt": "An agent edit to a walk distance function. Removed lines are red and added lines green, each with a bar at the left, the code coloured by kind, and the changed words such as minGap = 5 and Math.round marked brighter."
+      }
+    },
+    {
+      "kind": "fixed",
+      "title": "Share stays clear of More",
+      "text": "The Share popover now opens under its button, so the ... button beside it still opens its menu while Share is up.",
+      "media": {
+        "type": "clip",
+        "src": "share-under-button.mp4",
+        "poster": "share-under-button.webp",
+        "width": 820,
+        "height": 340,
+        "alt": "Clicking the share button opens the Share popover below it. Anyone with the link is picked, then the ... button beside it opens the thread menu with Rename, Star and Archive."
+      }
+    },
+    {
+      "kind": "fixed",
+      "title": "Side pane tabs fit",
+      "text": "In a narrow window the tabs beside a thread shrink to fit, cutting their titles short, so each one's × stays where you can click it.",
+      "media": {
+        "type": "clip",
+        "src": "side-tabs-fit.mp4",
+        "poster": "side-tabs-fit.webp",
+        "width": 655,
+        "height": 640,
+        "alt": "In a narrow window, opening a design review beside the thread adds its tab next to Highlights. Both tabs shrink to H... and Walk... so the review tab keeps its close button."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "A pull request a thread opens in one of your own repos now has Auto-fix on by itself: the thread fixes the review comments with an obvious fix and asks you about the rest. Turn it off in Settings > Code review > Pull requests.",
+    "A thread an email held back now asks you once for each thing it wants to do, not twice, and picking Full access answers the cards only the hold was asking."
+  ],
+  "fixed": [
+    {
+      "text": "A Claude login that hits its spend limit is no longer put aside for a week. Threadbear tries it again after half an hour, then waits longer each time it's still refused, up to six hours.",
+      "credit": "Ian Macartney"
+    },
+    "Security: a crafted video in a reply could crash the iPhone and Android apps. Reply videos are now checked for their picture size and format before a phone opens them.",
+    "Security: a thread an email held back could start a thread on another Mac that wasn't held back. That thread starts held back too now."
+  ]
+}

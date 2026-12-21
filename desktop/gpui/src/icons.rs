@@ -49,9 +49,8 @@ const CIRCLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" v
 const DIAMOND_X_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M8.9 8.9l6.2 6.2M15.1 8.9l-6.2 6.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/></mask><path d="M12 .8L23.2 12 12 23.2.8 12z" fill="black" stroke="black" stroke-width="1.2" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
 const TRIANGLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M12 9.2v5.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/><circle cx="12" cy="18" r="1.45" fill="black"/></mask><path d="M12 2.2L23 21.4H1z" fill="black" stroke="black" stroke-width="1.6" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
 
-/// Task board status marks matching Linear's crisp circles: a ringed dot for a
-/// decision waiting on you, and a partial progress ring for active work.
-const TASK_DECISION: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="black" stroke="none"/></svg>"#;
+/// A task's status mark matching Linear's crisp circles: a partial progress
+/// ring for active work.
 const TASK_PROGRESS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.32"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>"#;
 
 /// The done card's tick (`checkmark` at 14 pt): about 12 by 12 at 16.
@@ -124,6 +123,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "star.slash" => IconName::StarOff,
         "tray" => IconName::Inbox,
         "tray.and.arrow.up" => IconName::ArchiveRestore,
+        "infinity" => return Some(Icon::default().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2"><path d="M12 12C9 8 8 7 6 7a5 5 0 0 0 0 10c4 0 8-10 12-10a5 5 0 1 1 0 10c-2 0-3-1-6-5Z"/></svg>"#)),
         "bolt" => IconName::Zap,
         "moon" | "moon.zzz" => IconName::Moon,
         "archivebox" => IconName::Archive,
@@ -173,7 +173,6 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.turn.down.right" => IconName::CornerDownRight,
         "plus" => IconName::Plus,
         "desktopcomputer" => IconName::Monitor,
-        "display" => IconName::ScreenShare,
         "macmini" => IconName::Server,
         // The symbols a runner can name for itself (`RunnerInfo.icon`).
         "laptopcomputer" => IconName::Laptop,
@@ -218,7 +217,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.down.circle" => IconName::CircleArrowDown,
         "checklist" => IconName::ListChecks,
         "powerplug" => IconName::Plug,
-        // The Runners, Updates and Connectors panels'.
+        // The Updates panel's, and Settings' Runners and Connectors.
         "line.3.horizontal" => IconName::Menu,
         "arrow.up.forward.square" => IconName::SquareArrowOutUpRight,
         "arrow.up.forward" => IconName::ArrowUpRight,
@@ -244,6 +243,14 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "lock.open" => return Some(Icon::default().data(LOCK_OPEN)),
         "envelope" => return Some(Icon::default().data(ENVELOPE)),
         "cpu" => IconName::Cpu,
+        "checkmark.shield" => IconName::ShieldCheck,
+        "exclamationmark.shield" => IconName::ShieldAlert,
+        "wifi.slash" => IconName::WifiOff,
+        "arrow.down.right.and.arrow.up.left" => IconName::FoldVertical,
+        "eraser" => IconName::Eraser,
+        "plus.bubble" => IconName::MessageSquarePlus,
+        "stop.circle" => IconName::CircleStop,
+        "doc.badge.pencil" => IconName::FilePen,
         // The trust chip over the composer, and the origin badges' marks.
         "lock.shield" | "lock.shield.fill" => IconName::ShieldLock,
         "shippingbox" | "shippingbox.fill" => IconName::Box,
@@ -275,6 +282,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "circle.dashed" => IconName::CircleDashed,
         "pause.circle" => IconName::CirclePause,
         "person.2" => IconName::Users,
+        "person.crop.circle" => IconName::CircleUser,
         "pin.slash" => IconName::PinOff,
         "arrow.triangle.branch" => IconName::GitBranch,
         "cylinder.split.1x2" => IconName::Database,
@@ -318,10 +326,12 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.up.circle.fill" => IconName::CircleArrowUp,
         // A list panel row's switch when its patch names no icon.
         "power" => IconName::Power,
-        // Coordinator task board status marks and detail sheet navigation.
-        "task.decision" => return Some(Icon::default().data(TASK_DECISION)),
+        // A task in progress (project_task_drawer.rs).
         "task.progress" => return Some(Icon::default().data(TASK_PROGRESS)),
         "arrow.left" => IconName::ArrowLeft,
+        // The Live pages page, its panel and its list's filter (live_pages_list.rs).
+        "macwindow" => IconName::AppWindow,
+        "line.3.horizontal.decrease" => IconName::ListFilter,
         "scope" => IconName::Target,
         _ => return None,
     };

@@ -29,6 +29,7 @@ type RichInfo = {
   wide?: boolean | null;
   boxWidth?: number | null;
   boxHeight?: number | null;
+  at?: { x: number; y: number };
 };
 
 /** The streamed reply's row, once its turn has finished. */
@@ -115,7 +116,11 @@ Then('the reply shows no rich blocks', async function (this: ThreadbearWorld) {
   assert.ok(!d.rich?.length, `it drew ${JSON.stringify(d.rich)}`);
 });
 
+// The box's buttons only show while the pointer's over it, as a person's
+// would be: the first box drawn in the streamed reply.
 When('I press {string} on the box', async function (this: ThreadbearWorld, tip: string) {
+  const at = await this.until('the box on screen', (d) => streamed(d)?.rich?.find((r) => r.at)?.at);
+  await this.app.do({ cmd: 'pointer-move', x: at.x, y: at.y });
   await this.app.do({ cmd: 'click', tip });
 });
 

@@ -19,7 +19,7 @@ import { call } from '../helpers/convex-memory.ts';
 import { boxBackend } from '../helpers/box-backend.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { readYearToken } from '../../src/year-token.ts';
+import { readYearToken, useYearTokenHome, getYearTokenPath } from '../../src/year-token.ts';
 import { ConvexSync, readSyncKey } from '../../src/sync.ts';
 import { paths } from '../../src/config.ts';
 import { load } from '../helpers/convex-memory.ts';
@@ -84,6 +84,7 @@ test('box mode takes the boot token out of what the runner starts, and turns off
 
 test('the exchange names the machine, and its secrets land 0600: box.json, the box key, and the login token where claude-main reads it', async () => {
   const home = tmpDir('tb-box-home-');
+  useYearTokenHome({ home });
   fs.mkdirSync(paths.secrets(home), { recursive: true, mode: 0o700 });
   const claudeDir = path.join(tmpDir('tb-box-claude-'), '.claude');
   const calls: { kind: string; fn: string; args: Record<string, unknown> }[] = [];
@@ -110,12 +111,13 @@ test('the exchange names the machine, and its secrets land 0600: box.json, the b
   assert.equal(mode(boxFile(home)), 0o600);
   assert.equal(mode(path.join(paths.secrets(home), 'convex-key')), 0o600);
   assert.equal(readSyncKey(home), BOX_KEY);
-  const tokenFile = path.join(claudeDir, 'threadbear-token.json');
+  const tokenFile = getYearTokenPath(claudeDir);
   assert.equal(mode(tokenFile), 0o600);
   // As a year-long token: the runner hands it to claude-main's CLI and nowhere else.
   assert.equal(readYearToken(claudeDir)?.token, CLAUDE_TOKEN);
-  // The Claude token is nowhere in the data dir.
-  for (const f of fs.readdirSync(paths.secrets(home))) assert.ok(!fs.readFileSync(path.join(paths.secrets(home), f), 'utf8').includes(CLAUDE_TOKEN));
+  assert.equal(path.dirname(tokenFile), paths.secrets(home));
+  assert.ok(!fs.existsSync(path.join(claudeDir, 'threadbear-token.json')));
+  for (const f of fs.readdirSync(paths.secrets(home))) if (f !== path.basename(tokenFile)) assert.ok(!fs.readFileSync(path.join(paths.secrets(home), f), 'utf8').includes(CLAUDE_TOKEN));
 
   // Started again on the same machine (same boot token): no second exchange, as it works once.
   const again = await bootBox({ boot: { bootToken: BOOT, syncUrl: URL, machineId: 'm-42' }, home, claudeDir, post, log: nullLogger });
@@ -1096,6 +1098,7 @@ test("the token watch quarantines its own grant, then writes an owner-approved r
   const boxes = load('boxes');
   const got = await s.boot();
   const home = tmpDir('tb-box-watch-');
+  useYearTokenHome({ home });
   const claudeDir = tmpDir('tb-box-claude-');
   writeBoxSecrets(home, { version: 1, bootHash: 'h', syncUrl: URL, boxKey: got.boxKey, runnerId: got.runnerId, threadId: got.threadId, threadKey: got.threadKey, repo: got.repo, save: null, tokenSetAt: got.tokenSetAt });
   const post = onlyBoxCalls(async (kind, fn, args) => {
@@ -1125,7 +1128,7 @@ test("the token watch quarantines its own grant, then writes an owner-approved r
   await watch.tick();
   assert.equal(replaced, 1);
   assert.equal(readYearToken(claudeDir)?.token, fresh);
-  assert.equal(fs.statSync(path.join(claudeDir, 'threadbear-token.json')).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(getYearTokenPath(claudeDir)).mode & 0o777, 0o600);
   assert.ok((readBoxSecrets(home)?.tokenSetAt ?? 0) > (got.tokenSetAt ?? 0));
   assert.deepEqual(refusedCalls.filter((f) => f.startsWith('boxes:')), [], 'only calls a box key may make');
   waiting = undefined;

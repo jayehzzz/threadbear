@@ -198,7 +198,7 @@ public struct PhoneAccount: Codable, Sendable, Hashable, Identifiable {
 }
 
 /// What a new thread from the phone can name. Nil is the runner's usual.
-public struct NewThreadSettings: Sendable, Hashable {
+public struct NewThreadSettings: Codable, Sendable, Hashable {
     public var poolId: String?
     public var accountId: String?
     public var provider: String?
@@ -272,4 +272,44 @@ public enum NewThreadChoices {
     static let all = ["low", "medium", "high", "xhigh", "max", "ultra"]
     static let claudeLevels = ["low", "medium", "high", "xhigh", "max"]
     static let titles = ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"]
+}
+
+/// The first attempt starts the retry window. Time spent offline before
+/// then does not count. Only an acknowledgement switches to watching.
+public struct TextStart: Codable, Sendable, Identifiable {
+    public enum Delivery: Codable, Sendable, Equatable {
+        case local, submitting(String), accepted(String), failed(String)
+    }
+    public let id: String
+    public let message: String
+    public let runnerId: String?
+    public let settings: NewThreadSettings
+    public let startedAt: Date
+    public private(set) var delivery: Delivery
+
+    public init(message: String, runnerId: String?, settings: NewThreadSettings) {
+        self.id = UUID().uuidString
+        self.message = message
+        self.runnerId = runnerId
+        self.settings = settings
+        self.startedAt = .now
+        self.delivery = .local
+    }
+
+    public mutating func beginSubmission() -> String? {
+        switch delivery {
+        case .local:
+            let key = "\(Int64(Date.now.timeIntervalSince1970 * 1000))-\(id)"
+            delivery = .submitting(key)
+            return key
+        case .submitting(let key): return key
+        case .accepted, .failed: return nil
+        }
+    }
+
+    public mutating func accept(_ command: String) {
+        if case .submitting = delivery { delivery = .accepted(command) }
+    }
+
+    public mutating func fail(_ note: String) { delivery = .failed(note) }
 }

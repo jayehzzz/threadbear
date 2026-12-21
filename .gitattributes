@@ -3,6 +3,9 @@
 # \r (the native Windows runner runs check.sh and the worktree scripts
 # under Git Bash). Batch files are the other way round.
 *.sh text eol=lf
+# Git's pre-push hook has no extension, and its installer knows its own by
+# the exact second line (scripts/git-hooks/install.sh).
+scripts/git-hooks/pre-push text eol=lf
 *.cmd text eol=crlf
 
 # Made from runner/src/experiments/*.md, one line per entry: two threads

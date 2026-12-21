@@ -6,6 +6,7 @@
 // pressed again. Control plays ⌘'s part off the Mac, as in the shortcuts.
 use crate::app::Threadbear;
 use crate::style::{self, px};
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{h_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -43,6 +44,8 @@ pub(crate) enum Placement {
     Above,
     /// Centred below it (sidebar search).
     Below,
+    /// Centred below a control in the topmost dialog.
+    BelowInDialog(usize),
     /// Below it, aligned to its right edge (Header Back, so Back and Forward don't collide).
     BelowRightAligned,
     /// Below it, aligned to its left edge (Header Forward).
@@ -98,7 +101,9 @@ impl Threadbear {
             SPENT.with(|s| s.set(false));
             self.set_hints(false, cx);
         } else if command_alone(modifiers) {
-            if !SPENT.with(Cell::get) && window.is_window_active() {
+            if !SPENT.with(Cell::get)
+                && (window.is_window_active() || crate::thread::input_is_scripted())
+            {
                 self.set_hints(true, cx);
             }
         } else {
@@ -131,14 +136,6 @@ impl Threadbear {
         }
     }
 
-    /// The automation's `hints`: the keys as if ⌘ were held, or let go, as
-    /// the Swift command sets them (a script can't hold a key down).
-    #[cfg(feature = "automation")]
-    pub(crate) fn hints_command(&mut self, on: bool, cx: &mut Context<Self>) {
-        SPENT.with(|s| s.set(false));
-        self.set_hints(on, cx);
-    }
-
     /// The keys on show, as "Threads ⌘1", in the order the buttons are,
     /// for the dump (the Swift dump says the same of its buttons).
     #[cfg(feature = "automation")]
@@ -162,6 +159,9 @@ impl Threadbear {
             add(&mut out, "Librarian", C::ShowLibrarian);
         }
         add(&mut out, "Recipes", C::ShowRecipes);
+        if self.live_pages.on {
+            add(&mut out, "Live pages", C::ShowLivePages);
+        }
         add(&mut out, "Settings", C::Settings);
         // Search and New thread in the Inbox's list.
         if self.mode == crate::shell::SidebarMode::Inbox && self.threads_showing(cx) {
@@ -188,17 +188,15 @@ impl Threadbear {
         }
         // Open Done card's Archive / Back to Inbox button.
         if let Some(thread) = self.open_thread() {
-            if !thread.is_coordinator() {
-                if let Some(pane) = &self.pane {
-                    let composer = pane.read(cx).composer.read(cx);
-                    if composer.shows_done_archive(cx) {
-                        let label = if thread.is_archived() {
-                            "Back to Inbox"
-                        } else {
-                            "Archive"
-                        };
-                        add(&mut out, label, C::Archive);
-                    }
+            if let Some(pane) = &self.pane {
+                let composer = pane.read(cx).composer.read(cx);
+                if composer.shows_done_archive(cx) {
+                    let label = if thread.is_archived() {
+                        "Back to Inbox"
+                    } else {
+                        "Archive"
+                    };
+                    add(&mut out, label, C::Archive);
                 }
             }
         }
@@ -375,12 +373,12 @@ pub(crate) fn hint(key: Option<String>, placement: Placement) -> Option<AnyEleme
             .pb(px(4.))
             .flex()
             .justify_center(),
-        Placement::Below => div()
+        Placement::Below | Placement::BelowInDialog(_) => div()
             .absolute()
             .top_full()
             .left_0()
             .right_0()
-            .pt(px(3.))
+            .when(placement == Placement::Below, |el| el.pt(px(3.)))
             .flex()
             .justify_center(),
         Placement::BelowRightAligned => div()
@@ -405,9 +403,15 @@ pub(crate) fn hint(key: Option<String>, placement: Placement) -> Option<AnyEleme
             .flex()
             .items_center(),
     };
+    // The dialog is deferred too. At its priority the badge paints after
+    // its surface, including the divider, and before any later dialog.
+    let priority = match placement {
+        Placement::BelowInDialog(priority) => priority,
+        _ => 3,
+    };
     Some(
         deferred(holder.child(badge(key)))
-            .with_priority(3)
+            .with_priority(priority)
             .into_any_element(),
     )
 }
@@ -416,6 +420,7 @@ pub(crate) fn hint(key: Option<String>, placement: Placement) -> Option<AnyEleme
 /// reads as a passing label over the window rather than part of it
 /// (`ShortcutKeyBadge`).
 fn badge(key: String) -> impl IntoElement {
+    let key = SharedString::from(key);
     div()
         .flex_none()
         .px(px(4.))
@@ -433,5 +438,6 @@ fn badge(key: String) -> impl IntoElement {
             hsla(0., 0., 0., 0.35),
         )
         .blur_radius(px(2.))])
-        .child(key)
+        .child(key.clone())
+        .test_text(key)
 }

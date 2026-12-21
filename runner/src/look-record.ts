@@ -43,10 +43,10 @@ export function setRacyMsForTests(ms: number): void {
 // More paths than this and the check at Enter, on the runner's main
 // thread, would cost more than a moment (a stat pair is a few
 // microseconds): the look is taken afresh instead.
-export const MAX_PRINTED = 600;
+const MAX_PRINTED = 600;
 // How long a print is kept for, at most: a new thread's page left open
 // (SPARE_MS) and a little more.
-export const PRINT_MAX_AGE_MS = 11 * 60_000;
+const PRINT_MAX_AGE_MS = 11 * 60_000;
 
 // Filesystems whose ctime moves with every change, by statfs type: on
 // Linux by their fixed magic numbers (ext2/3/4, btrfs, xfs, zfs, tmpfs);
@@ -93,7 +93,7 @@ function one(get: () => fs.BigIntStats | undefined): string {
 const lstatSig = (p: string) => one(() => lstat(p, { bigint: true, throwIfNoEntry: false }));
 const statSig = (p: string) => one(() => stat(p, { bigint: true, throwIfNoEntry: false }));
 
-export function pathSig(p: string): string {
+function pathSig(p: string): string {
   return `${lstatSig(p)}|${statSig(p)}`;
 }
 
@@ -103,7 +103,7 @@ export function pathSig(p: string): string {
 // through it. A folder's own times move with every file made in it (home,
 // /tmp), so they aren't part of this; a link's do, and nothing else
 // changes them.
-export function chainSig(p: string): string {
+function chainSig(p: string): string {
   try {
     const s = lstat(p, { bigint: true, throwIfNoEntry: false });
     if (!s) return '-';
@@ -122,7 +122,7 @@ function realOf(p: string): string {
   }
 }
 
-export function lookEnv(): string {
+function lookEnv(): string {
   const e = process.env;
   return JSON.stringify([process.platform, e.HOME ?? null, e.PATH ?? null, e.XDG_CONFIG_HOME ?? null, e.GIT_CEILING_DIRECTORIES ?? null]);
 }

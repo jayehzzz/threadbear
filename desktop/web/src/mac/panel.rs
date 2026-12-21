@@ -31,7 +31,9 @@ use super::host::{
     tb_view_has_keyboard, tb_view_input_count, tb_view_note_input, tb_view_picture_size,
     tb_view_remove, tb_view_set_frame, tb_view_set_hidden, tb_view_set_parent, tb_view_watch_input,
 };
-use crate::panel_rules::{browse, popup, site, Browse, Event, Kind, LeaveGate, Popup};
+use crate::panel_rules::{
+    browse, grants, popup, site, Browse, Event, Kind, LeaveGate, Popup, LOOPBACK_NETWORK,
+};
 use cef::*;
 use futures::channel::{mpsc, oneshot};
 use serde_json::{json, Value as Json};
@@ -56,6 +58,9 @@ pub(crate) struct Shared {
     /// counts for the gate.
     view: AtomicUsize,
     convex: bool,
+    /// The Convex dashboard of a local deployment: it may reach this Mac's
+    /// own address (panel_rules::grants).
+    local_convex: bool,
     can_go_back: AtomicBool,
     loading: AtomicBool,
     /// Canvas scale survives HostZoomMap resetting at a new origin's commit.
@@ -155,6 +160,28 @@ fn convex_context() -> Option<RequestContext> {
     })
 }
 
+thread_local! {
+    /// The local deployments' dashboards' context, kept apart from the cloud
+    /// ones': Chromium remembers a permission for a site in its context, and
+    /// only these pages may reach this Mac's own address.
+    static LOCAL_CONVEX_CONTEXT: RefCell<Option<RequestContext>> = const { RefCell::new(None) };
+}
+
+fn local_convex_context() -> Option<RequestContext> {
+    LOCAL_CONVEX_CONTEXT.with(|c| {
+        if c.borrow().is_none() {
+            *c.borrow_mut() =
+                request_context_create_context(Some(&RequestContextSettings::default()), None);
+        }
+        c.borrow().clone()
+    })
+}
+
+const _: () = assert!(
+    LOOPBACK_NETWORK
+        == sys::cef_permission_request_types_t::CEF_PERMISSION_TYPE_LOOPBACK_NETWORK as u32
+);
+
 pub struct PanelPage {
     browser: Browser,
     view: *mut c_void,
@@ -197,6 +224,7 @@ impl PanelPage {
             gate: Mutex::new(LeaveGate::default()),
             view: AtomicUsize::new(0),
             convex: matches!(kind, Kind::Convex { .. }),
+            local_convex: matches!(kind, Kind::Convex { local: true, .. }),
             can_go_back: AtomicBool::new(false),
             loading: AtomicBool::new(true),
             zoom_level: Mutex::new(None),
@@ -270,6 +298,7 @@ impl PanelPage {
                     PanelDisplay::new(shared.clone()),
                     PanelMenu::new(),
                     super::sealed::NoDownloads::new(),
+                    PanelPermissions::new(shared.clone()),
                 );
                 (settings, client)
             }
@@ -284,11 +313,17 @@ impl PanelPage {
         };
         let mut context = match &kind {
             Kind::Patch => request_context_get_global_context(),
+            Kind::Convex { local: true, .. } => local_convex_context(),
             Kind::Convex { .. } => convex_context(),
             Kind::Preview(_) => super::sealed::context(),
         };
         if context.is_none() && matches!(kind, Kind::Preview(_)) {
             return Err("the sealed pages' context isn't there".into());
+        }
+        // Never Chromium's shared context, which is kept on disk: the page
+        // gets a deploy key, and a local one's leave to reach this Mac.
+        if context.is_none() && matches!(kind, Kind::Convex { .. }) {
+            return Err("the Convex dashboards' context isn't there".into());
         }
         if matches!(&kind, Kind::Preview(p) if p.scripts) && !super::sealed::all_rules() {
             return Err("the web runtime couldn't keep a page with scripts off the network here, so it isn't run".into());
@@ -361,7 +396,10 @@ impl PanelPage {
             }
             return Ok((page, rx));
         }
-        if let Kind::Convex { credentials_script } = kind {
+        if let Kind::Convex {
+            credentials_script, ..
+        } = kind
+        {
             // In every frame from the start, as a WKUserScript at document
             // start; the script itself only answers on the dashboard's origin
             // and only the page's own request.
@@ -457,6 +495,12 @@ impl PanelPage {
 
     pub fn loads(&self) -> u32 {
         self.shared.loads.load(Ordering::Acquire)
+    }
+
+    /// Whether the page may talk to this Mac's own address: only a local
+    /// deployment's Convex dashboard (panel_rules::grants).
+    pub fn reaches_this_mac(&self) -> bool {
+        self.shared.local_convex
     }
 
     pub fn title(&self) -> String {
@@ -694,9 +738,13 @@ wrap_client! {
         display: DisplayHandler,
         menu: ContextMenuHandler,
         downloads: DownloadHandler,
+        permissions: PermissionHandler,
     }
 
     impl Client {
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permissions.clone())
+        }
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.requests.clone())
         }
@@ -783,6 +831,37 @@ wrap_request_handler! {
                 }
                 Browse::Drop => 1,
             }
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct PanelPermissions {
+        shared: Arc<Shared>,
+    }
+
+    impl PermissionHandler {
+        // What a page asks Chromium's leave for. One thing is granted, a
+        // local deployment's Convex dashboard reaching this Mac's own
+        // address (panel_rules::grants); the rest is left unanswered, which
+        // in a view like this one (Alloy) Chromium takes as no.
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            _prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> c_int {
+            let origin = requesting_origin.map(|o| o.to_string()).unwrap_or_default();
+            let (true, Some(callback)) = (
+                grants(self.shared.local_convex, &origin, &self.shared.home(), requested_permissions),
+                callback,
+            ) else {
+                return 0;
+            };
+            callback.cont(PermissionRequestResult::ACCEPT);
+            1
         }
     }
 }

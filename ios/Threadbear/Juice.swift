@@ -23,6 +23,13 @@ enum Juice {
         reduceMotion ? .opacity : .scale(scale: 0.2).combined(with: .opacity)
     }
 
+    /// A note's pill opening into its box and closing again: the Mac's
+    /// spring (rows/note.rs, SPRING), a little overshoot, settled in about a
+    /// third of a second. Under Reduce Motion, nothing: it just opens.
+    static var note: Animation? {
+        reduceMotion ? nil : .interpolatingSpring(mass: 1, stiffness: 340, damping: 24)
+    }
+
     /// A card that's been answered going, and what replaces it settling.
     static let card = Animation.easeInOut(duration: 0.22)
 

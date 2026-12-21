@@ -1,5 +1,5 @@
 # The Mac GPUI app's release archive: for each release/YYYY-MM-DD tag Mike's
-# runner pushes (or a manual run targeting one), an arm64 Threadbear GPUI.app
+# runner pushes (or a manual run targeting one), an arm64 Threadbear.app
 # zip goes on that tag's GitHub release, as threadbear-mac-arm64.zip, so
 # https://github.com/mikecann/threadbear/releases/latest/download/threadbear-mac-arm64.zip
 # always points to the newest downloadable Mac build.
@@ -105,7 +105,7 @@ jobs:
           path: desktop/target
           key: mac-release-${{ runner.arch }}-${{ hashFiles('release-tools/rust-toolchain.toml', 'release-tools/desktop/scripts/rust-toolchain.pins') }}-${{ hashFiles('desktop/Cargo.lock') }}-${{ needs.target.outputs.commit }}
 
-      - name: Build and bundle Threadbear GPUI.app
+      - name: Build and bundle Threadbear.app
         id: built
         if: steps.todo.outputs.yes
         env:
@@ -117,7 +117,7 @@ jobs:
           version="${day//-/.}"
           build="${day//-/}"
           release-tools/desktop/scripts/pinned-cargo.sh build --locked --release --manifest-path desktop/Cargo.toml -p threadbear-gpui
-          bundle="$RUNNER_TEMP/Threadbear GPUI.app"
+          bundle="$RUNNER_TEMP/Threadbear.app"
           THREADBEAR_BUILT_ON="github-macos" \
           THREADBEAR_PUBLIC_RELEASE=1 \
           THREADBEAR_BUNDLE_VERSION="$version" \

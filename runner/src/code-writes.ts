@@ -69,8 +69,10 @@ export function runsAsCodeByName(file: string, home: string = os.homedir()): boo
 // case (macOS and Windows name it either way). A repo's trusted patches
 // load whatever they hold, later versions too, so below Full access an
 // agent can't write there at all (docs/protocol/trust.md, "Who can change
-// a trusted repo's patches"): its edit tools are refused, and Claude's
-// sandbox denies its shell commands the same. On Windows also by the name
+// a trusted repo's patches"): its edit tools are refused, and in Auto
+// Claude's classifier is told not to write one (auto-mode-rules.ts). Its
+// shell isn't confined (Mike, 17 Dec 2026): patch-exposure.ts says what
+// covers that. On Windows also by the name
 // NTFS reads (`.threadbear.` and `.threadbear:x` are the folder).
 export function inPatchFolder(file: string): boolean {
   const asked = IS_WINDOWS ? [file, windowsFileName(file)] : [file];
@@ -120,30 +122,6 @@ export function agentPaths(cwd: string, p: string, home: string = os.homedir()):
 // What an agent below Full access is told when it tries.
 export const PATCH_FOLDER_REFUSED =
   "Threadbear patch folders (.threadbear) can only be changed on Full access: a trusted repo's patches run as they are, so an agent that asks first can't write them. Ask the user to switch this thread to Full access, or to make the change themselves.";
-
-// What Claude's sandbox denies a shell below Full access writing, for the
-// patch folders: on a Mac every `.threadbear` folder anywhere, by a glob
-// the sandbox turns into a pattern on the real path (it holds for a link,
-// a hard link or a rename through one, and for a folder not made yet). On
-// Linux the sandbox takes only exact paths, so the ones a thread in `cwd`
-// loads patches from (its folder and each above, and home's); a
-// `.threadbear` made anywhere else isn't covered there, and those sessions
-// are watched instead (patch-exposure.ts). None on Windows, which has no
-// sandbox.
-export const PATCH_FOLDER_GLOB = '/**/.threadbear';
-export function patchFolderDenies(platform: NodeJS.Platform, cwd: string, home: string = os.homedir()): string[] {
-  if (platform === 'darwin') return [PATCH_FOLDER_GLOB];
-  if (platform === 'win32') return [];
-  const out = new Set<string>();
-  for (let d = path.resolve(cwd); ; d = path.dirname(d)) {
-    out.add(path.join(d, '.threadbear'));
-    out.add(path.join(canonicalPath(d), '.threadbear'));
-    if (path.dirname(d) === d) break;
-  }
-  out.add(path.join(path.resolve(home), '.threadbear'));
-  out.add(path.join(canonicalPath(path.resolve(home)), '.threadbear'));
-  return [...out];
-}
 
 // A path as NTFS reads each name in it, for the names a write can be spelt
 // in that the disk doesn't keep. `evil.ts::$DATA` is evil.ts (the default

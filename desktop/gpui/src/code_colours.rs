@@ -37,7 +37,7 @@ use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::text::{shared_code_block_highlighter, SharedCodeBlockHighlighter};
 use gpui_kit::{App, HighlightStyle};
 
-type Styles = Vec<(Range<usize>, HighlightStyle)>;
+pub(crate) type Styles = Vec<(Range<usize>, HighlightStyle)>;
 /// The theme's own number (never reused, unlike its address) and a hash of
 /// the block's language and text.
 type Key = (u64, u64);
@@ -55,8 +55,9 @@ const RECENT: usize = 16;
 /// so its older lengths, if it streamed, wait their turn to go by age.
 const RECENT_BYTES: usize = 512 * 1024;
 /// Jobs waiting at most; older ones are dropped and asked for again if
-/// they're still on screen.
-const QUEUED: usize = 32;
+/// they're still on screen. Large enough for a multi-file PR diff to colour
+/// in a single wave.
+const QUEUED: usize = 64;
 /// The windows are drawn again at most this often while colours come in, as
 /// a refresh draws every view afresh, cached ones too.
 const REDRAW_EVERY: Duration = Duration::from_millis(100);
@@ -66,6 +67,10 @@ struct Job {
     lang: String,
     code: String,
     colour: Arc<SharedCodeBlockHighlighter>,
+    /// True for transcript code fences that may grow while streaming (older
+    /// prefixes are evicted); false for static diff hunks where old and new
+    /// snapshots can legitimately share a prefix.
+    streaming: bool,
 }
 
 /// A block coloured lately, by its text (`RECENT`).
@@ -101,35 +106,37 @@ impl Store {
         }
     }
 
-    /// Keeps `styles` for a block just coloured. The older lengths of the
-    /// same fence go (a streaming fence's every length is a block of its
-    /// own), then the oldest blocks until what's kept fits.
-    fn keep(&mut self, key: Key, lang: String, code: String, styles: Styles) {
-        let theme = key.0;
-        let mut older = Vec::new();
-        self.recent.retain(|r| {
-            let stale =
-                r.key.0 == theme && r.key != key && r.lang == lang && code.starts_with(&r.code);
-            if stale {
-                older.push(r.key);
+    /// Keeps `styles` for a block just coloured. For streaming fences, older
+    /// lengths of the same fence go (a streaming fence's every length is a
+    /// block of its own), then the oldest blocks until what's kept fits.
+    fn keep(&mut self, key: Key, lang: String, code: String, styles: Styles, streaming: bool) {
+        if streaming {
+            let theme = key.0;
+            let mut older = Vec::new();
+            self.recent.retain(|r| {
+                let stale =
+                    r.key.0 == theme && r.key != key && r.lang == lang && code.starts_with(&r.code);
+                if stale {
+                    older.push(r.key);
+                }
+                !stale && r.key != key
+            });
+            if !older.is_empty() {
+                self.order.retain(|k| !older.contains(k));
+                for old in &older {
+                    self.drop_done(old);
+                }
             }
-            !stale && r.key != key
-        });
-        if !older.is_empty() {
-            self.order.retain(|k| !older.contains(k));
-            for old in &older {
-                self.drop_done(old);
+            // Nothing to colour (a language syntect doesn't know) has no
+            // lengths worth finding again.
+            if !styles.is_empty() && code.len() <= RECENT_BYTES {
+                self.recent.push_back(Recent { key, lang, code });
             }
-        }
-        // Nothing to colour (a language syntect doesn't know) has no
-        // lengths worth finding again.
-        if !styles.is_empty() && code.len() <= RECENT_BYTES {
-            self.recent.push_back(Recent { key, lang, code });
-        }
-        while self.recent.len() > RECENT
-            || self.recent.iter().map(|r| r.code.len()).sum::<usize>() > RECENT_BYTES
-        {
-            self.recent.pop_front();
+            while self.recent.len() > RECENT
+                || self.recent.iter().map(|r| r.code.len()).sum::<usize>() > RECENT_BYTES
+            {
+                self.recent.pop_front();
+            }
         }
         let styles = Arc::new(styles);
         self.bytes += cost(&styles);
@@ -161,6 +168,46 @@ fn store() -> std::sync::MutexGuard<'static, Store> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct ThemeEntry {
+    theme: Arc<HighlightTheme>,
+    id: u64,
+    colour: Arc<SharedCodeBlockHighlighter>,
+    wrapped: Arc<SharedCodeBlockHighlighter>,
+}
+
+fn theme_entry(
+    theme: &Arc<HighlightTheme>,
+) -> (
+    u64,
+    Arc<SharedCodeBlockHighlighter>,
+    Arc<SharedCodeBlockHighlighter>,
+) {
+    thread_local! {
+        static MADE: std::cell::RefCell<Vec<ThemeEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    MADE.with(|made| {
+        let mut made = made.borrow_mut();
+        if let Some(entry) = made.iter().find(|e| Arc::ptr_eq(&e.theme, theme)) {
+            return (entry.id, entry.colour.clone(), entry.wrapped.clone());
+        }
+        let colour = shared_code_block_highlighter(theme);
+        let id = THEMES.fetch_add(1, Ordering::Relaxed);
+        let colour_for_closure = colour.clone();
+        let wrapped: Arc<SharedCodeBlockHighlighter> =
+            Arc::new(move |block: &CodeBlock| lookup(id, &colour_for_closure, block));
+        if made.len() == 4 {
+            made.remove(0);
+        }
+        made.push(ThemeEntry {
+            theme: theme.clone(),
+            id,
+            colour: colour.clone(),
+            wrapped: wrapped.clone(),
+        });
+        (id, colour, wrapped)
+    })
+}
+
 /// The highlighter for `theme`: the same `Arc` every time for a theme, as the
 /// kit takes a new one as a reflow and keeps the old selection through it
 /// (rows.rs, `code_blocks`).
@@ -169,25 +216,24 @@ pub(crate) fn highlighter(
     cx: &App,
 ) -> Arc<SharedCodeBlockHighlighter> {
     start(cx);
-    thread_local! {
-        static MADE: std::cell::RefCell<Vec<(Arc<HighlightTheme>, Arc<SharedCodeBlockHighlighter>)>> =
-            const { std::cell::RefCell::new(Vec::new()) };
+    theme_entry(theme).2
+}
+
+/// Cached syntax styles for a static snippet (such as a diff hunk) if ready;
+/// otherwise queues colouring off the main thread and returns `None` until the
+/// background worker refreshes the window.
+pub(crate) fn styles_for(
+    theme: &Arc<HighlightTheme>,
+    lang: &str,
+    code: &str,
+    cx: &App,
+) -> Option<Arc<Styles>> {
+    if code.is_empty() {
+        return None;
     }
-    MADE.with(|made| {
-        let mut made = made.borrow_mut();
-        if let Some((_, h)) = made.iter().find(|(t, _)| Arc::ptr_eq(t, theme)) {
-            return h.clone();
-        }
-        let colour = shared_code_block_highlighter(theme);
-        let theme_id = THEMES.fetch_add(1, Ordering::Relaxed);
-        let h: Arc<SharedCodeBlockHighlighter> =
-            Arc::new(move |block: &CodeBlock| lookup(theme_id, &colour, block));
-        if made.len() == 4 {
-            made.remove(0);
-        }
-        made.push((theme.clone(), h.clone()));
-        h
-    })
+    start(cx);
+    let (theme_id, colour, _) = theme_entry(theme);
+    lookup_arc(theme_id, &colour, lang, code, false)
 }
 
 /// A block's colours if they're ready; otherwise none, and they're asked for.
@@ -195,24 +241,35 @@ fn lookup(theme_id: u64, colour: &Arc<SharedCodeBlockHighlighter>, block: &CodeB
     let Some(lang) = block.lang() else {
         return Vec::new();
     };
-    let code = block.code();
+    lookup_arc(theme_id, colour, lang.as_ref(), block.code().as_ref(), true)
+        .map(|s| (*s).clone())
+        .unwrap_or_default()
+}
+
+fn lookup_arc(
+    theme_id: u64,
+    colour: &Arc<SharedCodeBlockHighlighter>,
+    lang: &str,
+    code: &str,
+    streaming: bool,
+) -> Option<Arc<Styles>> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    lang.as_ref().hash(&mut hasher);
-    code.as_ref().hash(&mut hasher);
+    lang.hash(&mut hasher);
+    code.hash(&mut hasher);
     let key = (theme_id, hasher.finish());
     let mut store = store();
     if let Some(styles) = store.done.get(&key).cloned() {
-        drop(store);
-        return (*styles).clone();
+        return Some(styles);
     }
     if store.asked.insert(key) {
         // One wake per empty queue: the loop runs until it's empty again.
         let was_idle = store.queue.is_empty();
         store.queue.push_back(Job {
             key,
-            lang: lang.to_string(),
-            code: code.to_string(),
+            lang: lang.to_owned(),
+            code: code.to_owned(),
             colour: colour.clone(),
+            streaming,
         });
         while store.queue.len() > QUEUED {
             if let Some(old) = store.queue.pop_front() {
@@ -226,7 +283,7 @@ fn lookup(theme_id: u64, colour: &Arc<SharedCodeBlockHighlighter>, block: &CodeB
             }
         }
     }
-    Vec::new()
+    None
 }
 
 /// Starts the loop that colours what's asked for, unless one is running.
@@ -255,18 +312,23 @@ fn start(cx: &App) {
                 let mut store = store();
                 let job = store.queue.pop_back();
                 // A fence that streamed in left a job for each length it
-                // had; the newest covers them all.
+                // had; the newest covers them all. Static diff hunks don't
+                // stream, so two hunks sharing a prefix both stay queued.
                 if let Some(job) = &job {
-                    let mut dropped = Vec::new();
-                    store.queue.retain(|older| {
-                        let stale = older.lang == job.lang && job.code.starts_with(&older.code);
-                        if stale {
-                            dropped.push(older.key);
+                    if job.streaming {
+                        let mut dropped = Vec::new();
+                        store.queue.retain(|older| {
+                            let stale = older.streaming
+                                && older.lang == job.lang
+                                && job.code.starts_with(&older.code);
+                            if stale {
+                                dropped.push(older.key);
+                            }
+                            !stale
+                        });
+                        for key in dropped {
+                            store.asked.remove(&key);
                         }
-                        !stale
-                    });
-                    for key in dropped {
-                        store.asked.remove(&key);
                     }
                 }
                 job
@@ -292,6 +354,7 @@ fn start(cx: &App) {
             let key = job.key;
             let lang = job.lang.clone();
             let code = job.code.clone();
+            let streaming = job.streaming;
             let styles = cx
                 .background_executor()
                 .spawn(async move {
@@ -308,7 +371,7 @@ fn start(cx: &App) {
             owed |= !styles.is_empty();
             {
                 let mut store = store();
-                store.keep(key, lang, code, styles);
+                store.keep(key, lang, code, styles, streaming);
                 store.asked.remove(&key);
             }
             if owed && redrawn.elapsed() >= REDRAW_EVERY {
@@ -339,7 +402,13 @@ mod tests {
         let mut code = String::new();
         for n in 0..200 {
             code.push_str(&format!("const a{n} = {n};\n"));
-            store.keep((7, n), "ts".into(), code.clone(), styles(n as usize + 1));
+            store.keep(
+                (7, n),
+                "ts".into(),
+                code.clone(),
+                styles(n as usize + 1),
+                true,
+            );
         }
         assert_eq!(store.done.len(), 1);
         assert_eq!(store.order.len(), 1);
@@ -348,10 +417,28 @@ mod tests {
 
         // Another block, another language or another theme isn't an older
         // length of it, even when its text is a start of this one's.
-        store.keep((7, 1000), "ts".into(), "let b = 1;".into(), styles(3));
-        store.keep((7, 1001), "rust".into(), "const a0".into(), styles(3));
-        store.keep((8, 1002), "ts".into(), "const a0".into(), styles(3));
+        store.keep((7, 1000), "ts".into(), "let b = 1;".into(), styles(3), true);
+        store.keep((7, 1001), "rust".into(), "const a0".into(), styles(3), true);
+        store.keep((8, 1002), "ts".into(), "const a0".into(), styles(3), true);
         assert_eq!(store.done.len(), 4);
+    }
+
+    /// Static snippets (diff hunks) that share a prefix keep both entries so
+    /// old and new hunk snapshots never evict each other in a loop.
+    #[test]
+    fn static_snippets_sharing_a_prefix_both_stay_kept() {
+        let mut store = Store::default();
+        store.keep((7, 1), "ts".into(), "const a = 1;".into(), styles(3), false);
+        store.keep(
+            (7, 2),
+            "ts".into(),
+            "const a = 1; // comment".into(),
+            styles(4),
+            false,
+        );
+        assert!(store.done.contains_key(&(7, 1)));
+        assert!(store.done.contains_key(&(7, 2)));
+        assert!(store.recent.is_empty());
     }
 
     /// A block whose colours alone are over the budget is still kept, or it
@@ -359,18 +446,18 @@ mod tests {
     #[test]
     fn a_block_over_the_budget_is_kept_alone() {
         let mut store = Store::default();
-        store.keep((1, 1), "ts".into(), "small".into(), styles(10));
+        store.keep((1, 1), "ts".into(), "small".into(), styles(10), true);
         let huge = KEPT_BYTES / std::mem::size_of::<(Range<usize>, HighlightStyle)>() + 10;
-        store.keep((1, 2), "ts".into(), "huge".into(), styles(huge));
+        store.keep((1, 2), "ts".into(), "huge".into(), styles(huge), true);
         assert!(store.done.contains_key(&(1, 2)));
         assert!(!store.done.contains_key(&(1, 1)));
         assert_eq!(store.order.len(), 1);
         // A block coloured again moves to the back, rather than staying
         // first in line to go.
         let mut store = Store::default();
-        store.keep((1, 1), "ts".into(), "one".into(), styles(10));
-        store.keep((1, 2), "ts".into(), "two".into(), styles(10));
-        store.keep((1, 1), "ts".into(), "one".into(), styles(10));
+        store.keep((1, 1), "ts".into(), "one".into(), styles(10), true);
+        store.keep((1, 2), "ts".into(), "two".into(), styles(10), true);
+        store.keep((1, 1), "ts".into(), "one".into(), styles(10), true);
         assert_eq!(store.order, VecDeque::from([(1, 2), (1, 1)]));
         assert_eq!(store.done.len(), store.order.len());
         let total: usize = store.done.values().map(|s| cost(s.as_slice())).sum();
@@ -384,7 +471,7 @@ mod tests {
         let mut store = Store::default();
         let big = "x".repeat(RECENT_BYTES / 4);
         for n in 0..10u64 {
-            store.keep((1, n), "ts".into(), format!("{n}{big}"), styles(1));
+            store.keep((1, n), "ts".into(), format!("{n}{big}"), styles(1), true);
         }
         let kept: usize = store.recent.iter().map(|r| r.code.len()).sum();
         assert!(kept <= RECENT_BYTES, "{kept} bytes of text kept");
@@ -393,6 +480,7 @@ mod tests {
             "no-such-language".into(),
             "y".repeat(1000),
             Vec::new(),
+            true,
         );
         assert!(store.recent.iter().all(|r| r.key != (1, 100)));
         store.keep(
@@ -400,6 +488,7 @@ mod tests {
             "ts".into(),
             "z".repeat(RECENT_BYTES + 1),
             styles(1),
+            true,
         );
         assert!(store.recent.iter().all(|r| r.key != (1, 101)));
     }
@@ -410,7 +499,13 @@ mod tests {
         let mut store = Store::default();
         let big = 20_000;
         for n in 0..400u64 {
-            store.keep((1, n), "ts".into(), format!("block {n:04}"), styles(big));
+            store.keep(
+                (1, n),
+                "ts".into(),
+                format!("block {n:04}"),
+                styles(big),
+                true,
+            );
         }
         assert!(store.bytes <= KEPT_BYTES, "{} bytes kept", store.bytes);
         assert!(store.done.len() < 400);

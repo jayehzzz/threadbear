@@ -55,6 +55,10 @@ When('the Settings window comes to the front, for the activity log', async funct
   await this.app.do({ cmd: 'activity', window: 'settings' });
 });
 
+Then('the activity log has the menu pick {string}', async function (this: ThreadbearWorld, target: string) {
+  await line(this, `the menu pick "${target}"`, (x) => x.kind === 'menu' && x.target === target);
+});
+
 Then('the activity log has the window {string}', async function (this: ThreadbearWorld, name: string) {
   await line(this, `the window "${name}" coming to the front`, (x) => x.kind === 'window' && x.window === name);
 });

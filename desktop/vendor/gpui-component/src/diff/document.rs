@@ -590,6 +590,21 @@ impl DiffFile {
         self.inner.line_number_digits
     }
 
+    /// Displayed text in unified order, including each context line just once.
+    /// Lets a host search exactly the same rows it can reveal with scroll_to_line.
+    pub fn unified_lines(&self) -> impl Iterator<Item = (DiffLinePosition, &str)> {
+        self.patch_lines().iter().map(|row| {
+            let (side, ix) = match (row.original, row.modified) {
+                (_, Some(ix)) => (DiffSide::Modified, ix),
+                (Some(ix), None) => (DiffSide::Original, ix),
+                _ => unreachable!("a patch row has at least one side"),
+            };
+            let line = &self.lines(side)[ix];
+            let position = DiffLinePosition::new(self.path().clone(), side, line.line_number());
+            (position, line.display().as_str())
+        })
+    }
+
     pub(crate) fn patch_lines(&self) -> &[PatchLine] {
         &self.inner.patch_lines
     }

@@ -87,6 +87,10 @@ Then('BrowserBear was asked to hand over {string}', async function (this: Thread
   await sleep(500);
 });
 
+Then('BrowserBear was asked to open {string} in window {int} of {string}', async function (this: ThreadbearWorld, url: string, windowId: number, profile: string) {
+  await heard(this, `${url} opened in window ${windowId}`, (h) => h.cmd === 'panelChromeOpen' && h.args.url === url && h.args.windowId === windowId && h.args.profile === profile);
+});
+
 Then('{string} was opened in the browser', async function (this: ThreadbearWorld, url: string) {
   const seen: string[] = [];
   for (let i = 0; i < 60; i += 1) {

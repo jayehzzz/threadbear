@@ -36,7 +36,6 @@ export type IndexRow = {
   snoozedUntil?: string;
   archivedAt?: string;
   starredAt?: string;
-  coordinatorProjectId?: string;
   startedBy?: { kind: string; label: string; icon?: string; threadTitle?: string; why?: string };
   asked?: string;
   keywords?: string;
@@ -59,8 +58,8 @@ export type IndexRow = {
 // cloud token is for (even when healthy, so Relay.logins resolves that Mac
 // login and its models). `token`: its login has no cloud token ('none') or a
 // refused one ('dead'), so the thread shows the token card.
-export type BoxView = { state: string; waiting?: true; unreachable?: true; unsure?: true; service?: string; token?: 'none' | 'dead'; login?: string };
-export type RemoteRunner = { id: string; name: string; icon?: string; online: boolean; lastSeenAt: string; followProblem?: string; box?: BoxView };
+type BoxView = { state: string; waiting?: true; unreachable?: true; unsure?: true; service?: string; token?: 'none' | 'dead'; login?: string };
+type RemoteRunner = { id: string; name: string; icon?: string; online: boolean; lastSeenAt: string; wakeUntil?: number; followProblem?: string; box?: BoxView };
 // A virtual runner, for Runs on's entries after the machines (API 94, the
 // virtualRunners experiment, the main Mac's key only).
 export type VirtualRunner = { id: string; name: string; provider: string };
@@ -71,7 +70,7 @@ export type RemoteThread = IndexRow & { runnerId: string; moving?: ThreadMoving 
 // one's too, for the app's Settings > Runners. Left out before it's heard.
 export type RemoteThreads = { runners: RemoteRunner[]; threads: RemoteThread[]; order?: string[]; ready?: boolean; services?: VirtualRunner[] };
 
-type RawRunner = { runnerId: string; name: string; icon?: string; lastSeenAt: number; followProblem?: string; box?: { state?: unknown; waiting?: unknown; unreachable?: unknown; unsure?: unknown; service?: unknown; token?: unknown; login?: unknown } };
+type RawRunner = { runnerId: string; name: string; icon?: string; lastSeenAt: number; wakeUntil?: number; followProblem?: string; box?: { state?: unknown; waiting?: unknown; unreachable?: unknown; unsure?: unknown; service?: unknown; token?: unknown; login?: unknown } };
 
 // A box's view as the backend gave it, only what's of the expected shape.
 function boxView(b: NonNullable<RawRunner['box']>): BoxView {
@@ -100,7 +99,7 @@ const ONLINE_MS = 3 * 60_000;
  * (convex/lib.ts boxStateReachable, the same rule): a message for it starts
  * or wakes a box, so its runner not heartbeating isn't it being offline.
  */
-export function boxReachable(state: unknown): boolean {
+function boxReachable(state: unknown): boolean {
   return typeof state === 'string' && state !== 'destroying' && state !== 'expired';
 }
 // The other runners' threads are watched only while a Mac app is
@@ -112,7 +111,7 @@ export function boxReachable(state: unknown): boolean {
 const WATCH_CHECK_MS = 15_000;
 const UNWATCH_AFTER_MS = 2 * 60_000;
 
-export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true, withKeywords = true, withMode = true, withWaitState = true, withPool = true, withCoordinator = true): IndexRow {
+export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true, withKeywords = true, withMode = true, withWaitState = true, withPool = true): IndexRow {
   const row: IndexRow = {
     threadId: t.id,
     title: t.title,
@@ -127,7 +126,6 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
     lastActivityAt: t.lastActivityAt,
   };
   if (withPool && t.poolId) row.poolId = t.poolId;
-  if (withCoordinator && typeof t.coordinatorProjectId === 'string' && t.coordinatorProjectId.trim()) row.coordinatorProjectId = t.coordinatorProjectId;
   if (t.model) row.model = t.model;
   if (t.snoozedUntil) row.snoozedUntil = t.snoozedUntil;
   if (t.archivedAt) row.archivedAt = t.archivedAt;
@@ -167,7 +165,6 @@ export const INDEX_ROW_SHAPE = {
   snoozedUntil: 1,
   archivedAt: 1,
   starredAt: 1,
-  coordinatorProjectId: 1,
   startedBy: { kind: 1, label: 1, icon: 1, threadTitle: 1, why: 1 },
   asked: 1,
   keywords: 1,
@@ -183,13 +180,12 @@ type IndexTakes = {
   mode: boolean;
   waitState: boolean;
   pool: boolean;
-  coordinator: boolean;
 };
 
 const indexSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
 
 function indexSchemaFor(takes: IndexTakes): { sid: string; shape: FieldShape } {
-  const key = `${+takes.startedBy}${+takes.stars}${+takes.asked}${+takes.keywords}${+takes.mode}${+takes.waitState}${+takes.pool}${+takes.coordinator}`;
+  const key = `${+takes.startedBy}${+takes.stars}${+takes.asked}${+takes.keywords}${+takes.mode}${+takes.waitState}${+takes.pool}`;
   const cached = indexSchemaMemo.get(key);
   if (cached) return cached;
   const s: Record<string, FieldShape> = { ...INDEX_ROW_SHAPE };
@@ -200,7 +196,6 @@ function indexSchemaFor(takes: IndexTakes): { sid: string; shape: FieldShape } {
   if (!takes.mode) delete s.permissionMode;
   if (!takes.waitState) delete s.waitState;
   if (!takes.pool) delete s.poolId;
-  if (!takes.coordinator) delete s.coordinatorProjectId;
   const out = { sid: schemaId(s), shape: s as FieldShape };
   indexSchemaMemo.set(key, out);
   return out;
@@ -211,7 +206,7 @@ function legacyWriteKey(r: IndexRow): string {
   return digest(JSON.stringify(rest));
 }
 
-export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, stars: true, asked: true, keywords: true, mode: true, waitState: true, pool: true, coordinator: true }): { entry: string; sid: string; shape: FieldShape } {
+export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, stars: true, asked: true, keywords: true, mode: true, waitState: true, pool: true }): { entry: string; sid: string; shape: FieldShape } {
   const { preview: _p, lastActivityAt: _l, ...rest } = r;
   const archived = Boolean(r.archivedAt);
   const { sid, shape } = indexSchemaFor(takes);
@@ -243,7 +238,6 @@ export class ThreadIndex {
     // Whether it knows `waitState` (API 99).
     takesWaitState?: () => boolean;
     takesPool?: () => boolean;
-    takesCoordinator?: () => boolean;
     // Whether the backend can answer with only the rows changed since the
     // last answer (API 29). Without it, every re-run reads every row.
     takesSince?: () => boolean;
@@ -276,6 +270,7 @@ export class ThreadIndex {
   private unlisten?: () => void;
   private unsubscribe?: () => void;
   private remote: RemoteThreads = { runners: [], threads: [] };
+  private wakeExpiry?: { at: number; timer: TimerHandle; refresh: () => void };
   // Mike's runner order, watched with the other runners (API 58).
   private order?: string[];
   private unsubOrder?: () => void;
@@ -355,6 +350,8 @@ export class ThreadIndex {
 
   stop(): void {
     this.running = false;
+    this.wakeExpiry?.timer.cancel();
+    this.wakeExpiry = undefined;
     this.timer?.cancel();
     this.timer = undefined;
     this.watchTimer?.cancel();
@@ -367,6 +364,7 @@ export class ThreadIndex {
    * asks for it as it connects, so this starts the watch at once rather
    * than at the next check; the answer comes as remoteThreads.updated. */
   list(): RemoteThreads {
+    this.checkWakeExpiry();
     if (this.running) {
       this.appGoneAt = undefined;
       this.watch();
@@ -381,7 +379,13 @@ export class ThreadIndex {
 
   /** What was last heard, without starting the watch or looking for token files (relay.ts asks on every request). */
   current(): RemoteThreads {
+    this.checkWakeExpiry();
     return this.remote;
+  }
+
+  private checkWakeExpiry(): void {
+    // A Mac that has just woken can get a send before the timer runs.
+    if (this.wakeExpiry && this.wakeExpiry.at <= this.deps.clock.now()) this.wakeExpiry.refresh();
   }
 
   private watch(): void {
@@ -627,13 +631,12 @@ export class ThreadIndex {
       mode: this.deps.takesMode?.() ?? true,
       waitState: this.deps.takesWaitState?.() ?? true,
       pool: this.deps.takesPool?.() ?? true,
-      coordinator: this.deps.takesCoordinator?.() ?? true,
     };
   }
 
   private mark(t: ThreadSummary): void {
     const takes = this.takes();
-    const row = toIndexRow(t, takes.startedBy, takes.stars, takes.asked, takes.keywords, takes.mode, takes.waitState, takes.pool, takes.coordinator);
+    const row = toIndexRow(t, takes.startedBy, takes.stars, takes.asked, takes.keywords, takes.mode, takes.waitState, takes.pool);
     const curr = writeKey(row, takes);
     const have = this.sent.get(t.id);
     if (have === curr.entry) {
@@ -751,14 +754,24 @@ export class ThreadIndex {
   private onRemote(v: unknown): void {
     const value = v as { runners?: RawRunner[]; threads?: RemoteThread[] } | null;
     const now = this.deps.clock.now();
+    this.wakeExpiry?.timer.cancel();
+    this.wakeExpiry = undefined;
+    // A quiet subscription needn't change at expiry. Recalculate from the
+    // same heartbeat, never invent a fresh one for a sleeping machine.
+    const at = Math.min(...(value?.runners ?? []).map((r) => r.wakeUntil && r.wakeUntil > now ? r.wakeUntil : Infinity));
+    if (Number.isFinite(at)) {
+      const refresh = () => this.onRemote(v);
+      this.wakeExpiry = { at, refresh, timer: this.deps.clock.setTimeout(refresh, Math.min(at - now, 2_147_483_647)) };
+    }
     this.remote = {
       runners: (value?.runners ?? [])
-        .filter((r) => r.lastSeenAt > 0 || r.box || (value?.threads ?? []).some((t) => t.runnerId === r.runnerId))
+        .filter((r) => r.lastSeenAt > 0 || r.box || (r.wakeUntil ?? 0) > now || (value?.threads ?? []).some((t) => t.runnerId === r.runnerId))
         .map((r) => ({
           id: r.runnerId,
           name: r.name,
           ...(r.icon ? { icon: r.icon } : {}),
-          online: now - r.lastSeenAt < ONLINE_MS || boxReachable(r.box?.state),
+          online: now - r.lastSeenAt < ONLINE_MS || (r.wakeUntil ?? 0) > now || boxReachable(r.box?.state),
+          ...(r.wakeUntil && r.wakeUntil > now ? { wakeUntil: r.wakeUntil } : {}),
           ...(r.box ? { box: boxView(r.box) } : {}),
           lastSeenAt: new Date(r.lastSeenAt).toISOString(),
           ...(r.followProblem ? { followProblem: r.followProblem } : {}),

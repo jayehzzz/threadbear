@@ -68,22 +68,31 @@ impl RowMotion {
             .rows_drawn(rows, quiet, reduce, Instant::now());
     }
 
-    /// Whether the row is laid out within the part of the list that's showing.
-    pub(crate) fn in_view(&self, key: &str, scroll: &ScrollHandle) -> Option<bool> {
+    /// Where a keyed row or heading was laid out last frame, from the list's top.
+    pub(crate) fn placed(&self, key: &str) -> Option<(f32, f32)> {
+        self.placed.borrow().get(key).copied()
+    }
+
+    /// Whether the row is laid out within the part of the list that's showing,
+    /// clear of any pinned sticky header at the top (`top_inset`) and foot fade.
+    pub(crate) fn in_view(&self, key: &str, scroll: &ScrollHandle, top_inset: f32) -> Option<bool> {
         let (top, height) = *self.placed.borrow().get(key)?;
         let seen = -f32::from(scroll.offset().y);
         let tall = f32::from(scroll.bounds().size.height) - FOOT_FADE;
-        Some(top >= seen - 0.5 && top + height <= seen + tall + 0.5)
+        Some(top >= seen + top_inset - 0.5 && top + height <= seen + tall + 0.5)
     }
 
     /// The last thing the list draws: once the rows above it are laid out this
     /// frame, scrolls the one `reveal` names into view, as little as it takes
     /// (SwiftUI's `scrollTo` with no anchor), and has `view` drawn again for
     /// it. A row not laid out yet is looked for again a few frames running.
+    /// `top_inset_at` returns how much of the list's top a pinned sticky header
+    /// will cover at a given scroll offset, so a revealed row never lands behind it.
     pub(crate) fn reveal_marker(
         self: &Rc<Self>,
         reveal: Reveal,
         scroll: ScrollHandle,
+        top_inset_at: impl Fn(f32) -> f32 + 'static,
         view: Option<EntityId>,
     ) -> impl IntoElement {
         let motion = self.clone();
@@ -103,9 +112,12 @@ impl RowMotion {
                         *reveal.borrow_mut() = None;
                         let offset = scroll.offset();
                         let seen = -f32::from(offset.y);
+                        let current_inset = top_inset_at(seen);
                         let tall = (f32::from(scroll.bounds().size.height) - FOOT_FADE).max(height);
-                        let to = if top < seen {
-                            top - REVEAL_MARGIN
+                        let to = if top < seen + current_inset {
+                            let base = (top - REVEAL_MARGIN).max(0.);
+                            let dest_inset = top_inset_at(base);
+                            top - dest_inset - REVEAL_MARGIN
                         } else if top + height > seen + tall {
                             top + height - tall + REVEAL_MARGIN
                         } else {
@@ -114,6 +126,7 @@ impl RowMotion {
                         let most = f32::from(scroll.max_offset().y);
                         scroll
                             .set_offset(point(offset.x, gpui_kit::px(-to.clamp(0., most.max(0.)))));
+                        window.request_animation_frame();
                         redraw(cx);
                     }
                     None if tries < 20 => {

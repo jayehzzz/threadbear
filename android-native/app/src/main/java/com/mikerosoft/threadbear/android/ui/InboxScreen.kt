@@ -137,6 +137,8 @@ fun InboxScreen(
     val tucks by shell.tucks.collectAsStateWithLifecycle()
     val back = remember(pending) { model.bringingBack(pending) }
     val starting by shell.starting.collectAsStateWithLifecycle()
+    val cached by shell.cachedTargets.collectAsStateWithLifecycle()
+    val targets = runners.ifEmpty { cached }
     val now = rememberNow()
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     var menu by remember { mutableStateOf(false) }
@@ -219,7 +221,7 @@ fun InboxScreen(
             }
         },
     ) { inner ->
-        if (inbox == null && !searching) {
+        if (inbox == null && !searching && starting.isEmpty()) {
             Column(Modifier.padding(inner).fillMaxWidth()) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().height(1.dp), color = MaterialTheme.colorScheme.outline)
             }
@@ -255,13 +257,17 @@ fun InboxScreen(
             },
         ) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = padding) {
-            if (offline != null) item(key = "offline") { OfflineNote(offline) }
+            if (connected && offline != null) item(key = "offline") { OfflineNote(offline) }
+            if (starting.any { it.isQueued(targets, now, connected) }) item(key = "queued") {
+                Text("Queued", Modifier.padding(start = 20.dp, top = 14.dp), style = MaterialTheme.typography.labelLarge)
+            }
             items(starting, key = { "s:${it.id}" }) { row ->
-                StartingRow(row, runners, now, Modifier.animateItem()) {
+                StartingRow(row, targets, now, connected, Modifier.animateItem()) {
                     shell.retryStarting(row)
                     newThread()
                 }
             }
+            if (inbox == null) return@LazyColumn
             fun heading(section: PhoneSection, count: Int?) {
                 stickyHeader(key = "h:${section.name}") {
                     Heading(section, count ?: 0, folds.isFolded(section)) { model.toggle(section) }
@@ -617,7 +623,14 @@ private fun PutAwayRow(t: PhoneThread, under: PhoneSection, rows: RowContext, mo
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun StartingRow(row: StartingThread, runners: List<com.mikerosoft.threadbear.kit.PhoneRunner>, now: Instant, modifier: Modifier, retry: () -> Unit) {
+private fun StartingRow(row: StartingThread, runners: List<com.mikerosoft.threadbear.kit.PhoneRunner>, now: Instant, connected: Boolean, modifier: Modifier, retry: () -> Unit) {
+    val queued = row.isQueued(runners, now, connected)
+    val target = row.target(runners)?.name ?: "your runner"
+    val subtitle = when {
+        row.onPhone -> "On this phone · Will send to $target"
+        queued -> "Waiting for $target · You can close the app"
+        else -> row.line(runners, now)
+    }
     val shell = LocalModel.current.shell
     val signals = LocalSignals.current
     val failed = row.failed != null
@@ -651,12 +664,12 @@ private fun StartingRow(row: StartingThread, runners: List<com.mikerosoft.thread
                     color = if (failed) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(row.line(runners, now), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = if (queued) signals.accent else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                     Spacer(Modifier.width(8.dp))
                     if (failed) {
                         Text("Failed", style = MaterialTheme.typography.labelMedium, color = signals.failed)
-                    } else {
+                    } else if (!queued) {
                         CircularProgressIndicator(Modifier.size(10.dp), color = signals.accent, strokeWidth = 1.5.dp)
                         Spacer(Modifier.width(6.dp))
                         Text("Starting", style = MaterialTheme.typography.labelMedium, color = signals.accent)

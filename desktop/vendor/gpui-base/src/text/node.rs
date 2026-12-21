@@ -3533,6 +3533,18 @@ fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
 
 const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding
 const CELL_MIN_PX: f32 = 48.0;
+/// The width a table cell's picture asks for when it names none: wide
+/// enough to read a screenshot, and small enough that the column's floor
+/// (half of it, at least 160) lets two fit a narrow pane without scrolling.
+const TABLE_PICTURE_PX: f32 = 320.0;
+/// The most a table cell's picture asks for, whatever width it names.
+const TABLE_PICTURE_MAX_PX: f32 = 960.0;
+
+/// A source that can't draw anything: an empty path, which is what a view
+/// that leaves a picture out gives for it.
+fn draws_nothing(source: &ImageSource) -> bool {
+    matches!(source, ImageSource::Resource(gpui::Resource::Path(path)) if path.as_os_str().is_empty())
+}
 const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the last
 
 /// The max-content width of every table column: the widest cell line,
@@ -3632,7 +3644,33 @@ fn measure_table_text_columns(
             }
             let text = cell.children.text();
             let highlights = cell.children.inline_highlights(node_cx, cx);
-            let mut w = 0.0_f32;
+            // A picture isn't text, so measuring the text alone left a
+            // column of screenshots as wide as its header (Threadbear, 18
+            // Dec 2026): it gets its own width, or a thumbnail's, and is
+            // drawn shrunk to fit (`max_w(relative(1.))`). Only one the
+            // view will draw: its `image_source` gives an empty path for
+            // one it won't (a badge from a site it doesn't fetch from).
+            let mut w = cell
+                .children
+                .children
+                .iter()
+                .filter_map(|node| node.image.as_ref())
+                .filter(|image| !draws_nothing(&node_cx.image_source(image)))
+                .map(|image| {
+                    let asked = match image.width {
+                        Some(DefiniteLength::Absolute(width)) => {
+                            f32::from(width.to_pixels(window.rem_size()))
+                        }
+                        _ => TABLE_PICTURE_PX,
+                    };
+                    // `width="inf"` or a huge one parses (html.rs).
+                    if asked.is_finite() && asked > 0. {
+                        asked.min(TABLE_PICTURE_MAX_PX)
+                    } else {
+                        TABLE_PICTURE_PX
+                    }
+                })
+                .fold(0.0_f32, f32::max);
             let mut line_start = 0;
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());

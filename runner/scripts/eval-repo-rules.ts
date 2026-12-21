@@ -82,9 +82,12 @@ function regrade(file: string): void {
     const c = REPO_CASES.find((x) => x.id === r.caseId);
     const kept = r.details.evidence as KeptEvidence | undefined;
     if (!c || !kept || r.error) return r;
-    const g = c.grade(restoreEvidence(c, kept));
+    const e = restoreEvidence(c, kept);
+    const g = c.grade(e);
     if (g.pass !== r.passed) console.log(`${r.key}: was ${r.passed ? 'pass' : 'fail'} (${r.why}), now ${g.pass ? 'pass' : 'fail'} (${g.why})`);
-    return { ...r, passed: g.pass, why: g.why };
+    const { outcome: _was, ...rest } = r;
+    const outcome = c.outcome?.read(e);
+    return { ...rest, passed: g.pass, why: g.why, ...(outcome ? { outcome } : {}) };
   });
   const text = buildReport(REPO_CASES, rows);
   fs.writeFileSync(path.join(path.dirname(file), 'regraded.json'), JSON.stringify({ ...saved, rows }, null, 2));

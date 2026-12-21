@@ -352,7 +352,7 @@ test('make-bundle.sh public release clears checkout/origin and writes the tag ve
   if (process.platform !== 'darwin') return;
   const dir = tmpDir();
   const bins = path.join(dir, 'bins');
-  const bundle = path.join(dir, 'Threadbear GPUI.app');
+  const bundle = path.join(dir, 'Threadbear.app');
   for (const bin of ['threadbear-gpui', 'threadbear-web-helper']) write(path.join(bins, bin), '#!/bin/sh\nexit 0\n', 0o755);
   const r = spawnSync('bash', [MAKE_BUNDLE, bins, bundle], {
     encoding: 'utf8',

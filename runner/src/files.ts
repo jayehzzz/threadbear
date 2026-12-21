@@ -12,8 +12,8 @@ import { expandHome } from './config.ts';
 import { sniffImage } from './media.ts';
 
 export const SHARED_PREVIEW_MAX = 10 * 1024 * 1024;
-export const FILES_DEFAULT_MAX = 16 * 1024 * 1024;
-export const FILES_HARD_MAX = 48 * 1024 * 1024;
+const FILES_DEFAULT_MAX = 16 * 1024 * 1024;
+const FILES_HARD_MAX = 48 * 1024 * 1024;
 
 const TYPES: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', svg: 'image/svg+xml',
@@ -57,7 +57,7 @@ export function readFileFor(p: { path?: unknown; maxBytes?: unknown; known?: unk
 
 export const FILES_LIST_MAX = 5000;
 
-export type FolderEntry = { name: string; isFolder: boolean; hidden: boolean; size?: number; modifiedAt?: string };
+type FolderEntry = { name: string; isFolder: boolean; hidden: boolean; size?: number; modifiedAt?: string };
 export type FolderList = { path: string; entries: FolderEntry[]; truncated: boolean };
 
 // files.list: a folder on this Mac, for the side pane's folder browser on

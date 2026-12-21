@@ -24,8 +24,8 @@ export function longDate(day: string): string {
 const oneLine = (text: string) => text.split(/\s+/).join(' ').trim();
 const cell = (text: string) => oneLine(text).replaceAll('|', '\\|');
 
-export const LIST_START = '<!-- list:start -->';
-export const LIST_END = '<!-- list:end -->';
+const LIST_START = '<!-- list:start -->';
+const LIST_END = '<!-- list:end -->';
 
 /** The guide's line for an experiment. */
 export function guideLine(x: Experiment): string {

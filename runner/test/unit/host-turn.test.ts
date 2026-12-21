@@ -83,6 +83,7 @@ test("a landing's check waiting on a busy host goes before a check that was wait
   assert.deepEqual(h.said(), ['landing'], 'the other check ran beside the landing');
   h.end('landing');
   assert.equal(await landing.done, 0, landing.output);
+  assert.match(landing.output, /^Check host wait: \d+s$/m);
   await until(() => h.said().length === 2, 'the other check did not start after the landing');
   assert.deepEqual(h.said(), ['landing', 'other']);
   h.end('other');

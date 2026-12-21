@@ -403,9 +403,6 @@ public struct PhoneAsk: Codable, Sendable, Hashable {
         return note.isEmpty ? nil : note
     }
 
-    /// Whether any option says what it does: the card then draws rows, as the Mac does.
-    public var hasNotes: Bool { (0..<choices.count).contains { note($0) != nil } }
-
     /// The agent's pick, as a Convex number: one that isn't a whole index
     /// is none (Int(_:) of 1e100 traps).
     public var suggestedIndex: Int? { suggested.flatMap { $0.wholeCount() } }
@@ -472,6 +469,17 @@ public struct AskAnswer: Codable, Sendable, Hashable {
         let more = extra.trimmingCharacters(in: .whitespacesAndNewlines)
         if !more.isEmpty { body += (body.isEmpty ? "" : "\n\n") + more }
         return body
+    }
+
+    /// A follow-up row as its words: each Markdown link as its words (the
+    /// Mac draws a PR, thread or task link as a chip), never the raw
+    /// `[words](address)`. Escaped brackets in the words come back.
+    public static func linkWords(_ text: String) -> String {
+        guard text.contains("](") else { return text }
+        let link = /!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)/
+        return text.replacing(link) { match in
+            String(match.1).replacing("\\[", with: "[").replacing("\\]", with: "]")
+        }
     }
 
     /// The picked asks as answers, in the card's order.

@@ -55,6 +55,15 @@ type RunnerUpdates = {
   // Mike's releases, for a fork (below). Left out while off, except on
   // Mike's own runner once it has tagged one.
   upstream?: UpstreamStatus
+  // Optional What’s new tour. The desktop remembers the last tag it opened
+  // or dismissed. Only offer=true can invite the reader to open it.
+  tour?: {
+    tag: string  // release/YYYY-MM-DD
+    link: string // the release on the public changelog
+    offer: boolean
+    threadId?: string // the thread that brought the release into this copy
+    highlights: { kind: "added" | "changed" | "fixed"; title: string; text: string; picture: string; video?: string }[]
+  }
   // A fork's own changes to the old Swift app not yet rebuilt in the GPUI
   // one ("Your changes to the old app", below). Left out while there are none.
   swiftChanges?: SwiftChanges
@@ -69,6 +78,15 @@ on waiting for background work, so cancelling it can restore the running
 release as `current`.
 The updater keeps checking main while a restart is pending. A manually
 staged release still starts on the next restart requested for that runner.
+
+With the whatsNewTour experiment on, the desktop can replay up to six
+highlights explicitly marked public in the changelog. Pictures and optional
+clips are absolute URLs on the changelog site. A fork gets an invitation
+only for cards its bring-in thread recorded as new to this copy, once its
+runner and desktop both include the landed update or run the same code.
+The publisher gets replay only. Missing evidence, an older runner or an
+empty selection leaves the field out. The tour never uses commit messages,
+release notes or the reader’s enabled features as a source of cards.
 
 ### Mike's releases
 
@@ -476,8 +494,8 @@ own restarts.
   and the asks ended up in the reply's text.
 - When an app says `hello` with a `tree` other than the one a thread
   remembered for that app, that thread gets a `system.note` "Threadbear app
-  restarted: <old short> to <new short>" ("Threadbear GPUI app" for the
-  GPUI app's) and a message with `origin: "runner"`: "The
+  restarted: <old short> to <new short>" (the desktop app's said
+  "Threadbear GPUI app" until 11 Dec 2026) and a message with `origin: "runner"`: "The
   Threadbear app has restarted onto <short> (<commit>), as you asked to
   hear." and its `text`, or "Check your change in the running app.". Then
   it's off the list. The same build again (the app reconnecting to a
@@ -581,15 +599,6 @@ restart wait for busy threads. It hands over instead:
   primary `drain.handedOver { threadId }`; the primary loads it and carries
   on (the same seqs; a client's subscription keeps going). Once it keeps
   nothing, the draining runner exits.
-- The primary opts into coordinator wait reports with
-  `drain.hello { projectWaitReports: true }`. A draining runner can add
-  `projectWaitPending: true` to the live `thread.event` parameters of a
-  completed turn asking for a thread or workflow wait. The primary passes
-  the usual event to its clients and waits only to report it to coordinators.
-  `drain.projectWait { threadId, turnId, waiting }` settles that report:
-  `waiting: true` means that explicit wait took effect. When the result is
-  missing, the report goes through after a short deadline or when the runner
-  lets the thread go or disconnects. Older peers use the usual event alone.
 - A request for a thread the draining runner has already let go answers
   `-32030` ("moved"), and the primary handles it itself.
 - It lets the idle threads go before it stops listening on the runner's
@@ -671,7 +680,10 @@ restart wait for busy threads. It hands over instead:
   removing its drain file, sweeping `run/children-<pid>.json`, and taking its
   threads as after a crash (a turn in flight ends as `stopped`). If the process
   still hasn't exited after the `SIGKILL` wait, the primary keeps its drain file
-  untouched and retries until it exits before adopting its threads. On its own
+  untouched and retries until it exits before adopting its threads. A runner
+  that finished removes its own drain file, so when the file is already gone
+  the threads are taken in the same way but nothing is reported as a crash:
+  it handed them over and only the `drain.handedOver` was lost. On its own
   side, a draining runner stops primary-only background timers (PR watches, CI
   timers, snooze timer, recipes, clock-jump watch), keeps live patch polling
   updating summaries only (never `thread.json`) for threads it still owns, and
@@ -783,10 +795,15 @@ checks). Quoted text and a heredoc's body aren't read as code, except a
 shell's `-c` script (`bash -lc` too), ssh's remote command, a `"$(…)"`
 substitution and a heredoc a shell or ssh reads; a quoted number is kept,
 so `sleep "60"` is still a minute. The text is read in linear
-time, as the hook runs on the runner's event loop. The reason tells the agent to wait
+time, as the hook runs on the runner's event loop. The reason tells the two
+waits apart. For a job the turn itself started in the background (its own
+`tb land`, a build), the agent ends its turn without `snooze` and gets a
+turn when the job ends: snoozing would stop the job, and a `tb land` still
+waiting in the queue would leave it (on 18 Dec one was lost that way). For
+something outside the CLI (CI, a deploy, another thread, a time) it waits
 with `schedule_message` on a cron (a one-off whose check prints nothing is
 done for good, which would drop the wait) and a `check` that prints once
-it's ready, then end its turn with `snooze`, so the thread hibernates and
+it's ready, then ends its turn with `snooze`, so the thread hibernates and
 the check wakes it. A
 short wait it will use within its turn (a server starting) goes through
 when the command carries `# short wait`. Codex's shell has no hook to
@@ -820,6 +837,19 @@ is Mike's as usual. Shells from an earlier turn, or left after an
 `end_turn`, don't count. The incident: 28 Nov 2026, c2df7d18, where OpenCode
 stopped `tb land` at 30 minutes, its wake came after 15 s, the handover let
 the CLI go, and the thread sat in the Inbox with no card.
+
+Likewise, if a background job wakes a thread (`wokeBy`, a completion note, or
+taking back a queued unread-shell nudge) and that wake turn finishes with no
+reply and no `end_turn` — with no other shells, sub-agents, wake grace,
+approvals, queued messages, held `afterJobs` asks, Stop, or denied approval
+card — the runner sends a fixed one-time nudge (`Its background wake ended
+without a reply`, up to 3 per thread until someone other than the runner
+writes, separate from `stoppedWorkWakes`). A queued silent-wake nudge stays
+out of Needs you, is withdrawn if Mike writes, the thread is put away, or a
+new job or card opens before dispatch, and stays in `queue` across handover
+and restart recovery rather than converting to `stoppedWork`. If the nudged
+turn also ends wordless, it does not loop: a `system.note` replaces the
+stale preview so the Inbox shows why the thread is there.
 
 ### A thread's CLI
 
@@ -940,14 +970,17 @@ dialogs, dialogsSince? }`, and `tb status` says so. What's been said is kept in
 the 5 minutes over. macOS has no way for a program to grant this itself, so
 it's a person's click in System Settings.
 
-Managed Codex archives are selected only from approved-main SHA-256 pins copied
-from OpenAI's GitHub release assets. A mutable npm version lookup never establishes
-trust for new bytes. Both wrapper and native archives must match before extraction;
-no lifecycle scripts run, and version/schema probes use an isolated home and minimal
-environment. A missing pin or failed digest leaves the prior version active.
+The runner checks npm for stable Codex releases every five minutes. For versions
+without built-in SHA-256 pins it verifies npm's Sigstore provenance for the launcher
+and native package against the bundled Sigstore root. Each must name OpenAI's
+Codex release workflow at the exact version tag and the right package. Both
+GitHub archives must match the signed SHA-512 digests before extraction. The
+runner saves the signed bundles for offline verification on restart. No npm
+lifecycle scripts run. Version and protocol checks run in an isolated home.
+A failed check leaves the prior version active.
 
 Existing unverified current copies are not executed or reported unchanged. They
 are reinstalled through the authenticated path before new managed sessions start.
 Each install keeps its pinned archives (`archives/<target>.tgz`). Before cached
-activation or schema probing, the archives are checked against the pins and every
+activation or schema probing, the archives are checked against the verified digests and every
 installed file against its archive's contents. There is no local signing key.

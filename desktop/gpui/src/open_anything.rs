@@ -19,13 +19,24 @@
 // on a background thread; the letter shows straight away and the matches a
 // moment after (Mike, 13 Nov: "if I type lots of letters in rapid
 // succession, there's a noticeable lag").
+//
+// A thread can also be described in a sentence, and the runner's small
+// model says which it is (`ask.threads`; the rules are
+// threadbear_core::ask_box). The librarian's group is always the box's last,
+// so none of the box's own rows move when it comes or changes. All that's
+// here is the pause before a sentence is asked, the request, and the rows.
 use crate::app::Threadbear;
+use crate::call;
+use crate::icons;
 use crate::shell::{self, Command};
+use crate::spinner::Spinner;
 use crate::style::{self, size};
 use crate::tips::Tip as _;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
+};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // Shadows gpui's px, so sizes here follow the app's zoom (style.rs).
@@ -33,11 +44,15 @@ use crate::style::px;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+use threadbear_client::runner::{Client, RpcError};
+use threadbear_core::ask_box::{self as ask, Arrived, Asking, Start};
 use threadbear_core::open_anything::{
     self as rules, Catalog, Group, Item, Kind, Page, PageEntry, Target,
 };
 use threadbear_core::shortcuts::ShortcutCommand;
 use threadbear_dock::{DockDrop, DockEdge};
+
+mod review;
 
 /// The box's width at 100%, and its top's distance from the window's top
 /// as a share of the window's height (the mockup's 110 of 633).
@@ -66,15 +81,31 @@ pub(crate) struct AnythingBox {
     /// The pick's key; none is the first entry.
     selected: Option<String>,
     scroll: ScrollHandle,
+    review: review::Consent,
+    effort: review::Effort,
     catalog: Arc<Catalog>,
+    /// The snapshot behind the displayed results, even during a refresh.
+    matched_catalog: Arc<Catalog>,
     /// Recent as it was when the box opened: opening anything closes it.
     recent: Arc<Vec<String>>,
+    /// Everything listed: the box's own matches, then the librarian's group
+    /// when it has one (`ask::listed`).
     groups: Arc<Vec<Group>>,
+    /// The box's own matches, without the librarian's.
+    own: Arc<Vec<Group>>,
     /// The words `groups` are for; the box may hold newer ones for a moment.
     matched: String,
     /// The search under way; a newer one drops it.
     searching: Option<Task<()>>,
     rebuilding: Option<Task<()>>,
+    /// Where the librarian is up to with what's typed (ask_box).
+    asking: Asking,
+    /// The pause before a sentence is asked, then the question itself.
+    /// Replacing it drops the one before, and the box going drops it too.
+    asking_task: Option<Task<()>>,
+    client: Arc<Client>,
+    /// The window the box is in, for opening an answer when it comes.
+    window: AnyWindowHandle,
     _typing: Subscription,
     _app_changed: Subscription,
 }
@@ -84,6 +115,8 @@ impl AnythingBox {
         app: &Entity<Threadbear>,
         catalog: Catalog,
         recent: Vec<String>,
+        client: Arc<Client>,
+        ask_on: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -94,21 +127,34 @@ impl AnythingBox {
             }
         });
         let app_changed = cx.observe(app, |this, _, cx| this.app_changed(cx));
-        let groups = catalog.groups("", &recent);
-        Self {
+        let groups = Arc::new(catalog.groups("", &recent));
+        let catalog = Arc::new(catalog);
+        let this = Self {
             app: app.downgrade(),
             input,
             selected: None,
             scroll: ScrollHandle::new(),
-            catalog: Arc::new(catalog),
+            review: review::load_consent(cx),
+            effort: review::Effort::default(),
+            matched_catalog: catalog.clone(),
+            catalog,
             recent: Arc::new(recent),
-            groups: Arc::new(groups),
+            groups: groups.clone(),
+            own: groups,
             matched: String::new(),
             searching: None,
             rebuilding: None,
+            asking: Asking::new(ask_on),
+            asking_task: None,
+            client,
+            window: window.window_handle(),
             _typing: typing,
             _app_changed: app_changed,
-        }
+        };
+        // The box is up: the runner starts the model's process now, so a
+        // question skips its start-up.
+        this.warm(cx);
+        this
     }
 
     fn query(&self, cx: &App) -> String {
@@ -120,7 +166,15 @@ impl AnythingBox {
     /// back can't leave an older pick on), and the new words are searched.
     fn typed(&mut self, cx: &mut Context<Self>) {
         self.selected = None;
+        self.effort = review::Effort::default();
+        self.scroll.set_offset(Default::default());
         self.scroll.scroll_to_item(0);
+        // A question for the words before is dropped. The librarian's rows
+        // stay as they read until the matches for these say what they need
+        // (`show`), as the box's own do: gone meanwhile, they blinked on
+        // every letter.
+        self.asking_task = None;
+        self.asking.typed();
         self.search(cx);
         cx.notify();
     }
@@ -138,7 +192,7 @@ impl AnythingBox {
             let groups = working.await;
             let _ = this.update(cx, |this, cx| {
                 this.searching = None;
-                this.show(query, groups);
+                this.show(query, groups, cx);
                 // The pick can be a page named for the words further down
                 // than the first group (`rules::picked`): keep it in sight.
                 if this.selected.is_none() {
@@ -154,19 +208,31 @@ impl AnythingBox {
 
     /// What matched, kept. The pick stays as it is: `typed` reset it when
     /// the words changed, and a list made again for the same words keeps it.
-    fn show(&mut self, query: String, groups: Vec<Group>) {
-        self.groups = Arc::new(groups);
+    /// Whether these words need the librarian is worked out from them.
+    fn show(&mut self, query: String, groups: Vec<Group>, cx: &mut Context<Self>) {
+        self.matched_catalog = self.catalog.clone();
+        self.own = Arc::new(groups);
+        let start = self.asking.matched(&query, &self.own);
         self.matched = query;
+        self.list();
+        self.start(start, cx);
+    }
+
+    /// The list as it reads now: the box's own matches, then the librarian's.
+    fn list(&mut self) {
+        self.groups = Arc::new(ask::listed(&self.own, self.asking.group(&self.catalog)));
     }
 
     /// The matches for what's in the box now, worked out here if the
     /// background search hasn't caught up (Return straight after a letter).
-    fn groups_now(&mut self, cx: &App) -> Arc<Vec<Group>> {
+    fn groups_now(&mut self, cx: &mut Context<Self>) -> Arc<Vec<Group>> {
         let query = self.query(cx);
-        if query != self.matched {
+        // Held: a letter typed and taken out again leaves the same words,
+        // with the librarian's rows not yet theirs.
+        if query != self.matched || self.asking.held() {
             self.searching = None;
             let groups = self.catalog.groups(&query, &self.recent);
-            self.show(query, groups);
+            self.show(query, groups, cx);
         }
         self.groups.clone()
     }
@@ -192,6 +258,7 @@ impl AnythingBox {
 
     /// ↑ and ↓ move the pick, stopping at the ends, and the list follows it.
     fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        self.effort.arrows += 1;
         let groups = self.groups_now(cx);
         self.selected = rules::step(&groups, self.selected.as_deref(), down);
         if let Some(index) = row_index(&groups, self.selected.as_deref()) {
@@ -200,27 +267,167 @@ impl AnythingBox {
         cx.notify();
     }
 
-    /// The pick as things stand, for Return and the automation's dump.
-    fn picked(&mut self, cx: &App) -> Option<Item> {
+    /// The pick as things stand, for Return.
+    fn picked(&mut self, cx: &mut Context<Self>) -> Option<Item> {
         let groups = self.groups_now(cx);
         rules::picked(&groups, self.selected.as_deref()).cloned()
     }
 
-    /// Return (⌘Return for beside) on the pick.
+    /// Return (⌘Return for beside) on the pick. On the librarian's row it
+    /// asks, or while it's looking says to open what it finds if it's sure.
     fn enter(&mut self, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = self.picked(cx) {
+        let pick = self.picked(cx);
+        if let Some(start) = self.asking.enter(pick.as_ref()) {
+            self.asked(start, cx);
+        } else if let Some(item) = pick {
             self.open(item, beside, window, cx);
         }
     }
 
-    fn open(&mut self, item: Item, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Tab: asks the librarian now. False when it has no row, and Tab is the
+    /// field's own as before.
+    fn tab(&mut self, cx: &mut Context<Self>) -> bool {
+        // The rows for what's in the box now, if the search hasn't caught up.
+        self.groups_now(cx);
+        let Some(start) = self.asking.tab() else {
+            return false;
+        };
+        self.asked(start, cx);
+        true
+    }
+
+    /// The librarian's row was used (Tab, Return or a click): the pick goes
+    /// to it, where the answer will come.
+    fn asked(&mut self, start: Start, cx: &mut Context<Self>) {
+        self.selected = Some(ask::ASK_KEY.to_owned());
+        self.list();
+        if let Some(index) = row_index(&self.groups, self.selected.as_deref()) {
+            self.scroll.scroll_to_item(index);
+        }
+        self.start(start, cx);
+        cx.notify();
+    }
+
+    /// Starts what the librarian's rules ask for: the pause before a
+    /// sentence is asked, or the question now.
+    fn start(&mut self, start: Start, cx: &mut Context<Self>) {
+        let pause = match start {
+            Start::Nothing => return,
+            Start::Pause => true,
+            Start::Ask => false,
+        };
+        let text = self.asking.text().to_owned();
+        let (client, window) = (self.client.clone(), self.window);
+        self.asking_task = Some(cx.spawn(async move |this, cx| {
+            if pause {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ask::PAUSE_MS))
+                    .await;
+                let go = this.update(cx, |this, cx| {
+                    let go = this.asking.paused(&text);
+                    this.list();
+                    cx.notify();
+                    go
+                });
+                if !go.unwrap_or(false) {
+                    return;
+                }
+            }
+            let answer = call(
+                client,
+                "ask.threads",
+                json!({ "text": ask::question(&text) }),
+            )
+            .await;
+            // In the window, as an answer can open a thread.
+            window
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.answered(&text, answer, window, cx))
+                        .ok();
+                })
+                .ok();
+        }));
+    }
+
+    /// The runner's answer for `text`: its threads take the Looking row's
+    /// place, or it opens the first if Return was pressed meanwhile and the
+    /// librarian is sure of it. One for words since changed is dropped.
+    fn answered(
+        &mut self,
+        text: &str,
+        answer: Result<Value, RpcError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = read_answer(answer);
+        let before = self.groups.clone();
+        let open = match self.asking.answered(text, answer, &self.catalog) {
+            Arrived::Stale => return,
+            Arrived::Off => {
+                self.librarian_off(cx);
+                return;
+            }
+            Arrived::Shown { open } => open,
+        };
+        self.list();
+        self.selected = ask::pick_after(&before, self.selected.as_deref(), &self.groups);
+        if let Some(index) = row_index(&self.groups, self.selected.as_deref()) {
+            self.scroll.scroll_to_item(index);
+        }
+        cx.notify();
+        match open {
+            Some(item) => self.open(item, false, window, cx),
+            // Still up: the next question finds the model started too.
+            None => self.warm(cx),
+        }
+    }
+
+    /// `ask.warm`: the runner starts the model's process, so the question
+    /// that follows skips its start-up. Nothing waits for it and an error
+    /// means nothing, but a runner that says it's off is believed.
+    fn warm(&self, cx: &mut Context<Self>) {
+        if !self.asking.on() {
+            return;
+        }
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let answer = call(client, "ask.warm", json!({})).await;
+            if read_answer(answer) == Ok(ask::Answer::Off) {
+                this.update(cx, |this, cx| this.librarian_off(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The runner can't be asked (it has no model, or it's from before
+    /// this, or from when this was an experiment that was off there): the
+    /// librarian's rows go and the box is as it always was, until the next
+    /// hello.
+    fn librarian_off(&mut self, cx: &mut Context<Self>) {
+        self.asking.turn_off();
+        self.list();
         if let Some(app) = self.app.upgrade() {
+            app.update(cx, |t, _| t.anything_ask_off = true);
+        }
+        cx.notify();
+    }
+
+    /// A click or Return on an entry. The librarian's own row asks rather
+    /// than opening anything.
+    fn open(&mut self, item: Item, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if item.target == Target::Ask {
+            self.tab(cx);
+            return;
+        }
+        if let Some(app) = self.app.upgrade() {
+            self.review_search(Some(&item), cx);
             app.update(cx, |t, cx| t.open_anything_item(item, beside, window, cx));
         }
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(app) = self.app.upgrade() {
+            self.review_search(None, cx);
             app.update(cx, |t, cx| t.close_open_anything(true, window, cx));
         }
     }
@@ -229,13 +436,18 @@ impl AnythingBox {
 impl Threadbear {
     /// ⌘K: up, or down again if it's up.
     pub(crate) fn toggle_open_anything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.anything.is_some() {
+        if let Some(open) = &self.anything {
+            open.view.read(cx).review_search(None, cx);
             self.close_open_anything(true, window, cx);
             return;
         }
         let app = cx.entity();
         let (catalog, recent) = (self.anything_catalog(), self.anything_recent.clone());
-        let view = cx.new(|cx| AnythingBox::new(&app, catalog, recent, window, cx));
+        // Describing a thread to the librarian, once there's a runner to ask
+        // and unless it has said it can't be asked.
+        let client = self.client.clone();
+        let ask_on = self.connected() && !self.anything_ask_off;
+        let view = cx.new(|cx| AnythingBox::new(&app, catalog, recent, client, ask_on, window, cx));
         let before = window.focused(cx);
         let input = view.read(cx).input.clone();
         input.update(cx, |s, cx| s.focus(window, cx));
@@ -275,6 +487,11 @@ impl Threadbear {
             "Inbox",
             Some(ShortcutCommand::ShowInbox),
         )];
+        // Tasks has no key of its own, so this is the way to it from the
+        // keyboard, with its button hidden too (left_bar.rs).
+        if self.task_workspace_on() {
+            pages.push(entry(Page::Tasks, "Tasks", None));
+        }
         if self.schedules_supported {
             pages.push(entry(
                 Page::Scheduled,
@@ -299,6 +516,14 @@ impl Threadbear {
             "Recipes",
             Some(ShortcutCommand::ShowRecipes),
         ));
+        // While the runner keeps the list (live_pages_list.rs).
+        if self.live_pages.on {
+            pages.push(entry(
+                Page::LivePages,
+                threadbear_core::live_pages::TITLE,
+                Some(ShortcutCommand::ShowLivePages),
+            ));
+        }
         pages.push(entry(
             Page::Settings(None),
             "Settings",
@@ -306,23 +531,6 @@ impl Threadbear {
         ));
         pages.push(entry(Page::Usage, "Usage", None));
         pages.push(entry(Page::Updates, "Updates", None));
-        if self.connectors_on() {
-            pages.push(entry(Page::Connectors, "Connectors", None));
-        }
-        if self.remote.all_runners.len() > 1 {
-            pages.push(entry(Page::Runners, "Runners", None));
-        }
-        // Each runner's screen, where it has one: a hand-written address, or
-        // its own shared screen, up (experiment runnerScreens).
-        for r in &self.remote.all_runners {
-            if threadbear_core::runners::has_screen(r) {
-                pages.push(entry(
-                    Page::Screen(r.id.clone()),
-                    &format!("{}'s screen", r.name),
-                    None,
-                ));
-            }
-        }
         pages
     }
 
@@ -338,6 +546,7 @@ impl Threadbear {
             &tabs,
             &threadbear_core::sidebar::local_now(),
         )
+        .with_live_pages(&self.live_pages.pages)
     }
 
     /// Something picked: the box goes and the thing opens, straight away.
@@ -356,14 +565,20 @@ impl Threadbear {
         let field = window.focused(cx);
         let before = self.close_open_anything(false, window, cx);
         let key = item.kept_key().to_owned();
-        self.note_recent(key.clone(), cx);
+        // A live page is only ever found by its title, never under Recent.
+        if item.kind != Kind::LivePage {
+            self.note_recent(key.clone(), cx);
+        }
         // In the activity log as the menu-like pick it is: which kind, and
         // whether beside, so `tb activity` shows how the box gets used.
         let kind = match item.kind {
+            Kind::Thread if item.found() => "a thread the librarian found",
             Kind::Thread => "a thread",
             Kind::Panel => "a panel",
             Kind::Project => "a project",
+            Kind::LivePage => "a live page",
             Kind::App => "a page",
+            Kind::Ask => "the librarian",
         };
         crate::activity::menu_chosen(
             Some(format!(
@@ -387,12 +602,15 @@ impl Threadbear {
                 }
             }
             Target::Project(id) => self.open_project_page(&id, cx),
+            Target::LivePage(id) => self.open_anything_live_page(&id, beside, window, cx),
             Target::Page(page) => self.open_anything_page(page, window, cx),
             Target::Panel {
                 id,
                 thread,
                 project,
             } => self.open_anything_panel(&key, &id, thread, project, beside, window, cx),
+            // The librarian's own row asks from the box, and never gets here.
+            Target::Ask => {}
         }
         // Whatever was opened that took nothing (a page, a project), the
         // keyboard goes back where it was: left on the box's field, it goes
@@ -410,10 +628,15 @@ impl Threadbear {
     fn open_anything_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let command = match page {
             Page::Inbox => Command::ShowInbox,
+            Page::Tasks => {
+                self.reveal_ready_tasks();
+                return self.show_activity_page(shell::SidebarMode::Tasks, window, cx);
+            }
             Page::Scheduled => Command::ShowScheduled,
             Page::Projects => Command::ShowProjects,
             Page::Librarian => Command::ShowLibrarian,
             Page::Recipes => Command::ShowRecipes,
+            Page::LivePages => Command::ShowLivePages,
             Page::Settings(tab) => {
                 self.open_settings(
                     tab.as_deref()
@@ -424,9 +647,6 @@ impl Threadbear {
             }
             Page::Usage => return self.show_activity_panel(shell::USAGE, cx),
             Page::Updates => return self.show_activity_panel(shell::UPDATES, cx),
-            Page::Connectors => return self.show_activity_panel(shell::CONNECTORS, cx),
-            Page::Runners => return self.show_activity_panel(shell::RUNNERS, cx),
-            Page::Screen(id) => return self.open_runner_screen(&id, cx),
         };
         self.run_command(command, window, cx);
     }
@@ -598,6 +818,13 @@ impl Render for AnythingBox {
                 this.close(window, cx);
                 cx.stop_propagation();
             }))
+            // Tab asks the librarian while its row is there; otherwise it's
+            // the field's own.
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| {
+                if this.tab(cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 Input::new(&input)
                     .appearance(false)
@@ -703,7 +930,29 @@ impl AnythingBox {
             );
             for item in &group.items {
                 let on = picked == Some(item.key.as_str());
-                children.push(self.render_row(catalog, item, on, cx));
+                children.push(if item.kind == Kind::Ask {
+                    self.render_ask_row(item, on, cx)
+                } else {
+                    self.render_row(catalog, item, on, cx)
+                });
+            }
+            // What the librarian says when there's nothing to pick: no
+            // thread like that, or why it couldn't answer.
+            if let Some(note) = &group.note {
+                children.push(
+                    div()
+                        .id("anything-note")
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(SharedString::from(note.clone()))
+                        .min_h(px(ROW_HEIGHT + 4.))
+                        .px(px(16.))
+                        .py(px(7.))
+                        .text_size(px(size::LABEL + 1.))
+                        .text_color(style::secondary_text(cx))
+                        .child(note.clone())
+                        .into_any_element(),
+                );
             }
         }
         div()
@@ -713,6 +962,9 @@ impl AnythingBox {
             .pb(px(6.))
             .overflow_y_scroll()
             .track_scroll(scroll)
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, _| {
+                this.effort.note_scroll(&this.scroll);
+            }))
             .children(children)
             .into_any_element()
     }
@@ -747,18 +999,36 @@ impl AnythingBox {
                     None => crate::patch_icons::glyph(item.symbol, 12., Some(secondary)),
                 }
             }
-            _ => crate::patch_icons::glyph(item.symbol, 12., Some(secondary)),
+            // A thread Mike didn't start: who did, as its sidebar row has
+            // it, and brighter than the plain icon so the eye finds them
+            // down the column.
+            _ => match &item.byline {
+                Some(by) => byline_glyph(&by.symbol, style::primary_opacity(cx, 0.85)),
+                None => crate::patch_icons::glyph(item.symbol, 12., Some(secondary)),
+            },
         };
         let tip: SharedString = row_tip(item).into();
         let picked = item.clone();
         let detail = item.detail.clone();
+        // A thread the librarian found has its line on where the thread is
+        // up to under the title, and one it wouldn't bet on is dimmer.
+        let brief = item.brief.clone();
+        let title_colour = if item.maybe {
+            secondary
+        } else {
+            cx.theme().foreground
+        };
         h_flex()
             .id(SharedString::from(format!("anything-row-{}", item.key)))
             .test_support()
             .role(Role::ListItem)
             .aria_selected(on)
             .aria_label(tip.clone())
-            .h(px(ROW_HEIGHT + 4.))
+            .h(px(if brief.is_some() {
+                ROW_HEIGHT + 22.
+            } else {
+                ROW_HEIGHT + 4.
+            }))
             .px(px(16.))
             .gap(px(10.))
             .cursor_pointer()
@@ -780,12 +1050,23 @@ impl AnythingBox {
                     .child(icon),
             )
             .child(
-                div()
+                v_flex()
                     .min_w_0()
-                    .truncate()
-                    .text_size(px(size::LABEL + 1.))
-                    .text_color(cx.theme().foreground)
-                    .child(item.title.clone()),
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(size::LABEL + 1.))
+                            .text_color(title_colour)
+                            .child(item.title.clone()),
+                    )
+                    .children(brief.map(|brief| {
+                        div()
+                            .truncate()
+                            .text_size(px(size::DETAIL))
+                            .text_color(secondary)
+                            .child(brief)
+                    })),
             )
             .children(item.badge.map(|n| {
                 div()
@@ -819,6 +1100,87 @@ impl AnythingBox {
             })
             .into_any_element()
     }
+
+    /// The librarian's own row: "Ask the librarian" with the Tab key on the
+    /// right, or "Looking…" with a spinner once it's been asked. Quieter
+    /// than the entries above it, which open things.
+    fn render_ask_row(&mut self, item: &Item, on: bool, cx: &mut Context<Self>) -> AnyElement {
+        let (selected_fill, hover) = (
+            style::primary_opacity(cx, 0.09),
+            style::primary_opacity(cx, 0.05),
+        );
+        let secondary = style::secondary_text(cx);
+        let looking = self.asking.looking();
+        let tip: SharedString = if looking {
+            "The librarian is finding the thread this describes. Return opens it if it's sure"
+        } else {
+            "Ask the librarian which thread this describes (Tab)"
+        }
+        .into();
+        let picked = item.clone();
+        h_flex()
+            .id("anything-row-ask")
+            .test_support()
+            .role(if looking {
+                Role::ProgressIndicator
+            } else {
+                Role::ListItem
+            })
+            .aria_selected(on)
+            .aria_label(SharedString::from(item.title.clone()))
+            .h(px(ROW_HEIGHT + 4.))
+            .px(px(16.))
+            .gap(px(10.))
+            .when(!looking, |s| s.cursor_pointer())
+            .when(on, |s| s.bg(selected_fill))
+            .when(!on && !looking, |s| s.hover(move |s| s.bg(hover)))
+            .tip(tip)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open(picked.clone(), false, window, cx)
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(20.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(style::primary_opacity(cx, 0.07))
+                    .child(crate::patch_icons::glyph(item.symbol, 12., Some(secondary))),
+            )
+            .when(looking, |s| {
+                s.child(Spinner::new().color(secondary).with_size(px(11.)))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(size::LABEL + 1.))
+                    .text_color(secondary)
+                    .child(item.title.clone()),
+            )
+            .child(div().flex_1().min_w(px(8.)))
+            .when(!item.detail.is_empty(), |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .text_color(secondary)
+                        .child(key_cap(item.detail.clone(), cx)),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// The runner's reply as the librarian's rules take it: a runner from
+/// before the method is one with it off, and any other error is its words.
+fn read_answer(answer: Result<Value, RpcError>) -> Result<ask::Answer, String> {
+    match answer {
+        Ok(v) => Ok(ask::decode(&v)),
+        Err(e) if e.code == -32601 => Ok(ask::Answer::Off),
+        Err(e) => Err(e.message),
+    }
 }
 
 impl Threadbear {
@@ -836,9 +1198,26 @@ impl Threadbear {
         json!({
             "query": b.query(cx),
             "matched": b.matched,
-            "groups": b.groups.iter().map(|g| json!({ "title": g.title, "items": g.items.iter().map(line).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+            "groups": b.groups.iter().map(|g| json!({ "title": g.title, "items": g.items.iter().map(line).collect::<Vec<_>>(), "note": g.note })).collect::<Vec<_>>(),
+            // The threads Mike didn't start, with the symbol in each one's
+            // icon and what hovering it says.
+            "startedBy": b.groups.iter().flat_map(|g| g.items.iter().filter_map(|i| i.byline.as_ref().map(|by| json!({ "group": g.title, "title": i.title, "symbol": by.symbol, "tip": row_tip(i) })))).collect::<Vec<_>>(),
             "picked": picked.map(|i| i.title.clone()),
+            "pickedFound": picked.is_some_and(|i| i.found()),
             "recent": self.anything_recent,
+            // The librarian's side: whether it can be
+            // asked, where it's up to, and the threads it found.
+            "librarian": {
+                "on": b.asking.on(),
+                "state": match b.asking.state() {
+                    ask::State::Quiet => "quiet",
+                    ask::State::Offer => "offer",
+                    ask::State::Pausing | ask::State::Looking { .. } => "looking",
+                    ask::State::Found(_) => "found",
+                    ask::State::Failed(_) => "failed",
+                },
+                "found": rules::flat(&b.groups).into_iter().filter(|i| i.found()).map(|i| json!({ "title": i.title, "detail": i.detail, "brief": i.brief, "sure": !i.maybe })).collect::<Vec<_>>(),
+            },
         })
     }
 }
@@ -856,8 +1235,31 @@ fn line(item: &Item) -> String {
     text
 }
 
-/// What hovering an entry says it does.
+/// The symbol for who started a thread, where its icon goes. One the
+/// bundled set hasn't got (a tool names its own) is the sidebar's wrench,
+/// not the dashed square, which is a panel's here.
+fn byline_glyph(symbol: &str, colour: Hsla) -> AnyElement {
+    icons::try_symbol(symbol)
+        .or_else(|| icons::try_symbol(symbol.trim_end_matches(".fill")))
+        .unwrap_or_else(|| icons::symbol("wrench.and.screwdriver"))
+        .with_size(px(12.))
+        .text_color(colour)
+        .into_any_element()
+}
+
+/// What hovering an entry says it does, and for a thread Mike didn't start
+/// who did ("Started by Schedule (no new footage)").
 fn row_tip(item: &Item) -> String {
+    match (&item.kind, &item.byline) {
+        (Kind::Thread, Some(by)) => format!(
+            "Open {} (⌘Return: in a panel of its own). {}",
+            item.title, by.tip
+        ),
+        _ => plain_tip(item),
+    }
+}
+
+fn plain_tip(item: &Item) -> String {
     match item.kind {
         Kind::Thread => format!("Open {} (⌘Return: in a panel of its own)", item.title),
         Kind::Panel => format!(
@@ -865,7 +1267,13 @@ fn row_tip(item: &Item) -> String {
             item.title
         ),
         Kind::Project => format!("Open the {} project's page", item.title),
+        Kind::LivePage => format!(
+            "Show {} on the Live pages page (⌘Return: beside this thread)",
+            item.title
+        ),
         Kind::App => format!("Go to {}", item.title),
+        // Drawn by `render_ask_row`, with its own.
+        Kind::Ask => item.title.clone(),
     }
 }
 
@@ -887,20 +1295,21 @@ fn row_index(groups: &[Group], selected: Option<&str>) -> Option<usize> {
 
 /// A key cap and what it does, along the foot.
 fn key_note(key: &'static str, words: &'static str, cx: &App) -> impl IntoElement {
-    h_flex()
-        .gap(px(6.))
-        .child(
-            div()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(style::hairline(cx))
-                .bg(style::primary_opacity(cx, 0.05))
-                .text_size(px(size::SMALL))
-                .child(key),
-        )
-        .child(words)
+    h_flex().gap(px(6.)).child(key_cap(key, cx)).child(words)
+}
+
+/// A key as the foot and the librarian's row show one.
+fn key_cap(key: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    let key: SharedString = key.into();
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(style::hairline(cx))
+        .bg(style::primary_opacity(cx, 0.05))
+        .text_size(px(size::SMALL))
+        .child(key)
 }
 
 /// The script's `anything`: `{"open": true}` puts the box up (and false
@@ -946,7 +1355,8 @@ pub(crate) fn automation(
         });
         let item = item.ok_or_else(|| format!("nothing called {title:?} in the box"))?;
         let beside = cmd["beside"].as_bool().unwrap_or(false);
-        app.update(cx, |t, cx| t.open_anything_item(item, beside, window, cx));
+        // Through the box, as a click is: the librarian's row asks there.
+        view.update(cx, |b, cx| b.open(item, beside, window, cx));
     }
     Ok(json!("ok"))
 }

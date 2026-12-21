@@ -358,21 +358,26 @@ public struct ThreadSearch: Sendable, Equatable {
 /// the time since its last activity.
 public enum RowStatus {
     /// What the status is, so the row can colour it as the Mac sidebar does.
-    public enum Kind: Sendable, Equatable { case needsYou, working, failed, waitingForConnection, stopped, time }
+    public enum Kind: Sendable, Equatable { case needsYou, working, failed, waitingForRoom, waitingForConnection, stopped, time }
 
-    public static func kind(_ thread: PhoneThread) -> Kind {
+    public static func kind(_ thread: PhoneThread, now: Date = .now) -> Kind {
         switch thread.wait {
         case .card?, .review?: return .needsYou
         case .sending?: return .working
         case nil: if thread.reviewWaiting || thread.pendingApproval != nil || thread.status == .waiting { return .needsYou }
         default: break
         }
+        let activelyWaitingForRoom = thread.waitingForRoom != nil && thread.archivedAt == nil && !InboxSections.isSnoozed(thread, now: now)
         switch thread.status {
         case .running, .starting: return .working
-        // Lost the internet: it carries on by itself, so not Failed.
-        case .error: return thread.waitingForNetwork != nil ? .waitingForConnection : .failed
+        // Waiting for a usage reset or internet: carries on by itself, so not Failed.
+        // Archived or snoozed threads don't carry on automatically (runner ignores waits outside Inbox).
+        case .error:
+            if activelyWaitingForRoom { return .waitingForRoom }
+            if thread.waitingForNetwork != nil { return .waitingForConnection }
+            return .failed
         case .stopped: return .stopped
-        default: return .time
+        default: return activelyWaitingForRoom ? .waitingForRoom : .time
         }
     }
 
@@ -394,15 +399,29 @@ public enum RowStatus {
 
     /// The words, as the Mac says them: "Needs you" whether it's a question
     /// or a permission (the thread says which), "Working", "Failed".
-    public static func text(_ thread: PhoneThread, now: Date) -> String {
-        switch kind(thread) {
+    public static func text(_ thread: PhoneThread, now: Date, calendar: Calendar = .current) -> String {
+        switch kind(thread, now: now) {
         case .needsYou: "Needs you"
         case .working: "Working"
         case .failed: "Failed"
+        case .waitingForRoom:
+            if let until = thread.waitingForRoom.flatMap({ ISODate.parse($0.until) }) {
+                until > now ? "Waiting · \(RelativeTime.clock(until, now: now, calendar: calendar))" : "Waiting · soon"
+            } else {
+                "Waiting for room"
+            }
         case .waitingForConnection: "Waiting for connection"
         case .stopped: "Stopped"
-        case .time: thread.woke != nil ? "Woke up" : RelativeTime.short(thread.lastActivityAt, now: now)
+        case .time: thread.woke != nil ? "Woke up" : RelativeTime.short(thread.lastActivityAt, now: now, calendar: calendar)
         }
+    }
+
+    /// The transcript footer when a thread is waiting for usage room to reset.
+    public static func waitingForRoomBanner(_ thread: PhoneThread, now: Date, calendar: Calendar = .current) -> String {
+        if let until = thread.waitingForRoom.flatMap({ ISODate.parse($0.until) }), until > now {
+            return "Waiting for usage room. Carries on \(RelativeTime.clock(until, now: now, calendar: calendar)), or send a message to try now."
+        }
+        return "Waiting for usage room. Carries on by itself once there's room."
     }
 
     /// How long a running turn has been going, where the time would be:

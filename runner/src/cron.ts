@@ -132,7 +132,7 @@ function formatter(zone: string): Intl.DateTimeFormat {
   return f;
 }
 
-export function wallAt(ms: number, zone: string): Wall {
+function wallAt(ms: number, zone: string): Wall {
   const parts: Record<string, number> = {};
   let bc = false;
   for (const p of formatter(zone).formatToParts(new Date(ms))) {
@@ -164,7 +164,7 @@ function offsetAt(ms: number, zone: string): number {
 // The first instant at or after this wall time in the zone. A wall time
 // skipped by a daylight-saving jump comes out as the first minute after the
 // jump; one that happens twice comes out as the first of the two.
-export function instantOf(w: Wall, zone: string): number {
+function instantOf(w: Wall, zone: string): number {
   const target = wallMs(w);
   // Zones change offset at most once in a day, so the offsets half a day
   // either side are the only two this wall time can be in.

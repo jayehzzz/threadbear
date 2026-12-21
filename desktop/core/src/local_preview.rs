@@ -209,7 +209,9 @@ pub struct Site {
     /// The folder, held open for the site's life: every read starts here, so
     /// the folder being moved or swapped for a link later changes nothing.
     #[cfg(unix)]
-    root_fd: std::os::fd::OwnedFd,
+    root_fd: Option<std::os::fd::OwnedFd>,
+    /// A hosted copy has its bytes in memory and no folder to read.
+    html: Option<Arc<[u8]>>,
 }
 
 impl Site {
@@ -250,7 +252,8 @@ impl Site {
                 budget: Mutex::default(),
                 facts: Mutex::default(),
                 cache: Mutex::default(),
-                root_fd,
+                root_fd: Some(root_fd),
+                html: None,
             })
         }
         #[cfg(not(unix))]
@@ -258,6 +261,27 @@ impl Site {
             let _ = (root, page, page_digest);
             None
         }
+    }
+
+    /// A single hosted page. It has no access to files on this machine.
+    pub fn from_html(html: String) -> Option<Site> {
+        if html.is_empty() || html.len() as u64 > MAX_PUBLISH_BYTES {
+            return None;
+        }
+        let page = "index.html".to_owned();
+        Some(Site {
+            root: PathBuf::new(),
+            allowed: Mutex::new((HashSet::from([page.clone()]), page.len())),
+            page,
+            page_digest: Some(digest(html.as_bytes())),
+            page_only: true,
+            budget: Mutex::default(),
+            facts: Mutex::default(),
+            cache: Mutex::default(),
+            #[cfg(unix)]
+            root_fd: None,
+            html: Some(html.into_bytes().into()),
+        })
     }
 
     /// A live page's site: its own bytes, while they're `page_digest`, and
@@ -355,7 +379,22 @@ impl Site {
             budget.bytes = bytes;
             true
         };
-        let (data, stamp) = self.read(&parts, admit)?;
+        let (data, stamp) = if let Some(html) = &self.html {
+            // The site's one immutable file still counts against its normal budget.
+            let stamp = Stamp {
+                dev: 0,
+                ino: 0,
+                len: html.len() as u64,
+                mtime: (0, 0),
+                ctime: (0, 0),
+            };
+            if !is_page || !admit(&stamp) {
+                return None;
+            }
+            (html.clone(), stamp)
+        } else {
+            self.read(&parts, admit)?
+        };
         let dir = relative.rsplit_once('/').map_or("", |(d, _)| d);
         let scanned = SCANNED_EXTENSIONS.contains(&ext.as_str());
         let (utf8, needs_scan) = if is_page || scanned {
@@ -439,7 +478,7 @@ impl Site {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
         let (name, folders) = parts.split_last()?;
         let mut held: Vec<OwnedFd> = vec![];
-        let mut dir = self.root_fd.as_raw_fd();
+        let mut dir = self.root_fd.as_ref()?.as_raw_fd();
         for part in folders {
             let c = std::ffi::CString::new(part.as_bytes()).ok()?;
             // SAFETY: `dir` is either root_fd or an fd in `held`, both open for

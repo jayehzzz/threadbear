@@ -1,0 +1,75 @@
+{
+  "release": "2026-12-14",
+  "highlights": [
+    {
+      "audience": "public",
+      "kind": "added",
+      "title": "Persistent mode for Codex",
+      "text": "On supported Codex models, turn on Persistent mode below the effort levels in the model picker. Codex can work for hours on this thread, using your allowance as it goes.",
+      "media": {
+        "type": "clip",
+        "src": "persistent.mp4",
+        "poster": "persistent.webp",
+        "alt": "Persistent mode switches on under GPT-6.3-Astra. The model button now says Persistent.",
+        "width": 1350,
+        "height": 860
+      }
+    },
+    {
+      "audience": "public",
+      "kind": "changed",
+      "title": "See what each answer does",
+      "text": "When an agent asks you to choose, each answer now has its own row explaining what happens if you pick it. Click a row to tick it.",
+      "media": {
+        "type": "clip",
+        "src": "answers.mp4",
+        "poster": "answers.webp",
+        "alt": "A Decision needed card explains three ways to handle missing names in an invoice export. A tick appears beside Check the PDFs.",
+        "width": 1010,
+        "height": 624
+      }
+    },
+    {
+      "audience": "public",
+      "kind": "changed",
+      "title": "Your pool can switch models",
+      "text": "If no login in the pool has room for the model you picked, the thread now carries on with another model. It tries the same provider first.",
+      "media": {
+        "type": "clip",
+        "src": "pool.mp4",
+        "poster": "pool.webp",
+        "alt": "An Opus thread hits its weekly limit. A note says it’s moved to Codex, which finishes checking the uploader.",
+        "width": 1376,
+        "height": 736
+      }
+    },
+    {
+      "audience": "public",
+      "kind": "fixed",
+      "title": "Codex updates again",
+      "text": "Threadbear’s copy of Codex was stuck on an older version. You can now pick GPT-6.3-Astra if your login offers it.",
+      "media": {
+        "type": "clip",
+        "src": "astra.mp4",
+        "poster": "astra.webp",
+        "alt": "The Codex model picker opens. The model below the message box changes from GPT-6.1-Sol to GPT-6.3-Astra.",
+        "width": 1344,
+        "height": 812
+      }
+    }
+  ],
+  "added": [
+    "On iPhone, the inbox now shows when a thread is waiting for a usage limit to reset, with the time if it’s known."
+  ],
+  "changed": [
+    "Scheduled threads in a pool can switch models by default too. Ask the agent to stick to one model if the schedule needs it.",
+    "On iPhone, a thread that lost its connection now tells you it’ll carry on when the connection returns.",
+    "A helper on another Mac now archives itself once it’s reported back and has nothing left for you."
+  ],
+  "fixed": [
+    "Hitting Claude’s weekly limit for Fable no longer blocks other models on the same login.",
+    "If Claude doesn’t give a reset time, threads that have to wait for a specific model now retry on their own.",
+    "A thread could still say it was waiting after a background job finished. Threadbear now asks the agent for an update if it stays silent.",
+    "Automatic notes sent to a thread on another machine could look like messages from you."
+  ]
+}

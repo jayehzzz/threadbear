@@ -24,6 +24,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.mikerosoft.threadbear.android.ui.InboxScreen
 import com.mikerosoft.threadbear.android.ui.NewThreadScreen
+import com.mikerosoft.threadbear.android.ui.NotesStartOpen
 import com.mikerosoft.threadbear.android.ui.RunnerOrderScreen
 import com.mikerosoft.threadbear.android.ui.SettingsScreen
 import com.mikerosoft.threadbear.android.ui.LocalPageForward
@@ -84,6 +85,7 @@ class MainActivity : ComponentActivity() {
             val url = intent?.getStringExtra("parityUrl")
             val token = intent?.getStringExtra("parityToken")
             if (url != null && token != null) model.pairForParity(url, token)
+            if (intent?.getBooleanExtra("notesOpen", false) == true) NotesStartOpen.on = true
         }
         Push.validThreadId(intent?.getStringExtra("threadId"))?.let { openThread.value = it }
     }

@@ -1,9 +1,7 @@
 //! The inline project brief shown for each project in a normal thread's
 //! Highlights pane: the project's live state, open questions and tasks
-//! (coordinator tasks/decisions plus open `Needs you` asks from other open
+//! (the project's own tasks plus open `Needs you` asks from other open
 //! threads in the project), and other open threads in the project.
-use crate::coordinators::tasks::{Kind as TaskKind, Owner, State as TaskState, StatusBucket};
-use crate::coordinators::{Coordinator, TaskState as LegacyTaskState};
 use crate::inbox::ThreadSummary;
 use crate::projects::{self, Project};
 use crate::sidebar::{preview_plain, relative_short};
@@ -22,19 +20,11 @@ pub const STATE_PREVIEW_LINES: usize = 2;
 pub enum BriefUrgency {
     NeedsYou,
     Working,
-    Ready,
     Waiting,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BriefTarget {
-    CoordinatorTask {
-        project_id: String,
-        task_id: String,
-    },
-    CoordinatorHome {
-        project_id: String,
-    },
     Thread {
         thread_id: String,
     },
@@ -73,9 +63,6 @@ pub struct BriefThread {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectBrief {
-    pub has_coordinator: bool,
-    pub has_task_board: bool,
-    pub coordinator_open_tasks: usize,
     /// The project's own open tasks (projectTasks experiment), when on.
     pub project_tasks_open: Option<usize>,
     pub state: Option<String>,
@@ -87,7 +74,6 @@ pub struct ProjectBrief {
 impl ProjectBrief {
     pub fn build<'a, Tz: TimeZone>(
         project: Option<&Project>,
-        coordinator: Option<&Coordinator>,
         current_thread_id: &str,
         threads: impl IntoIterator<Item = &'a ThreadSummary>,
         now: &DateTime<Tz>,
@@ -105,8 +91,6 @@ impl ProjectBrief {
                 .map(|at| format!("Updated {}", projects::ago(at, now)))
         });
 
-        let coord_thread_id = coordinator.map(|c| c.thread_id.as_str());
-        let mut coord_thread: Option<&ThreadSummary> = None;
         let mut project_threads: Vec<&ThreadSummary> = Vec::new();
         let mut seen = HashSet::new();
 
@@ -114,12 +98,7 @@ impl ProjectBrief {
         // sorting, so large thread lists (1,000+ archived/unrelated threads)
         // never parse timestamps or sort threads outside this project.
         for thread in threads {
-            if coord_thread_id == Some(thread.id.as_str()) {
-                coord_thread = Some(thread);
-                continue;
-            }
             if thread.id == current_thread_id
-                || thread.is_coordinator()
                 || thread.is_archived()
                 || (thread.snoozed(now_ms) && !thread.waiting_on_work())
                 || !thread.projects.iter().flatten().any(|m| m.id == project.id)
@@ -129,9 +108,6 @@ impl ProjectBrief {
             }
             project_threads.push(thread);
         }
-
-        let (items, has_task_board, coordinator_open_tasks) =
-            collect_coordinator_items(project, coordinator, coord_thread);
 
         project_threads.sort_by_cached_key(|t| (std::cmp::Reverse(t.activity_ms()), t.id.as_str()));
         let mut thread_needs: Vec<BriefItem> = Vec::new();
@@ -150,7 +126,7 @@ impl ProjectBrief {
                 .iter()
                 .flatten()
                 .filter(|a| a.ticked != Some(true))
-                .map(|a| preview_plain(&a.action))
+                .map(|a| preview_plain(a.preview_words()))
                 .filter(|s| !s.is_empty())
                 .collect();
 
@@ -214,33 +190,13 @@ impl ProjectBrief {
             }
         }
 
-        // Keep NeedsYou coordinator items first, then other threads' NeedsYou
-        // items, then Working / Ready / Waiting coordinator items.
-        let mut merged: Vec<BriefItem> = Vec::with_capacity(items.len() + thread_needs.len());
-        let mut rest: Vec<BriefItem> = Vec::new();
-        for item in items {
-            if item.urgency == BriefUrgency::NeedsYou {
-                merged.push(item);
-            } else {
-                rest.push(item);
-            }
-        }
-        merged.extend(thread_needs);
-        rest.sort_by_key(|item| item.urgency);
-        merged.extend(rest);
-        // Open questions first, each group keeping its order.
-        merged.sort_by_key(|item| !item.question);
-
         running_threads.extend(idle_threads);
 
         Self {
-            has_coordinator: coordinator.is_some(),
-            has_task_board,
-            coordinator_open_tasks,
             project_tasks_open: None,
             state,
             state_updated,
-            items: merged,
+            items: thread_needs,
             open_threads: running_threads,
         }
     }
@@ -271,12 +227,6 @@ impl ProjectBrief {
         use crate::project_tasks::{open_rows, Status, ThreadLive};
         let rows = open_rows(tasks, &thread);
         self.project_tasks_open = Some(tasks.iter().filter(|t| !t.state.closed()).count());
-        // A coordinator's board has moved into these (coordinator-board-move.ts),
-        // so its own rows would show each task twice.
-        self.items
-            .retain(|item| !matches!(item.target, BriefTarget::CoordinatorTask { .. }));
-        self.coordinator_open_tasks = 0;
-        self.has_task_board = false;
         let live_needs_threads: HashSet<String> = self
             .items
             .iter()
@@ -383,10 +333,7 @@ impl ProjectBrief {
             parts.push(format!("{} open", self.open_threads.len()));
         }
         if parts.is_empty() {
-            if self.coordinator_open_tasks > 0 {
-                let n = self.coordinator_open_tasks;
-                parts.push(format!("{n} task{}", if n == 1 { "" } else { "s" }));
-            } else if !self.items.is_empty() {
+            if !self.items.is_empty() {
                 parts.push(format!("{} open", self.items.len()));
             } else if links_count > 0 {
                 parts.push(links_count.to_string());
@@ -431,140 +378,6 @@ pub fn preview_state_text(text: &str, max_chars: usize, max_lines: usize) -> (St
     (format!("{trimmed}…"), true)
 }
 
-fn collect_coordinator_items(
-    project: &Project,
-    coordinator: Option<&Coordinator>,
-    coord_thread: Option<&ThreadSummary>,
-) -> (Vec<BriefItem>, bool, usize) {
-    let Some(coord) = coordinator else {
-        return (Vec::new(), false, 0);
-    };
-    let mut items = Vec::new();
-    if let Some(board) = coord.task_board.as_deref() {
-        for task in board.active_pulse() {
-            let (urgency, tag) = match task.status_bucket() {
-                StatusBucket::NeedsYou => (BriefUrgency::NeedsYou, "You →".to_owned()),
-                StatusBucket::InProgress if task.state == TaskState::Working => {
-                    (BriefUrgency::Working, "Working".to_owned())
-                }
-                StatusBucket::InProgress if task.state == TaskState::ReadyToClose => {
-                    (BriefUrgency::Ready, "Ready".to_owned())
-                }
-                _ => {
-                    let label = match &task.owner {
-                        Owner::Person { name } => name.clone(),
-                        _ => task.state.label().to_owned(),
-                    };
-                    (BriefUrgency::Waiting, label)
-                }
-            };
-            let note = task
-                .now
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| truncate_chars(s, 96))
-                .or_else(|| {
-                    (urgency == BriefUrgency::NeedsYou && task.kind == TaskKind::Decision)
-                        .then(|| "Coordinator decision · Waiting on your pick".to_owned())
-                });
-            items.push(BriefItem {
-                id: format!("task:{}", task.id),
-                title: task.title.clone(),
-                note,
-                question: task.kind == TaskKind::Decision,
-                urgency,
-                tag,
-                target: BriefTarget::CoordinatorTask {
-                    project_id: project.id.clone(),
-                    task_id: task.id.clone(),
-                },
-            });
-        }
-        return (items, true, board.open_count());
-    }
-
-    // Legacy coordinator without a canonical task board: mirror its open asks,
-    // non-waiting loops, and active helper tasks.
-    if let Some(coord_thread) = coord_thread {
-        for (idx, ask) in coord_thread
-            .asks
-            .iter()
-            .flatten()
-            .filter(|a| a.ticked != Some(true))
-            .enumerate()
-        {
-            let action = preview_plain(&ask.action);
-            if action.is_empty() {
-                continue;
-            }
-            items.push(BriefItem {
-                id: format!("coord-ask:{idx}"),
-                title: action,
-                note: Some("Coordinator · Needs your answer".to_owned()),
-                question: true,
-                urgency: BriefUrgency::NeedsYou,
-                tag: "You →".to_owned(),
-                target: BriefTarget::CoordinatorHome {
-                    project_id: project.id.clone(),
-                },
-            });
-        }
-    }
-    for item in coord
-        .open_loops()
-        .into_iter()
-        .filter(|l| !l.waiting_on_user())
-    {
-        let (urgency, tag) = if item.needs_signoff() {
-            (BriefUrgency::Ready, "Ready".to_owned())
-        } else {
-            (BriefUrgency::Working, "Checking".to_owned())
-        };
-        items.push(BriefItem {
-            id: format!("loop:{}", item.id),
-            title: item.title.clone(),
-            note: item.summary.as_deref().map(|s| truncate_chars(s, 96)),
-            question: false,
-            urgency,
-            tag,
-            target: BriefTarget::CoordinatorHome {
-                project_id: project.id.clone(),
-            },
-        });
-    }
-    for task in coord.tasks.iter().filter(|t| !t.finished()) {
-        let (urgency, tag) = if task.state == LegacyTaskState::Review || task.status == "completed"
-        {
-            (BriefUrgency::Ready, "Review".to_owned())
-        } else {
-            match task.state {
-                LegacyTaskState::Working => (BriefUrgency::Working, "Working".to_owned()),
-                LegacyTaskState::Blocked => (BriefUrgency::NeedsYou, "Blocked".to_owned()),
-                _ => (BriefUrgency::Waiting, "To do".to_owned()),
-            }
-        };
-        let note = task
-            .summary
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| (!task.done_when.trim().is_empty()).then_some(task.done_when.as_str()))
-            .map(|s| truncate_chars(s.trim(), 96));
-        items.push(BriefItem {
-            id: format!("ctask:{}", task.id),
-            title: task.title.clone(),
-            note,
-            question: false,
-            urgency,
-            tag,
-            target: BriefTarget::CoordinatorHome {
-                project_id: project.id.clone(),
-            },
-        });
-    }
-    (items, false, 0)
-}
-
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
@@ -576,11 +389,8 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordinators::tasks::TaskBoard;
     use crate::inbox::{OpenAsk, Project as Membership};
     use chrono::Utc;
-    use serde_json::json;
-    use std::sync::Arc;
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-11-27T12:00:00Z")
@@ -615,59 +425,8 @@ mod tests {
         }
     }
 
-    fn coordinator_with_board(project_id: &str, thread_id: &str) -> Coordinator {
-        let board = TaskBoard::decode(&json!({
-            "workItems": [],
-            "tasks": [
-                {
-                    "id": "t_decision",
-                    "title": "Approve Usage honey pot tooltip wording",
-                    "kind": "decision",
-                    "owner": { "kind": "user" },
-                    "state": "todo",
-                    "needsYou": true
-                },
-                {
-                    "id": "t_working",
-                    "title": "Verify Search Console indexing for /docs",
-                    "kind": "action",
-                    "owner": { "kind": "agent" },
-                    "state": "working",
-                    "now": "Helper checking sitemap status"
-                },
-                {
-                    "id": "t_ready",
-                    "title": "Preview-before-coding local recipe",
-                    "kind": "action",
-                    "owner": { "kind": "agent" },
-                    "state": "ready_to_close",
-                    "now": "Saved to ~/ThreadbearThreads/recipes"
-                },
-                {
-                    "id": "t_done",
-                    "title": "Already finished",
-                    "kind": "action",
-                    "owner": { "kind": "agent" },
-                    "state": "done"
-                }
-            ]
-        }))
-        .unwrap();
-        Coordinator {
-            project_id: project_id.into(),
-            thread_id: thread_id.into(),
-            state: crate::coordinators::State::Active,
-            charter: String::new(),
-            interests: vec![],
-            tasks: vec![],
-            loops: vec![],
-            task_board: Some(Arc::new(board)),
-            updated_at: "2026-11-27T11:50:00Z".into(),
-        }
-    }
-
     #[test]
-    fn merges_coordinator_tasks_thread_asks_and_open_threads_cleanly() {
+    fn merges_thread_asks_and_open_threads_cleanly() {
         let now = now();
         let fourteen_min_ago = now.timestamp_millis() - 14 * 60 * 1000;
         let proj = project(
@@ -676,7 +435,6 @@ mod tests {
             "27 Nov Mac release is live.",
             Some(fourteen_min_ago),
         );
-        let coord = coordinator_with_board("p_tb", "t_coord");
 
         let current = thread(
             "t_current",
@@ -684,11 +442,6 @@ mod tests {
             "p_tb",
             "2026-11-27T11:59:00Z",
         );
-        let coord_thread = ThreadSummary {
-            coordinator_project_id: Some("p_tb".into()),
-            ..thread("t_coord", "Threadbear", "p_tb", "2026-11-27T11:58:00Z")
-        };
-
         let mut ask_thread = thread(
             "t_ask",
             "Thread stuck in Running after quota",
@@ -719,7 +472,7 @@ mod tests {
         );
         let idle_older = thread(
             "t_idle_old",
-            "Monitoring Coordinators",
+            "Monitoring the nightly run",
             "p_tb",
             "2026-11-27T10:00:00Z",
         );
@@ -733,11 +486,9 @@ mod tests {
 
         let brief = ProjectBrief::build(
             Some(&proj),
-            Some(&coord),
             "t_current",
             [
                 &current,
-                &coord_thread,
                 &ask_thread,
                 &running,
                 &idle_older,
@@ -749,50 +500,27 @@ mod tests {
             &now,
         );
 
-        assert!(brief.has_coordinator);
-        assert!(brief.has_task_board);
-        assert_eq!(brief.coordinator_open_tasks, 3);
         assert_eq!(brief.state.as_deref(), Some("27 Nov Mac release is live."));
         assert_eq!(brief.state_updated.as_deref(), Some("Updated 14m ago"));
 
-        // Items order: NeedsYou coordinator decision, NeedsYou thread ask, Working, Ready.
         let titles: Vec<&str> = brief.items.iter().map(|i| i.title.as_str()).collect();
-        assert_eq!(
-            titles,
-            vec![
-                "Approve Usage honey pot tooltip wording",
-                "Confirm Convex panel production view",
-                "Verify Search Console indexing for /docs",
-                "Preview-before-coding local recipe",
-            ]
-        );
+        assert_eq!(titles, vec!["Confirm Convex panel production view"]);
         assert_eq!(brief.items[0].urgency, BriefUrgency::NeedsYou);
+        assert!(brief.items[0].question);
         assert_eq!(
             brief.items[0].target,
-            BriefTarget::CoordinatorTask {
-                project_id: "p_tb".into(),
-                task_id: "t_decision".into()
-            }
-        );
-        assert_eq!(brief.items[1].urgency, BriefUrgency::NeedsYou);
-        assert_eq!(
-            brief.items[1].target,
             BriefTarget::Thread {
                 thread_id: "t_ask".into()
             }
         );
-        assert!(brief.items[1]
+        assert!(brief.items[0]
             .note
             .as_deref()
             .unwrap_or("")
             .contains("1 ask"));
-        assert_eq!(brief.items[2].urgency, BriefUrgency::Working);
-        let questions: Vec<bool> = brief.items.iter().map(|i| i.question).collect();
-        assert_eq!(questions, vec![true, true, false, false]);
-        assert_eq!(brief.items[3].urgency, BriefUrgency::Ready);
 
         // Open threads: running first, then newest idle first; excludes current,
-        // coordinator, ask_thread (already in items), archived, snoozed, other project.
+        // ask_thread (already in items), archived, snoozed, other project.
         let thread_ids: Vec<&str> = brief.open_threads.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(thread_ids, vec!["t_run", "t_idle_new", "t_idle_old"]);
         assert!(brief.open_threads[0].running);
@@ -802,26 +530,19 @@ mod tests {
 
         assert_eq!(
             brief.collapsed_summary(4).as_deref(),
-            Some("2 waiting · 3 open")
+            Some("1 waiting · 3 open")
         );
 
-        // Once the project's tasks are in, the board has moved into them
-        // (runner coordinator-board-move.ts): its rows go, the thread ask stays.
+        // The project's own tasks join the thread ask.
         let mut brief = brief;
         let tasks = crate::project_tasks::decode_list(&serde_json::json!([
-            { "id": "t_m", "number": 1, "projectId": "p_tb", "type": "task", "title": "Moved from the board", "state": "todo", "threadIds": [], "order": 1 }
+            { "id": "t_m", "number": 1, "projectId": "p_tb", "type": "task", "title": "A task of the project", "state": "todo", "threadIds": [], "order": 1 }
         ]));
         brief.add_project_tasks("p_tb", &tasks, |_| None);
-        assert!(!brief.has_task_board);
-        assert_eq!(brief.coordinator_open_tasks, 0);
         assert!(brief
             .items
             .iter()
-            .all(|i| !matches!(i.target, BriefTarget::CoordinatorTask { .. })));
-        assert!(brief
-            .items
-            .iter()
-            .any(|i| i.title == "Moved from the board"));
+            .any(|i| i.title == "A task of the project"));
         assert!(brief.items.iter().any(|i| i.target
             == BriefTarget::Thread {
                 thread_id: "t_ask".into()
@@ -829,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn non_coordinated_project_still_builds_state_asks_and_open_threads() {
+    fn a_project_builds_state_asks_and_open_threads() {
         let now = now();
         let proj = project("p_mt", "Mikerosoft tools", "Delegate works.", None);
         let mut ask_thread = thread(
@@ -843,8 +564,7 @@ mod tests {
 
         let open = thread("t_open", "Polish agy_usage", "p_mt", "2026-11-27T11:30:00Z");
 
-        let brief = ProjectBrief::build(Some(&proj), None, "t_cur", [&ask_thread, &open], &now);
-        assert!(!brief.has_coordinator);
+        let brief = ProjectBrief::build(Some(&proj), "t_cur", [&ask_thread, &open], &now);
         assert_eq!(brief.state.as_deref(), Some("Delegate works."));
         assert_eq!(brief.state_updated, None);
         assert_eq!(brief.items.len(), 1);
@@ -874,7 +594,7 @@ mod tests {
             t.needs_you = true;
             threads.push(t);
         }
-        let brief = ProjectBrief::build(Some(&proj), None, "t_cur", threads.iter(), &now);
+        let brief = ProjectBrief::build(Some(&proj), "t_cur", threads.iter(), &now);
         assert!(brief.items.iter().all(|i| i.question));
         let (shown, more) = brief.shown_items(false);
         assert_eq!(shown.len(), ITEM_LIMIT + 2);
@@ -885,7 +605,7 @@ mod tests {
     fn project_tasks_join_as_one_line_rows_questions_first() {
         let now = now();
         let proj = project("p_t", "Tasks", "", None);
-        let mut brief = ProjectBrief::build(Some(&proj), None, "t_cur", std::iter::empty(), &now);
+        let mut brief = ProjectBrief::build(Some(&proj), "t_cur", std::iter::empty(), &now);
         let tasks = crate::project_tasks::decode_list(&serde_json::json!([
             { "id": "t_a", "number": 1, "projectId": "p_t", "type": "task", "title": "Ship it", "state": "doing", "threadIds": ["th_1"], "order": 1 },
             { "id": "t_b", "number": 2, "projectId": "p_t", "type": "question", "title": "Which way?", "state": "todo", "threadIds": [], "order": 2 },
@@ -932,7 +652,7 @@ mod tests {
             ticked: Some(false),
             ..Default::default()
         }]);
-        let mut brief = ProjectBrief::build(Some(&proj), None, "t_cur", [&ask_thread], &now);
+        let mut brief = ProjectBrief::build(Some(&proj), "t_cur", [&ask_thread], &now);
         let tasks = crate::project_tasks::decode_list(&serde_json::json!([
             { "id": "t_dup", "number": 1, "projectId": "p_t", "type": "question", "title": "Keep the email watcher running?", "state": "todo", "threadIds": ["th_ask"], "order": 1 },
             { "id": "t_run", "number": 2, "projectId": "p_t", "type": "question", "title": "Accept higher memory?", "state": "todo", "threadIds": ["th_run"], "order": 2 },

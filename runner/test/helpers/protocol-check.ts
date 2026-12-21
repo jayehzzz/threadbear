@@ -8,7 +8,7 @@ type Obj = Record<string, any>;
 
 const TOOL_KINDS = ['command', 'read', 'edit', 'write', 'search', 'web', 'mcp', 'task', 'todo', 'image', 'other'];
 const STATUSES = ['idle', 'starting', 'running', 'waiting', 'error', 'stopped'];
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const PROVIDERS = ['claude', 'codex'];
 const ERROR_KINDS = ['usageLimit', 'contextWindow', 'auth'];
 const WINDOW_KINDS = ['five_hour', 'weekly', 'weekly_model', 'daily', 'monthly', 'allowance', 'other'];
@@ -316,7 +316,8 @@ export function checkSummary(t: Obj): string[] {
     const ok = l && Number.isInteger(l.seq) && isIso(l.at) && Array.isArray(l.ends) &&
       l.ends.every((e: any) => ['unlanded', 'uncommitted', 'unpushed', 'unmerged', 'thread', 'running', 'scheduled'].includes(e.kind) && isStr(e.text) &&
         (e.threadId === undefined || isStr(e.threadId)) && (e.at === undefined || isIso(e.at)) &&
-        Object.keys(e).every((k) => ['kind', 'text', 'threadId', 'at'].includes(k))) &&
+        ['url', 'label', 'after'].every((k) => e[k] === undefined || isStr(e[k])) &&
+        Object.keys(e).every((k) => ['kind', 'text', 'threadId', 'at', 'url', 'label', 'after'].includes(k))) &&
       Object.keys(l).every((k) => ['seq', 'ends', 'at'].includes(k));
     if (!ok) problems.push('looseEnds');
   }
@@ -364,7 +365,8 @@ function checkUsage(u: Obj): string[] {
     }
   }
   if (!isIso(u.readAt)) problems.push('usage.readAt');
-  if (u.source !== 'tokenStats' && u.source !== 'live') problems.push('usage.source');
+  if (u.source !== 'tokenStats' && u.source !== 'live' && u.source !== 'shared') problems.push('usage.source');
+  if (u.spendLimitUntil !== undefined && !isIso(u.spendLimitUntil)) problems.push('usage.spendLimitUntil');
   for (const k of ['stale', 'blocked']) if (u[k] !== undefined && typeof u[k] !== 'boolean') problems.push(`usage.${k}`);
   if (u.notice !== undefined && !isStr(u.notice)) problems.push('usage.notice');
   return problems;
@@ -417,7 +419,7 @@ export function checkPanel(p: Obj): string[] {
   if (p.kind === 'url' && !isStr(p.url)) problems.push('url (required for kind url)');
   for (const k of ['url', 'note', 'projectId', 'icon', 'iconFile', 'summary']) if (p[k] !== undefined && !isStr(p[k])) problems.push(k);
   if (p.badge !== undefined && !(Number.isInteger(p.badge) && p.badge > 0)) problems.push('badge');
-  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).length === 2)) problems.push('convex');
+  if (p.convex !== undefined && !(isStr(p.convex?.deployment) && isStr(p.convex?.deploymentUrl) && Object.keys(p.convex).every((k) => ['deployment', 'deploymentUrl', 'team', 'project'].includes(k) && isStr(p.convex[k])))) problems.push('convex');
   const allowed = new Set(['id', 'title', 'kind', 'url', 'icon', 'iconFile', 'patch', 'projectId', 'note', 'badge', 'summary', 'convex', 'from']);
   for (const k of Object.keys(p)) if (!allowed.has(k)) problems.push(`unexpected field ${k}`);
   return problems;

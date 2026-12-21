@@ -74,7 +74,7 @@ import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
   endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
-  askWhenFromTool,
+  ANSWER_DESCRIPTION_REQUIRED, APPROVAL_CHOICES_REQUIRED, askWhenFromTool, isMissingApprovalChoices,
 } from './needs.ts';
 
 export const REPLY_FIELDS = [
@@ -88,7 +88,7 @@ export type ReplyFields = Pick<Turn, ReplyField>;
 type PhaseFlags = Pick<Turn, 'tookEndTurn' | 'ended' | 'replyAfter' | 'cardReopened' | 'replyRewrite' | 'yielding' | 'owedReply' | 'finalTexts'>;
 
 // The agent's latest end_turn call.
-export type Call = {
+type Call = {
   input?: Record<string, unknown>; // endTurn: its arguments, as they stand
   before?: Record<string, unknown>; // endTurnBefore: the ones it replaced, until its result says whether it did
   by?: Turn['endTurnBy']; // the least access the thread had at any call this turn
@@ -96,7 +96,7 @@ export type Call = {
 };
 
 // What the turn has said.
-export type Said = {
+type Said = {
   lastText?: string; // its latest own text, or the summary bullets
   narrationItem?: string; // that text was only a narration block's summary
   summarized?: true; // end_turn's bullets are in the events as its reply
@@ -268,8 +268,15 @@ export function turnNeeds(turn: ReplyFields & Pick<Turn, 'command'>): (Needs & {
 export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
   if (s.kind === 'odd') return no(`the turn's end_turn fields fit no phase (${JSON.stringify(s.flags)})`);
   switch (e.kind) {
-    case 'call':
-      return ok({ ...s, call: { input: e.input, before: s.call.input, by: e.by, itemId: e.itemId } });
+    case 'call': {
+      // Overlapping calls can arrive before either refusal. Never save an
+      // incomplete set of options as the next call's fallback.
+      // A saved task may have supplied an accepted card's choices.
+      const incomplete = hasUndescribedOptions(s.call.input) ||
+        (s.kind === 'working' && needsFromTool(s.call.input)?.asks?.some(isMissingApprovalChoices));
+      const before = incomplete ? s.call.before : s.call.input;
+      return ok({ ...s, call: { input: e.input, before, by: e.by, itemId: e.itemId } });
+    }
     case 'result':
       // Only the latest call's result says anything — except an ACP nextPrompt
       // unread refusal, whose steer() may have cleared endTurnCall while the
@@ -317,6 +324,12 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
   }
 }
 
+function hasUndescribedOptions(input?: Record<string, unknown>): boolean {
+  return Array.isArray(input?.asks) && input.asks.some((ask) =>
+    Array.isArray(ask?.options) && ask.options.some((option: unknown) =>
+      !option || typeof option !== 'object' || !('does' in option) || typeof option.does !== 'string' || !option.does.trim()));
+}
+
 function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, { kind: 'result' }>): ReplyMove {
   const r = { ok: e.ok, text: e.text };
   const took = s.kind !== 'working' && s.kind !== 'yielding';
@@ -324,6 +337,11 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   // prompt without replying so the queued message runs next. Enter yielding
   // so any closing stub text it writes ("Yielding to read...") is dropped.
   if (!e.ok && endTurnRefusedUnreadNextPrompt(r) && !took) return ok({ kind: 'yielding', call: { ...s.call, input: s.call.before }, said: s.said });
+  // A first refusal can otherwise become the fallback card. Check the raw
+  // options too, since some providers give only a generic validation error.
+  if (!e.ok && (e.text.includes(APPROVAL_CHOICES_REQUIRED) || e.text.includes(ANSWER_DESCRIPTION_REQUIRED) || hasUndescribedOptions(s.call.input))) {
+    return ok({ ...s, call: { ...s.call, input: s.call.before } });
+  }
   // A refused repeat changes nothing: its archive once took effect under a
   // result saying it hadn't. Nor any refusal after one it took (a bad snooze
   // on a repeat once turned an ask into Done), nor one refused for a message

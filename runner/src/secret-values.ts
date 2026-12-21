@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { nameHoldsSecret } from './redaction.ts';
 import { hasLineBreak, hasUrlCredentials, isSpace, lastLineBreakIn, stripEnvComment } from './linear-text.ts';
+import { ownFolder } from './secrets.ts';
 
 export const REFRESH_MS = 5 * 60_000;
 // A value shorter than this is too likely to be an ordinary word, and masking
@@ -183,6 +184,8 @@ type Source = { stamp: string; values: string[]; owner: string };
 
 export class KnownValues {
   private secretsDir?: string;
+  // ask_secret's answers (config.ts paths.answers), kept like secrets/asked's.
+  private answersDir?: string;
   private env: NodeJS.ProcessEnv;
   private home: string;
   private now: () => number;
@@ -207,8 +210,9 @@ export class KnownValues {
   private lookInFolders: boolean;
   private folderMs: number;
 
-  constructor(opts: { secretsDir?: string; env?: NodeJS.ProcessEnv; home?: string; now?: () => number; onError?: (what: string) => void; folders?: boolean; folderMs?: number } = {}) {
+  constructor(opts: { secretsDir?: string; answersDir?: string; env?: NodeJS.ProcessEnv; home?: string; now?: () => number; onError?: (what: string) => void; folders?: boolean; folderMs?: number } = {}) {
     this.secretsDir = opts.secretsDir;
+    this.answersDir = opts.answersDir;
     // Tests that check what's read, not how fast, give it longer: a busy
     // check host took over 5 s on 600 small files (7 Nov).
     this.folderMs = opts.folderMs ?? FOLDER_MS;
@@ -224,7 +228,20 @@ export class KnownValues {
   }
 
   get count(): number {
-    return new Set([...this.sticky, ...[...this.sources.values()].flatMap((s) => s.values)]).size;
+    return this.values().length;
+  }
+
+  // Every value it masks now, for a worker thread's own copy (`adopt`): the
+  // thread index scrubs off the main thread (archive-worker.ts). In memory only.
+  values(): string[] {
+    return [...new Set([...this.sticky, ...[...this.sources.values()].flatMap((s) => s.values)])];
+  }
+
+  // Masks exactly these from now on, as another copy's `values()` gave them.
+  adopt(values: string[]): void {
+    this.sticky = new Set(values);
+    this.sources.clear();
+    this.pattern = undefined;
   }
 
   // A value just learned for certain: an answer to ask_secret, the moment it's
@@ -283,6 +300,14 @@ export class KnownValues {
     return true;
   }
 
+  // Whether mask() is right for this folder now: looked through, and it
+  // answered. One never looked through (home, an external drive) only
+  // ever has the shape rules, as everywhere else.
+  folderRead(dir: string): boolean {
+    if (!this.lookInFolders || !this.folders.has(dir)) return true;
+    return this.folders.get(dir) !== -Infinity && !this.unreadFolders.has(dir);
+  }
+
   // Folders that didn't answer in time on the last look: stuck disks, say. Only
   // the shape rules cover what's in those, and `tb status` says so.
   get unread(): number {
@@ -291,7 +316,7 @@ export class KnownValues {
 
   // At most every REFRESH_MS, or sooner for a new folder (noteFolder).
   refreshIfDue(): void {
-    if ((this.secretsDir || this.folders.size) && this.now() - this.lastRefresh >= REFRESH_MS) void this.refresh();
+    if ((this.secretsDir || this.answersDir || this.folders.size) && this.now() - this.lastRefresh >= REFRESH_MS) void this.refresh();
   }
 
   refresh(): Promise<void> {
@@ -313,6 +338,13 @@ export class KnownValues {
       this.owner = this.secretsDir;
       lookedIn.add(this.owner);
       await this.lookInSecrets(this.secretsDir, 0);
+    }
+    // Only a folder of this account's own (not a link to elsewhere), and only
+    // its answer files: it sits beside the data folder, not in it.
+    if (this.answersDir && ownFolder(this.answersDir, false)) {
+      this.owner = this.answersDir;
+      lookedIn.add(this.owner);
+      await this.lookInSecrets(this.answersDir, 3, true);
     }
     const due = [...this.folders.entries()].filter(([d, at]) => at === -Infinity || (started - at >= REFRESH_MS && !this.onceOnly.has(d))).map(([d]) => d);
     for (const dir of due) {
@@ -341,7 +373,7 @@ export class KnownValues {
     }
   }
 
-  private async lookInSecrets(dir: string, depth: number): Promise<void> {
+  private async lookInSecrets(dir: string, depth: number, answers = false): Promise<void> {
     let entries;
     try {
       entries = await fsp.readdir(dir, { withFileTypes: true });
@@ -352,9 +384,9 @@ export class KnownValues {
       const file = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (depth < 3) await this.lookInSecrets(file, depth + 1);
-      } else if (e.isFile() && !e.name.endsWith('.host') && !e.name.endsWith('.askpass') && !e.name.endsWith('.pub')) {
+      } else if (e.isFile() && (!answers || /^[0-9a-f]{32}$/.test(e.name)) && !e.name.endsWith('.host') && !e.name.endsWith('.askpass') && !e.name.endsWith('.pub')) {
         // Answers to ask_secret outlive their file.
-        const sticky = path.basename(dir) === 'asked';
+        const sticky = answers || path.basename(dir) === 'asked';
         await this.readSource(file, (text) => valuesOfSecretFile(file, text), sticky);
       }
     }
@@ -455,6 +487,30 @@ export class KnownValues {
       });
     this.pattern = list.length ? new RegExp(list.join('|'), 'g') : null;
     return this.pattern;
+  }
+
+  // A piece of a longer text, as mask() would do it in place: also a value
+  // that runs on into `before` or `after` (the text either side of the
+  // piece), which on its own it would only show half of.
+  maskBetween(text: string, before: string, after: string): string {
+    const re = this.compiled();
+    if (!re || (!before && !after)) return this.mask(text);
+    const lo = before.length;
+    const hi = lo + text.length;
+    let head = 0;
+    let tail = text.length;
+    for (const m of (before + text + after).matchAll(re)) {
+      const end = m.index + m[0].length;
+      if (m.index < lo && end > lo) head = Math.max(head, Math.min(end, hi) - lo);
+      if (m.index < hi && end > hi) tail = Math.min(tail, Math.max(m.index, lo) - lo);
+    }
+    // The last piece: a value cut off at the very end that started in the one before.
+    if (!after && before) {
+      const cut = this.cutOff(before + text);
+      if (cut && cut[0] < lo) head = Math.max(head, Math.min(cut[1], hi) - lo);
+    }
+    if (head >= tail) return head || tail < text.length ? '[REDACTED]' : this.mask(text);
+    return `${head ? '[REDACTED]' : ''}${this.mask(text.slice(head, tail))}${tail < text.length ? '[REDACTED]' : ''}`;
   }
 
   mask(text: string): string {

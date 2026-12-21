@@ -17,16 +17,17 @@ import * as Icon from './icons';
 
 export function ProjectTasks({ token, runnerId, projectId, threads }: { token: string; runnerId: string; projectId: string; threads: Row[] }) {
   const live = useLiveQuery(api.phone.projectTasks, { token, runnerId, projectId });
-  const setState = useMutation(api.phone.setTaskState);
+  return <TaskList token={token} runnerId={runnerId} projectId={projectId} threads={threads} live={live} />;
+}
+
+function TaskList({ token, runnerId, projectId, threads, live }: { token: string; runnerId: string; projectId: string; threads: Row[]; live?: ProjectTask[] }) {
   const createTask = useMutation(api.phone.createTask);
   const me = useQuery(api.phone.me, { token });
   const [draft, setDraft] = useState('');
   const [adding, setAdding] = useState<readonly Adding[]>([]);
   const nextKey = useRef(0);
-  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
-  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const { ticks, sending, problem, setProblem, tick } = useTicks(token, runnerId);
   const [closedOpen, setClosedOpen] = useState(false);
-  const [problem, setProblem] = useState<string>();
   const canAdd = canAddTasks(me?.apiVersion);
   // Still loading, or nothing yet on a backend too old to add one (or the
   // experiment off there): no section at all.
@@ -38,37 +39,6 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
     return t ? threadLive(t) : undefined;
   });
   const open = tasks.filter((t) => !isClosed(t.state)).length;
-
-  const tick = (t: ProjectTask) => {
-    const state = nextState(t);
-    setProblem(undefined);
-    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
-    setSending((s) => new Set(s).add(t.id));
-    const undo = () =>
-      setTicks((m) => {
-        const next = new Map(m);
-        next.delete(t.id);
-        return next;
-      });
-    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
-      .then((r) => {
-        if (r === null) {
-          undo();
-          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
-        }
-      })
-      .catch((e: unknown) => {
-        undo();
-        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
-      })
-      .finally(() =>
-        setSending((s) => {
-          const next = new Set(s);
-          next.delete(t.id);
-          return next;
-        }),
-      );
-  };
 
   const add = () => {
     const title = cleanTitle(draft);
@@ -201,10 +171,50 @@ export function ProjectTasks({ token, runnerId, projectId, threads }: { token: s
   );
 }
 
+// Ticking a task off, or opening it again: shown at once, rolled back with a
+// short note if it's refused.
+export function useTicks(token: string, runnerId: string) {
+  const setState = useMutation(api.phone.setTaskState);
+  const [ticks, setTicks] = useState<ReadonlyMap<string, Tick>>(new Map());
+  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
+  const [problem, setProblem] = useState<string>();
+  const tick = (t: ProjectTask) => {
+    const state = nextState(t);
+    setProblem(undefined);
+    setTicks((m) => new Map(m).set(t.id, { rev: t.rev, state }));
+    setSending((s) => new Set(s).add(t.id));
+    const undo = () =>
+      setTicks((m) => {
+        const next = new Map(m);
+        next.delete(t.id);
+        return next;
+      });
+    setState({ token, runnerId, taskId: t.id, rev: t.rev, state })
+      .then((r) => {
+        if (r === null) {
+          undo();
+          setProblem(`#${t.number} changed meanwhile, so it shows the newer one.`);
+        }
+      })
+      .catch((e: unknown) => {
+        undo();
+        setProblem(`Couldn't change #${t.number}: ${errorText(e)}`);
+      })
+      .finally(() =>
+        setSending((s) => {
+          const next = new Set(s);
+          next.delete(t.id);
+          return next;
+        }),
+      );
+  };
+  return { ticks, sending, problem, setProblem, tick };
+}
+
 // A task's status as a small mark, as the Mac's: an empty ring to do, half
 // filled in progress, a faint ring waiting, filled needing Mike, a tick
 // closed. A question's ring has a "?" in it.
-function Mark({ status, question }: { status: Status; question: boolean }) {
+export function Mark({ status, question }: { status: Status; question: boolean }) {
   if (isClosed(status)) {
     return (
       <span className={`task-mark ${status}`} aria-hidden>

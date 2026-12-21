@@ -36,20 +36,16 @@ export function ago(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
 }
 
-// The preview is the reply's first lines as Markdown; lists show it as
-// plain text.
-export function plain(md: string): string {
-  return md
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s*#{1,6}\s+|^\s*>\s*/gm, '')
-    .replace(/\*\*|__|`/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 // The last part of a folder's path: "acme-web".
 export function folderName(path: string): string {
   return path.replace(/\/+$/, '').split('/').pop() || path;
+}
+
+// A done card's follow-up row as its words: each Markdown link as its
+// words, as the Mac draws them (a PR, thread or task link is a chip there),
+// never the raw [words](address). Escaped brackets in the words come back.
+export function linkWords(text: string): string {
+  return text.replace(/!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)/g, (_, words: string) => words.replace(/\\([[\]])/g, '$1'));
 }
 
 // Markdown as one line of plain text for a link preview, as convex/share.ts
@@ -83,14 +79,33 @@ export function scheduleCard(m: { role: string; origin?: string; text: string })
 
 // The line a message starts with when a schedule or an agent sent it, not
 // Mike (runner/src/protocol.ts AGENT_MESSAGE_PREFIX and schedules.ts; the
-// apps' AgentHeader): a word for who sent it, and the message without it.
-export function sender(m: { role: string; origin?: string; text: string }): { who: string; body: string } | undefined {
+// apps' AgentHeader): who sent it, the message without the header, and the
+// sending thread's title and id when another thread sent it.
+export type MessageSender = {
+  who: string;
+  body: string;
+  kind: 'schedule' | 'agent' | 'move';
+  threadTitle?: string;
+  threadId?: string;
+};
+
+export function sender(m: { role: string; origin?: string; text: string }): MessageSender | undefined {
   if (m.role !== 'user') return undefined;
   const nl = m.text.indexOf('\n');
   const first = (nl < 0 ? m.text : m.text.slice(0, nl)).trim();
   const body = nl < 0 ? '' : m.text.slice(nl + 1).replace(/^\n+/, '');
-  if (m.origin === 'schedule' && first.startsWith('[Scheduled: ') && first.endsWith(']')) return { who: 'Scheduled', body };
-  if (!m.origin && first.startsWith('[Sent by the agent in the thread "') && first.endsWith(')]')) return { who: 'From another thread', body };
-  if (!m.origin && first.startsWith('[Sent by the agent before moving to ') && first.endsWith(']')) return { who: 'The agent’s note before moving', body };
+  if (m.origin === 'schedule' && first.startsWith('[Scheduled: ') && first.endsWith(']')) return { who: 'Scheduled', body, kind: 'schedule' };
+  const agentLead = '[Sent by the agent in the thread "';
+  if (!m.origin && first.startsWith(agentLead) && first.endsWith(')]')) {
+    const inner = first.slice(agentLead.length, -2);
+    const split = inner.lastIndexOf('" (');
+    if (split >= 0) {
+      const threadTitle = inner.slice(0, split);
+      const threadId = inner.slice(split + 3);
+      return { who: threadTitle || 'From another thread', body, kind: 'agent', threadTitle, threadId };
+    }
+    return { who: 'From another thread', body, kind: 'agent' };
+  }
+  if (!m.origin && first.startsWith('[Sent by the agent before moving to ') && first.endsWith(']')) return { who: 'The agent’s note before moving', body, kind: 'move' };
   return undefined;
 }

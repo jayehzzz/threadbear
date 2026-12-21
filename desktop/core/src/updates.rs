@@ -48,6 +48,7 @@ pub struct RunnerUpdates {
     pub launcher_stages: bool,
     /// Left out by runners before 30 Oct 2026, and while it's off.
     pub upstream: Option<Upstream>,
+    pub tour: Option<ReleaseTour>,
     /// This machine can't follow GitHub's main properly. None while it's fine.
     pub follow_problem: Option<String>,
     pub web_runtime_problem: Option<String>,
@@ -240,6 +241,73 @@ pub struct Notes {
     pub lines: Vec<String>,
 }
 
+/// The runner only sends reviewed cards for this running update. An absent
+/// tour never falls back to the upstream digest or raw commit subjects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReleaseTour {
+    pub tag: String,
+    pub link: String,
+    pub thread_id: Option<String>,
+    pub highlights: Vec<Highlight>,
+    offer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Highlight {
+    pub title: String,
+    pub text: String,
+    pub picture: String,
+    pub video: Option<String>,
+}
+
+impl ReleaseTour {
+    pub fn should_offer(&self, seen: Option<&str>) -> bool {
+        self.offer && seen.is_none_or(|tag| tag < self.tag.as_str())
+    }
+
+    fn decode(v: &Value) -> Option<Self> {
+        let tag = text(v, "tag")?;
+        let day = tag.strip_prefix("release/")?;
+        let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+        let site = "https://threadbear.mikecann.app";
+        let link = format!("{site}/changelog#{day}");
+        if day != date.to_string() || v["link"].as_str()? != link {
+            return None;
+        }
+        let prefix = format!("{site}/media/changelog/{day}/");
+        let media = |value: &Value, extensions: &[&str]| {
+            let url = value.as_str()?;
+            let (name, ext) = url.strip_prefix(&prefix)?.rsplit_once('.')?;
+            (name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && extensions.contains(&ext))
+            .then(|| url.to_owned())
+        };
+        let highlights: Vec<_> = v["highlights"]
+            .as_array()?
+            .iter()
+            .filter_map(|card| {
+                Some(Highlight {
+                    title: text(card, "title").filter(|s| !s.trim().is_empty())?,
+                    text: text(card, "text").filter(|s| !s.trim().is_empty())?,
+                    picture: media(&card["picture"], &["webp", "jpg", "png"])?,
+                    video: media(&card["video"], &["mp4"]),
+                })
+            })
+            .take(6)
+            .collect();
+        (!highlights.is_empty()).then(|| Self {
+            tag,
+            link,
+            highlights,
+            thread_id: text(v, "threadId").filter(|s| !s.is_empty()),
+            offer: v["offer"] == true,
+        })
+    }
+}
+
 impl RunnerUpdates {
     /// Read leniently, as the Swift decoder does; None when there's nothing
     /// there (an older runner).
@@ -267,6 +335,7 @@ impl RunnerUpdates {
             reinstall: Reinstall::decode(&v["reinstall"]),
             launcher_stages: v["launcherStages"].as_bool().unwrap_or(false),
             upstream: Upstream::decode(&v["upstream"]),
+            tour: ReleaseTour::decode(&v["tour"]),
             follow_problem: text(v, "followProblem"),
             web_runtime_problem: text(v, "webRuntimeProblem"),
             web_runtime_note: text(v, "webRuntimeNote"),
@@ -1601,6 +1670,28 @@ mod tests {
     use super::*;
     use chrono::{FixedOffset, Local};
     use serde_json::json;
+
+    #[test]
+    fn release_tour_requires_real_cards_and_only_invites_once() {
+        let mut input = json!({"tour":{
+            "tag":"release/2026-12-14","link":"https://threadbear.mikecann.app/changelog#2026-12-14",
+            "highlights":[{"title":"Pick an answer","text":"Click a row.","picture":"https://threadbear.mikecann.app/media/changelog/2026-12-14/answers.webp",
+                "video":"https://another.example/answers.mp4"}]
+        }});
+        let decode = |v: &Value| RunnerUpdates::decode(v).unwrap().tour;
+        let replay = decode(&input).unwrap();
+        assert!(!replay.should_offer(None));
+        assert!(replay.highlights[0].video.is_none());
+        input["tour"]["offer"] = json!(true);
+        let tour = decode(&input).unwrap();
+        assert!(tour.should_offer(Some("release/2026-12-13")));
+        assert!(!tour.should_offer(Some(&tour.tag)));
+        assert!(!tour.should_offer(Some("release/2026-12-15")));
+        input["tour"]["highlights"][0]["picture"] =
+            json!("https://threadbear.mikecann.app/media/changelog/2026-12-14/../other.webp");
+        assert!(decode(&input).is_none());
+        assert!(decode(&json!({"state":"idle"})).is_none());
+    }
 
     #[test]
     fn upstream_following_reads_a_later_update_as_well_as_hello() {

@@ -28,6 +28,7 @@ import { dropChunks } from './moveMachine';
 import { moveStateFrom } from './moveStates';
 import { steppingFor } from './stepping';
 import { wakeIfAsleep } from './boxHooks';
+import { addHole, archiveUsageRow, countArchive, dropTextFile, RUNNER_ARCHIVE_BYTES, RUNNER_ARCHIVE_FILES, textCharge, usageBytes, usageFiles } from './archiveFiles';
 
 // A runner heard from this recently is online (as phone.ts has it).
 const ONLINE_MS = 3 * 60_000;
@@ -58,7 +59,7 @@ const LISTED = 50;
 // may delete, each read once more by handedOn, about 8 MB more (Codex's
 // reviews, 24 Nov 2026: 200 tool outputs a page could be 100 MB, so the
 // page failed every time and the move stayed claimed).
-const REHOME_PAGE: Record<(typeof REHOME_TABLES)[number], number> = { messages: 50, eventBodies: 8, shareImages: 200, replyImages: 200, heldPictures: 200 };
+const REHOME_PAGE: Record<(typeof REHOME_TABLES)[number], number> = { messages: 50, eventBodies: 8, shareImages: 200, replyImages: 200, heldPictures: 200, archiveText: 200 };
 const REHOME_EVICT = { messages: 30, eventBodies: 4 };
 // A claimed move T has said is done but whose rows haven't all gone over
 // after this has them sent again (expireMoves).
@@ -571,7 +572,30 @@ async function asBefore(ctx: MutationCtx, m: Move, what: 'done' | 'failed', note
   return null;
 }
 
-const REHOME_TABLES = ['messages', 'eventBodies', 'shareImages', 'replyImages', 'heldPictures'] as const;
+const REHOME_TABLES = ['messages', 'eventBodies', 'shareImages', 'replyImages', 'heldPictures', 'archiveText'] as const;
+
+// An archive text file of S's to T (archive.ts), counted in T's archive
+// allowance instead of S's, at the size it's stored. Carried, never uploaded
+// again by T: T lacks S's secret values (runner/src/scrub.ts), so its scrub
+// of S's events could let out what S's took out; T uploads only what comes
+// after its "Moved from" note (runner/src/archive-upload.ts). One T has no
+// room for goes, file and all, and the thread's mark says that stretch is a
+// hole (archiveFiles.ts addHole), never as if it had nothing in it.
+async function rehomeText(ctx: MutationCtx, row: Doc<'archiveText'>, from: string, to: string): Promise<void> {
+  if (row.runnerId !== from) return;
+  const charge = textCharge(row.bytes);
+  if (await hasAllowance(ctx, to)) {
+    const usage = await archiveUsageRow(ctx, to);
+    if (usage?.allowed !== true || usageBytes(usage) + charge > RUNNER_ARCHIVE_BYTES || usageFiles(usage) + 1 > RUNNER_ARCHIVE_FILES) {
+      await dropTextFile(ctx, row);
+      await addHole(ctx, row.threadId, row.fromSeq, row.toSeq);
+      return;
+    }
+  }
+  await ctx.db.patch('archiveText', row._id, { runnerId: to });
+  await countArchive(ctx, from, 'text', -charge, -1);
+  await countArchive(ctx, to, 'text', charge, 1);
+}
 
 async function countStoredBytes(ctx: MutationCtx, runnerId: string, delta: number): Promise<void> {
   const usage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
@@ -702,7 +726,17 @@ export const rehomeRows = machines.internalMutation({
     const budget = { evicted: evictFrom, owners: new Map<string, string | null>() };
     let moved = 0;
     let full = false;
+    // How far its text was uploaded goes to T with the first page of it;
+    // not S's `high` (archive.ts): T never sends S's text again, so none of
+    // it is a re-send of T's, and its files T had no room for are holes.
+    if (name === 'archiveText' && cursor === null) {
+      for (const mk of await ctx.db.query('archiveMarks').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).take(10)) if (mk.runnerId === from) await ctx.db.patch('archiveMarks', mk._id, { runnerId: to, high: undefined });
+    }
     for (const row of page.page as Record<string, any>[]) {
+      if (name === 'archiveText') {
+        await rehomeText(ctx, row as Doc<'archiveText'>, from, to);
+        continue;
+      }
       if (name === 'messages' || name === 'eventBodies') {
         // S's, or nobody's (the owner's, or one an older move or a runner's
         // time on the main key left uncounted): all of the thread's rows end

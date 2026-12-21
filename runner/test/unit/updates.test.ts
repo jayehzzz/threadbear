@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ACP_CHECK_FRESH_MS, CliUpdates, type CliUpdatesHooks } from '../../src/updates/manager.ts';
+import { CODEX_PINS } from '../../src/updates/codex-pins.ts';
 import { UpdateHistory, HISTORY_MAX_LINES, OUTPUT_MAX_BYTES } from '../../src/updates/history.ts';
 import { compareVersions, defaultExec, type Exec } from '../../src/updates/exec.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -144,6 +145,7 @@ function setup(o: { productionPins?: boolean; latest?: Partial<Record<Provider, 
   return { root, home, cfg, u, make, hooks, clock, claude, npm, fetched, notices, changes, latest, tools };
 }
 
+const latestPin = Object.keys(CODEX_PINS).sort(compareVersions).at(-1);
 const of = (clis: CliStatus[], p: Provider) => clis.find((c) => c.provider === p)!;
 
 test('claude: a check finds it behind; update() returns at once, then succeeds and releases idle sessions', async () => {
@@ -236,16 +238,20 @@ test('codex: the first start installs the latest into its own copy and activates
   assert.equal(resolve(t.u.codexBinary()).native, true);
 });
 
-test('codex: managed checks select an approved pin and reject an explicit unpinned update', async () => {
+test('codex: stable releases appear beyond the built-in pins, prereleases stay out', async () => {
   const t = setup({ productionPins: true, latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'notify', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
   t.u.check('codex');
   await t.u.settled();
-  assert.equal(of(t.u.list(), 'codex').latestVersion, '0.177.4');
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '9.9.9');
   assert.deepEqual(t.npm.installs(), []);
-  t.u.update('codex', { version: '9.9.9' });
+  t.latest.codex = '10.0.0-alpha.1';
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '9.9.9');
+  t.u.update('codex', { version: '10.0.0-alpha.1', force: true });
   await t.u.settled();
   assert.equal(of(t.u.list(), 'codex').update?.state, 'failed');
-  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /not pinned/);
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /stable/);
   assert.deepEqual(t.npm.installs(), []);
 });
 
@@ -600,7 +606,7 @@ test('no version lookups with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; a failed
   assert.equal(of(u.u.list(), 'claude').latestVersion, '2.1.311');
 });
 
-test('checks run a minute after start, then hourly', async () => {
+test('Codex checks every five minutes while Claude stays hourly', async () => {
   const t = setup();
   t.u.setPolicy('claude', 'notify');
   t.u.setPolicy('codex', 'notify');
@@ -611,9 +617,16 @@ test('checks run a minute after start, then hourly', async () => {
   t.clock.advance(1_000);
   await t.u.settled();
   assert.equal(t.fetched.length, 2);
-  t.clock.advance(60 * 60_000);
+  t.clock.advance(5 * 60_000 - 1);
   await t.u.settled();
-  assert.equal(t.fetched.length, 4);
+  assert.equal(t.fetched.length, 2);
+  t.clock.advance(1);
+  await t.u.settled();
+  assert.equal(t.fetched.length, 3);
+  assert.match(t.fetched[2], /codex/);
+  t.clock.advance(55 * 60_000);
+  await t.u.settled();
+  assert.equal(t.fetched.filter((u) => u.includes('claude')).length, 2);
   t.u.stop();
 });
 
@@ -921,7 +934,7 @@ test('codex: a first install whose latest is held and whose tested version faile
   await t.u.settled();
   assert.deepEqual(t.npm.installs(), ['0.165.0', '0.164.0']);
   assert.equal(t.u.missingCodexNotice()?.level, 'warning');
-  assert.match(t.u.missingCodexNotice()!.message, /tries again at the next hourly check/);
+  assert.match(t.u.missingCodexNotice()!.message, /tries again at the next five-minute check/);
   fs.rmSync(path.join(t.root, 'fail-0.164.0'));
   t.u.check('codex');
   await t.u.settled();
@@ -941,11 +954,11 @@ test('codex: a first install whose latest is held and whose tested version faile
   assert.equal(fs.readlinkSync(path.join(u.tools, 'current')), '0.164.0');
 });
 
-test('codex: Update with no copy yet and no latest known installs the tested version, rather than failing and warning (Gemini\'s review)', async () => {
+test('codex: Update with no copy yet and no latest known installs the newest pinned version, rather than failing and warning (Gemini\'s review)', async () => {
   const quiet = setup({ env: { PATH: '/usr/bin:/bin', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } });
   quiet.u.update('codex');
   await quiet.u.settled();
-  assert.equal(of(quiet.u.list(), 'codex').installedVersion, '0.164.0');
+  assert.equal(of(quiet.u.list(), 'codex').installedVersion, latestPin);
   // Pressed while the first start's own install is still looking up the latest.
   const t = setup();
   t.u.start();
@@ -1006,4 +1019,90 @@ test('codex: a broken claude lookup does not block bootstrapping managed Codex',
   assert.equal(fs.readlinkSync(path.join(t.tools, 'current')), '0.165.0');
   assert.equal(of(t.u.list(), 'codex').installedVersion, '0.165.0');
   assert.equal(t.u.missingCodexNotice(), undefined);
+});
+
+test('Codex bootstrap tries the newest known good release if a newer one cannot be installed', async () => {
+  const t = setup({ latest: { codex: '9.9.9' } });
+  fs.writeFileSync(path.join(t.root, 'fail-9.9.9'), '');
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, latestPin);
+  t.u.start();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  t.u.stop();
+  assert.deepEqual(t.npm.installs(), ['9.9.9', latestPin]);
+});
+
+test('automatic Codex retries respect Notify and back off only the failed version', async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.hooks.pending = true;
+  t.u.check('codex');
+  await t.u.settled();
+  t.u.setPolicy('codex', 'notify');
+  t.hooks.pending = false;
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.164.0']);
+
+  fs.writeFileSync(path.join(t.root, 'fail-0.165.0'), '');
+  t.u.setPolicy('codex', 'auto');
+  await t.u.settled();
+  t.u.start();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.deepEqual(t.npm.installs(), ['0.164.0', '0.165.0']);
+  t.latest.codex = '0.166.0';
+  t.clock.advance(5 * 60_000);
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.166.0');
+  t.u.stop();
+});
+
+test('a Codex release whose signed bundles are still publishing waits for the next check', async (ctx) => {
+  const t = setup({ productionPins: true });
+  const fetch = ctx.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 404 }));
+  t.u.update('codex', { version: '9.9.9' });
+  await t.u.settled();
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'unchanged');
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /next check/);
+});
+
+test('an incompatible bootstrap fallback cannot displace a newer hold', async () => {
+  const t = setup({ latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'off', codex: 'auto', checkMinutes: 60, keepCodexVersions: 4 } } });
+  for (const version of ['9.9.9', latestPin]) fs.writeFileSync(path.join(t.root, 'drop-' + version), '');
+  t.u.start();
+  await t.u.settled();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.164.0');
+  assert.equal(of(t.u.list(), 'codex').hold?.version, '9.9.9');
+  const again = t.make();
+  again.start();
+  await again.settled();
+  again.update('codex', { version: latestPin });
+  await again.settled();
+  assert.equal(of(again.list(), 'codex').installedVersion, '0.164.0');
+  assert.equal(of(again.list(), 'codex').hold?.version, '9.9.9');
+  again.stop();
+});
+
+test('cancelling a deferred automatic Codex install leaves manual updates alone', async () => {
+  const t = setup();
+  t.hooks.pending = true;
+  t.u.check('codex');
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'waiting');
+  t.u.setPolicy('codex', 'notify');
+  t.hooks.pending = false;
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.clock.advance(60_000);
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'succeeded');
+  assert.deepEqual(t.notices, []);
 });

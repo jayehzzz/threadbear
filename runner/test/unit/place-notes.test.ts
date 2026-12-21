@@ -291,3 +291,35 @@ test('a quiet wake left unread stays so through a message that sits queued', asy
   assert.equal(h.runner.threads.get(id)!.rec.quietWake, true);
   assert.equal(h.runner.get(id).needsYou, true);
 });
+
+// 18 Dec 2026: a thread its agent put to sleep for two hours, with a check
+// booked every 5 minutes. The check's message woke it, and a line under
+// that message said "Moved to Hibernating ... a schedule brings it back"
+// at that same minute, as its turn began: the line was queued from the
+// summary made as the snooze cleared, and said after the turn had started.
+test("a schedule's own message waking a sleeping thread doesn't also say it moved under Hibernating", async () => {
+  const h = makeHarness(tmpDir());
+  let schedules: Schedule[] = [];
+  h.runner.schedulesFor = () => schedules;
+  const id = finished(h);
+  await read(h, id);
+  h.runner.update({ threadId: id, snoozedUntil: new Date(h.clock.now() + 2 * HOUR).toISOString(), byAgent: true });
+  schedules = booked(id, new Date(h.clock.now() + 300_000).toISOString());
+  h.runner.publish({ method: 'schedules.updated', params: { schedules } });
+  await new Promise((r) => setImmediate(r));
+  h.clock.advance(300_000);
+  const before = notes(h, id).length;
+  h.runner.sendScheduled(id, '[Scheduled: "Threadbear release today", every 10 minutes]\n\nlook again', 's1');
+  await until(() => h.adapter.sessions.length > 1 || Boolean(h.runner.threads.get(id)!.rt.turn), 'its turn');
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const added = notes(h, id).slice(before);
+  assert.deepEqual(added.filter((x) => x.startsWith('Moved to Hibernating')), [], `lines: ${added.join(' | ')}`);
+  // As it happened: the line queued from a summary that saw it under
+  // Hibernating for its schedule, said once its turn was running.
+  const st = h.runner.threads.get(id)!;
+  assert.ok(st.rt.turn, 'its turn is running');
+  st.rt.waitState = 'scheduled';
+  h.runner.sayScheduled(st, true);
+  assert.equal(notes(h, id).filter((x) => x.startsWith('Moved to Hibernating')).length, 0);
+});

@@ -4,6 +4,7 @@
 // (ios/ThreadbearKit/Sources/ThreadbearKit/Turns.swift); keep the two
 // picking the same reply. Tests: node --test web/src/turns.test.ts
 import type { MessageButton } from './reply-buttons';
+import type { NoteCard } from './note-card';
 
 export type TurnMessage = {
   seq: number;
@@ -29,10 +30,13 @@ export type TurnMessage = {
   buttons?: MessageButton[];
   // The asks answered by this user message (API 89).
   answers?: { action: string; answer: string }[];
+  // A note's pill and box, read by the runner (note-card.ts). Older rows
+  // and other runners' notes have only the sentence.
+  noteCard?: NoteCard;
   at: string;
 };
 
-export type WokeTask = { kind: string; description: string };
+type WokeTask = { kind: string; description: string };
 
 // The wait before a turn the agent started by itself, or the runner's own
 // message did with its reason: "6 min later · Mine the repo finished",
@@ -56,7 +60,7 @@ export function isNote(m: TurnMessage): boolean {
 // Whether a runner's message is a code-review delivery (structured,
 // unstructured, or a review/panel put away before finishing), matching
 // desktop/core's ReviewNote::is_review_message.
-export function isReviewMessage(m: TurnMessage): boolean {
+function isReviewMessage(m: TurnMessage): boolean {
   if (m.role !== 'user' || m.origin !== 'runner') return false;
   const text = m.text.trim();
   if (
@@ -82,7 +86,7 @@ function isReviewHibernateNote(m: TurnMessage): boolean {
 }
 
 // Tool calls between two messages go together as one run.
-export function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
+function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
   const out: Item<M>[] = [];
   for (const m of messages) {
     const last = out.at(-1);
@@ -285,11 +289,17 @@ function dividers(body: TurnMessage[], shown: Set<number>): Map<number, TurnGap>
 
 // "6 min later · Mine the repo finished", as the Mac says it.
 export function gapLabel(gap: TurnGap): string {
+  const { time, cause } = gapParts(gap);
+  return cause ? `${time} · ${cause}` : time;
+}
+
+// The wait and what ended it, apart: "6 min later" and "Mine the repo finished".
+export function gapParts(gap: TurnGap): { time: string; cause?: string } {
   // A time that won't parse is no time at all, as on the Mac, never "NaN days" (Gemini's review).
   const span = Date.parse(gap.to) - Date.parse(gap.from);
   const time = later(Number.isFinite(span) ? Math.max(0, span) / 1000 : 0);
   const cause = gap.runnerWake?.trim() || wakeCause(gap.wokeBy);
-  return cause ? `${time} · ${cause}` : time;
+  return cause ? { time, cause } : { time };
 }
 
 function later(interval: number): string {
@@ -363,7 +373,7 @@ function pickReplies(body: TurnMessage[], keepTurns: ReadonlySet<string>): { sho
 // A finished turn's reply: the messages after its last step (and before
 // the summary) when they say more than the summary's bullets; else the
 // bullets; else the last thing the agent wrote.
-export function replyIndexes(body: TurnMessage[]): number[] {
+function replyIndexes(body: TurnMessage[]): number[] {
   const summary = lastIndex(body, (m) => m.role === 'assistant' && !!m.summary);
   const lastStep = lastIndex(body, isStep);
   if (summary >= 0 && lastStep < summary) {

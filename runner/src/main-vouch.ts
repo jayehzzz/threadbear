@@ -3,21 +3,27 @@
 // in `release.checkout` directly (e.g. `git update-ref refs/heads/main <evil>`).
 //
 // Two layers work together:
-// 1. Sandbox denyWrite (`followCheckoutDenies`): Claude's Seatbelt/bwrap
-//    sandbox denies writing `release.checkout` completely for threads in other
-//    repos, and denies writing `.git/refs/heads/main`, `packed-refs`,
-//    `refs/remotes/origin/main`, `commondir`, `HEAD`, `config`, `hooks`,
-//    `refs/replace` and `info/grafts` for threads working in a worktree (or
-//    subfolder) of `release.checkout`.
+// 1. Edit tool refusals (`followCheckoutDenies`, `inProtectedFollowTarget`):
+//    all of `release.checkout` for threads in other repos, and
+//    `.git/refs/heads/main`, `packed-refs`, `refs/remotes/origin/main`,
+//    `commondir`, `HEAD`, `config`, `hooks`, `refs/replace` and
+//    `info/grafts` for threads working in a worktree (or subfolder) of it.
+//    In Auto, Claude's classifier is told the same (auto-mode-rules.ts).
+//    Nothing confines a restricted Claude shell (Mike, 17 Dec 2026), so a
+//    shell below Full can move main itself: the same-user gap SECURITY.md
+//    accepts.
 // 2. Provenance gate (`recordLandedMain` / `isMainVouched` /
 //    `mainRefChangedInWindow` / persisted `held` & `lastTrustedAt`):
-//    unsandboxed `tb land` (Full access, Land chip, approved `threads.land`)
-//    and successful `followOrigin` fetches stamp `<home>/runner/landed-main.json`
-//    (inside `<home>`, which Seatbelt and bwrap deny writing). If `main` moves
-//    to an unstamped commit while a thread below Full access was active,
-//    `RunnerUpdater` records the held commit on disk and pauses before
-//    `syncClone`/`deployBackend`/`deploy` until the owner approves it from a
-//    terminal (`tb updates approve <commit>`).
+//    `tb land` run by the runner (Full access, Land chip, approved
+//    `threads.land`) and successful `followOrigin` fetches stamp
+//    `<home>/runner/landed-main.json`. If `main` moves to an unstamped commit
+//    while a thread below Full access was active, `RunnerUpdater` records
+//    the held commit on disk and pauses before `syncClone`/`deployBackend`/
+//    `deploy` until the owner approves it from a terminal (`tb updates
+//    approve <commit>`). On a Mac and Linux "while active" goes by the ref's
+//    ctime, so a move made later by a program such a thread left running
+//    isn't noticed; the stamps are plain JSON a shell could rewrite. Both
+//    are part of the accepted gap.
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFileSync } from './fsutil.ts';
@@ -169,8 +175,8 @@ function enclosingGitRoot(cwd: string): string | undefined {
   }
 }
 
-// Paths Claude's native sandbox must deny writing below Full access to protect
-// Threadbear's self-updating checkout (`release.checkout`):
+// Paths a thread below Full access may not write, to protect Threadbear's
+// self-updating checkout (`release.checkout`):
 // - Threads outside `followCheckout` (and not in one of its worktrees) are
 //   denied writing the entire `followCheckout` folder (and its common `.git`).
 // - Threads working in `followCheckout` or a worktree/subfolder of it keep
@@ -178,8 +184,8 @@ function enclosingGitRoot(cwd: string): string | undefined {
 //   while `refs/heads/main`, `refs/remotes/origin/main`, `packed-refs`,
 //   `commondir`, `HEAD`, `config`, `hooks`, `refs/replace` and `info/grafts`
 //   in the common git dir are write-denied.
-export function followCheckoutDenies(platform: NodeJS.Platform, cwd: string, followCheckout: string | undefined): string[] {
-  if (!followCheckout || platform === 'win32') return [];
+export function followCheckoutDenies(cwd: string, followCheckout: string | undefined): string[] {
+  if (!followCheckout) return [];
   const abs = path.resolve(followCheckout);
   const real = canonical(followCheckout);
   const commonDir = resolveCommonGitDir(followCheckout);
@@ -205,10 +211,10 @@ export function followCheckoutDenies(platform: NodeJS.Platform, cwd: string, fol
 }
 
 // Whether an Edit/Write tool call from a restricted thread targets a protected
-// path in `followCheckout` (`onEditCall` defense in depth alongside Seatbelt).
+// path in `followCheckout` (`onEditCall`).
 export function inProtectedFollowTarget(file: string, cwd: string, followCheckout: string | undefined): boolean {
   if (!followCheckout) return false;
-  const denies = followCheckoutDenies('darwin', cwd, followCheckout);
+  const denies = followCheckoutDenies(cwd, followCheckout);
   if (!denies.length) return false;
   const forms = IS_WINDOWS ? [file, windowsFileName(file)] : [file];
   return forms.some((f) => {

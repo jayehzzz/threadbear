@@ -11,7 +11,7 @@
 // tests can pin one.
 use crate::inbox::parse_ms;
 use crate::logins::{provider_title, Account, Pool};
-use crate::new_thread::{clock, day_name, login_name, percent, pool_providers};
+use crate::new_thread::{clock, day_name, login_name, percent, pool_providers, reset_day_words};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -649,6 +649,30 @@ pub fn by_day<Tz: TimeZone>(
     merge(bars)
 }
 
+/// One bar per login per slot, for the 30 and 90 days' charts: `slots` are
+/// (start, length), in order and not overlapping.
+pub fn by_slot(stats: &Stats, accounts: &[impl AsRef<str>], slots: &[(i64, i64)]) -> Vec<Bar> {
+    let mut bars = Vec::new();
+    for id in accounts {
+        for hour in stats.hours(id.as_ref()) {
+            let Some((start, _)) = slots
+                .iter()
+                .find(|(s, len)| hour.start >= *s && hour.start < s + len)
+            else {
+                continue;
+            };
+            if hour.total() > 0 {
+                bars.push(Bar {
+                    start: *start,
+                    account_id: id.as_ref().to_owned(),
+                    tokens: hour.total(),
+                });
+            }
+        }
+    }
+    merge(bars)
+}
+
 /// One bar per login per slot, in time order and then by login id, which is
 /// the order the Swift chart stacks them in (the first at the bottom).
 fn merge(bars: Vec<Bar>) -> Vec<Bar> {
@@ -870,6 +894,9 @@ fn previous_week_measure(samples: &[Sample], current_start: i64) -> Option<(i64,
 pub const QUIET_WEEKEND: f64 = 0.25;
 /// Whole days of token history needed before the weekends are judged.
 const MIN_WEEKEND_DAYS: usize = 3;
+/// The whole days `quiet_weekends` looks back over: the two weeks the panel
+/// always has.
+const WEEKEND_DAYS_BACK: i64 = 13;
 const MIN_WEEKDAYS: usize = 5;
 /// Weekdays that spent anything: a login used on a day or two in two weeks
 /// says nothing about its weekends.
@@ -950,7 +977,9 @@ fn runs_out<Tz: TimeZone>(
 /// (`Stats::hours`) is long enough to tell and its weekends are clearly quiet;
 /// None otherwise, and its pace goes on as if every day were alike. Only
 /// whole days count: from the day after its first hour with tokens (the
-/// history may begin part way through it) to yesterday.
+/// history may begin part way through it) to yesterday, and no more than the
+/// last `WEEKEND_DAYS_BACK` of them, so the verdict doesn't change when the
+/// chart's 30 or 90 days bring in a longer history.
 pub fn quiet_weekends<Tz: TimeZone>(hours: &[Hour], now: i64, zone: &Tz) -> Option<f64> {
     let first = hours
         .iter()
@@ -959,9 +988,10 @@ pub fn quiet_weekends<Tz: TimeZone>(hours: &[Hour], now: i64, zone: &Tz) -> Opti
         .min()?;
     let (mut weekdays, mut weekend_days, mut worked_days) = (0, 0, 0);
     let (mut weekday_tokens, mut weekend_tokens) = (0., 0.);
+    let today = start_of_day(now, zone);
     for (a, b) in day_pieces(
-        day_start_after(first, 1, zone),
-        start_of_day(now, zone),
+        day_start_after(first, 1, zone).max(day_start_after(today, -WEEKEND_DAYS_BACK, zone)),
+        today,
         zone,
     ) {
         let tokens: f64 = hours
@@ -1012,8 +1042,11 @@ pub struct Verdict {
     pub tone: Tone,
 }
 
-/// `LimitPace.verdict`: used up, runs out early, will go unused, on track, or
-/// when it resets.
+/// `LimitPace.verdict`: used up, runs out early, unused, on track, or when it
+/// resets. Option B of Mike's 11 Dec 2026 review: crisp one-liners for
+/// forecasts ("Runs out 5 days early", "About 99% unused, resets Wed", "On
+/// track, lasts till Sat"); exact clocks stay on "Used up, back …" and on
+/// hover.
 pub fn verdict<Tz: TimeZone>(
     window: &Window,
     pace: Option<&Pace>,
@@ -1033,33 +1066,36 @@ pub fn verdict<Tz: TimeZone>(
     // Old numbers can't say how fast it's going now.
     if let (Some(pace), false) = (pace, stale) {
         if let Some(runs_out) = pace.runs_out_at {
-            let mut text = format!("Runs out {}", reset_words(runs_out, now, zone));
-            if let Some(resets_at) = window.resets_at {
-                text.push_str(&format!(
-                    ", {} before it resets",
-                    gap((resets_at - runs_out) as f64 / 1000.)
-                ));
-            }
+            let text = match window.resets_at {
+                Some(resets_at) => {
+                    format!(
+                        "Runs out {} early",
+                        gap((resets_at - runs_out) as f64 / 1000.)
+                    )
+                }
+                None => format!("Runs out {}", reset_day_words(runs_out, now, zone)),
+            };
             return Some(Verdict {
                 text,
                 tone: Tone::Short,
             });
         }
-        // Weekly windows (including model-specific weekly quotas such as
-        // Antigravity's) say whether room will go spare or stay on track.
-        if let (true, Some(left), Some(reset)) = (
+        // Only the week: a 5-hour window nearly always has room left over,
+        // so saying so would be on every row and mean nothing.
+        if let (true, Some(left), Some(resets_at)) = (
             matches!(window.kind.as_str(), "weekly" | "model_weekly"),
             pace.left_at_reset,
-            &reset,
+            window.resets_at,
         ) {
+            let day = reset_day_words(resets_at, now, zone);
             if left >= SPARE_WORTH_SAYING {
                 return Some(Verdict {
-                    text: format!("About {} will go unused, resets {reset}", percent(left)),
+                    text: format!("About {} unused, resets {day}", percent(left)),
                     tone: Tone::Spare,
                 });
             }
             return Some(Verdict {
-                text: format!("On track, lasts till {reset}"),
+                text: format!("On track, lasts till {day}"),
                 tone: Tone::Fine,
             });
         }
@@ -1866,15 +1902,29 @@ pub struct Tile {
     pub tip: String,
 }
 
-/// Today's tokens, the last hour's and the week's (`SpendSection`). One
-/// short line under each number, the sentence in its tip: two lines of
-/// "Usually 120M by n..." in the docked panel read as clutter (Mike, 2 Nov).
-pub fn tiles<Tz: TimeZone>(stats: &Stats, accounts: &[Account], now: i64, zone: &Tz) -> Vec<Tile> {
+/// Today's tokens, the last hour's and the chart's range's (`SpendSection`):
+/// the week's, or 30 or 90 days' when the chart shows those (Mike's pick, 9
+/// Dec). One short line under each number, the sentence in its tip: two
+/// lines of "Usually 120M by n..." in the docked panel read as clutter (Mike,
+/// 2 Nov).
+pub fn tiles<Tz: TimeZone>(
+    stats: &Stats,
+    accounts: &[Account],
+    range: Range,
+    now: i64,
+    zone: &Tz,
+) -> Vec<Tile> {
     let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let today_sum = today(stats, &ids, now, zone);
     let last = last_hour(stats, &ids, now, zone);
     let usual = usual_by_now(stats, &ids, now, 7, zone);
-    let week = total(stats, &ids, day_start_after(now, -6, zone), now + 1000);
+    let days = range.days();
+    let span = total(
+        stats,
+        &ids,
+        day_start_after(now, -(days - 1), zone),
+        now + 1000,
+    );
     let hours_today = ((now - start_of_day(now, zone)) as f64 / HOUR as f64).max(1.);
     let per_hour = tokens((today_sum.total() as f64 / hours_today) as i64);
     vec![
@@ -1890,46 +1940,92 @@ pub fn tiles<Tz: TimeZone>(stats: &Stats, accounts: &[Account], now: i64, zone: 
             detail: Some(format!("{per_hour}/h today")),
             tip: format!("Tokens in the last 60 minutes, across every login. Today has averaged {per_hour} an hour."),
         },
-        Tile { title: "7 days", value: tokens(week.total()), detail: Some(format!("{} a day", tokens(week.total() / 7))), tip: breakdown(&week) },
+        Tile { title: range.span_title(), value: tokens(span.total()), detail: Some(format!("{} a day", tokens(span.total() / days))), tip: breakdown(&span) },
     ]
 }
 
-/// Which the chart shows: today by the hour, the last 7 days, or the last 14 days.
-/// Remembered as the Swift app's `usage.chartRange` is.
+/// Which the chart shows: today by the hour, the last 7, 14 or 30 days by the
+/// day, or the last 13 weeks by the week (90 days, as daily bars there turn
+/// into slivers). Remembered as the Swift app's `usage.chartRange` is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
     #[default]
     Today,
     Week,
     TwoWeeks,
+    Month,
+    Quarter,
 }
 
 impl Range {
+    pub const ALL: [Range; 5] = [
+        Range::Today,
+        Range::Week,
+        Range::TwoWeeks,
+        Range::Month,
+        Range::Quarter,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Range::Today => "today",
             Range::Week => "week",
             Range::TwoWeeks => "two_weeks",
+            Range::Month => "month",
+            Range::Quarter => "quarter",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Range> {
-        match name {
-            "today" => Some(Range::Today),
-            "week" => Some(Range::Week),
-            "two_weeks" | "14d" => Some(Range::TwoWeeks),
-            _ => None,
+        if name == "14d" {
+            return Some(Range::TwoWeeks);
+        }
+        Range::ALL.into_iter().find(|r| r.name() == name)
+    }
+
+    /// Its words in the chart's menu.
+    pub fn title(self) -> &'static str {
+        match self {
+            Range::Today => "Today",
+            _ => self.span_title(),
         }
     }
 
+    /// The third tile's name: today has its own tile, so the week's there.
+    pub fn span_title(self) -> &'static str {
+        match self {
+            Range::Today | Range::Week => "7 days",
+            Range::TwoWeeks => "14 days",
+            Range::Month => "30 days",
+            Range::Quarter => "90 days",
+        }
+    }
+
+    /// The days the third tile adds up.
     pub fn days(self) -> i64 {
         match self {
-            Range::Today => 1,
-            Range::Week => 7,
+            Range::Today | Range::Week => 7,
             Range::TwoWeeks => 14,
+            Range::Month => 30,
+            Range::Quarter => 90,
+        }
+    }
+
+    /// The days of `usage.stats` the panel asks for: two weeks at least
+    /// (`quiet_weekends`), or enough for the chart's first whole day; 13
+    /// weeks for 90 days.
+    pub fn stats_days(self) -> i64 {
+        match self {
+            Range::Today | Range::Week => 14,
+            Range::TwoWeeks => 15,
+            Range::Month => 31,
+            Range::Quarter => 92,
         }
     }
 }
+
+/// How many weeks the 90 days' chart has.
+const QUARTER_WEEKS: i64 = 13;
 
 /// The chart over the cards (`TokensChart`): tokens by the hour today or by
 /// the day for the last week, stacked by login.
@@ -1989,8 +2085,18 @@ impl Chart {
             Range::Today => clock_words(slot, zone),
             Range::Week => day_label(slot, now, zone),
             Range::TwoWeeks => date_day_label(slot, now, zone),
+            Range::Month if same_day(slot, now, zone) => "Today".to_owned(),
+            Range::Month => format!("{} {}", weekday(slot, zone), date_words(slot, zone)),
+            Range::Quarter => format!("Week from {}", date_words(slot, zone)),
         }
     }
+}
+
+/// "24 Nov".
+pub fn date_words<Tz: TimeZone>(at: i64, zone: &Tz) -> String {
+    local(at, zone).map_or_else(String::new, |d| {
+        format!("{} {}", d.day(), MONTHS[d.month0() as usize])
+    })
 }
 
 /// "Mon", "Today".
@@ -2013,34 +2119,20 @@ pub fn date_day_label<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
     }
 }
 
-pub fn chart<Tz: TimeZone>(
-    stats: &Stats,
-    accounts: &[Account],
-    range: Range,
-    now: i64,
-    zone: &Tz,
-) -> Chart {
-    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-    let midnight = start_of_day(now, zone);
-    let (title, bars, start, end) = match range {
-        Range::Today => (
-            "Tokens by hour",
-            today_by_hour(stats, &ids, now, zone),
-            midnight,
-            day_start_after(midnight, 1, zone),
-        ),
-        Range::Week => (
-            "Tokens by day",
-            by_day(stats, &ids, 7, now, zone),
-            day_start_after(midnight, -6, zone),
-            day_start_after(midnight, 1, zone),
-        ),
-        Range::TwoWeeks => (
-            "Tokens by day",
-            by_day(stats, &ids, 14, now, zone),
-            day_start_after(midnight, -13, zone),
-            day_start_after(midnight, 1, zone),
-        ),
+struct ChartAxis {
+    title: &'static str,
+    start: i64,
+    end: i64,
+    slots: Vec<(i64, i64)>,
+    ticks: Vec<(i64, String)>,
+}
+
+fn chart_axis<Tz: TimeZone>(range: Range, now: i64, zone: &Tz) -> ChartAxis {
+    let (start, end) = range_bounds(range, now, zone);
+    let title = match range {
+        Range::Today => "Tokens by hour",
+        Range::Quarter => "Tokens by week",
+        _ => "Tokens by day",
     };
     let slots: Vec<(i64, i64)> = match range {
         Range::Today => (0..)
@@ -2056,13 +2148,13 @@ pub fn chart<Tz: TimeZone>(
             .into_iter()
             .map(|s| (s, HOUR))
             .collect(),
-        Range::Week => (0..7)
+        Range::Week | Range::TwoWeeks | Range::Month => (0..range.days())
             .map(|d| day_start_after(start, d, zone))
             .map(|s| (s, day_start_after(s, 1, zone) - s))
             .collect(),
-        Range::TwoWeeks => (0..14)
-            .map(|d| day_start_after(start, d, zone))
-            .map(|s| (s, day_start_after(s, 1, zone) - s))
+        Range::Quarter => (0..QUARTER_WEEKS)
+            .map(|w| day_start_after(start, 7 * w, zone))
+            .map(|s| (s, day_start_after(s, 7, zone) - s))
             .collect(),
     };
     let ticks = match range {
@@ -2083,6 +2175,45 @@ pub fn chart<Tz: TimeZone>(
             .filter(|(i, _)| i % 2 == 1 || *i == slots.len() - 1)
             .map(|(_, (s, _))| (*s, date_day_label(*s, now, zone)))
             .collect(),
+        // A date every week, or every four, from the first slot: none near
+        // the right edge, where its words wouldn't fit.
+        Range::Month | Range::Quarter => {
+            let every = if range == Range::Month { 7 } else { 4 };
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % every == 0 && i + 3 <= slots.len())
+                .map(|(_, (s, _))| (*s, date_words(*s, zone)))
+                .collect()
+        }
+    };
+    ChartAxis {
+        title,
+        start,
+        end,
+        slots,
+        ticks,
+    }
+}
+
+pub fn chart<Tz: TimeZone>(
+    stats: &Stats,
+    accounts: &[Account],
+    range: Range,
+    now: i64,
+    zone: &Tz,
+) -> Chart {
+    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+    let ChartAxis {
+        title,
+        start,
+        end,
+        slots,
+        ticks,
+    } = chart_axis(range, now, zone);
+    let bars = match range {
+        Range::Today => today_by_hour(stats, &ids, now, zone),
+        _ => by_slot(stats, &ids, &slots),
     };
     let spending: Vec<String> = ids
         .iter()
@@ -2502,6 +2633,9 @@ pub struct LoginRow {
     /// The one line under its name: "Used up, back 8 am" in red rather than
     /// "Limit reached" over it (Mike, 17 Nov), else the week's verdict.
     pub headline: Option<Verdict>,
+    /// The tooltip for `headline`: the exact pace and clock times from the
+    /// meter that produced it.
+    pub headline_tip: Option<String>,
     /// The 5-hour window, as a chip at the card's foot.
     pub five_hour: Option<Chip>,
     /// No reading: why, in place of "Nothing known yet".
@@ -2976,24 +3110,31 @@ pub fn unknown_reason(provider: &str, provider_name: &str) -> Unknown {
     Unknown { text, tip }
 }
 
-/// The card's one line: signed out or ended first, then the most pressing
-/// main window's verdict (used up, runs out early), then a block with no
-/// reset to name, then the week's verdict (or the only window's).
-fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
+/// The card's one line and the meter tooltip behind it: signed out or ended
+/// first, then the most pressing main window's verdict (used up, runs out
+/// early), then a block with no reset to name, then the week's verdict (or the
+/// only window's).
+fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> (Option<Verdict>, Option<String>) {
     match status {
         Some(LoginStatus::PlanEnded) => {
-            return Some(Verdict {
-                text: LoginStatus::PlanEnded.words().to_owned(),
-                tone: Tone::Fine,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::PlanEnded.words().to_owned(),
+                    tone: Tone::Fine,
+                }),
+                None,
+            );
         }
         Some(LoginStatus::SignedOut) => {
-            return Some(Verdict {
-                text: LoginStatus::SignedOut.words().to_owned(),
-                tone: Tone::Out,
-            })
+            return (
+                Some(Verdict {
+                    text: LoginStatus::SignedOut.words().to_owned(),
+                    tone: Tone::Out,
+                }),
+                None,
+            );
         }
-        Some(LoginStatus::NothingKnown) => return None,
+        Some(LoginStatus::NothingKnown) => return (None, None),
         _ => {}
     }
     let main: Vec<&Meter> = meters
@@ -3001,24 +3142,26 @@ fn headline(status: Option<LoginStatus>, meters: &[Meter]) -> Option<Verdict> {
         .filter(|m| m.kind == "five_hour" || m.kind == "weekly")
         .collect();
     for tone in [Tone::Out, Tone::Short] {
-        if let Some(v) = main
+        if let Some(m) = main
             .iter()
-            .filter_map(|m| m.verdict.as_ref())
-            .find(|v| v.tone == tone)
+            .find(|m| m.verdict.as_ref().is_some_and(|v| v.tone == tone))
         {
-            return Some(v.clone());
+            return (m.verdict.clone(), Some(m.tip.clone()));
         }
     }
     if status == Some(LoginStatus::LimitReached) {
-        return Some(Verdict {
-            text: LoginStatus::LimitReached.words().to_owned(),
-            tone: Tone::Out,
-        });
+        return (
+            Some(Verdict {
+                text: LoginStatus::LimitReached.words().to_owned(),
+                tone: Tone::Out,
+            }),
+            None,
+        );
     }
-    main.iter()
-        .find(|m| m.kind == "weekly")
-        .or(main.first())
-        .and_then(|m| m.verdict.clone())
+    match main.iter().find(|m| m.kind == "weekly").or(main.first()) {
+        Some(m) => (m.verdict.clone(), m.verdict.as_ref().map(|_| m.tip.clone())),
+        None => (None, None),
+    }
 }
 
 fn ring(meters: &[Meter]) -> Option<f64> {
@@ -3088,7 +3231,7 @@ pub const SIGN_IN_WARN_MS: i64 = 3 * DAY;
 pub const YEAR_MS: i64 = 365 * DAY;
 
 /// "Year-long token until 17 Nov 2027" for a login on one, None otherwise:
-/// its Usage row and, for another runner's, the Runners panel.
+/// its Usage row and, for another runner's, Settings > Runners.
 pub fn year_token_words<Tz: TimeZone>(account: &Account, zone: &Tz) -> Option<String> {
     account
         .year_token
@@ -3340,6 +3483,7 @@ fn login_row<Tz: TimeZone>(
         Some(q) => q.name.clone(),
         None => account.name(),
     };
+    let (headline, headline_tip) = headline(status, &meters);
     let row = LoginRow {
         id: account.id.clone(),
         part: quota.map(|q| q.name.clone()),
@@ -3369,7 +3513,8 @@ fn login_row<Tz: TimeZone>(
         year_token: year_token_words(account, zone),
         provider: account.provider.clone(),
         ring: ring(&meters),
-        headline: headline(status, &meters),
+        headline,
+        headline_tip,
         five_hour: five_hour_chip(&meters),
         unknown: (status == Some(LoginStatus::NothingKnown) && spend.is_none())
             .then(|| unknown_reason(&account.provider, provider_name)),
@@ -4123,23 +4268,33 @@ impl ModelChart {
             Range::Today => clock_words(slot, zone),
             Range::Week => day_label(slot, now, zone),
             Range::TwoWeeks => date_day_label(slot, now, zone),
+            Range::Month if same_day(slot, now, zone) => "Today".to_owned(),
+            Range::Month => format!("{} {}", weekday(slot, zone), date_words(slot, zone)),
+            Range::Quarter => format!("Week from {}", date_words(slot, zone)),
         }
     }
 }
 
 pub fn range_bounds<Tz: TimeZone>(range: Range, now: i64, zone: &Tz) -> (i64, i64) {
     let midnight = start_of_day(now, zone);
-    match range {
-        Range::Today => (midnight, day_start_after(midnight, 1, zone)),
-        Range::Week => (
-            day_start_after(midnight, -6, zone),
-            day_start_after(midnight, 1, zone),
-        ),
-        Range::TwoWeeks => (
-            day_start_after(midnight, -13, zone),
-            day_start_after(midnight, 1, zone),
-        ),
-    }
+    let first_day = match range {
+        Range::Today => 0,
+        Range::Quarter => 1 - 7 * QUARTER_WEEKS,
+        _ => 1 - range.days(),
+    };
+    (
+        day_start_after(midnight, first_day, zone),
+        day_start_after(midnight, 1, zone),
+    )
+}
+
+fn chart_slot(slots: &[(i64, i64)], at: i64) -> Option<i64> {
+    let (start, duration) = *slots.get(
+        slots
+            .partition_point(|(start, _)| *start <= at)
+            .checked_sub(1)?,
+    )?;
+    (at < start + duration).then_some(start)
 }
 
 pub fn model_chart<Tz: TimeZone>(
@@ -4153,52 +4308,13 @@ pub fn model_chart<Tz: TimeZone>(
         .iter()
         .map(|a| (a.id.as_str(), provider_title(a.provider_id())))
         .collect();
-    let (start, end) = range_bounds(range, now, zone);
-    let title = match range {
-        Range::Today => "Tokens by hour",
-        Range::Week | Range::TwoWeeks => "Tokens by day",
-    };
-    let slots: Vec<(i64, i64)> = match range {
-        Range::Today => (0..)
-            .map(|h| start + h * HOUR)
-            .take_while(|s| *s < end)
-            .map(|s| hour_start(s, zone))
-            .fold(Vec::new(), |mut out: Vec<i64>, s| {
-                if out.last() != Some(&s) {
-                    out.push(s);
-                }
-                out
-            })
-            .into_iter()
-            .map(|s| (s, HOUR))
-            .collect(),
-        Range::Week => (0..7)
-            .map(|d| day_start_after(start, d, zone))
-            .map(|s| (s, day_start_after(s, 1, zone) - s))
-            .collect(),
-        Range::TwoWeeks => (0..14)
-            .map(|d| day_start_after(start, d, zone))
-            .map(|s| (s, day_start_after(s, 1, zone) - s))
-            .collect(),
-    };
-    let ticks = match range {
-        Range::Today => slots
-            .iter()
-            .map(|(s, _)| *s)
-            .filter(|s| local(*s, zone).is_some_and(|d| d.hour() % 6 == 0 && d.minute() == 0))
-            .map(|s| (s, clock_words(s, zone)))
-            .collect(),
-        Range::Week => slots
-            .iter()
-            .map(|(s, _)| (*s, day_label(*s, now, zone)))
-            .collect(),
-        Range::TwoWeeks => slots
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 2 == 1 || *i == slots.len() - 1)
-            .map(|(_, (s, _))| (*s, date_day_label(*s, now, zone)))
-            .collect(),
-    };
+    let ChartAxis {
+        title,
+        start,
+        end,
+        slots,
+        ticks,
+    } = chart_axis(range, now, zone);
 
     let mut per_slot: HashMap<(i64, String, String), i64> = HashMap::new();
     let mut totals: HashMap<(String, String), i64> = HashMap::new();
@@ -4215,9 +4331,13 @@ pub fn model_chart<Tz: TimeZone>(
             {
                 continue;
             }
-            let bucket = match range {
-                Range::Today => hour_start(hour.start, zone),
-                Range::Week | Range::TwoWeeks => start_of_day(hour.start, zone),
+            let at = if range == Range::Today {
+                hour_start(hour.start, zone)
+            } else {
+                hour.start
+            };
+            let Some(bucket) = chart_slot(&slots, at) else {
+                continue;
             };
             let entry = per_slot
                 .entry((bucket, provider.clone(), mt.model.clone()))
@@ -4439,7 +4559,11 @@ pub fn cost_summary<Tz: TimeZone>(
     let range_usd: f64 = rows.iter().map(|r| r.est_usd).sum();
     let today_rows = model_breakdowns(stats, accounts, start_of_day(now, zone), now + 1000);
     let today_usd: f64 = today_rows.iter().map(|r| r.est_usd).sum();
-    let days = range.days().max(1);
+    let days = if range == Range::Today {
+        1
+    } else {
+        range.days()
+    };
     let has_zero_cache_bridge = rows.iter().any(|r| r.zero_cache_bridge);
     let mut by_model: Vec<(String, f64)> = rows
         .into_iter()
@@ -4544,9 +4668,13 @@ pub fn cost_chart<Tz: TimeZone>(
             if hour.start < layout.start || hour.start >= layout.end || hour.total() <= 0 {
                 continue;
             }
-            let bucket = match range {
-                Range::Today => hour_start(hour.start, zone),
-                Range::Week | Range::TwoWeeks => start_of_day(hour.start, zone),
+            let at = if range == Range::Today {
+                hour_start(hour.start, zone)
+            } else {
+                hour.start
+            };
+            let Some(bucket) = chart_slot(&layout.slots, at) else {
+                continue;
             };
             *by_slot.entry(bucket).or_default() += est_cost_usd(
                 &model.model,
@@ -5110,6 +5238,21 @@ mod tests {
     }
 
     #[test]
+    fn quiet_weekends_look_back_two_weeks_however_much_history_there_is() {
+        let z = zone();
+        let now = at(12, 0);
+        // Busy weekends at the start of October, quiet ones since: the 30
+        // and 90 days' history mustn't change the verdict.
+        let mut long = history(1, weekday_of);
+        long.extend(
+            [3, 4, 10, 11]
+                .into_iter()
+                .flat_map(|d| (9..17).map(move |h| hour_of(at_on(d, h, 0), 1_000_000))),
+        );
+        assert_eq!(quiet_weekends(&long, now, &z), Some(0.));
+    }
+
+    #[test]
     fn quiet_weekends_dont_count_against_the_week() {
         // Friday noon, four weekdays in with 40% left: 15% a day. Run on
         // around the clock it runs out early Sunday; with quiet weekends
@@ -5400,8 +5543,19 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Short, "Runs out Sat 12 am, 2 days before it resets")
+            (Tone::Short, "Runs out 2 days early")
         );
+
+        // Without a reset timestamp, fall back to the run-out day without minutes.
+        let no_reset = window("weekly", "Weekly", 30., None);
+        let pace = Pace {
+            rate: 20.,
+            runs_out_at: Some(now + 36 * HOUR),
+            left_at_reset: None,
+            weekends: None,
+        };
+        let v = verdict(&no_reset, Some(&pace), false, now, &zone()).unwrap();
+        assert_eq!((v.tone, v.text.as_str()), (Tone::Short, "Runs out Sat"));
     }
 
     #[test]
@@ -5411,7 +5565,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Spare, "About 30% will go unused, resets Tue 12 pm")
+            (Tone::Spare, "About 30% unused, resets Tue")
         );
     }
 
@@ -5423,7 +5577,7 @@ mod tests {
         let v = verdict(&w, Pace::of(&w, &[], now).as_ref(), false, now, &zone()).unwrap();
         assert_eq!(
             (v.tone, v.text.as_str()),
-            (Tone::Fine, "On track, lasts till Sat 12 pm")
+            (Tone::Fine, "On track, lasts till Sat")
         );
     }
 
@@ -6281,7 +6435,7 @@ mod tests {
             now,
         );
         row.headline = Some(Verdict {
-            text: "About 46% will go unused, resets Mon 11:07 am".into(),
+            text: "About 46% unused, resets Mon".into(),
             tone: Tone::Spare,
         });
         assert!(can_find_work(&row));
@@ -6312,7 +6466,7 @@ mod tests {
         );
         assert!(fine.unknown.is_none());
         // At its limit on the 5-hour: one red line saying when it's back, not
-        // "Limit reached" over "Used up".
+        // "Limit reached" over "Used up", with the 5-hour window's tooltip.
         let out = row_for(login("c2", "claude", Some(0.), 50., true, Some(back)), now);
         assert_eq!(
             out.headline,
@@ -6321,6 +6475,15 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(
+            out.headline_tip.as_deref(),
+            Some(out.meters[0].tip.as_str()),
+            "headline tip comes from the 5-hour meter that produced the verdict"
+        );
+        assert!(out
+            .headline_tip
+            .as_deref()
+            .is_some_and(|t| t.starts_with("0% left, resets 3:40 pm")));
         assert_eq!(out.ring, Some(50.), "the ring stays the week's");
         assert_eq!(out.five_hour.as_ref().map(|c| c.tone), Some(Tone::Out));
         // Blocked with nothing saying when it's back.
@@ -6332,6 +6495,7 @@ mod tests {
                 tone: Tone::Out
             })
         );
+        assert_eq!(blocked.headline_tip, None);
         // A week used up rings red at 0.
         let mut week_out = login("c4", "codex", None, 0., true, None);
         week_out.usage = Some(
@@ -6504,7 +6668,7 @@ mod tests {
                 hour_of(at(14, 0), 500_000),
             ],
         )]);
-        let t = tiles(&s, &l.accounts, now, &z);
+        let t = tiles(&s, &l.accounts, Range::Today, now, &z);
         assert_eq!(
             t.iter()
                 .map(|t| (t.title, t.value.as_str()))
@@ -6514,6 +6678,14 @@ mod tests {
         assert_eq!(t[0].detail, None, "no usual day without a week of stats");
         assert_eq!(t[1].detail.as_deref(), Some("172k/h today"));
         assert_eq!(t[2].detail.as_deref(), Some("1.4M a day"));
+        // The third follows the chart's range; today's has its own tile.
+        let titles = |r| tiles(&s, &l.accounts, r, now, &z)[2].title;
+        assert_eq!(titles(Range::Week), "7 days");
+        assert_eq!(titles(Range::Month), "30 days");
+        assert_eq!(titles(Range::Quarter), "90 days");
+        let month = tiles(&s, &l.accounts, Range::Month, now, &z);
+        assert_eq!(month[2].value, "9.5M");
+        assert_eq!(month[2].detail.as_deref(), Some("317k a day"));
         assert_eq!(
             t[1].tip,
             "Tokens in the last 60 minutes, across every login. Today has averaged 172k an hour."
@@ -6572,6 +6744,58 @@ mod tests {
         assert_eq!(value_ticks(40_000_000, 3), vec![0, 20_000_000, 40_000_000]);
         assert_eq!(value_ticks(0, 3), vec![0]);
         assert_eq!(Range::from_name("week"), Some(Range::Week));
+        let month = chart(&s, &l.accounts, Range::Month, now, &z);
+        assert_eq!(month.title, "Tokens by day");
+        assert_eq!(month.slots.len(), 30);
+        assert_eq!(
+            month.slots[0].0,
+            at_on(30, 0, 0) - 30 * DAY,
+            "the 30th of September"
+        );
+        assert_eq!(
+            month
+                .ticks
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>(),
+            vec!["30 Sep", "7 Oct", "14 Oct", "21 Oct"],
+            "a date a week, none at the right edge"
+        );
+        assert_eq!(month.slot_words(at_on(26, 0, 0), now, &z), "Mon 26 Oct");
+        assert_eq!(month.slot_words(at(0, 0), now, &z), "Today");
+        let quarter = chart(&s, &l.accounts, Range::Quarter, now, &z);
+        assert_eq!(quarter.title, "Tokens by week");
+        assert_eq!(quarter.slots.len(), 13);
+        assert_eq!(quarter.end, at_on(30, 0, 0), "to the end of today");
+        assert_eq!(
+            quarter
+                .ticks
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>(),
+            vec!["31 Jul", "28 Aug", "25 Sep"]
+        );
+        let last = quarter.slots[12].0;
+        assert_eq!(last, at_on(23, 0, 0));
+        assert_eq!(
+            quarter
+                .bars_at(last)
+                .iter()
+                .map(|b| b.tokens)
+                .collect::<Vec<_>>(),
+            vec![10, 72_000_000],
+            "both logins' days in this week, claude-2 then claude-main"
+        );
+        assert_eq!(quarter.slot_words(last, now, &z), "Week from 23 Oct");
+        for r in Range::ALL {
+            assert_eq!(Range::from_name(r.name()), Some(r));
+        }
+        assert_eq!(
+            Range::Today.stats_days(),
+            14,
+            "two weeks for quiet weekends"
+        );
+        assert!(Range::Quarter.stats_days() * DAY >= now - quarter.start);
     }
 
     #[test]
@@ -6593,7 +6817,7 @@ mod tests {
         let meter = Meter::new(&w, &last_week, None, false, now, &z);
         assert_eq!(
             meter.verdict.as_ref().map(|v| v.text.as_str()),
-            Some("Runs out Sun 12 pm, 1 day before it resets")
+            Some("Runs out 1 day early")
         );
         assert_eq!(
             meter.tip,
@@ -6745,7 +6969,7 @@ mod tests {
         let mw = Meter::new(&ww, &[], None, false, now, &z);
         assert!(mw.has_burn_chart(now));
         assert_eq!(mw.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
-        assert!(mw.verdict.as_ref().unwrap().text.contains("will go unused"));
+        assert!(mw.verdict.as_ref().unwrap().text.contains("unused"));
     }
 
     #[test]
@@ -7125,18 +7349,18 @@ mod tests {
         assert_eq!(hourly.cost_at(at(9, 0)), 0.);
         assert_eq!(hourly.slot_at(at(10, 30)), Some(at(10, 0)));
 
-        for range in [Range::Today, Range::Week, Range::TwoWeeks] {
+        for range in Range::ALL {
             let chart = cost_chart(&stats, &accounts, range, now, &z);
             let summary = cost_summary(&stats, &accounts, range, now, &z);
             assert!((chart.total() - summary.range_usd).abs() < 1e-8);
             assert_eq!(
                 chart.slots.len(),
-                if range == Range::Today {
-                    24
-                } else if range == Range::Week {
-                    7
-                } else {
-                    14
+                match range {
+                    Range::Today => 24,
+                    Range::Week => 7,
+                    Range::TwoWeeks => 14,
+                    Range::Month => 30,
+                    Range::Quarter => 13,
                 }
             );
         }

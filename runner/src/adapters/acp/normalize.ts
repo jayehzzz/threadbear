@@ -296,7 +296,7 @@ const UNIFIED_HUNK = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/m;
 const DIFF_CHANGE_LINE = /^[+-](?![+-]{2})/m;
 const APPLY_PATCH_BLOCK = /^\*\*\* (?:Add|Update|Delete) File: \S+/m;
 
-export function isCompleteDiff(s: string): boolean {
+function isCompleteDiff(s: string): boolean {
   if (!s.trim() || BINARY_DIFF_LINE.test(s)) return false;
   if (UNIFIED_HUNK.test(s) && DIFF_CHANGE_LINE.test(s)) return true;
   if (APPLY_PATCH_BLOCK.test(s) && (DIFF_CHANGE_LINE.test(s) || /^\*\*\* Delete File: \S+/m.test(s))) return true;

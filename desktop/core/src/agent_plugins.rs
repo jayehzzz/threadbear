@@ -206,13 +206,19 @@ impl PluginEntry {
     }
 
     pub fn trust_tooltip(&self) -> String {
-        if self.mcp_commands.is_empty() {
+        let mut allows: Vec<String> = Vec::new();
+        if !self.skills.is_empty() {
+            let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+            allows.push(format!("skills {}", names.join(", ")));
+        }
+        allows.extend(self.mcp_commands.iter().cloned());
+        if allows.is_empty() {
             format!("Trust and turn on {}", self.name)
         } else {
             format!(
                 "Trust and turn on {} (allows: {})",
                 self.name,
-                self.mcp_commands.join("; ")
+                allows.join("; ")
             )
         }
     }
@@ -277,6 +283,7 @@ mod tests {
         assert!(p
             .trust_tooltip()
             .contains("./node_modules/.bin/convex mcp start"));
+        assert!(p.trust_tooltip().contains("skills auth, billing"));
         assert_eq!(p.digest.as_deref(), Some("abc123"));
     }
 

@@ -41,9 +41,9 @@ import { isPlainObject } from './plain-object.ts';
 type Limits = Extract<AdapterOutput, { kind: 'limits' }>;
 
 export const CURSOR_API = 'https://api2.cursor.sh';
-export const CURSOR_KEY_FILE = 'cursor-api-key';
+const CURSOR_KEY_FILE = 'cursor-api-key';
 // Each request's own limit; the whole read stays inside limit-recheck's.
-export const CURSOR_REQUEST_MS = 10_000;
+const CURSOR_REQUEST_MS = 10_000;
 
 const DAY_MS = 24 * 60 * 60_000;
 

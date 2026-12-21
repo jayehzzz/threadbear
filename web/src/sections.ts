@@ -259,7 +259,7 @@ export function placesOf(r: ThreadRow): string[] {
 // What a project filter picks by: a project as its runner's (runnerId and id),
 // never its title, which any runner can give its own thread (Daybreak 141),
 // or a folder by name. Kept apart from placesOf, which is only words.
-export function placeKeysOf(r: ThreadRow): { key: string; label: string }[] {
+function placeKeysOf(r: ThreadRow): { key: string; label: string }[] {
   return r.projects?.length ? r.projects.map((p) => ({ key: `project\n${r.runnerId ?? ''}\n${p.id}`, label: p.title })) : [{ key: `folder\n${folderName(r.cwd)}`, label: folderName(r.cwd) }];
 }
 
@@ -338,7 +338,7 @@ export function neighbour(order: string[], selected: string | undefined, step: 1
 // ------------------------------------------------------------ folds and width
 
 // As the Mac starts: Hibernating and Archived folded, the rest open.
-export const INITIAL_FOLDED: SectionKey[] = ['hibernating', 'archived'];
+const INITIAL_FOLDED: SectionKey[] = ['hibernating', 'archived'];
 
 export function readFolded(saved: string | null): Set<SectionKey> {
   try {

@@ -109,3 +109,34 @@ test("the Mac sets the same order with the main key, and a runner key can't read
   assert.equal(await outcome(call(s.ctx, sync.runnerOrder, { key: MINI_KEY })), 'forbidden');
   assert.deepEqual(s.rows('runnerOrder')[0]!.runnerIds, [LAPTOP, MINI, CLOUD]);
 });
+
+test('an offline start stays on its chosen runner and retries return one receipt even after completion', async () => {
+  const s = await setup({ laptopAwake: false });
+  const args = { token: s.token, text: 'a thought', runnerId: LAPTOP, startKey: `${Date.now()}-12345678-1234-4321-9876-123456789abc` };
+  const commandId = await call(s.ctx, phone.create, args);
+  assert.equal(await call(s.ctx, phone.create, args), commandId);
+  assert.deepEqual(await call(s.ctx, sync.pendingCommands, { key: MINI_KEY, runnerId: MINI }), []);
+  assert.equal(s.rows('commands')[0].runnerId, LAPTOP);
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: OWNER, commandId }), true);
+  assert.equal(await call(s.ctx, phone.create, args), commandId);
+  await call(s.ctx, sync.finishCommand, { key: OWNER, commandId, ok: true, resultThreadId: 'thread1' });
+  assert.equal(await call(s.ctx, phone.create, args), commandId);
+  assert.equal(s.rows('commands').length, 1);
+  const stale = args.startKey.replace(/^\d+/, String(Date.now() - 86_400_000));
+  assert.equal(await outcome(call(s.ctx, phone.create, { ...args, startKey: stale })), 'badArgs');
+  assert.equal(await outcome(call(s.ctx, phone.create, { ...args, startKey: 'bad' })), 'badArgs');
+  assert.equal(s.rows('commands').length, 1);
+});
+
+test('two phones cannot receive one another’s start receipt, and different ideas get separate commands', async () => {
+  const s = await setup({ laptopAwake: false });
+  const token = 'second-phone-token';
+  await s.ctx.db.insert('tokens', { hash: await sha256(token), name: 'second phone', expiresAt: Date.now() + 100_000, createdAt: 1 });
+  const args = { token: s.token, text: 'a thought', runnerId: LAPTOP, startKey: `${Date.now()}-12345678-1234-4321-9876-123456789abc` };
+  const one = await call(s.ctx, phone.create, args);
+  const other = await call(s.ctx, phone.create, { ...args, token });
+  const another = await call(s.ctx, phone.create, { ...args, startKey: args.startKey.replace('abc', 'def') });
+  assert.equal(new Set([one, other, another]).size, 3);
+  assert.equal(await call(s.ctx, phone.create, args), one);
+  assert.equal(await call(s.ctx, phone.create, { ...args, token }), other);
+});

@@ -10,6 +10,7 @@
 use crate::a11y::A11yRole as _;
 use crate::highlights::{icon, SidePane};
 use crate::style;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use threadbear_core::highlights::{looks_like_picture, runs_code};
 use threadbear_core::reducer::ImageRef;
+use threadbear_core::review::ZoomStep;
 
 /// One picture of the message the viewer is on.
 struct Shown {
@@ -52,6 +54,8 @@ pub(crate) struct ViewerState {
     /// back when it closes: typing and Voice Type's ⌘V went nowhere after
     /// Esc until the box was clicked.
     before: Option<FocusHandle>,
+    /// The picture on show, which zooms and pans (zoom_picture.rs).
+    picture: Entity<crate::zoom_picture::ZoomPicture>,
 }
 
 impl ViewerState {
@@ -64,6 +68,7 @@ impl ViewerState {
             runner: None,
             focus: cx.focus_handle(),
             before: None,
+            picture: cx.new(|cx| crate::zoom_picture::ZoomPicture::new(false, false, cx)),
         }
     }
 }
@@ -318,6 +323,8 @@ pub(crate) fn close<T: HostsViewer>(host: &mut T, cx: &mut Context<T>) {
     for shown in &mut viewer.pictures {
         shown.image = None;
     }
+    let picture = viewer.picture.clone();
+    picture.update(cx, |p, _| p.clear());
     cx.notify();
 }
 
@@ -336,6 +343,7 @@ pub(crate) fn step<T: HostsViewer>(host: &mut T, delta: i64, cx: &mut Context<T>
         .filter(|_| next != viewer.index)
     {
         left.image = None;
+        viewer.picture.update(cx, |p, _| p.clear());
     }
     viewer.index = next;
     read_picture(host, next, cx);
@@ -433,7 +441,8 @@ pub(crate) fn overlay<T: HostsViewer>(
     let bounds = window.viewport_size();
     let (index, total) = (viewer.index, viewer.pictures.len());
     let current = viewer.pictures.get(index)?;
-    let (path, image) = (current.path.clone(), current.image.clone());
+    let (path, image, size) = (current.path.clone(), current.image.clone(), current.size);
+    let (picture, opening) = (viewer.picture.clone(), viewer.opening);
     // A picture only reads once; "Couldn't" after that means it failed.
     let loading = !current.failed;
     let focus = viewer.focus.clone();
@@ -441,23 +450,18 @@ pub(crate) fn overlay<T: HostsViewer>(
     let backdrop = gpui_kit::hsla(0., 0., 0., 0.82);
     let fg = gpui_kit::hsla(0., 0., 1., 0.92);
     let dim = gpui_kit::hsla(0., 0., 1., 0.55);
+    let has_picture = image.is_some();
     let body: AnyElement = match image {
-        // With an id, so a GIF plays (files.rs, the pane's picture).
+        // It zooms and pans in the space between the arrows, and a new
+        // picture (or a new opening) starts fitted.
         Some(image) => {
+            let key = format!("{opening}:{index}:{path}");
             let words = format!("Couldn't show {name}");
-            img(image)
-                .id(SharedString::from(format!("viewer-picture-{index}")))
-                .max_w(bounds.width - px(120.))
-                .max_h(bounds.height - px(120.))
-                .object_fit(ObjectFit::Contain)
-                // Over the picture budget, or refused as it's decoded.
-                .with_fallback(move || {
-                    div()
-                        .text_size(px(style::size::LABEL))
-                        .text_color(dim)
-                        .child(words.clone())
-                        .into_any_element()
-                })
+            picture.update(cx, |p, _| p.show(&key, image, size, words));
+            div()
+                .w(bounds.width - px(152.))
+                .h(bounds.height - px(120.))
+                .child(picture.clone())
                 .into_any_element()
         }
         None => div()
@@ -521,7 +525,9 @@ pub(crate) fn overlay<T: HostsViewer>(
     };
     let overlay = div()
         .id("picture-viewer")
+        .test_support()
         .a11y_role(Role::GenericContainer)
+        .aria_label("Picture viewer")
         .track_focus(&focus)
         .w(bounds.width)
         .h(bounds.height)
@@ -530,6 +536,26 @@ pub(crate) fn overlay<T: HostsViewer>(
         .items_center()
         .justify_center()
         .occlude()
+        // ⌘=, ⌘- and ⌘0 zoom the picture while the viewer's up, not the
+        // window's text (zoom_picture.rs, when the picture has the keys).
+        .on_action({
+            let picture = picture.clone();
+            move |_: &crate::shell::ZoomIn, _, cx| {
+                picture.update(cx, |p, cx| p.step(ZoomStep::Closer, cx))
+            }
+        })
+        .on_action({
+            let picture = picture.clone();
+            move |_: &crate::shell::ZoomOut, _, cx| {
+                picture.update(cx, |p, cx| p.step(ZoomStep::Further, cx))
+            }
+        })
+        .on_action({
+            let picture = picture.clone();
+            move |_: &crate::shell::ActualSize, _, cx| {
+                picture.update(cx, |p, cx| p.step(ZoomStep::Fit, cx))
+            }
+        })
         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             match ev.keystroke.key.as_str() {
                 "escape" => close_in(this, window, cx),
@@ -560,7 +586,11 @@ pub(crate) fn overlay<T: HostsViewer>(
                             div()
                                 .id("viewer-body")
                                 .a11y_role(Role::GenericContainer)
-                                .on_click(|_, _, cx| cx.stop_propagation())
+                                // The picture handles its own clicks, leaving
+                                // the empty margins to the backdrop.
+                                .when(!has_picture, |s| {
+                                    s.on_click(|_, _, cx| cx.stop_propagation())
+                                })
                                 .child(body),
                         )
                         .child(
@@ -630,6 +660,10 @@ pub(crate) fn viewer_command(
     let viewer = &pane.viewer;
     if !viewer.open {
         return Ok(json!("ok closed"));
+    }
+    // How far it's zoomed, and where its middle is for a pinch or a click.
+    if cmd["zoom"].as_bool() == Some(true) {
+        return Ok(json!(format!("ok {}", viewer.picture.read(cx).describe())));
     }
     Ok(json!(format!(
         "ok showing {} of {} {}{}",

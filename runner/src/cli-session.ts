@@ -127,7 +127,7 @@ export const CLI_FIELDS = [
 ] as const satisfies readonly (keyof CliFields)[];
 export type CliField = (typeof CLI_FIELDS)[number];
 
-export type CliMarks = {
+type CliMarks = {
   gen: number;
   resumed: boolean;
   retriedFresh: boolean;

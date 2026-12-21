@@ -30,8 +30,16 @@ test('merge-suppressions: both recording problems adds them up', () => {
   assert.deepEqual(merge(BASE, { ...BASE, 'a.ts': { x: 4 } }, { ...BASE, 'a.ts': { x: 5 } }), { 'a.ts': { x: 6 }, 'b.ts': { x: 2, y: 1 } });
 });
 
-test('merge-suppressions: both fixing problems takes the smaller fix, as they may be the same one', () => {
-  assert.deepEqual(merge(BASE, { ...BASE, 'a.ts': { x: 2 } }, { ...BASE, 'a.ts': { x: 1 } }), { 'a.ts': { x: 2 }, 'b.ts': { x: 2, y: 1 } });
+// The larger of the two, not their sum (they may be the same fix, and a
+// count too low fails lint), and not the smaller (above the side that fixed
+// more, it read as a count raised by hand: scripts/check-suppressions.mjs).
+test('merge-suppressions: both fixing problems takes the larger fix, never above either side nor both added up', () => {
+  assert.deepEqual(merge(BASE, { ...BASE, 'a.ts': { x: 2 } }, { ...BASE, 'a.ts': { x: 1 } }), { 'a.ts': { x: 1 }, 'b.ts': { x: 2, y: 1 } });
+  assert.deepEqual(merge(BASE, { ...BASE, 'a.ts': { x: 1 } }, { ...BASE, 'a.ts': { x: 2 } }), { 'a.ts': { x: 1 }, 'b.ts': { x: 2, y: 1 } });
+  // The same fix on both sides counts once.
+  assert.deepEqual(merge(BASE, { ...BASE, 'a.ts': { x: 2 } }, { ...BASE, 'a.ts': { x: 2 } }), { 'a.ts': { x: 2 }, 'b.ts': { x: 2, y: 1 } });
+  // One side fixed them all: gone, though the other only fixed one.
+  assert.deepEqual(merge(BASE, { 'b.ts': BASE['b.ts']! }, { ...BASE, 'a.ts': { x: 2 } }), { 'b.ts': { x: 2, y: 1 } });
 });
 
 test('merge-suppressions: a count fixed down to nothing drops out, file and all', () => {

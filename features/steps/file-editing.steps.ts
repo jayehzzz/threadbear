@@ -69,3 +69,15 @@ When('I take the file\'s side in the pane', async function (this: ThreadbearWorl
 Then('the pane\'s file reads {string}', async function (this: ThreadbearWorld, words: string) {
   await this.until(`the editor to read "${words}"`, (d) => pane(d)?.previewText?.trim() === words);
 });
+
+When('I write {string} in the thread\'s folder with these lines', async function (this: ThreadbearWorld, relative: string, text: string) {
+  fs.writeFileSync(path.join(await threadFolder(this), relative), `${text}\n`);
+});
+
+When('I fold {string} in the patch', async function (this: ThreadbearWorld, file: string) {
+  await this.app.do({ cmd: 'click', tip: `Show or hide changes to ${file}` });
+});
+
+Then('the patch hides {string}', async function (this: ThreadbearWorld, words: string) {
+  await this.until('the file to fold', (d) => pane(d)?.previewKind === 'patch' && !pane(d)?.previewText?.includes(words));
+});

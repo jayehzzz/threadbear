@@ -28,9 +28,10 @@ struct ThreadbearApp: App {
                     case .background:
                         model.wentToBackground()
                         // About 1.2 GB, and the GPU's off limits in the background.
-                        WhisperEngine.shared.unload()
+                        WhisperEngine.shared.wentToBackground()
                     case .active:
                         model.comingBack()
+                        WhisperEngine.shared.cameBack()
                         Dictation.prepare()
                     default: break
                     }

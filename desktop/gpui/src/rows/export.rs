@@ -195,7 +195,12 @@ pub(crate) fn row_menu(row: &Row, open: bool) -> Vec<(&'static str, RowMenuActio
         items.push(("Copy message", RowMenuAction::CopyMessage));
         let folding_review =
             matches!(&row.content, RowContent::LabReview(review) if review.folds());
+        // A note on its own opens into its box (note.rs); one in a work
+        // group is a single line.
+        let opening_note = !row.in_group
+            && matches!(&row.content, RowContent::Note(note) if threadbear_core::reducer::note_view(note).opens());
         if folding_review
+            || opening_note
             || matches!(
                 row.kind(),
                 RowKind::Tool | RowKind::Reasoning | RowKind::Diff | RowKind::Group

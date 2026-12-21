@@ -135,7 +135,10 @@ forever; a look that couldn't tell (Windows) waited forever; a Stop the agent
 never answered held the next message forever (now 8 s, inside the runner's
 own 10 s, so the exit lands on the stopped turn); and a message typed into a turn
 a stall stop ended was lost (now saved for the next message, as after Stop,
-for any CLI that exits mid-turn: `Runner.saveUnreadAtExit`).
+for any CLI that exits mid-turn: `Runner.saveUnreadAtExit`). A wake settles only
+once OpenCode's own session row (opencode.db) stops saying busy: settled after
+60 s quiet, one whose model was still thinking after a tool result ended with no
+reply, and a draining runner then let its CLI go (thread 21cbe433, 11 Dec 2026).
 `turn-watch.test.ts` holds the table of every state and event and the guard
 on adapter.ts.
 
@@ -164,7 +167,8 @@ as network so runner carries on
   state "settling" as settling
   note right of settling
 a wake with nothing open:
-5 to 60 s, then completed
+5 to 60 s, then completed, unless
+opencode.db says OpenCode is still busy
   end note
   state "quota" as quota
   state "diagnosing" as diagnosing
@@ -188,6 +192,8 @@ a wake with nothing open:
   checking --> silent: progress
   checking --> idle: checked / timer 10 s (fail; network if !up)
   settling --> idle: timer (completed)
+  settling --> settling: timer (OpenCode busy, under 20 min)
+  settling --> checking: timer (OpenCode busy for 20 min)
   silent --> quota: Antigravity's quota note
   quota --> idle: timer (fail), stop (kill)
   silent --> diagnosing: diagnose

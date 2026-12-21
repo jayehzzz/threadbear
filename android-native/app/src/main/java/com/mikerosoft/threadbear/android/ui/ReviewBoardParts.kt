@@ -3,6 +3,7 @@ package com.mikerosoft.threadbear.android.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.view.Surface
 import androidx.compose.runtime.getValue
@@ -17,8 +18,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import com.mikerosoft.threadbear.android.R
 import com.mikerosoft.threadbear.kit.CappedDownload
+import com.mikerosoft.threadbear.kit.PictureDownloadError
 import com.mikerosoft.threadbear.kit.ReviewCutOut
 import com.mikerosoft.threadbear.kit.ReviewMediaType
+import com.mikerosoft.threadbear.kit.VideoBudget
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
@@ -81,6 +84,12 @@ object ReviewMedia {
         if (!PictureLoader.allowed(url)) error("Not a storage address")
         val data = CappedDownload.data(url)
         val ext = ReviewMediaType.extension(data) ?: error("Not a video or sound the phone can play")
+        // An MPEG-4 clip or sound is held to a reply video's budget before
+        // MediaPlayer decodes it, by its boxes and then as the retriever reads
+        // it: another Mac's runner may not have checked (Daybreak, 11 Dec). A
+        // sound may have no picture track.
+        val mpeg4 = ext in setOf("mp4", "mov", "m4a")
+        if (mpeg4 && !VideoBudget.allows(data, needsPicture = false)) throw PictureDownloadError.TooManyPixels()
         val folder = File(context.cacheDir, "review-media")
         synchronized(files) {
             // Nothing from an earlier run is playing: start the folder afresh once a run.
@@ -90,15 +99,40 @@ object ReviewMedia {
             }
             folder.mkdirs()
             // Kept to a dozen; the oldest go first.
-            folder.listFiles()?.sortedBy { it.lastModified() }?.dropLast(11)?.forEach { it.delete() }
+            folder.listFiles()?.filter { !it.name.endsWith(".part") }?.sortedBy { it.lastModified() }?.dropLast(11)?.forEach { it.delete() }
         }
         val name = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
         val file = File(folder, "$name.$ext")
-        val tmp = File(folder, "$name.$ext.part")
-        tmp.writeBytes(data)
-        tmp.renameTo(file)
+        // Its own name while it's checked, so a second tap's download can't write over it.
+        val tmp = File(folder, "$name.$ext.${System.nanoTime()}.part")
+        try {
+            tmp.writeBytes(data)
+            if (mpeg4) checkTracks(tmp, needsSize = VideoBudget.allows(data))
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+        if (!tmp.renameTo(file)) {
+            tmp.delete()
+            error("Couldn't keep the clip")
+        }
         synchronized(files) { files[url] = file }
         file
+    }
+
+    /** The retriever's own size for a clip with a picture, within the budget; one whose boxes have a shown picture track has to say it. */
+    private fun checkTracks(file: File, needsSize: Boolean) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.path)
+            if (needsSize || retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") {
+                val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                if (!VideoBudget.fits(w, h)) throw PictureDownloadError.TooManyPixels()
+            }
+        } finally {
+            retriever.release()
+        }
     }
 }
 

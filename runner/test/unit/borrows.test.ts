@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BORROW_FILE, readBorrower, sweepBorrows, type SweepOptions } from '../../src/borrows.ts';
+import { LANDING_MARKER } from '../../src/slot.ts';
 import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-git.ts';
 
 const DAY = 24 * 3_600_000;
@@ -171,6 +172,57 @@ test("a borrow that isn't scratch keeps its unlanded work even once its process 
   assert.equal(sh(wt, 'git log -1 --format=%s'), 'Mine');
 });
 
+test('a group check still owns its detached borrow branch even if main already has its patches', async () => {
+  const { root, main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=busy');
+  const branch = branchOf(wt);
+  const own = sh(wt, 'git rev-parse HEAD');
+  // While checking a group, tb land detaches at the combined tip. It
+  // needs the original branch for the checkout after a failed check.
+  commit(main, { 'runner/another.ts': '1\n' }, 'Another landing');
+  const top = sh(main, 'git rev-parse HEAD');
+  fs.writeFileSync(path.join(admin(wt), LANDING_MARKER), JSON.stringify({ branch, own, top }));
+  sh(wt, `git checkout -q --detach ${top}`);
+
+  const sweep = () => sweepBorrows(main, opts({ thread: () => 'open' }));
+  assert.deepEqual((await sweep()).branches, []);
+  fs.rmSync(path.join(admin(wt), BORROW_FILE));
+  assert.deepEqual((await sweep()).branches, [], 'the landing marker alone keeps an older borrow');
+  assert.equal(branchOf(wt), 'HEAD');
+  const moved = path.join(root, 'moved');
+  const duringMove = await sweepBorrows(main, opts(), {
+    beforeOrphanCheck: () => sh(main, `git worktree move ${wt} ${moved}`),
+  });
+  assert.deepEqual(duringMove.branches, [], 'a move during cleanup keeps the marker in the git dir');
+  sh(moved, `git checkout -q ${branch}`);
+  assert.equal(sh(moved, 'git rev-parse HEAD'), own);
+});
+
+test('a stale group check marker in a reclaimed spare no longer reserves its branch', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=gone');
+  const branch = branchOf(wt);
+  const own = sh(wt, 'git rev-parse HEAD');
+  fs.writeFileSync(path.join(admin(wt), LANDING_MARKER), JSON.stringify({ branch, own, top: own }));
+  sh(wt, 'git checkout -q --detach');
+  const sweep = await sweepBorrows(main, opts({ thread: () => 'archived', now: Date.now() + DAY + 60_000 }));
+  assert.equal(sweep.reclaimed[0]?.to, 'spare');
+  assert.deepEqual(sweep.branches, [branch]);
+});
+
+test('a malformed landing marker leaves the borrow record in force and allows unrelated cleanup', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=busy');
+  fs.writeFileSync(path.join(admin(wt), LANDING_MARKER), '{');
+  sh(wt, 'git checkout -q --detach');
+  sh(main, 'git branch thread/borrow-leftover');
+  const sweep = await sweepBorrows(main, opts({ thread: () => 'open' }));
+  assert.deepEqual(sweep.branches, ['thread/borrow-leftover']);
+});
+
 test('past MAX_SPARES a borrow taken back is removed, and leftover borrow branches all on main are deleted', async () => {
   const { main } = makeRepo();
   addBorrowScript(main);
@@ -280,10 +332,14 @@ test('a give-back stopped after its detach, record still there, goes back after 
   const { main } = makeRepo();
   addBorrowScript(main);
   const wt = borrow(main, 'THREADBEAR_THREAD_ID=gone');
+  const branch = branchOf(wt);
   sh(wt, 'git checkout -q --detach');
-  assert.deepEqual((await sweepBorrows(main, opts({ thread: () => 'archived' }))).reclaimed, []);
+  const early = await sweepBorrows(main, opts({ thread: () => 'archived' }));
+  assert.deepEqual(early.reclaimed, []);
+  assert.deepEqual(early.branches, [], 'still named by the borrow record');
   const later = await sweepBorrows(main, opts({ thread: () => 'archived', now: Date.now() + DAY + 60_000 }));
   assert.deepEqual(later.reclaimed.map((x) => x.path), [wt]);
+  assert.deepEqual(later.branches, [branch], 'the record went with the borrow');
 });
 
 test('a thread brought back while the sweep works keeps its borrow', async () => {

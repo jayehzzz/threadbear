@@ -7,6 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { imagesInEvent, localImagePath, markdownImages, PAGE_TYPE, PIN_TOOL, readReplyImage, readShareImage, replyImagesInEvent } from '../../src/share-images.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 import { imageBudget } from '../../src/image-budget.ts';
+import { isVideoWithinBudget } from '../../src/video-budget.ts';
+import { box, ftyp, moov, mp4, soundTrak, stsd, tkhd, trak, videoTrak } from '../helpers/mp4.ts';
 
 test('share images: Markdown pictures on this Mac, not on the web', () => {
   const home = '/Users/ann';
@@ -117,25 +119,6 @@ test('reply images: a live page has to really be a page', () => {
   assert.deepEqual(readReplyImage(write('p.png', '<html><body>hi</body></html>')), { skip: "it isn't a picture" });
 });
 
-// The boxes of an MP4 as far as the size: ftyp, then moov > trak > tkhd.
-function mp4(brand: string, tracks: { width: number; height: number; rotated?: boolean; version?: 0 | 1 }[]): Buffer {
-  const box = (type: string, ...parts: Buffer[]) => {
-    const size = Buffer.alloc(4);
-    size.writeUInt32BE(8 + parts.reduce((n, p) => n + p.length, 0));
-    return Buffer.concat([size, Buffer.from(type, 'ascii'), ...parts]);
-  };
-  const trak = ({ width, height, rotated, version = 0 }: (typeof tracks)[number]) => {
-    const shift = version === 1 ? 12 : 0;
-    const tkhd = Buffer.alloc(84 + shift);
-    tkhd[0] = version;
-    tkhd.writeInt32BE(rotated ? 0 : 0x10000, 40 + shift);
-    tkhd.writeUInt32BE(width * 0x10000, 76 + shift);
-    tkhd.writeUInt32BE(height * 0x10000, 80 + shift);
-    return box('trak', box('tkhd', tkhd));
-  };
-  return Buffer.concat([box('ftyp', Buffer.from(brand.padEnd(8, '\0'), 'latin1')), box('mdat', Buffer.alloc(40)), box('moov', box('mvhd', Buffer.alloc(100)), ...tracks.map(trak))]);
-}
-
 test('reply images: a video has to really be one, and says its size', () => {
   const dir = tmpDir();
   const write = (name: string, bytes: Buffer) => {
@@ -144,19 +127,68 @@ test('reply images: a video has to really be one, and says its size', () => {
     return file;
   };
   // The first track with a picture, past an audio track of 0 x 0.
-  const read = readReplyImage(write('a.mp4', mp4('isom', [{ width: 0, height: 0 }, { width: 1280, height: 720 }])));
+  const read = readReplyImage(write('a.mp4', mp4([soundTrak(), videoTrak(1280, 720)])));
   assert.ok(!('skip' in read));
   assert.deepEqual({ mediaType: read.mediaType, width: read.width, height: read.height }, { mediaType: 'video/mp4', width: 1280, height: 720 });
   // A clip filmed upright is stored sideways with a rotation.
-  const upright = readReplyImage(write('b.mov', mp4('qt  ', [{ width: 1920, height: 1080, rotated: true, version: 1 }])));
+  const upright = readReplyImage(write('b.mov', mp4([videoTrak(1920, 1080, { rotated: true, version: 1 })], { brand: 'qt  ' })));
   assert.ok(!('skip' in upright));
   assert.deepEqual({ mediaType: upright.mediaType, width: upright.width, height: upright.height }, { mediaType: 'video/quicktime', width: 1080, height: 1920 });
-  // No size found still goes: the phone gets it as it loads.
-  const sizeless = readReplyImage(write('c.mp4', mp4('mp42', [])));
-  assert.ok(!('skip' in sizeless));
-  assert.equal(sizeless.width, undefined);
   assert.deepEqual(readReplyImage(write('d.mp4', Buffer.from('not a video at all, whatever it says'))), { skip: "it isn't a picture" });
-  assert.deepEqual(readReplyImage(write('e.mp4', mp4('heic', []))), { skip: "it isn't a picture" });
+  assert.deepEqual(readReplyImage(write('e.mp4', mp4([], { brand: 'heic' }))), { skip: "it isn't a picture" });
+});
+
+// Daybreak, 11 Dec 2026: a reply's video goes to the phones, whose decoders
+// size its frames by what the file says, so a small file claiming 30000
+// pixels square could run the app out of memory each time the thread opened.
+const VIDEO_SKIP = { skip: "the video's picture size is over the decode budget or can't be read" };
+
+test('reply images: a video whose picture is over the decode budget, or has no size to read, stays on the Mac', () => {
+  const dir = tmpDir();
+  const write = (name: string, bytes: Buffer) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, bytes);
+    return file;
+  };
+  assert.deepEqual(readReplyImage(write('huge.mp4', mp4([videoTrak(30000, 30000), soundTrak()]))), VIDEO_SKIP);
+  // Either size alone: the shown one (tkhd) or the coded one (stsd).
+  assert.deepEqual(readReplyImage(write('coded.mp4', mp4([videoTrak(1920, 1080, { coded: [30000, 30000] })]))), VIDEO_SKIP);
+  assert.deepEqual(readReplyImage(write('shown.mov', mp4([videoTrak(30000, 30000, { coded: [1920, 1080] })], { brand: 'qt  ' }))), VIDEO_SKIP);
+  // An ftyp and no track size to read, as before this went up sizeless.
+  assert.deepEqual(readReplyImage(write('sizeless.mp4', mp4([], { brand: 'mp42' }))), VIDEO_SKIP);
+  assert.deepEqual(readReplyImage(write('bare.mp4', ftyp())), VIDEO_SKIP);
+  assert.deepEqual(readReplyImage(write('no-entry.mp4', mp4([trak({ tkhd: tkhd(1920, 1080), handler: 'vide', stsd: stsd([]) })]))), VIDEO_SKIP);
+  // Mike's own: a 1080p clip, a 4K 60fps screen recording or phone video, upright or not.
+  for (const [name, bytes, size] of [
+    ['hd.mp4', mp4([videoTrak(1920, 1080), soundTrak()]), [1920, 1080]],
+    ['4k.mp4', mp4([videoTrak(3840, 2160), soundTrak()], { moovFirst: true }), [3840, 2160]],
+    ['upright.mov', mp4([videoTrak(3840, 2160, { rotated: true }), soundTrak()], { brand: 'qt  ' }), [2160, 3840]],
+  ] as const) {
+    const read = readReplyImage(write(name, bytes));
+    assert.ok(!('skip' in read), name);
+    assert.deepEqual([read.width, read.height], size, name);
+  }
+});
+
+test('reply images: every app runs the video size cases (shared/cases/video-dimensions.json)', () => {
+  const file = JSON.parse(fs.readFileSync(new URL('../../../shared/cases/video-dimensions.json', import.meta.url), 'utf8')) as { cases: { name: string; input: string; expect: boolean; sound?: boolean }[] };
+  assert.ok(file.cases.length >= 50);
+  for (const c of file.cases) assert.equal(isVideoWithinBudget(Buffer.from(c.input, 'base64'), { needsPicture: !c.sound }), c.expect, c.name);
+});
+
+test('reply images: a file of a million tiny boxes, of any type, is refused without holding them', () => {
+  const free = Buffer.from([0, 0, 0, 8, 0x66, 0x72, 0x65, 0x65]);
+  const bytes = Buffer.concat([ftyp(), Buffer.alloc(1_000_000 * 8).fill(free), moov(videoTrak(30000, 30000))]);
+  const started = performance.now();
+  assert.equal(isVideoWithinBudget(bytes), false);
+  assert.equal(isVideoWithinBudget(Buffer.concat([ftyp(), Buffer.alloc(1_000_000 * 8).fill(free), moov(videoTrak(1920, 1080))])), true);
+  // Floods of the boxes it does look for: tracks, a track's parts, moovs.
+  const empty = (type: string, n: number) => Buffer.alloc(n * 8).fill(Buffer.concat([Buffer.from([0, 0, 0, 8]), Buffer.from(type, 'latin1')]));
+  assert.equal(isVideoWithinBudget(Buffer.concat([ftyp(), box('moov', videoTrak(1920, 1080), empty('trak', 1_000_000))])), false);
+  assert.equal(isVideoWithinBudget(Buffer.concat([ftyp(), box('moov', box('trak', empty('mdia', 1_000_000)))])), false);
+  assert.equal(isVideoWithinBudget(Buffer.concat([ftyp(), moov(videoTrak(1920, 1080)), empty('moov', 1_000_000)])), false);
+  assert.equal(isVideoWithinBudget(Buffer.concat([ftyp(), box('moov', videoTrak(1920, 1080), empty('cmov', 1_000_000))])), false);
+  assert.ok(performance.now() - started < 4000);
 });
 
 test('reply images: a GIF goes as it is, with all its frames', () => {

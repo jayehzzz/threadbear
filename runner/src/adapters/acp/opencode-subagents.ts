@@ -156,6 +156,31 @@ function firstNonEmptyLine(text: string): string | undefined {
   return undefined;
 }
 
+// Whether an OpenCode session's loop still runs, from its session_v2 row
+// alone (time_busy after time_idle): what a settling wake asks (adapter.ts
+// ownTurnBusy), so a light read, not the sub-agent probe's history scan.
+// 'unsure': the database was locked, or the row can't be read.
+export function opencodeSessionBusy(id: string, dbPath = defaultOpencodeDb()): boolean | 'unsure' | undefined {
+  if (!id || !isRegularFile(dbPath)) return undefined;
+  let db: DatabaseSync;
+  try {
+    db = openSqlite(dbPath, { readOnly: true, timeout: 50 });
+  } catch (err) {
+    return isBusySqliteError(err) ? 'unsure' : undefined;
+  }
+  try {
+    if (!hasTables(db, ['session_v2'])) return undefined;
+    const row = db.prepare('SELECT time_busy, time_idle FROM session_v2 WHERE id = ?').get(id) as { time_busy?: unknown; time_idle?: unknown } | undefined;
+    const timeBusy = optNum(row?.time_busy);
+    if (timeBusy === undefined) return undefined;
+    return !isOpencodeSubagentIdle({ timeBusy, timeIdle: optNum(row?.time_idle) });
+  } catch (err) {
+    return isBusySqliteError(err) ? 'unsure' : undefined;
+  } finally {
+    db.close();
+  }
+}
+
 export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb()): OpencodeSubagentProbe {
   const unique = [...new Set(ids.filter((id) => typeof id === 'string' && id.trim().length > 0))];
   const sessions = new Map<string, OpencodeSubagentSnapshot>();

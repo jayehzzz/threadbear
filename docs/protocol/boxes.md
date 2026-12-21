@@ -173,7 +173,7 @@ the machine stops.
   `box.json` (the box key, runner id, thread id, thread key, repo, login,
   machine id, the save's URL and the boot token's SHA-256, never the token)
   and `convex-key` (the box key, the sync key as any runner's is); the
-  login's token goes to claude-main's `threadbear-token.json` (0600), which
+  login's token goes to claude-main's token file under `secrets/` (0600), which
   the runner already passes to that login's CLI as a year-long token. A
   runner that starts again on the same machine under the same boot token
   uses `box.json` rather than exchange again.
@@ -245,7 +245,7 @@ the machine stops.
   30 seconds. Any token newer than the refused one lifts the hold: one the
   box already has (a box restored from a save whose exchange installed a
   newer token goes at once, telling nobody), or one set later, which is written over
-  claude-main's `threadbear-token.json` (0600) and into `box.json`, the
+  claude-main's token file under `secrets/` (0600) with the version saved in `box.json`. The
   thread's CLI is closed so the next turn starts on it, and the thread
   carries on by itself with the runner's carry-on message, as after a
   sign-in. A legacy saved wait without a refused version retries the installed token once, so a new boot token is never guessed to have failed. Boot secrets without a token version fetch an approved snapshot first. A message from Mike meanwhile waits behind it. A box report never marks the login-wide token dead: unrelated threads keep starting. `boxTokenGrants` holds each box key’s issued/refused state; setting a token as owner releases only refusals already recorded before that SET. Legacy live keys adopt one token grant from the canonical backend box row and the owner-set token, including older runners whose refusal was already marked reported. Later replacements require the same recorded-refusal and owner-SET checks as new boxes. Each issued grant retains its approved sealed token, so a later SET cannot overwrite an undelivered replacement. Boot-token replays obey the same grant and never hand out a later token on their own.

@@ -5,11 +5,12 @@ import { boundedReviewResult } from './reviewResult';
 // runner key (lib.ts). Rows are current state, so writing the same thing
 // twice is harmless, and a runner that was offline writes each changed
 // row once when it's back.
-import { ConvexError, v, type GenericValidator } from 'convex/values';
+import { ConvexError, v, type GenericValidator, type Infer } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
+import { readGrant, type CloudGrant } from './cloudControl';
 import { internal } from './_generated/api';
-import { messageButton, projectTask, resetHint, runnerDefaults, screenKept, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, NOTE_CARD_KINDS, noteCardSent, type NoteCardKind, projectTask, taskActivityItem, taskActivityPage, resetHint, runnerDefaults, screenKept, taskBadgeValidator, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { API_VERSION } from './version';
 import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, TASK_DOC_MAX, taskBytes } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
@@ -24,10 +25,11 @@ import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
 import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdThreadTimes, impossibleUsage, isIsoTime, LOGIN_EMAIL, LOGIN_PROVIDER, loginKey, isThreadId, mayClaim, NAME_CHARS, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, nameSkeleton, webLinksOnly, normalName, ownThreadOnly, SCHEDULE_ID, utf8Bytes, wholeIn, type Caller, type UsageDoc } from './runnerAccess';
 import { dropWake, seedWakes, syncWake } from './wakes';
-import { badMemoryFile, batchBytes, bumpOfferCount, MAX_BATCH_BYTES, MAX_MEMORY_BATCH, MAX_OFFERS_PER_RUNNER, memoryAfter, offerCount, OFFER_PAGE, putMemoryFiles } from './memorySync';
+import { badMemoryFile, batchBytes, bumpOfferCount, clearMemoryAccess, findMemoryAccess, MAX_BATCH_BYTES, MAX_MEMORY_BATCH, MAX_OFFERS_PER_RUNNER, memoryAfter, offerCount, OFFER_PAGE, putMemoryFiles } from './memorySync';
 import { pushFailing, pushOff } from './pushHealth';
 import { archiveSoon } from './boxHooks';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
+import { clearArchiveAllowed, discardTextUpload, dropNum, dropTextFile, pruneTextUploads } from './archiveFiles';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
 import {
   ACCESS_REQUEST_LIMITS,
@@ -57,6 +59,8 @@ import {
   runArtifactData,
   runArtifactDataHttp,
   watchArtifactTables,
+  artifactListItem,
+  listArtifacts,
 } from './artifacts';
 
 export const manageArtifact = mutation({
@@ -100,6 +104,7 @@ export const hostedArtifact = internalQuery({
       html: v.optional(v.string()),
       storageId: v.optional(v.id('_storage')),
       visibility: artifactVisibility,
+      previewVersion: v.optional(v.number()),
       hasTables: v.optional(v.boolean()),
     }),
   ),
@@ -175,6 +180,33 @@ export const artifactAccessRequests = query({
   handler: async (ctx, { key }) => {
     await runnerAuth(ctx, key, 'artifactAccessRequests');
     return listPendingArtifactAccessRequests(ctx);
+  },
+});
+
+// The owner's Live pages list (API 137): every hosted page's title, link,
+// visibility and path hash, read by the owner's runner when it starts or
+// the list is refreshed. Not the pages themselves.
+export const artifactsList = query({
+  args: { key: v.string() },
+  returns: v.array(artifactListItem),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'artifactsList');
+    return listArtifacts(ctx);
+  },
+});
+
+// Fetch one page on selection. File storage keeps large pages out of the query.
+export const artifactPreview = query({
+  args: { key: v.string(), slug: v.string() },
+  returns: v.union(v.null(), v.object({ html: v.string() }), v.object({ download: v.string() })),
+  handler: async (ctx, { key, slug }) => {
+    await runnerAuth(ctx, key, 'artifactPreview');
+    const page = await readPublishedArtifact(ctx, slug);
+    if (page?.storageId) {
+      const download = await ctx.storage.getUrl(page.storageId);
+      return download ? { download } : null;
+    }
+    return page?.html ? { html: page.html } : null;
   },
 });
 
@@ -301,7 +333,7 @@ async function threadRow(ctx: QueryCtx | MutationCtx, threadId: string) {
 // ids, and a runner that deleted the thread meanwhile doesn't retry for ever.
 // The owner key gets "none" too for a thread whose runner has a live key of
 // its own (ownerFenced), as actAs refuses it that runner.
-async function ownThread(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string): Promise<'yes' | 'none'> {
+export async function ownThread(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: string): Promise<'yes' | 'none'> {
   const row = await threadRow(ctx, threadId);
   if (caller.owner) return (await ownerKeptOut(ctx, caller, threadId, row)) ? 'none' : 'yes';
   if (!row || !mayTouch(caller, row.runnerId, threadId)) return 'none';
@@ -343,7 +375,9 @@ async function claimable(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: 
   const leftovers =
     (await ctx.db.query('messages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).first()) !== null ||
     (await ctx.db.query('shareImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).first()) !== null ||
-    (await ctx.db.query('replyImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).first()) !== null;
+    (await ctx.db.query('replyImages').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).first()) !== null ||
+    (await ctx.db.query('archiveText').withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).first()) !== null ||
+    (await ctx.db.query('archiveMarks').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).first()) !== null;
   return mayClaim(caller, { claimedBy, leftovers, threadId });
 }
 
@@ -416,7 +450,8 @@ export const PICTURE_TABLES = ['shareImages', 'replyImages', 'projectIcons', 'he
 // A commandFiles row lasts only while its command waits or is taken (it goes
 // in endCommandFiles), so one is enough, and no command is read.
 export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<boolean> {
-  for (const table of [...PICTURE_TABLES, 'commandFiles', 'artifacts', 'sharedPreviews'] as const) {
+  // The archive's text files (archive.ts): never deleted from under their row.
+  for (const table of [...PICTURE_TABLES, 'commandFiles', 'artifacts', 'archiveText', 'sharedPreviews'] as const) {
     if (await ctx.db.query(table).withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first()) return true;
   }
   // A box's save of its thread (boxes.ts boxSaved).
@@ -552,7 +587,7 @@ async function clearThread(ctx: MutationCtx, threadId: string, runnerId: string 
 
 // Nothing may be written under the id: its rows are still going, or it's
 // on its way to the owner (done, waiting for the takeover itself).
-async function closedId(ctx: QueryCtx | MutationCtx, threadId: string): Promise<boolean> {
+export async function closedId(ctx: QueryCtx | MutationCtx, threadId: string): Promise<boolean> {
   return (await clearingOf(ctx, threadId)) !== null;
 }
 
@@ -595,7 +630,7 @@ export function storedBytes(row: Record<string, unknown>): number {
 // (counting every row read, and a file's check for each picture). Nothing
 // new goes in under the id meanwhile (threadClears), so every row read is
 // deleted and each run starts again from the top. True: there's more.
-const CLEAR_TABLES = ['messages', 'shareImages', 'replyImages', 'heldPictures', 'eventBodies', 'sharedPreviews'] as const;
+const CLEAR_TABLES = ['messages', 'shareImages', 'replyImages', 'heldPictures', 'eventBodies', 'archiveText', 'sharedPreviews'] as const;
 async function clearRows(ctx: MutationCtx, threadId: string, budget: Budget): Promise<boolean> {
   const messages = new Map<string, number>();
   const bodies = new Map<string, number>();
@@ -622,11 +657,16 @@ async function clearRows(ctx: MutationCtx, threadId: string, budget: Budget): Pr
         more = true;
         break rows;
       }
-      await ctx.db.delete(row._id);
+      // An archive text row goes with its file (dropTextFile).
+      if (table !== 'archiveText') await ctx.db.delete(row._id);
       if (table === 'messages') {
         if (row.runnerId) messages.set(row.runnerId, (messages.get(row.runnerId) ?? 0) + storedBytes(row));
       } else if (table === 'eventBodies') {
         if (row.runnerId) bodies.set(row.runnerId, (bodies.get(row.runnerId) ?? 0) + docBytes(strippedBody(row as Doc<'eventBodies'>)));
+      } else if (table === 'archiveText') {
+        // Its file and its bytes in the archive's allowance, never the pictures'.
+        budget.bytes += await checkCost(ctx, budget);
+        await dropTextFile(ctx, row as Doc<'archiveText'>);
       } else {
         budget.bytes += await checkCost(ctx, budget);
         await deleteIfUnused(ctx, row.storageId);
@@ -635,6 +675,11 @@ async function clearRows(ctx: MutationCtx, threadId: string, budget: Budget): Pr
   }
   for (const [runnerId, bytes] of messages) await countMessageBytes(ctx, runnerId, -bytes);
   for (const [runnerId, bytes] of bodies) await countBodyBytes(ctx, runnerId, -bytes);
+  // With every file of it gone, how far it was uploaded goes too, and its number.
+  if (!more) {
+    for (const m of await ctx.db.query('archiveMarks').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).take(10)) await ctx.db.delete('archiveMarks', m._id);
+    await dropNum(ctx, threadId);
+  }
   return more;
 }
 
@@ -853,6 +898,13 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   for (const f of ['title', 'preview', 'cwd', 'working', 'asked']) if (typeof out[f] === 'string') out[f] = cutBytes(out[f], f === 'title' ? 300 : CAP.threadText);
   if (typeof out.recap === 'string') out.recap = cutBytes(out.recap, CAP.recap);
   if (Array.isArray(out.looseEnds)) out.looseEnds = out.looseEnds.slice(0, 10).map((e: any) => ({ ...e, text: cutBytes(String(e.text ?? ''), 300) }));
+  // An older runner's offers (retired 18 Dec 2026) are left off: every
+  // follow-up is a follow-up now.
+  if (out.doneTasks) {
+    const strip = out.doneTasks as { closes?: { title?: unknown }[] };
+    // Every close, as archiving closes every ticked one: the row's size cap drops the strip whole instead.
+    out.doneTasks = { closes: (strip.closes ?? []).map((c) => ({ ...c, title: cutBytes(String(c.title ?? ''), 300) })) };
+  }
   if (out.review && Array.isArray(out.review.findings)) {
     const cut = (s: unknown, n: number) => (typeof s === 'string' ? cutBytes(s, n) : undefined);
     // Its counts held to small whole numbers (holdReviewNumbers, Daybreak 109).
@@ -885,6 +937,11 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (docBytes(out) > CAP.threadDoc && Array.isArray(out.asks) && out.asks.some((a: any) => a?.optionNotes)) {
     out.asks = out.asks.map(({ optionNotes: _notes, ...a }: any) => a);
   }
+  // A rule card's parts go next: its words say the same, as one sentence.
+  const withRule: Record<string, unknown>[] = Array.isArray(out.asks) ? out.asks : [];
+  if (docBytes(out) > CAP.threadDoc && withRule.some((a) => a?.rule)) {
+    out.asks = withRule.map(({ rule: _rule, ...a }) => a);
+  }
   // Keep nextPick/nextSuggested coherent with next (runner-key hygiene).
   if (!Array.isArray(out.next) || out.next.length < 2 || out.nextPick !== 'one') {
     delete out.nextPick;
@@ -895,14 +952,16 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   ) {
     delete out.nextSuggested;
   }
-  // Another lab's review goes first, then the done card's loose ends: the
-  // Mac has both, and the card still says Done without them.
-  for (const f of ['review', 'looseEnds', 'asks', 'next', 'links', 'projects']) {
+  // Another lab's review goes first, then the Tasks strip, then the done
+  // card's loose ends: the Mac has them all, and the card still says Done
+  // without them.
+  for (const f of ['review', 'doneTasks', 'looseEnds', 'asks', 'next', 'links', 'projects']) {
     if (docBytes(out) <= CAP.threadDoc) break;
     delete out[f];
     if (f === 'next') {
       delete out.nextPick;
       delete out.nextSuggested;
+      delete out.doneTasks;
     }
   }
   // Still too big: option descriptions go, then the card says to answer on the Mac.
@@ -982,10 +1041,37 @@ function fitWakeReason(out: Record<string, unknown>): void {
   out.wakeReason = cutBytes(line.length < reason.length ? `${line}…` : line, 200);
 }
 
+// A note's card (API 149) only on a note row, its kind one the apps draw
+// (one this backend doesn't know is "other"), its words cut to what a pill
+// and its box show: from any key, as the phones and the website draw it.
+const NOTE_KINDS: ReadonlySet<string> = new Set(NOTE_CARD_KINDS);
+const NOTE_FACTS = 8;
+function fitNoteCard(out: Record<string, unknown>): void {
+  if (out.noteCard === undefined) return;
+  const c = out.noteCard as { kind?: unknown; warning?: unknown; headline?: unknown; detail?: unknown; facts?: unknown } | null;
+  const headline = typeof c?.headline === 'string' ? c.headline.trim() : '';
+  if (out.role !== 'note' || !c || !headline) {
+    delete out.noteCard;
+    return;
+  }
+  const facts = (Array.isArray(c.facts) ? c.facts : [])
+    .slice(0, NOTE_FACTS)
+    .map((f: { label?: unknown; value?: unknown } | null) => ({ label: cutBytes(String(f?.label ?? ''), 60), value: cutBytes(String(f?.value ?? ''), 500) }))
+    .filter((f) => f.label && f.value);
+  out.noteCard = {
+    kind: (typeof c.kind === 'string' && NOTE_KINDS.has(c.kind) ? c.kind : 'other') as NoteCardKind,
+    ...(c.warning === true ? { warning: true } : {}),
+    headline: cutBytes(headline, 200),
+    ...(typeof c.detail === 'string' && c.detail.trim() ? { detail: cutBytes(c.detail, 300) } : {}),
+    ...(facts.length ? { facts } : {}),
+  };
+}
+
 function ownerMessage<T extends Record<string, unknown>>(m: T): T {
-  if (m.wakeReason === undefined) return m;
+  if (m.wakeReason === undefined && m.noteCard === undefined) return m;
   const out: Record<string, unknown> = { ...m };
   fitWakeReason(out);
+  fitNoteCard(out);
   return out as T;
 }
 
@@ -1002,11 +1088,14 @@ function fitMessage<T extends Record<string, any>>(m: T): T | undefined {
   if (Array.isArray(out.wokeBy)) out.wokeBy = out.wokeBy.slice(0, 5).map((w: any) => ({ kind: cutBytes(String(w?.kind ?? ''), 40), description: cutBytes(String(w?.description ?? ''), 200) }));
   if (Array.isArray(out.buttons)) out.buttons = out.buttons.slice(0, MESSAGE_BUTTONS).map((b: any) => fitButton(b));
   fitWakeReason(out);
+  fitNoteCard(out);
   // Only a user's message answers asks; a card has at most a handful.
   const cap = plan ? CAP.planDoc : CAP.messageDoc;
   // They repeat the start of the text, so they're what goes when the row
-  // wouldn't fit with them: the message is kept, drawn as plain text.
+  // wouldn't fit with them: the message is kept, drawn as plain text. So
+  // does a note's card: its pill is then a plain one.
   if (out.answers && docBytes(out) > cap) delete out.answers;
+  if (out.noteCard && docBytes(out) > cap) delete out.noteCard;
   return docBytes(out) <= cap ? (out as T) : undefined;
 }
 
@@ -1899,22 +1988,6 @@ async function heardFrom(ctx: MutationCtx, row: Doc<'boxes'>, machineId: string 
   return {};
 }
 
-// A runner's screen as its heartbeat sends it (API 132, experiment
-// runnerScreens, runner/src/screen.ts), and as it's kept: a state this
-// doesn't know leaves the whole thing out, and the rest is cut to fit.
-const SCREEN_STATES = ['off', 'starting', 'needs-permission', 'on', 'failed'] as const;
-type ScreenState = (typeof SCREEN_STATES)[number];
-const screenSent = screenKept;
-const DNS_NAME = /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
-export function screenOf(raw: { state: string; needs?: string[]; message?: string; host?: string; port?: number }): { state: ScreenState; needs?: ('screen' | 'input')[]; message?: string; host?: string; port?: number } | undefined {
-  if (!SCREEN_STATES.includes(raw.state as ScreenState)) return undefined;
-  const needs = [...new Set((raw.needs ?? []).filter((n): n is 'screen' | 'input' => n === 'screen' || n === 'input'))];
-  const message = raw.message ? cutBytes(raw.message, 200) : '';
-  const host = raw.host && DNS_NAME.test(raw.host) ? raw.host : undefined;
-  const port = typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0 && raw.port < 65536 ? raw.port : undefined;
-  return { state: raw.state as ScreenState, ...(needs.length ? { needs } : {}), ...(message ? { message } : {}), ...(host ? { host } : {}), ...(port !== undefined ? { port } : {}) };
-}
-
 export const heartbeat = mutation({
   args: {
     key: v.string(),
@@ -1935,9 +2008,12 @@ export const heartbeat = mutation({
       updateFailed: v.optional(updateFailedValidator),
       // A box's: the provider's id for the machine it runs on (boxes.ts exchange's `machineId`).
       machineId: v.optional(v.string()),
-      // Its own screen (API 132, experiment runnerScreens): checked by
-      // screenOf below, never refused.
-      screen: v.optional(screenSent),
+      // An older runner's screen (the runner screens experiment, taken
+      // out): taken so its heartbeat isn't refused, and dropped.
+      screen: v.optional(screenKept),
+      taskWorkspace: v.optional(v.boolean()),
+      // API 148: the Tasks count for the phone and web (runner/src/task-badge.ts).
+      taskBadge: v.optional(taskBadgeValidator),
     }),
     // A box stopped by its save (runner/src/box-save.ts SaveHold): this
     // heartbeat makes no work, so it doesn't mark the box as holding any.
@@ -1962,6 +2038,7 @@ export const heartbeat = mutation({
     // box stopped by its save waits on (`awake`) before it runs again
     // (runner/src/box-save.ts SaveHold).
     box: v.optional(v.object({ state: v.string() })),
+    cloudIdle: v.optional(v.object({ machineId: v.string(), seconds: v.number() })),
   }),
   handler: async (ctx, { key, runner, held }) => {
     const caller = await runnerAuth(ctx, key, 'heartbeat', { housekeeping: held === true });
@@ -1985,11 +2062,10 @@ export const heartbeat = mutation({
     // refused heartbeat would leave that Mac showing offline.
     if (!caller.owner) for (const field of ['version', 'release', 'startedAt', 'icon', 'rpcUrl'] as const) if (typeof runner[field] === 'string') (runner as Record<string, unknown>)[field] = cutBytes(runner[field], CAP.runnerField);
     if (!caller.owner && runner.followProblem !== undefined) runner = { ...runner, followProblem: cutBytes(runner.followProblem, CAP.followProblem) };
-    // Kept only as the app reads it, from any key: a box has no screen.
+    // Never kept: the replace below clears a row's old one too.
     if (runner.screen !== undefined) {
-      const { screen: sent, ...rest } = runner;
-      const screen = caller.box ? undefined : screenOf(sent);
-      runner = screen ? { ...rest, screen } : rest;
+      const { screen: _screen, ...rest } = runner;
+      runner = rest;
     }
     // A box doesn't follow main, so has no update to fail; a runner key's is
     // cut to fit like the rest. The main Mac checks it against its own repo
@@ -2018,7 +2094,13 @@ export const heartbeat = mutation({
     const { machineId, ...sent } = runner;
     runner = sent;
     if (caller.box) {
-      const { rpcUrl: _rpcUrl, ...rest } = runner;
+      const { rpcUrl: _rpcUrl, taskWorkspace: _workspace, taskBadge: _badge, ...rest } = runner;
+      runner = rest;
+    }
+    // The Tasks badge (API 148) only with Tasks on and a sane count: one
+    // that isn't is dropped, never refused, so the heartbeat still lands.
+    if (runner.taskBadge && (!runner.taskWorkspace || !Number.isInteger(runner.taskBadge.count) || runner.taskBadge.count < 1 || runner.taskBadge.count > 1_000_000)) {
+      const { taskBadge: _dropped, ...rest } = runner;
       runner = rest;
     }
     if (boxRow) {
@@ -2029,8 +2111,31 @@ export const heartbeat = mutation({
     }
     const box = boxRow ? { box: { serviceId: boxRow.serviceId } } : existing?.box ? { box: existing.box } : {};
     const row = { ...runner, name, lastSeenAt: Date.now(), ...(caller.owner ? { byOwner: true } : {}), ...box };
-    // Presence is setPresence's to change; a heartbeat keeps it.
-    if (existing) await ctx.db.replace(existing._id, { ...row, wakesSeeded: true, ...(existing.atMac !== undefined ? { atMac: existing.atMac, atMacAt: existing.atMacAt } : {}) });
+    const grant = readGrant();
+    const seconds = Number(process.env.CLOUD_RUNNER_IDLE_SECONDS);
+    // The authenticated runner can still idle when Fly access expires.
+    const cloudIdle = !caller.owner && !caller.box && grant?.runnerId === runner.runnerId && caller.keyId === grant.keyId
+      ? { machineId: grant.machineId, seconds: Number.isInteger(seconds) && seconds >= 10 && seconds <= 7200 ? seconds : 300 }
+      : undefined;
+    if (grant && cloudIdle && grant.expiresAt > row.lastSeenAt) {
+      const identity = { machineId: grant.machineId, keyId: grant.keyId };
+      const boot = !existing?.lastSeenAt || existing.startedAt !== runner.startedAt;
+      if (boot) await ctx.scheduler.runAfter(0, internal.cloudRunner.sample, identity);
+      // Leave one later read for an unannounced crash or a slow exit.
+      // Only a live runner schedules another, once per quarter hour.
+      const interval = 15 * 60_000;
+      if (boot || Math.floor(existing.lastSeenAt / interval) !== Math.floor(row.lastSeenAt / interval)) {
+        await ctx.scheduler.runAfter(interval + 90_000, internal.cloudRunner.sample, identity);
+      }
+    }
+    if (!!existing?.taskWorkspace !== !!runner.taskWorkspace) {
+      const optIn = await ctx.db.query('taskWorkspaces').withIndex('by_runnerId', (q) => q.eq('runnerId', runner.runnerId)).unique();
+      if (runner.taskWorkspace && !optIn) await ctx.db.insert('taskWorkspaces', { runnerId: runner.runnerId });
+      if (!runner.taskWorkspace && optIn) await ctx.db.delete('taskWorkspaces', optIn._id);
+    }
+    // Presence is setPresence's to change, and whether it gets the main Mac's
+    // memory the owner's (setRunnerMemoryAccess); a heartbeat keeps both.
+    if (existing) await ctx.db.replace(existing._id, { ...row, wakesSeeded: true, ...(existing.atMac !== undefined ? { atMac: existing.atMac, atMacAt: existing.atMacAt } : {}), ...(existing.memoryAccess !== undefined ? { memoryAccess: existing.memoryAccess } : {}) });
     else await ctx.db.insert('runners', { ...row, wakesSeeded: true });
     // API 45: once per runner, its schedules from before scheduleWakes.
     if (!existing?.wakesSeeded) await seedWakes(ctx, runner.runnerId);
@@ -2072,7 +2177,7 @@ export const heartbeat = mutation({
       }
     }
     const failing = caller.owner ? pushFailing(await ctx.db.query('pushHealth').first(), Date.now()) : null;
-    return { apiVersion: API_VERSION, ...(existing ? {} : { firstSeen: true }), ...(caller.owner && process.env.RUNNER_KEY_NEXT ? { ownerKeyRotating: true } : {}), ...(caller.owner && pushOff(process.env) ? { pushOff: true } : {}), ...(failing ? { pushFailing: failing } : {}), ...(boxRow ? { box: { state: boxRow.boxState.kind } } : {}) };
+    return { apiVersion: API_VERSION, ...(cloudIdle ? { cloudIdle } : {}), ...(existing ? {} : { firstSeen: true }), ...(caller.owner && process.env.RUNNER_KEY_NEXT ? { ownerKeyRotating: true } : {}), ...(caller.owner && pushOff(process.env) ? { pushOff: true } : {}), ...(failing ? { pushFailing: failing } : {}), ...(boxRow ? { box: { state: boxRow.boxState.kind } } : {}) };
   },
 });
 
@@ -2184,6 +2289,11 @@ export const bye = mutation({
       .query('runners')
       .withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))
       .unique();
+    const grant = readGrant();
+    if (existing?.lastSeenAt && !caller.owner && grant?.runnerId === runnerId && grant.keyId === caller.keyId && await canWake(ctx, grant)) {
+      // The runner still has to exit before Fly reports the stop.
+      await ctx.scheduler.runAfter(20_000, internal.cloudRunner.sample, { machineId: grant.machineId, keyId: grant.keyId });
+    }
     if (existing) await ctx.db.patch(existing._id, { lastSeenAt: 0 });
     return null;
   },
@@ -2232,7 +2342,6 @@ export const runnersList = query({
       threadCount: v.number(),
       lastSeenAt: v.number(),
       icon: v.optional(v.string()),
-      screen: v.optional(screenKept),
     }),
   ),
   handler: async (ctx, { key }) => {
@@ -2251,7 +2360,6 @@ export const runnersList = query({
         threadCount: r.threadCount,
         lastSeenAt: r.lastSeenAt,
         ...(r.icon !== undefined ? { icon: r.icon } : {}),
-        ...(r.screen !== undefined ? { screen: r.screen } : {}),
       });
     }
     return out;
@@ -2336,9 +2444,14 @@ const messageDoc = v.object({
   pictures: v.optional(v.number()), // API 87: how many pictures a user's message came with
   answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), // API 89: the asks a user's message answered
   wakeReason: v.optional(v.string()), // API 98: why the runner sent its own message
+  noteCard: v.optional(noteCardSent), // API 149: what a note's pill shows (fitNoteCard)
   at: v.string(),
   pagedAt: v.optional(v.number()), // an old phone asked for it (loadEarlier): phone:thread shows it for a day
 });
+
+// A message as it's stored: a note's card fitted (fitNoteCard), its kind one
+// the schema takes.
+type FittedMessage = Omit<Infer<typeof messageDoc>, 'noteCard'> & { noteCard?: Doc<'messages'>['noteCard'] };
 
 // Adds messages (text, and one line per tool call), keyed by seq so writing
 // one twice is harmless. Every message is kept (until API 2 only the newest
@@ -2379,7 +2492,8 @@ export const appendMessages = mutation({
       if (!isSeq(given.seq)) continue;
       // Cut to fit whole rather than refused (CAP): the runner cuts text at 8,000 characters itself.
       // The main Mac's too keeps a turn only of a turn id's shape (isTurnId).
-      const m = caller.owner ? ownerMessage(given.turn === undefined || isTurnId(given.turn) ? given : withoutTurn(given)) : fitMessage(given);
+      // Its card's kind is one the apps know after either (fitNoteCard).
+      const m = (caller.owner ? ownerMessage(given.turn === undefined || isTurnId(given.turn) ? given : withoutTurn(given)) : fitMessage(given)) as FittedMessage | undefined;
       if (!m) continue;
       let existing = await ctx.db
         .query('messages')
@@ -2764,6 +2878,7 @@ const accountDoc = v.object({
       source: v.string(),
       stale: v.optional(v.boolean()),
       blocked: v.optional(v.boolean()),
+      spendLimitUntil: v.optional(v.string()),
       notice: v.optional(v.string()),
       resets: v.optional(usageResets),
     }),
@@ -3671,9 +3786,11 @@ async function writePools(ctx: { db: MutationCtx['db'] }, runnerId: string, pool
 // only the owner key writes. It gets no runner id (runnersList is the
 // owner's alone).
 // ------------------------------------------------------------ shared memory
-// memorySync.ts says what these are. The main Mac puts its files up, every
-// runner reads them down, and a runner key's own saves come back as offers
-// only the main Mac reads.
+// memorySync.ts says what these are. The main Mac puts its files up, the
+// runners it has switched on read them down, and a runner key's own saves
+// come back as offers only the main Mac reads.
+
+const memoryAccess = v.union(v.literal('on'), v.literal('off'), v.literal('unset'));
 
 const memoryPut = v.object({ path: v.string(), hash: v.string(), text: v.optional(v.string()), gone: v.optional(v.boolean()) });
 
@@ -3705,16 +3822,23 @@ export const putMemory = mutation({
 
 // The files changed after `after` (0 for all of them), a page at a time.
 // `seq` is the newest there is, so a runner knows when it has caught up.
+// Only for a runner the main Mac has switched on (API 144): any other runner
+// key gets no rows and no seq, and `access` says whether it was switched off
+// (it removes its copy) or never chosen (it leaves what it has). A runner
+// from before reads that as nothing new.
 export const memorySince = query({
   args: { key: v.string(), after: v.number() },
   returns: v.object({
     rows: v.array(v.object({ path: v.string(), hash: v.string(), text: v.string(), gone: v.optional(v.literal(true)), seq: v.number() })),
     more: v.boolean(),
     seq: v.number(),
+    access: v.optional(memoryAccess),
   }),
   handler: async (ctx, { key, after }) => {
-    await runnerAuth(ctx, key, 'memorySince');
-    return await memoryAfter(ctx, Number.isFinite(after) && after > 0 ? after : 0);
+    const caller = await runnerAuth(ctx, key, 'memorySince');
+    const access = caller.owner ? 'on' : await findMemoryAccess(ctx, caller.runnerId);
+    if (access !== 'on') return { rows: [], more: false, seq: 0, access };
+    return { ...(await memoryAfter(ctx, Number.isFinite(after) && after > 0 ? after : 0)), access };
   },
 });
 
@@ -3729,6 +3853,9 @@ export const offerMemory = mutation({
     const caller = await runnerAuth(ctx, key, 'offerMemory');
     await actAs(ctx, caller, runnerId);
     if (caller.owner) throw new ConvexError({ kind: 'badArgs', message: "the main Mac's memory is put up with putMemory" });
+    // A runner that reads no memory has nothing of it to send back, and one
+    // nobody chose shouldn't fill the main Mac's offers folder (API 144).
+    if ((await findMemoryAccess(ctx, runnerId)) !== 'on') throw forbidden('offer memory until the main Mac switches its memory on');
     checkMemoryBatch(files, true);
     const now = Date.now();
     let count = await offerCount(ctx, runnerId);
@@ -3772,6 +3899,43 @@ export const takeMemoryOffers = mutation({
       }
     }
     return null;
+  },
+});
+
+// API 144: whether a runner gets the main Mac's memory. The main Mac's key
+// only, and only for a runner with a live key of its own that has checked in
+// (the state is on its runners row): one on the main key is the main Mac's
+// own, and a box reads no memory at all (runnerAccess.ts BOX_CALLS).
+export const setRunnerMemoryAccess = mutation({
+  args: { key: v.string(), runnerId: v.string(), access: v.union(v.literal('on'), v.literal('off')) },
+  returns: memoryAccess,
+  handler: async (ctx, { key, runnerId, access }) => {
+    await runnerAuth(ctx, key, 'setRunnerMemoryAccess');
+    checkRunnerId(runnerId);
+    if (!(await hasLiveKey(ctx, runnerId))) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} has no key of its own (tb runner list shows them), so there's no memory switch for it.` });
+    const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+    if (!row) throw new ConvexError({ kind: 'badArgs', message: `Runner ${runnerId} hasn't connected yet: set this once it has.` });
+    if (row.box) throw new ConvexError({ kind: 'badArgs', message: "A virtual runner's box takes no shared memory." });
+    if (row.memoryAccess !== access) await ctx.db.patch('runners', row._id, { memoryAccess: access });
+    return access;
+  },
+});
+
+// Each runner the switch is for (a live key of its own, checked in, not a
+// box) and what the main Mac has said about it.
+export const listRunnerMemoryAccess = query({
+  args: { key: v.string() },
+  returns: v.array(v.object({ runnerId: v.string(), name: v.string(), access: memoryAccess })),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'listRunnerMemoryAccess');
+    const keyed = new Set<string>();
+    for await (const k of ctx.db.query('runnerKeys')) if (!k.revokedAt) keyed.add(k.runnerId);
+    const out = [];
+    for await (const r of ctx.db.query('runners')) {
+      if (r.box || !keyed.has(r.runnerId)) continue;
+      out.push({ runnerId: r.runnerId, name: r.name, access: r.memoryAccess ?? ('unset' as const) });
+    }
+    return out;
   },
 });
 
@@ -3949,10 +4113,21 @@ const ATTEMPT = /^[A-Za-z0-9_-]{8,64}$/;
 // a finished one's. False if the machine refused (it isn't pending now).
 export async function failUntaken(ctx: MutationCtx, c: Doc<'commands'>, type: 'THREAD_ELSEWHERE' | 'SENDER_GONE', note: string): Promise<boolean> {
   if ((await command.send(ctx, c._id, { type })).status !== 'done') return false;
+  await cleanUntaken(ctx, c, note);
+  return true;
+}
+
+export async function cleanUntaken(ctx: MutationCtx, c: Doc<'commands'>, note: string): Promise<void> {
   await ctx.db.patch('commands', c._id, { args: finishedArgs(c.args), note });
   await endCommandFiles(ctx, c._id);
   for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
-  return true;
+}
+
+export async function canWake(ctx: QueryCtx, grant: CloudGrant): Promise<boolean> {
+  if (grant.expiresAt <= Date.now()) return false;
+  const id = ctx.db.normalizeId('runnerKeys', grant.keyId);
+  const key = id ? await ctx.db.get('runnerKeys', id) : null;
+  return key?.runnerId === grant.runnerId && key.revokedAt === undefined;
 }
 
 export const pendingCommands = query({
@@ -4709,6 +4884,13 @@ export const pruneFiles = machines.internalMutation({
       if (await storageInUse(ctx, o.storageId)) await ctx.db.patch(o._id, { attachedAt: now });
       else await deleteIfUnused(ctx, o.storageId);
     }
+    // The archive's uploads a day old, whichever key made them: one no row
+    // names is deleted and its bytes given back (archiveFiles.ts).
+    if (!full()) {
+      const n = await pruneTextUploads(ctx, Math.max(1, FILE_PRUNE_ROWS - rows));
+      rows += n;
+      bytes += n * FILE_CHECK_BYTES;
+    }
     // The phone's: a photo picked and never sent, or a ticket never used. One
     // still in a waiting command stays (deleteIfUnused) until that's over.
     for await (const u of ctx.db.query('phoneUploads').withIndex('by_issued', (q) => q.lt('issuedAt', cutoff))) {
@@ -4968,9 +5150,10 @@ export const setThreadIndex = mutation({
 // the runner counts it reachable while it sleeps or starts (decision 6), and
 // `waiting` while a message wants it woken but its virtual runner has
 // maxBoxes up (boxes.ts wakeFor).
-const remoteRunner = v.object({ runnerId: v.string(), name: v.string(), icon: v.optional(v.string()), screen: v.optional(screenKept), lastSeenAt: v.number(), rpcUrl: v.optional(v.string()), followProblem: v.optional(v.string()), updateFailed: v.optional(updateFailedValidator), box: v.optional(v.object({ state: v.string(), waiting: v.optional(v.boolean()), unreachable: v.optional(v.boolean()), unsure: v.optional(v.boolean()), service: v.optional(v.string()), token: v.optional(v.union(v.literal('none'), v.literal('dead'))), login: v.optional(v.string()) })) });
+const remoteRunner = v.object({ runnerId: v.string(), wakeUntil: v.optional(v.number()), name: v.string(), icon: v.optional(v.string()), lastSeenAt: v.number(), rpcUrl: v.optional(v.string()), followProblem: v.optional(v.string()), updateFailed: v.optional(updateFailedValidator), box: v.optional(v.object({ state: v.string(), waiting: v.optional(v.boolean()), unreachable: v.optional(v.boolean()), unsure: v.optional(v.boolean()), service: v.optional(v.string()), token: v.optional(v.union(v.literal('none'), v.literal('dead'))), login: v.optional(v.string()) })) });
 
 async function otherRunners(ctx: QueryCtx, runnerId: string) {
+  const grant = readGrant();
   const runners = [];
   for await (const r of ctx.db.query('runners')) {
     if (r.runnerId === runnerId) continue;
@@ -4982,8 +5165,8 @@ async function otherRunners(ctx: QueryCtx, runnerId: string) {
       ...(r.rpcUrl !== undefined ? { rpcUrl: r.rpcUrl } : {}),
       ...(r.followProblem !== undefined ? { followProblem: r.followProblem } : {}),
       ...(r.updateFailed !== undefined ? { updateFailed: r.updateFailed } : {}),
-      ...(r.screen !== undefined ? { screen: r.screen } : {}),
       ...(r.box ? { box: await boxSummary(ctx, r) } : {}),
+      ...(!r.box && grant?.runnerId === r.runnerId && await canWake(ctx, grant) ? { wakeUntil: grant.expiresAt } : {}),
     });
   }
   return runners;
@@ -5173,8 +5356,11 @@ async function makeRunnerKey(ctx: MutationCtx, runnerId: string, name: string, o
     if (!row.revokedAt) await ctx.db.patch(row._id, { revokedAt: now });
   }
   // A new key shares no logins until the owner says (tb runner logins), as
-  // it may be a different Mac under the same id.
+  // it may be a different Mac under the same id. It gets no memory either.
   await dropRunnerLogins(ctx, runnerId);
+  await clearMemoryAccess(ctx, runnerId);
+  // Nor may it upload archive text until the owner allows it again.
+  await clearArchiveAllowed(ctx, runnerId);
   await ctx.db.insert('runnerKeys', { runnerId, keyHash: await sha256(key), name: label, createdAt: now });
   // It's no longer the main key's runner: off the phone's default at once,
   // not when it next heartbeats (phone.ts mainRunner).
@@ -5220,8 +5406,10 @@ export const revokeRunnerKey = mutation({
       await ctx.db.patch(row._id, { revokedAt: Date.now() });
       n++;
     }
-    // What it shared goes with it (dropRunnerLogins).
+    // What it shared goes with it (dropRunnerLogins), its memory switch and its archive upload switch.
     await dropRunnerLogins(ctx, runnerId);
+    await clearMemoryAccess(ctx, runnerId);
+    await clearArchiveAllowed(ctx, runnerId);
     return n;
   },
 });
@@ -5398,6 +5586,9 @@ export const auditRemove = mutation({
         } else if (r.kind === 'key') {
           await ctx.db.patch(row._id, { revokedAt: Date.now() });
           await dropRunnerLogins(ctx, row.runnerId);
+          // As revokeRunnerKey does: a key made for that id later starts from never chosen.
+          await clearMemoryAccess(ctx, row.runnerId);
+          await clearArchiveAllowed(ctx, row.runnerId);
           n++;
         } else {
           await ctx.db.delete(row._id);
@@ -5480,7 +5671,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     if (rows === 0) await dropThread(ctx, t.threadId, t);
     return false;
   }
-  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
+  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins', 'taskWorkspaces'] as const) {
     if (spent()) return false;
     for await (const r of ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)) as AsyncIterable<Doc<typeof table>>) {
       read(r);
@@ -5495,6 +5686,31 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
       if (spent()) return false;
     }
   }
+  // Its archive text (convex/archive.ts): files left of threads already
+  // gone, marks, upload tickets (their files too), then its counts, its
+  // upload switch with them.
+  for await (const r of ctx.db.query('archiveText').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
+    read(r, 1);
+    await dropTextFile(ctx, r);
+    if (spent()) return false;
+  }
+  for await (const r of ctx.db.query('archiveMarks').withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId))) {
+    read(r, 1);
+    await ctx.db.delete('archiveMarks', r._id);
+    // The number is the thread's: kept for one now another runner's (a move
+    // stuck before its text reached the mark), gone with one that isn't.
+    const t = await threadRow(ctx, r.threadId);
+    if (!t || t.runnerId === runnerId) await dropNum(ctx, r.threadId);
+    if (spent()) return false;
+  }
+  for await (const u of ctx.db.query('archiveUploads').withIndex('by_runner_issued', (q) => q.eq('runnerId', runnerId))) {
+    read(u, 1);
+    await discardTextUpload(ctx, u);
+    await ctx.db.delete('archiveUploads', u._id);
+    if (spent()) return false;
+  }
+  const archiveUsage = await ctx.db.query('archiveUsage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  if (archiveUsage) await ctx.db.delete('archiveUsage', archiveUsage._id);
   for await (const r of ctx.db.query('usageReadings').withIndex('by_runner_account', (q) => q.eq('runnerId', runnerId))) {
     read(r);
     await ctx.db.delete('usageReadings', r._id);
@@ -5504,6 +5720,11 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     read(icon, 1);
     await ctx.db.delete('projectIcons', icon._id);
     await deleteIfUnused(ctx, icon.storageId);
+    if (spent()) return false;
+  }
+  for await (const item of ctx.db.query('taskActivity').withIndex('by_runner_task', (q) => q.eq('runnerId', runnerId))) {
+    read(item);
+    await ctx.db.delete('taskActivity', item._id);
     if (spent()) return false;
   }
   // Its projects' tasks (API 122, Daybreak 231), and their counts once
@@ -5521,7 +5742,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     }
   }
   const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
-  if (storage && (storage.taskRows !== undefined || storage.taskBytes !== undefined || storage.taskCountFull !== undefined)) await ctx.db.patch('runnerStorage', storage._id, { taskRows: undefined, taskBytes: undefined, taskCountFull: undefined });
+  if (storage && (storage.taskRows !== undefined || storage.taskBytes !== undefined || storage.taskCountFull !== undefined || storage.taskActivityBytes !== undefined)) await ctx.db.patch('runnerStorage', storage._id, { taskRows: undefined, taskBytes: undefined, taskCountFull: undefined, taskActivityBytes: undefined });
   // One row each. Its figures too: runnerStats is read whole (lib.ts).
   for (const table of ['runnerStats', 'viewCounts', 'runners'] as const) {
     const row = await ctx.db.query(table).withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
@@ -5537,7 +5758,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
 // by hand, dry run unless told otherwise. It says which rows and how many,
 // never what was in them. Nothing changes for a runner: what it remembers
 // sending is unaffected, so it re-sends nothing. The owner key's only.
-const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies', 'projectTasks'] as const;
+const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies', 'projectTasks', 'taskActivity'] as const;
 
 function sameOr<T extends Record<string, any>>(doc: T, next: T): T {
   return Object.keys({ ...doc, ...next }).every((k) => doc[k] === next[k]) ? doc : next;
@@ -5685,8 +5906,105 @@ export const projectTasks = query({
   },
 });
 
+// Activity lives outside projectTasks so a single comment doesn't invalidate
+// the list or overwrite a task being edited on another machine. The cursor
+// uses the time written here, including its fractional part, so two changes
+// made in the same millisecond don't straddle a page and disappear.
+type TaskActivity = typeof taskActivityItem.type;
+export async function listTaskActivity(ctx: QueryCtx, runnerId: string, taskId?: string, threadId?: string, before?: string) {
+  if (!!taskId === !!threadId || (before !== undefined && !Number.isFinite(Number(before)))) throw new ConvexError({ kind: 'badArgs', message: 'Choose one task or thread.' });
+  const end = before === undefined ? Number.MAX_VALUE : Number(before);
+  const query = taskId
+    ? ctx.db.query('taskActivity').withIndex('by_runner_task', (q) => q.eq('runnerId', runnerId).eq('taskId', taskId).lt('_creationTime', end))
+    : ctx.db.query('taskActivity').withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', threadId).lt('_creationTime', end));
+  const rows = await query.order('desc').take(201);
+  const items = rows.slice(0, 200).reverse().map(({ _id, _creationTime, runnerId: _runnerId, ...item }) => item);
+  return { items, ...(rows.length > 200 ? { before: String(rows[199]!._creationTime) } : {}) };
+}
+
+export const taskActivity = query({
+  args: { key: v.string(), runnerId: v.string(), taskId: v.optional(v.string()), threadId: v.optional(v.string()), before: v.optional(v.string()) },
+  returns: taskActivityPage,
+  handler: async (ctx, { key, runnerId, taskId, threadId, before }) => {
+    const caller = await runnerAuth(ctx, key, 'taskActivity');
+    await actAs(ctx, caller, runnerId);
+    return listTaskActivity(ctx, runnerId, taskId, threadId, before);
+  },
+});
+
+function checkTaskActivity(taskId: string, items: TaskActivity[]) {
+  if (items.length > 20) throw new ConvexError({ kind: 'badArgs', message: 'Send at most 20 changes per task.' });
+  for (const item of items) {
+    if (item.taskId !== taskId || !item.id || item.id.length > 200 || !isIsoTime(item.createdAt) || (item.threadId !== undefined && (!item.threadId || item.threadId.length > 200)) || (item.provider?.length ?? 0) > 40 || (item.model?.length ?? 0) > 100) {
+      throw new ConvexError({ kind: 'badArgs', message: 'Invalid task activity.' });
+    }
+    if (!item.body.trim() || item.body.length > 2000) throw new ConvexError({ kind: 'badArgs', message: 'Write 1 to 2,000 characters.' });
+  }
+}
+
+// A runner key has a separate 16 MiB allowance, including per-row overhead.
+// Refuse the whole change if no room remains, before writing the task itself.
+async function appendTaskActivity(ctx: MutationCtx, runnerId: string, items: TaskActivity[], owner: boolean) {
+  if (!items.length) return true;
+  const fresh = new Map<string, TaskActivity>();
+  for (const item of items) {
+    const found = await ctx.db.query('taskActivity').withIndex('by_runner_id_task', (q) => q.eq('runnerId', runnerId).eq('id', item.id).eq('taskId', item.taskId)).first();
+    if (!found) fresh.set(item.id, { ...item, body: clean(item.body) });
+  }
+  if (!owner && fresh.size) {
+    const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+    const taskActivityBytes = [...fresh.values()].reduce((sum, item) => sum + taskBytes(item) + 256, storage?.taskActivityBytes ?? 0);
+    if (!storage || taskActivityBytes > 16 * 1024 * 1024) return false;
+    await ctx.db.patch('runnerStorage', storage._id, { taskActivityBytes });
+  }
+  for (const item of fresh.values()) await ctx.db.insert('taskActivity', { runnerId, ...item });
+  return true;
+}
+
+// API 146: the user deleted these tasks for good (tasks.delete), with their
+// history. An id Convex hasn't got counts as gone, so a runner retrying after
+// a lost answer ends the same way.
+export const deleteProjectTasks = mutation({
+  args: { key: v.string(), runnerId: v.string(), ids: v.array(v.string()) },
+  returns: v.array(v.string()),
+  handler: async (ctx, { key, runnerId, ids }) => {
+    const caller = await runnerAuth(ctx, key, 'deleteProjectTasks');
+    if (ids.length > MAX_TASKS_PER_CALL) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${MAX_TASKS_PER_CALL} tasks at a time` });
+    await actAs(ctx, caller, runnerId);
+    let rows = 0;
+    let bytes = 0;
+    let activityBytes = 0;
+    for (const id of ids) {
+      const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', id)).unique();
+      if (row) {
+        await ctx.db.delete('projectTasks', row._id);
+        rows++;
+        bytes += taskBytes(storedTask(row));
+      }
+      for await (const item of ctx.db.query('taskActivity').withIndex('by_runner_task', (q) => q.eq('runnerId', runnerId).eq('taskId', id))) {
+        const { _id, _creationTime, runnerId: _r, ...kept } = item;
+        activityBytes += taskBytes(kept) + 256;
+        await ctx.db.delete('taskActivity', _id);
+      }
+    }
+    await countTasks(ctx, runnerId, -rows, -bytes);
+    if (activityBytes) {
+      const storage = await ctx.db.query('runnerStorage').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+      if (storage?.taskActivityBytes !== undefined) await ctx.db.patch('runnerStorage', storage._id, { taskActivityBytes: Math.max(0, storage.taskActivityBytes - activityBytes) });
+    }
+    return ids;
+  },
+});
+
+export async function recordPhoneActivity(ctx: MutationCtx, runnerId: string, taskId: string, kind: TaskActivity['kind'], body: string, threadId?: string) {
+  const item: TaskActivity = { id: crypto.randomUUID(), taskId, kind, body: clean(body.trim()), by: 'you', ...(threadId ? { threadId } : {}), createdAt: new Date().toISOString() };
+  checkTaskActivity(taskId, [item]);
+  await ctx.db.insert('taskActivity', { runnerId, ...item });
+  return item;
+}
+
 export const putProjectTasks = mutation({
-  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()) })), adopt: v.optional(v.boolean()) },
+  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()), activity: v.optional(v.array(taskActivityItem)) })), adopt: v.optional(v.boolean()) },
   returns: v.array(v.object({ id: v.string(), rev: v.optional(v.number()), conflict: v.optional(projectTask), full: v.optional(v.boolean()) })),
   handler: async (ctx, { key, runnerId, tasks, adopt }) => {
     const caller = await runnerAuth(ctx, key, 'putProjectTasks');
@@ -5694,7 +6012,8 @@ export const putProjectTasks = mutation({
     await actAs(ctx, caller, runnerId);
     // Every task checked before any is written, or a bad one late in the
     // batch would leave the counts read for nothing.
-    for (const { task } of tasks) {
+    for (const { task, activity } of tasks) {
+      if (activity) checkTaskActivity(task.id, activity);
       const problem = badProjectTask(task);
       if (problem) throw new ConvexError({ kind: 'badArgs', message: `Task ${task.id}: ${problem}` });
     }
@@ -5707,7 +6026,7 @@ export const putProjectTasks = mutation({
     // rather than read past what a call may.
     let read = 0;
     const out: { id: string; rev?: number; conflict?: typeof projectTask.type; full?: boolean }[] = [];
-    for (const { task, baseRev } of tasks) {
+    for (const { task, baseRev, activity } of tasks) {
       const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', task.id)).unique();
       if (row && !caller.owner && (read += docBytes(row)) > TASK_READ_BYTES) throw new ConvexError({ kind: 'badArgs', message: 'Those tasks are more than one call may read: send fewer at a time' });
       if (row) {
@@ -5718,14 +6037,14 @@ export const putProjectTasks = mutation({
         if (adopt || baseRev !== stored.rev) { out.push({ id: task.id, conflict: stored }); continue; }
         const next = { ...task, rev: stored.rev + 1 };
         const grew = taskBytes(next) - taskBytes(stored);
-        if (!fits(0, grew)) { out.push({ id: task.id, full: true }); continue; }
+        if (!fits(0, grew) || (activity && !(await appendTaskActivity(ctx, runnerId, activity, caller.owner)))) { out.push({ id: task.id, full: true }); continue; }
         await ctx.db.replace('projectTasks', row._id, { runnerId, ...next });
         bytes += grew;
         out.push({ id: task.id, rev: next.rev });
       } else {
         const next = { ...task, rev: 1 };
         const size = taskBytes(next);
-        if (!fits(1, size)) { out.push({ id: task.id, full: true }); continue; }
+        if (!fits(1, size) || (activity && !(await appendTaskActivity(ctx, runnerId, activity, caller.owner)))) { out.push({ id: task.id, full: true }); continue; }
         await ctx.db.insert('projectTasks', { runnerId, ...next });
         rows++;
         bytes += size;

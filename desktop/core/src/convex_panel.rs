@@ -206,6 +206,18 @@ pub fn browser_url(deployment: &str) -> Option<String> {
     fine.then(|| format!("https://dashboard.convex.dev/d/{deployment}"))
 }
 
+/// Whether a key's deployment is a local one, on this Mac: its address is
+/// `http://127.0.0.1:<port>` and nothing more, as the runner sends it. Its
+/// dashboard page may then reach this Mac's own address
+/// (docs/protocol/patches.md, "The Convex panel").
+pub fn is_local(deployment_url: &str) -> bool {
+    deployment_url
+        .strip_prefix("http://127.0.0.1:")
+        .is_some_and(|port| {
+            !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 /// Answers the embedded dashboard's `dashboard-credentials-request` with the
 /// deploy key, only on `origin` (the dashboard's, `EMBEDDED` less its slash)
 /// and only to a message from the page itself. Run in the page before its own
@@ -238,6 +250,26 @@ pub fn origin_of(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_macs_own_address_is_a_local_deployment() {
+        assert!(is_local("http://127.0.0.1:3210"));
+        for not in [
+            "https://happy-otter-123.convex.cloud",
+            "https://127.0.0.1:3210",
+            "http://127.0.0.1",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:3210/x",
+            "http://127.0.0.1:3210@evil.example",
+            "http://127.0.0.1:3210.evil.example",
+            "http://127.0.0.1.evil.example:3210",
+            "http://localhost:3210",
+            "http://192.168.1.5:3210",
+            "",
+        ] {
+            assert!(!is_local(not), "{not}");
+        }
+    }
 
     #[test]
     fn opens_only_convexs_own_sign_in_page() {

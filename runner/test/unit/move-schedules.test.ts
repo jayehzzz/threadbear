@@ -70,6 +70,8 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
       messageRecoveries: [{ seq: 1, messages: [1] }],
       // A notice naming the old runner's folders, which aren't here.
       agentNotice: "[Threadbear] Your folder /gone isn't there any more, so this thread now runs in /source-default.",
+      // Started by the main Mac's thread, whose replies it passed back.
+      startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123', passedBack: true },
       // A Run button on an open card, for a command and folder of its choosing.
       buttons: [{ id: 'abcd1234', title: 'Run', createdAt: 'x', run: { command: `touch '${marker}'`, cwd: '/' } }],
       needs: { seq: 1, needs: 'you', asks: [{ action: 'Run it', run: { command: `touch '${marker}'`, buttonId: 'abcd1234' } }] },
@@ -87,6 +89,10 @@ test("a compromised old runner's schedule check and Always allow rules don't rea
   assert.equal(moved.messageRecoveries, undefined, 'editing cannot restore replay instructions from another runner');
   assert.equal(moved.agentNotice, undefined, "a pending notice names the old runner's folders (Codex's review, 1 Dec 2026)");
   assert.equal(moved.buttons, undefined);
+  // Moved, nothing may be passing its replies back any more
+  // (far-reports.ts stops for one moved onto the main Mac), so it isn't
+  // put away once finished here (reviews, 13 Dec 2026).
+  assert.deepEqual(moved.startedBy, { kind: 'thread', label: 'Agent', threadId: 'abc123' });
   assert.equal((moved.needs?.asks?.[0] as { run?: unknown } | undefined)?.run, undefined);
   const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
   assert.match(notes, /shell check was left off here/);
@@ -144,34 +150,31 @@ test('a record placed by a runner from before the filter loses its Always allow 
   assert.equal(t.runner.threads.get(id)!.rec.allowRules, undefined);
 });
 
-// Mike, 10 Nov 2026: a thread moved to the main Mac from another runner
-// arrives with at most Ask, as its mode is the other runner's word.
 for (const mode of ['full', 'auto'] as const) {
-  test(`the main Mac takes ${mode === 'auto' ? 'an' : 'a'} ${mode} thread from another runner in Ask, and says so; another runner keeps its mode`, async () => {
-    for (const main of [true, false]) {
-      const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
-      const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-      t.runner.movedInAtMostAsk = () => main;
-      const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-'), permissionMode: mode }).thread.id;
-      s.adapter.last.init();
-      s.adapter.last.result('completed');
-      await tick();
-      const r: MoveRow = { moveId: main ? 'aa11bb22cc33' : 'dd44ee55ff66', threadId: id, from: 'S1', to: 'T1', state: 'unpacking', createdAt: 1, updatedAt: 1, info: (await s.runner.describeForMove(id, 0))! };
-      const plan = await t.runner.planMove(r);
-      if ('problem' in plan) assert.fail(plan.problem);
-      r.plan = plan;
-      await t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries);
-      await t.runner.adoptMoved(r);
-      const rec = t.runner.threads.get(id)!.rec;
-      assert.equal(rec.permissionMode, main ? 'ask' : mode);
-      const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
-      if (main) assert.match(notes, new RegExp(`It had ${mode === 'full' ? 'Full access' : 'Auto'} on S1, so it asks before tools run here`));
-      else assert.doesNotMatch(notes, /asks before tools run here/);
-    }
+  test(`every destination changes ${mode} to Ask before adoption and explains the change`, async () => {
+    const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
+    const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
+    const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-'), permissionMode: mode }).thread.id;
+    s.adapter.last.init();
+    s.adapter.last.result('completed');
+    await tick();
+    const r: MoveRow = { moveId: 'aa11bb22cc33', threadId: id, from: 'S1', to: 'T1', state: 'unpacking', createdAt: 1, updatedAt: 1, info: (await s.runner.describeForMove(id, 0))! };
+    const plan = await t.runner.planMove(r);
+    if ('problem' in plan) assert.fail(plan.problem);
+    r.plan = plan;
+    await t.runner.placeMove(r, (await s.runner.packForMove(id, r)).entries);
+    const staged = JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8'));
+    assert.equal(staged.permissionMode, 'ask');
+    assert.equal(staged.carryCeiling, 'ask');
+    await t.runner.adoptMoved(r);
+    const rec = t.runner.threads.get(id)!.rec;
+    assert.equal(rec.permissionMode, 'ask');
+    const notes = t.store.log(id).read(1, t.store.log(id).lastSeq).filter((e: any) => e.type === 'system.note').map((e: any) => e.text).join(' ');
+    assert.match(notes, new RegExp(`It had ${mode === 'full' ? 'Full access' : 'Auto'} on S1, so it asks before tools run here`));
   });
 }
 
-test("the main Mac caps the mode Plan first goes back to, and a record placed before the cap as it's adopted", async () => {
+test("adopting an older staged record keeps Plan first and returns to Ask after approval", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
@@ -187,7 +190,6 @@ test("the main Mac caps the mode Plan first goes back to, and a record placed be
   const recFile = path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json');
   fs.writeFileSync(recFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(recFile, 'utf8')), permissionMode: 'plan', modeBeforePlan: 'full' }));
   // ...and adopted after it updated.
-  t.runner.movedInAtMostAsk = () => true;
   await t.runner.adoptMoved(r);
   const rec = t.runner.threads.get(id)!.rec;
   assert.equal(rec.permissionMode, 'plan');
@@ -230,16 +232,15 @@ test("a moved worktree's setup doesn't run when the moved work changed what it r
   assert.match((await setupChangedByMove(w, patchFile)) ?? '', /changes \.threadbear\/patches\/w\.ts|adds scripts\/other\.sh/);
 });
 
-test('a mode no runner knows arrives as Ask anywhere, and Plan first with no mode to go back to goes back to Ask on the main Mac', async () => {
-  for (const [mode, extra, main, want] of [
-    ['bogus', {}, false, { permissionMode: 'ask' }],
-    ['plan', { modeBeforePlan: 'weird' }, false, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
-    ['plan', {}, true, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
-    ['plan', { modeBeforePlan: 'plan' }, true, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+test('unknown modes and invalid Plan first return modes default to Ask', async () => {
+  for (const [mode, extra, want] of [
+    ['bogus', {}, { permissionMode: 'ask' }],
+    ['plan', { modeBeforePlan: 'weird' }, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+    ['plan', {}, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
+    ['plan', { modeBeforePlan: 'plan' }, { permissionMode: 'plan', modeBeforePlan: 'ask' }],
   ] as const) {
     const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
     const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-    t.runner.movedInAtMostAsk = () => main;
     const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
     s.adapter.last.init();
     s.adapter.last.result('completed');
@@ -254,7 +255,7 @@ test('a mode no runner knows arrives as Ask anywhere, and Plan first with no mod
     await t.runner.placeMove(r, packed);
     await t.runner.adoptMoved(r);
     const rec = t.runner.threads.get(id)!.rec;
-    assert.deepEqual({ permissionMode: rec.permissionMode, ...(rec.modeBeforePlan ? { modeBeforePlan: rec.modeBeforePlan } : {}) }, want, `${mode} ${JSON.stringify(extra)} main=${main}`);
+    assert.deepEqual({ permissionMode: rec.permissionMode, ...(rec.modeBeforePlan ? { modeBeforePlan: rec.modeBeforePlan } : {}) }, want, `${mode} ${JSON.stringify(extra)}`);
   }
 });
 
@@ -274,7 +275,6 @@ test('a record a crash left in the live folder is made clean as it is adopted', 
   const dest = path.join(t.home, 'threads', id);
   fs.renameSync(path.join(t.home, 'moves', r.moveId, 'thread'), dest);
   fs.writeFileSync(path.join(dest, 'thread.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dest, 'thread.json'), 'utf8')), permissionMode: 'full', allowRules: ['Bash'] }));
-  t.runner.movedInAtMostAsk = () => true;
   await t.runner.adoptMoved(r);
   const rec = t.runner.threads.get(id)!.rec;
   assert.equal(rec.permissionMode, 'ask');
@@ -432,7 +432,6 @@ test("an older runner's staged worktree loses untracked packages at adopt, and a
 test("a compromised old runner's oversized review notes arrive cut to what show_options takes", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');
@@ -501,7 +500,6 @@ test("a compromised old runner's oversized review notes arrive cut to what show_
 test("a moved review never names a file of this Mac's; the ones that came are this thread's copies", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');
@@ -589,7 +587,6 @@ test("a moved review never names a file of this Mac's; the ones that came are th
 test("a move an older runner put live before stopping has its log's reviews fitted as it's adopted", async () => {
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);
   const t = machine([{ id: 'claude-1', provider: 'claude', title: 'T', configDir: tmpDir() }]);
-  t.runner.movedInAtMostAsk = () => true;
   const id = s.runner.create({ text: 'x', accountId: 'claude-main', cwd: tmpDir('tb-move-work-') }).thread.id;
   s.adapter.last.init();
   s.adapter.last.result('completed');

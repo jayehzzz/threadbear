@@ -47,7 +47,7 @@ function promisified(fn: Fn): Fn {
   };
 }
 
-export function hideWindows(): void {
+function hideWindows(): void {
   if (process.platform !== 'win32') return;
   const m = cp as unknown as Record<string, Fn>;
   for (const name of ['spawn', 'spawnSync', 'execFileSync', 'fork']) m[name] = withHide(m[name], afterArgs);

@@ -69,3 +69,26 @@ Then('the thread\'s folder is {string}', async function (this: ThreadbearWorld, 
 Then('the row {string} says it\'s in {string}', async function (this: ThreadbearWorld, title: string, place: string) {
   await this.until(`"${title}" in ${place}`, (d) => this.thread(d, title)?.place === place);
 });
+
+When('I open the pool menu under the new thread box', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Choose a pool for this thread' });
+});
+
+When('I expand the new thread activity chart', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Show activity stats' });
+});
+
+Then('the login cards end above the activity chart', async function (this: ThreadbearWorld) {
+  const gap = Number(await this.app.do({ cmd: 'new-thread-chart-gap' }));
+  if (!(gap > 0)) throw new Error(`Expected space above the chart, got ${gap} points`);
+});
+
+When('I scroll down and hide the activity chart', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'point', x: 720, y: 410, scrollY: -2000 });
+  await this.app.do({ cmd: 'click', title: 'Hide activity stats' });
+});
+
+Then('I can expand the activity chart again', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Show activity stats' });
+  await this.app.do({ cmd: 'label-point', label: 'Hide activity stats' });
+});

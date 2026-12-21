@@ -48,7 +48,7 @@ pub enum Target {
     SampleRow(String),
     /// A sample row's hover buttons, while drawn.
     RowButtons,
-    /// One of the activity bar's panels ("usage", "updates", "connectors").
+    /// One of the activity bar's panels ("usage", "updates").
     Panel(&'static str),
     /// Finish setting up's panel, opened when the first thread's sent.
     SetupPanel,
@@ -76,19 +76,17 @@ pub enum Intro {
     Recipes,
     Usage,
     Updates,
-    Connectors,
     Pools,
 }
 
 impl Intro {
-    pub const ALL: [Intro; 8] = [
+    pub const ALL: [Intro; 7] = [
         Intro::Scheduled,
         Intro::Projects,
         Intro::Librarian,
         Intro::Recipes,
         Intro::Usage,
         Intro::Updates,
-        Intro::Connectors,
         Intro::Pools,
     ];
 
@@ -100,7 +98,6 @@ impl Intro {
             Intro::Recipes => "recipes",
             Intro::Usage => "usage",
             Intro::Updates => "updates",
-            Intro::Connectors => "connectors",
             Intro::Pools => "pools",
         }
     }
@@ -119,7 +116,6 @@ impl Intro {
             Intro::Recipes => (Target::MainPanel, "Recipes", "Routines and agent habits you can switch on, set up by an agent around your tools.", "recipes"),
             Intro::Usage => (Target::Panel("usage"), "Usage", "How much room each of your logins has left before it hits its limits.", "accounts"),
             Intro::Updates => (Target::Panel("updates"), "Updates", "What's on its way for the app, the runner and the agents' tools.", "changing-threadbear"),
-            Intro::Connectors => (Target::Panel("connectors"), "Connectors", "The services your agents can use, and whether each is signed in.", "connectors"),
             // Nothing in the first run mentions pools: with one login there's
             // nothing for one to do. A second login is when they start to
             // matter, and nothing else would tell you (Mike, 5 Nov).

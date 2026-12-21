@@ -57,6 +57,27 @@ public extension Backend {
         AsyncThrowingStream { $0.finish() }
     }
 
+    func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func createTask(runnerId: String, title: String, projectIds: [String], details: String?, threadId: String?) async throws -> PhoneTask {
+        throw TransportError.server("Tasks are unavailable on this backend.")
+    }
+
+    /// A task with only a title, as the Tasks sheet saves one.
+    func createTask(runnerId: String, title: String, projectIds: [String]) async throws -> PhoneTask {
+        try await createTask(runnerId: runnerId, title: title, projectIds: projectIds, details: nil, threadId: nil)
+    }
+
+    func commentTask(runnerId: String, taskId: String, body: String) async throws {
+        throw TransportError.server("Tasks are unavailable on this backend.")
+    }
+
     func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
         AsyncThrowingStream { $0.finish() }
     }
@@ -67,6 +88,10 @@ public extension Backend {
 
     func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
         nil
+    }
+
+    func updateTask(runnerId: String, taskId: String, rev: Int, edits: [TaskEdit]) async throws -> Int? {
+        throw TransportError.server("Changing tasks needs a newer Threadbear on your Mac.")
     }
 
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
@@ -199,6 +224,18 @@ public protocol Backend: Sendable {
     func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error>
     /// Patches cross-device user preferences (backend API 118).
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool) async throws -> UserPrefsSnapshot
+    func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error>
+    func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error>
+    /// Adds a task to the runner's Backlog (`phone:createTask`). `details` and
+    /// `threadId` (the thread a Done card follow-up was saved from) need backend
+    /// API 147 (`BackendCompatibility.saveFollowUpAPIVersion`): an older one
+    /// refuses the call, so they're only sent from 147.
+    func createTask(runnerId: String, title: String, projectIds: [String], details: String?, threadId: String?) async throws -> PhoneTask
+    /// The New task box's save: its chips and the fields left on automatic for
+    /// the runner to fill in (`autoFields`, `list`, `priority`, `due`, `kind`
+    /// need backend API 153, `BackendCompatibility.taskAutoFillAPIVersion`).
+    func createTask(runnerId: String, task: NewTask) async throws -> PhoneTask
+    func commentTask(runnerId: String, taskId: String, body: String) async throws
     /// A project's tasks and open questions, live (`phone:projectTasks`, API 124).
     func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error>
     /// A project's State, live (`phone:project`).
@@ -206,6 +243,10 @@ public protocol Backend: Sendable {
     /// Ticks a task off or opens it again from the rev the sheet showed: the new
     /// rev, or nil when it changed meanwhile (`phone:setTaskState`).
     func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int?
+    /// Changes a task's fields from the rev the page showed (`phone:updateTask`,
+    /// backend API 155, `BackendCompatibility.taskEditAPIVersion`): the new rev,
+    /// or nil when it changed meanwhile.
+    func updateTask(runnerId: String, taskId: String, rev: Int, edits: [TaskEdit]) async throws -> Int?
     /// Pending visitor requests to view private hosted HTML pages (API 129), live.
     func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error>
     /// Answers a pending access request (API 129).
@@ -616,7 +657,16 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     }
 
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
+        try await createThread(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: videos, settings: settings, startKey: nil)
+    }
+
+    public func submitStart(_ start: TextStart, key: String) async throws -> String {
+        try await createThread(text: start.message, runnerId: start.runnerId, cwd: nil, images: [], videos: [], settings: start.settings, startKey: key)
+    }
+
+    private func createThread(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings, startKey: String?) async throws -> String {
         var extra: [String: JSONValue] = ["text": .string(text)]
+        if let startKey { extra["startKey"] = .string(startKey) }
         if let accountId = settings.accountId { extra["accountId"] = .string(accountId) }
         if let poolId = settings.poolId {
             extra["poolId"] = .string(poolId)
@@ -672,6 +722,43 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         live("phone:userPrefs", [:], as: UserPrefsSnapshot?.self)
     }
 
+    public func allTasks(runnerId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        live("phone:allTasks", ["runnerId": .string(runnerId)], as: [PhoneTask].self)
+    }
+
+    public func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
+        live("phone:taskActivity", ["runnerId": .string(runnerId), "taskId": .string(taskId)], as: PhoneActivityPage.self)
+    }
+
+    public func createTask(runnerId: String, title: String, projectIds: [String], details: String?, threadId: String?) async throws -> PhoneTask {
+        var fields: [String: JSONValue] = ["runnerId": .string(runnerId), "projectId": .string(projectIds.first ?? "unfiled"),
+                                           "projectIds": .array(projectIds.map { .string($0) }), "title": .string(title)]
+        if let details { fields["details"] = .string(details) }
+        if let threadId { fields["threadId"] = .string(threadId) }
+        let data = try await transport.mutation("phone:createTask", args(fields))
+        return try Self.decode(PhoneTask.self, data)
+    }
+
+    public func createTask(runnerId: String, task: NewTask) async throws -> PhoneTask {
+        var fields: [String: JSONValue] = ["runnerId": .string(runnerId), "projectId": .string(task.projectIds.first ?? "unfiled"),
+                                           "projectIds": .array(task.projectIds.map { .string($0) }),
+                                           "tags": .array(task.tags.map { .string($0) }), "title": .string(task.title)]
+        if let details = task.details { fields["details"] = .string(details) }
+        if let threadId = task.threadId { fields["threadId"] = .string(threadId) }
+        if !task.autoFields.isEmpty { fields["autoFields"] = .array(task.autoFields.map { .string($0.rawValue) }) }
+        if let list = task.list { fields["list"] = .string(list) }
+        if let priority = task.priority { fields["priority"] = .string(priority) }
+        if let due = task.due { fields["due"] = .string(due) }
+        if let kind = task.kind { fields["kind"] = .string(kind) }
+        let data = try await transport.mutation("phone:createTask", args(fields))
+        return try Self.decode(PhoneTask.self, data)
+    }
+
+    public func commentTask(runnerId: String, taskId: String, body: String) async throws {
+        _ = try await transport.mutation("phone:commentTask", args(["runnerId": .string(runnerId),
+            "taskId": .string(taskId), "body": .string(body)]))
+    }
+
     public func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
         live("phone:projectTasks", ["runnerId": .string(runnerId), "projectId": .string(projectId)], as: [PhoneTask].self)
     }
@@ -683,6 +770,13 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
     public func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
         let data = try await transport.mutation("phone:setTaskState", args(["runnerId": .string(runnerId), "taskId": .string(taskId),
             "rev": .number(Double(rev)), "state": .string(done ? "done" : "todo")]))
+        struct Answer: Decodable { var rev: Int }
+        return try Self.decode(Answer?.self, data)?.rev
+    }
+
+    public func updateTask(runnerId: String, taskId: String, rev: Int, edits: [TaskEdit]) async throws -> Int? {
+        let data = try await transport.mutation("phone:updateTask", args(["runnerId": .string(runnerId), "taskId": .string(taskId),
+            "rev": .number(Double(rev)), "patch": .object(TaskEdits.getPatch(edits))]))
         struct Answer: Decodable { var rev: Int }
         return try Self.decode(Answer?.self, data)?.rev
     }

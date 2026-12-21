@@ -218,4 +218,6 @@ public enum CommandKey: Hashable, Sendable {
     case share(String)
     /// Model, effort, pool or login change from the composer picker (API 107).
     case settings(String)
+    /// A tick on a thread's done card Tasks strip (API 145), one at a time.
+    case doneTask(String)
 }

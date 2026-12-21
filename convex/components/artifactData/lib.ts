@@ -18,14 +18,14 @@ import {
 const PURGE_BATCH = 200;
 const TABLE_SCAN_LIMIT = MAX_TABLES_PER_ARTIFACT * 2;
 
-export const tableSpecValidator = v.object({
+const tableSpecValidator = v.object({
   name: v.string(),
   access: accessValidator,
   maxRows: v.number(),
   fields: v.optional(v.array(fieldValidator)),
 });
 
-export const rowResultValidator = v.object({
+const rowResultValidator = v.object({
   id: v.string(),
   data: v.any(),
   createdAt: v.number(),

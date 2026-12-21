@@ -43,6 +43,7 @@ function stub<T extends object>(): T {
 function tools(provider: 'claude' | 'codex', oneReply: boolean): ToolDefinition[] {
   return buildThreadbearTools(stub<ThreadControl>(), SELF, () => 0, stub(), stub(), stub(), {
     provider,
+    multiReview:true,
     oneReply: () => oneReply,
     bulletReplies: () => true,
   }) as unknown as ToolDefinition[];

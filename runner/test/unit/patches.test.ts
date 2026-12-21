@@ -45,8 +45,23 @@ test('the Convex panel offers the embedded dashboard only for a cloud deployment
   assert.deepEqual(projectPanels(vite, home)[0].convex, { deployment: 'calm-cat-1', deploymentUrl: 'https://calm-cat-1.eu-west-1.convex.cloud' });
   const noUrl = project(home, 'dev/nourl', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=dev:calm-cat-2\n' });
   assert.equal(projectPanels(noUrl, home)[0].convex, undefined);
-  const local = project(home, 'dev/local', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:my-local-1\nCONVEX_URL=http://127.0.0.1:3210\n' });
-  assert.equal(projectPanels(local, home)[0].convex, undefined);
+  // A local deployment (convex dev's own, on this Mac) gets it too, at its
+  // loopback address and no other: Convex's own dashboard would ask the
+  // panel for a sign-in it can't finish.
+  const local = project(home, 'dev/local', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:local-alex-walkies # team: alex, project: walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.deepEqual(projectPanels(local, home)[0].convex, { deployment: 'local-alex-walkies', deploymentUrl: 'http://127.0.0.1:3210', team: 'alex', project: 'walkies' });
+  const notLocal = ['https://127.0.0.1:3210', 'http://127.0.0.1', 'http://u:p@127.0.0.1:3210', 'http://192.168.1.5:3210', 'http://127.0.0.1.evil.example:3210', 'http://localhost.evil.example:3210', 'https://local-alex-walkies.convex.cloud']
+    .map((url, i) => project(home, `dev/notlocal${i}`, { convex: null, 'package.json': '{}', '.env.local': `CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=${url}\n` }));
+  for (const p of notLocal) assert.equal(projectPanels(p, home)[0].convex, undefined, fs.readFileSync(path.join(p, '.env.local'), 'utf8'));
+  // A team or project with a hyphen in its name gets an underscore there.
+  const underscore = project(home, 'dev/underscore', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:local-alex-my_app-1\nCONVEX_URL=http://127.0.0.1:3212\n' });
+  assert.deepEqual(projectPanels(underscore, home)[0].convex, { deployment: 'local-alex-my_app-1', deploymentUrl: 'http://127.0.0.1:3212' });
+  // Only under the CLI's own kind of name for one: not a cloud deployment's.
+  const cloudNamed = project(home, 'dev/cloudnamed', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=local:happy-otter-123\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(cloudNamed, home)[0].convex, undefined);
+  // A cloud deployment's key never goes to a loopback address.
+  const cloudAtLocal = project(home, 'dev/cloudlocal', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=dev:calm-cat-5\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(cloudAtLocal, home)[0].convex, undefined);
   const anon = project(home, 'dev/anon', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_DEPLOYMENT=anonymous:anonymous-app\nCONVEX_URL=https://x.convex.cloud\n' });
   assert.equal(projectPanels(anon, home)[0].convex, undefined);
   // The name goes on a command line, so anything odd isn't offered.
@@ -100,6 +115,12 @@ test("a self-hosted backend's panel opens its own dashboard, not dashboard.conve
   assert.equal(panel?.url, 'https://box.example.ts.net:6791');
   assert.equal(panel?.note, 'self-hosted, box.example.ts.net');
   assert.equal(panel?.convex, undefined);
+  // A local deployment left in .env from before the move doesn't take the panel back.
+  const moved = project(home, 'moved', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n', '.env': 'CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(moved, home)[0].url, 'http://127.0.0.1:6791');
+  assert.equal(projectPanels(moved, home)[0].convex, undefined);
+  const movedElsewhere = project(home, 'moved2', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_SELF_HOSTED_URL=https://convex.example.com\n', '.env': 'CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=http://127.0.0.1:3210\n' });
+  assert.equal(projectPanels(movedElsewhere, home)[0].convex, undefined);
 });
 
 test('an Xcode project gets the Simulator panel; both patches can apply', () => {

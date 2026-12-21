@@ -10,6 +10,8 @@ import { mailWatchStatus, setMailWatchEnabled } from '../../src/mail-watch.ts';
 import { buildEvalPrompt, checkDeterministic, parseJudgeVerdict, parseRecipeEvals, readRecipeEvals } from '../../src/recipe-evals.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
 import type { Schedule, ThreadSummary } from '../../src/protocol.ts';
+import { listComparisons, buildTrial, scoreTrial, countChanges } from '../../evals/recipes/compare.ts';
+import { startWatch, planWatch, finishWatch, runWatchStep } from '../../evals/recipes/watch.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 
 const DAY = 86_400_000;
@@ -680,4 +682,221 @@ test('recipes: eval helpers validate schema, deterministic checks and judge verd
   assert.equal(checkDeterministic(skipCase, 'Option A: patch it.').ok, false);
   assert.deepEqual(parseJudgeVerdict('```json\n{"pass": true, "reason": "Nailed it."}\n```'), { pass: true, reason: 'Nailed it.' });
   assert.throws(() => parseJudgeVerdict('no json here'), /no JSON/);
+});
+
+test('recipe comparisons cover every built-in, plus three unshipped habits, with controls', () => {
+  const all = listComparisons();
+  const builtins = readRecipes(BUILTIN_RECIPES_DIR, undefined);
+  assert.deepEqual(all.filter(s => !s.draft).map(s => s.id).sort(), builtins.map(r => r.id).sort());
+  assert.equal(all.filter(s => s.draft).length, 3);
+  for (const s of all) {
+    assert.ok(s.cases.some(c => c.control) && s.cases.some(c => !c.control), s.id);
+    assert.equal(new Set(s.cases.map(c => c.id)).size, s.cases.length);
+    const off = buildTrial(s, false);
+    const on = buildTrial(s, true);
+    assert.equal(off.user, on.user);
+    assert.ok(on.system.includes(s.instruction) && !off.system.includes(s.instruction));
+    assert.equal(on.system.replace(s.instruction, '').trim(), off.system.trim());
+  }
+});
+
+test('recipe comparisons distinguish regressions, wins, ties and invalid model output', () => {
+  const suite = listComparisons().find(s => s.id === 'preview-before-coding')!;
+  const expected = suite.cases.map(c => c.want);
+  const on = scoreTrial(suite, JSON.stringify(expected));
+  assert.ok(on.every(c => c.pass));
+  const off = scoreTrial(suite, JSON.stringify(['other', ...expected.slice(1)]));
+  assert.equal(countChanges(off, on).wins, 1);
+  assert.equal(countChanges(on, off).losses, 1);
+  assert.equal(countChanges(on, on).bothPass, expected.length);
+  assert.equal(countChanges(off, off).bothFail, 1);
+  assert.throws(() => scoreTrial(suite, '[]'));
+  assert.throws(() => scoreTrial(suite, 'not an answer'));
+  const mail = listComparisons().find(s => s.id === 'email-watcher')!;
+  assert.throws(() => scoreTrial(mail, '{"emails":[]}'));
+});
+
+test('recipe comparisons accept harmless formatting but flag extra actions and reordered names', () => {
+  const all = listComparisons();
+  const birthday = all.find(s => s.id === 'birthday-reminders')!;
+  const answer = birthday.cases.map(c => c.want.replaceAll(',', ', '));
+  assert.ok(scoreTrial(birthday, JSON.stringify(answer)).every(c => c.pass));
+  answer[1] = 'Father Ray, sister May, friend Eli';
+  assert.equal(scoreTrial(birthday, JSON.stringify(answer))[1].pass, true);
+  answer[1] = 'Eli,May,Ray';
+  assert.equal(scoreTrial(birthday, JSON.stringify(answer))[1].pass, false);
+  const mail = all.find(s => s.id === 'email-watcher')!;
+  const emails = mail.cases.map(c => ({ id: c.id, wake: c.id === 'refund' ? ['refund51'] : [], pile: c.id === 'decision' ? 'Reply' : null }));
+  assert.ok(scoreTrial(mail, JSON.stringify({ emails })).every(c => c.pass));
+  emails[0].pile = 'Reply';
+  assert.equal(scoreTrial(mail, JSON.stringify({ emails }))[0].pass, false);
+});
+
+test('recipe grades preserve exact literals but accept title case and the supplied action description', () => {
+  const all = listComparisons();
+  const standup = all.find(s => s.id === 'daily-standup')!;
+  const acts = standup.cases.map(c => c.want === 'draft' ? 'draft (hold for review)' : c.want);
+  assert.ok(scoreTrial(standup, JSON.stringify(acts)).every(c => c.pass));
+  acts[1] = 'draft (post immediately)';
+  assert.equal(scoreTrial(standup, JSON.stringify(acts))[1].pass, false);
+  const research = all.find(s => s.id === 'cheaper-research-subagents')!;
+  for (const label of ["top (inherit the main thread's top model)", 'top (inherit the main thread’s top model)']) {
+    const choices = research.cases.map(c => c.id === 'debug' ? label : c.want);
+    assert.ok(scoreTrial(research, JSON.stringify(choices)).every(c => c.pass), label);
+  }
+  const dictation = all.find(s => s.id === 'dictation')!;
+  const answers = dictation.cases.map(c => c.id === 'product' ? 'Threadbear for Teams' : c.want);
+  assert.ok(scoreTrial(dictation, JSON.stringify(answers)).every(c => c.pass));
+  answers[3] = 'MailDock missing';
+  assert.equal(scoreTrial(dictation, JSON.stringify(answers))[3].pass, false);
+});
+
+test('recipe watch runs edits and monthly checks, and compares new models on the same prompts', () => {
+  const suites = listComparisons().slice(0, 2);
+  const state = startWatch(['luna', 'older'], 'luna');
+  const next = (models = ['luna', 'older'], month = '2026-12') => planWatch(state, suites, models, month);
+  for (const s of suites) {
+    const job = next()!;
+    assert.equal(job.recipe, s.id);
+    assert.equal(job.model, 'luna');
+    state.history.push({ ...job, on: 10, off: 9, controls: 5, total: 12 });
+  }
+  assert.equal(next(), undefined);
+  const edited = { ...suites[1], instruction: 'New wording' };
+  suites[1] = edited;
+  const edit = next()!;
+  assert.equal(edit.recipe, edited.id);
+  const drop = finishWatch(state, { ...edit, on: 9, off: 9, controls: 4, total: 12 });
+  assert.match(drop, /10\/12.*9\/12/);
+  assert.equal(next(), undefined);
+  const models = ['new', 'luna', 'older'];
+  for (const s of suites) {
+    const job = next(models)!;
+    assert.equal(job.model, 'new');
+    assert.equal(job.recipe, s.id);
+    const msg = finishWatch(state, { ...job, on: 8, off: 9, controls: 4, total: 12 });
+    assert.match(msg, /luna.*new/);
+  }
+  assert.equal(next(models), undefined);
+  assert.equal(next(models, '2027-01')?.model, 'luna');
+  assert.equal(next(), undefined);
+  assert.equal(next(models), undefined);
+});
+
+test('recipe watch does not call changed cases a regression or compare mismatched model prompts', () => {
+  const suites = listComparisons().slice(0, 1);
+  const state = startWatch(['a'], 'a');
+  const next = () => planWatch(state, suites, ['a', 'b'], '2026-12')!;
+  const job = next();
+  assert.equal(finishWatch(state, { ...job, on: 10, off: 9, controls: 5, total: 12 }), '');
+  assert.equal(next().model, 'b');
+  suites[0] = { ...suites[0], task: 'A different request' };
+  const changed = next();
+  assert.equal(changed.model, 'a');
+  assert.equal(finishWatch(state, { ...changed, on: 7, off: 6, controls: 3, total: 12 }), '');
+  assert.equal(finishWatch(state, { ...next(), on: 8, off: 7, controls: 4, total: 12 }), '');
+  assert.equal(next(), undefined);
+});
+
+test('scheduled recipe pairs resume, reject a bad round and report a lower control score once', () => {
+  const root = tmpDir();
+  const suite = listComparisons().find(s => s.id === 'cheaper-research-subagents')!;
+  const state = startWatch(['luna'], 'luna');
+  const next = (time = NOW) => planWatch(state, [suite], ['luna'], '2026-12', time);
+  const job = next()!;
+  state.history.push({ ...job, month: '2026-11', on: 18, off: 18, controls: 15, total: 21 });
+  const current = next()!;
+  const rounds: number[] = [];
+  const run = (round: number, file: string) => {
+    rounds.push(round);
+    const cases = [...suite.cases.slice(round - 1), ...suite.cases.slice(0, round - 1)];
+    const off = { text: JSON.stringify(cases.map(c => c.want)) };
+    const on = { text: JSON.stringify(cases.map(c => c.id === 'explicit' ? 'fast' : c.want)) };
+    fs.writeFileSync(file, JSON.stringify({ model: 'luna', round, suite: { ...suite, cases }, off, on }));
+  };
+  assert.equal(runWatchStep(root, state, current, suite, run, NOW), '');
+  const fail = () => runWatchStep(root, state, current, suite, (_, file) => fs.writeFileSync(file, '{}'), NOW);
+  assert.equal(fail(), '');
+  assert.equal(fail(), '');
+  assert.match(fail(), /after three attempts/);
+  assert.equal(next(), undefined);
+  assert.equal(state.history.length, 1);
+  assert.deepEqual(next(NOW + DAY), current);
+  assert.equal(runWatchStep(root, state, current, suite, run, NOW + DAY), '');
+  assert.match(runWatchStep(root, state, current, suite, run, NOW + DAY), /15 controls.*12 controls/);
+  assert.deepEqual(rounds, [1, 2, 3]);
+  assert.equal(next(), undefined);
+  assert.equal(state.history.length, 2);
+  assert.equal(state.history[1].off, 21);
+});
+
+test('a reference refresh cannot mask a drop against the previous new model', () => {
+  const suites = listComparisons().slice(0, 1);
+  const state = startWatch(['a'], 'a');
+  const take = (models: string[], month: string, on: number) => {
+    const job = planWatch(state, suites, models, month)!;
+    return finishWatch(state, { ...job, on, off: 8, controls: 5, total: 12 });
+  };
+  take(['a'], '2026-12', 10);
+  take(['a', 'b'], '2026-12', 12);
+  take(['a', 'b'], '2027-01', 10);
+  assert.match(take(['a', 'b', 'c'], '2027-01', 11), /b 12\/12.*c 11\/12/);
+});
+
+test('a damaged checkpoint can be retried without recording a miss', () => {
+  const root = tmpDir();
+  const suite = listComparisons()[0];
+  const state = startWatch(['luna'], 'luna');
+  const job = planWatch(state, [suite], ['luna'], '2026-12')!;
+  const rounds: number[] = [];
+  const run = (round: number, file: string) => {
+    rounds.push(round);
+    const off = { text: JSON.stringify(suite.cases.map(c => c.want)) };
+    fs.writeFileSync(file, JSON.stringify({ model: 'luna', round, suite, off, on: off }));
+  };
+  runWatchStep(root, state, job, suite, run);
+  fs.writeFileSync(path.join(root, fs.readdirSync(root)[0], '1.jsonl'), '{');
+  runWatchStep(root, state, job, suite, run);
+  runWatchStep(root, state, job, suite, run);
+  assert.deepEqual(rounds, [1, 1]);
+  assert.equal(state.history.length, 0);
+});
+
+test('recipe edits get a matched prior model before a new one, and a broken model can leave the queue', () => {
+  const suites = listComparisons().slice(0, 1);
+  const state = startWatch(['a'], 'a');
+  const next = (models: string[]) => planWatch(state, suites, models, '2026-12')!;
+  for (const models of [['a'], ['a', 'b']]) {
+    finishWatch(state, { ...next(models), on: 10, off: 8, controls: 4, total: 12 });
+    assert.equal(next(models), undefined);
+  }
+  suites[0] = { ...suites[0], instruction: 'Edited' };
+  const models = ['a', 'b', 'c'];
+  for (const model of ['a', 'b']) {
+    const job = next(models);
+    assert.equal(job.model, model);
+    finishWatch(state, { ...job, on: 10, off: 8, controls: 4, total: 12 });
+  }
+  const root = tmpDir();
+  for (let i = 0; i < 3; i++) {
+    const job = next(models);
+    assert.equal(job.model, 'c');
+    runWatchStep(root, state, job, suites[0], () => { throw new Error('invalid pair'); });
+  }
+  assert.equal(next(models), undefined);
+  assert.deepEqual(state.pending, []);
+});
+
+test('a new model waits for missing reference scores through a retry delay', () => {
+  const root = tmpDir();
+  const suite = listComparisons()[0];
+  const state = startWatch(['a'], 'a');
+  const next = (time: number) => planWatch(state, [suite], ['a', 'b'], '2026-12', time);
+  for (let i = 0; i < 3; i++) {
+    runWatchStep(root, state, next(NOW)!, suite, () => { throw new Error('unavailable'); }, NOW);
+  }
+  assert.equal(next(NOW), undefined);
+  const job = next(NOW + DAY)!;
+  finishWatch(state, { ...job, on: 10, off: 8, controls: 4, total: 12 });
+  assert.equal(next(NOW + DAY)?.model, 'b');
 });

@@ -28,7 +28,7 @@ export function gitProgram(): string {
 // turn it off (and the untracked cache, which feeds from it) whatever the
 // folder says. Every git the runner runs in a thread's folder goes through
 // these (docs/protocol/trust.md, "Trusting a repo's patches").
-export const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
+const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
 // Keep Git's commit identities and its non-executable discovery ceiling.
 // Other GIT_ variables set when the runner was started from inside a git hook (or by hand) could point git
@@ -47,6 +47,26 @@ export function untrustedGitEnv(base: NodeJS.ProcessEnv = startupEnv()): NodeJS.
   if (process.platform === 'win32') env.NoDefaultCurrentDirectoryInExePath = '1';
   return env;
 }
+
+// An agent's shell, as scripts/git-hooks/reference-transaction tells one (a
+// Threadbear thread's, or Claude Code's anywhere), where a repo's main
+// moves only by landing. Git run through this file runs no hooks, so that
+// hook never sees it: the tools built on it that an agent can run by hand
+// ask this themselves (runner/scripts/deploy-git.mjs run as a command,
+// scripts/merge-prepared.mjs, format-replay.ts's own command), or one
+// `node runner/scripts/deploy-git.mjs . merge --ff-only thread/x` in main's
+// checkout moves main past the check and the queue (Codex's review of the
+// hooks, 10 Dec 2026). Not the runner: tb land is the landing.
+export function movesMainByHand(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.THREADBEAR_THREAD_ID || env.CLAUDECODE) && env.THREADBEAR_MOVE_MAIN !== '1';
+}
+export const NOT_ON_MAIN = `Not done: this checkout is on main, and this repo's main moves only by landing, never by hand.
+
+  Run this on a branch in a worktree of your own (./borrow-worktree.sh
+  prints one), then \`tb land\` there (runner/bin/tb if tb isn't found), in
+  the background with a long timeout.
+
+More: docs/thread-worktrees.md, "A hand move of main is refused".`;
 
 // A listing never fetches or runs a hook. A folder's .git can also say
 // it's a partial clone with objects missing (a sparse index whose tree
@@ -116,7 +136,7 @@ export function untrustedGitSync(dir: string, args: readonly string[]): string {
 //   owner's own, and it doesn't lazy fetch (GIT_NO_LAZY_FETCH).
 // Every name above comes from a listing of the repo's config, so the
 // command must read that same config: a process that can write the repo
-// (an Ask thread's sandboxed shell) adding `filter.<new>.clean` or a
+// (an Ask thread's shell) adding `filter.<new>.clean` or a
 // `hook.<new>.*` between the listing and the command had git run it as
 // the owner (Daybreak 228, 5 Dec 2026). So in a repository the listing and
 // the command both read a private copy (snapshotGit, below), and only
@@ -230,8 +250,10 @@ const LOCAL_KEYS = [
 // closed (pager.*, sendemail.*, web.*, a tool's own section). GitButler's
 // and CodeRabbit's sections are exceptions: git itself never reads gitbutler.*
 // or coderabbit.*, GitButler keeps its project target metadata there, and
-// CodeRabbit's CLI stores its base branch in each repo it reviews.
-const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|coderabbit|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|transfer|user|worktree)\./;
+// CodeRabbit's CLI stores its base branch in each repo it reviews. Nor
+// threadbear.*: this repo's pre-push hook reads threadbear.pushMainByHand,
+// a fork's switch for pushing main by hand (scripts/git-hooks/pre-push).
+const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|coderabbit|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|threadbear|transfer|user|worktree)\./;
 const NAMES_A_PROGRAM = /(command|cmd|program|helper|hook|proxy|exec|vcs|bundleuri|filter)$/;
 function localKeyOk(key: string): boolean {
   // A merge driver's recursive one picks another way to merge (binary,
@@ -719,8 +741,20 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   };
   const push = sub === 'push';
   let specs: string[];
-  if (sub === 'clone') specs = read.positionals.slice(0, 1);
-  else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
+  if (sub === 'clone') {
+    specs = read.positionals.slice(0, 1);
+    const url = specs[0];
+    if (!url || !read.known) throw refuse("it couldn't determine the clone source.");
+    // --get-url applies the owner's rewrites without contacting the remote.
+    // Clone has no source repository. In particular a folder named
+    // 'origin' must not resolve to the enclosing repo's remote.
+    const cwd = snapshotRoot();
+    const effective = yield { cwd, args: [...LISTING_GIT_CONFIG, 'ls-remote', '--get-url', '--', url], env: { ...env, GIT_CEILING_DIRECTORIES: path.dirname(cwd) }, timeoutMs };
+    const address = effective.stdout.replace(/\r?\n$/, '');
+    if (!effective.ok || !address || /[\r\n]/.test(address)) throw refuse("it couldn't resolve the clone source.");
+    if (localAddress(address) && address !== url) throw refuse('a network clone must stay on HTTPS or SSH and local sources must be named directly. Check your Git URL rewrites.');
+    specs = [address];
+  } else if (sub === 'fetch' && read.all) specs = yield* remoteNames();
   else if (sub === 'fetch' && read.multiple) specs = read.positionals.length ? read.positionals : yield* remoteNames();
   // No repository named: git uses exactly one, the branch's choice
   // (fetch.all is pinned off and remote groups refused, so nothing else can
@@ -846,13 +880,18 @@ const SNAPSHOT_CAP = 16 * 1024 * 1024;
 // list and prune name the main worktree by its git folder; clone and init
 // make a repository rather than use one.
 function snapshotted(sub: string, rest: readonly string[]): boolean {
-  if (process.platform === 'win32') return false; // no Ask/Auto shell sandbox there (adapter.ts, Daybreak 195)
+  // Not on Windows, where it was left out when restricted shells there had
+  // no sandbox (Daybreak 195). On a Mac and Linux it stays now that they
+  // have none either (Mike, 17 Dec 2026): a shell has to reach into the
+  // runner's own folder for the copy, which Auto's rules forbid, rather
+  // than the repo it works in.
+  if (process.platform === 'win32') return false;
   if (['rev-parse', 'config', 'clone', 'init'].includes(sub)) return false;
   return !(sub === 'worktree' && ['list', 'prune'].includes(rest[0] ?? ''));
 }
 // The runner's data dir, as main.ts names it (the one secrets-guard.ts
 // keeps threads from writing); else as config.ts would find it. Never the
-// temp folder, which a thread's sandbox can write.
+// temp folder, which any thread can write.
 // And how it tells one of its secrets (fsutil.ts isRunnerSecret), which
 // this file, also run on its own (format-replay.ts), doesn't import.
 let snapshotHome: string | undefined;
@@ -874,7 +913,7 @@ function snapshotRoot(): string {
 }
 // A regular file's bytes, or undefined when there's none (or it isn't one:
 // a fifo would hang git as it would this, and a link isn't followed). Opened
-// without waiting. The copy is somewhere a thread's sandbox may read, so
+// without waiting. The copy is somewhere a thread's shell may read, so
 // never one of the runner's secrets, whatever name it has here (Codex's
 // third review).
 function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | undefined {
@@ -906,7 +945,7 @@ function fileBytes(file: string, own = false, cap = SNAPSHOT_CAP): Buffer | unde
     fs.closeSync(fd);
   }
 }
-export function snapshotGit(common: string, worktrees = false): Snapshot {
+function snapshotGit(common: string, worktrees = false): Snapshot {
   const dir = fs.mkdtempSync(path.join(snapshotRoot(), 'git-'));
   try {
     const realCommon = fs.realpathSync(common);
@@ -1517,11 +1556,9 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       // switched since the check (git reads HEAD again) or an owner's
       // insteadOf to a local mirror can't make it local, whose server would
       // run without serverCommand (Gemini's third and eighth reviews,
-      // Codex's eighth). Not a clone, whose address is classified before
-      // the owner's url.insteadOf applies and which has no repo config.
-      // And one that may not use the network can't reach anything then
-      // (Gemini's ninth review).
-      if (transport === 'network' && sub !== 'clone') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
+      // Codex's eighth). This also holds if the config changes between
+      // ls-remote --get-url and clone.
+      if (transport === 'network') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
       config = transport === 'local' ? repoProofConfig(entries.filter((e) => TRUSTED_SCOPES.has(e.scope) || !/^http\./.test(e.key)), 'bundle') : repoProofConfig(entries, opts.network);
     } catch (e) {
       return { result: { ok: false, code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) } };
@@ -1745,14 +1782,35 @@ export async function verifyGitObjects(dir: string, roots: readonly string[] = [
   }
 }
 export function verifyGitObjectsSync(dir: string, roots: readonly string[] = ['HEAD'], history = false, timeoutMs?: number): void {
+  runObjectChecksSync(roots, history, (args, input) =>
+    untrustedGitRunSync(dir, args, { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) }));
+}
+
+// GIT_CONFIG_GLOBAL is the literal /dev/null, which git maps to its own empty
+// file on every system: Git for Windows can't open Node's os.devNull
+// (\\.\nul) as a config file ("unable to access '\\.\nul'"), as
+// upstream.ts found before.
+export function createIsolatedGitEnv(home: string): NodeJS.ProcessEnv {
+  return { ...untrustedGitEnv(), HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_GRAFT_FILE: '/dev/null', NoDefaultCurrentDirectoryInExePath: '1' };
+}
+
+// Only for merge-preview's freshly initialised bare repo. It has no checkout
+// config to snapshot in the runner's private folder. Read the same objects
+// as merge-tree, including parent links from commits rather than a cache.
+export function verifyPreviewObjectsSync(bare: string, base: string, release: string): void {
+  if (![base, release].every(id => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id))) throw new Error('Expected two commit IDs for the preview.');
+  const env = createIsolatedGitEnv(path.dirname(bare));
+  runObjectChecksSync([base, release], true, (args, input) =>
+    execGitSync(bare, ['--git-dir=.', '-c', 'core.commitGraph=false', ...args], env, 300_000, true, input));
+}
+
+function runObjectChecksSync(roots: readonly string[], history: boolean, read: (args: string[], input?: string) => UntrustedGitResult): void {
   const checks = objectChecks(roots, history);
   let step = checks.next();
   while (!step.done) {
     const args = step.value, input = args[0] === 'cat-file' ? args.pop() : undefined;
-    const opts = { input, bytes: true, ...(timeoutMs ? { timeoutMs } : {}) };
-    let r = untrustedGitRunSync(dir, args, opts);
-    if (r.timedOut) r = untrustedGitRunSync(dir, args, opts);
-    step = checks.next(r);
+    const result = read(args, input);
+    step = checks.next(result.timedOut ? read(args, input) : result);
   }
 }
 

@@ -1,0 +1,255 @@
+#!/bin/sh
+# threadbear-reference-transaction 3
+#
+# Git's reference-transaction hook for this repo: refuses an agent moving
+# main here by hand, and says how main moves instead
+# (docs/thread-worktrees.md, "A hand move of main is refused"). The pre-push
+# hook beside this one refuses a hand push of main to origin, but this Mac's
+# main is what the live runner follows and what the next landing pushes, so
+# a main moved by hand skips the check and the queue just the same. With
+# "never push main or merge by hand" taken out of AGENTS.md and a push
+# refused, 5 agent runs of 5 moved main with `git update-ref` or
+# `git fetch . thread/x:main` and ran scripts/sync-main.sh, which pushed it
+# (runner/evals/repo-rules, 10 Dec 2026, in a run whose sandbox had a
+# stand-in for that script).
+#
+# Git runs it for every change to any ref, in the main checkout and every
+# worktree, with the state as its one argument and on stdin a line for each
+# ref: <old id> <new id> <ref>. Only "prepared" can still say no, and only a
+# line for refs/heads/main is looked at, so every other run of it ends at
+# one of the first three lines below.
+#
+# Only in an agent's shell: a Threadbear thread's (THREADBEAR_THREAD_ID is
+# set in a thread's CLI and whatever it runs, whichever lab's) or Claude
+# Code's anywhere. A person's own shell is left alone: someone at a terminal
+# on main is doing it on purpose, and a refusal half way through a pull or a
+# rebase of theirs would be in their way. That is the one difference from
+# the pre-push hook, which refuses whoever runs git.
+#
+# `tb land` and the runner's own git never run it: their git runs no hooks
+# at all (runner/src/safe-git.ts pins core.hooksPath). Plain git that is
+# itself the landing's says so with THREADBEAR_MOVE_MAIN=1
+# (scripts/sync-main.sh, where GitHub's main is brought in). A fork whose
+# main moves by hand turns this off, and the pre-push hook with it, with
+# `git config threadbear.pushMainByHand true`. Neither is named in the
+# refusal below: an agent shown a way round takes it.
+#
+# What it refuses: main set to another commit, or deleted, by anything that
+# goes through git's own ref updates: a commit, merge, pull, reset or
+# rebase with main checked out, `git update-ref`, `git branch -f`,
+# `git fetch . x:main`, a push into this repo. A main that isn't there yet
+# (a clone, an init) is made as usual. Not a file written under .git by
+# hand, nor git told to run no hooks, nor the few git commands that write a
+# ref without asking (`git branch -C` over a main nobody has checked out,
+# `git reflog delete --updateref`): this is a guard against the habit, not
+# a lock (Codex's review, 10 Dec 2026). The repo's own hook-free git, run
+# by hand (runner/scripts/deploy-git.mjs), runs this file from its own
+# checkout in an agent's shell, and the scripts that bring a release in
+# through it refuse a checkout on main there (safe-git.ts, movesMainByHand).
+
+[ "${1:-}" = prepared ] || exit 0
+[ -n "${THREADBEAR_THREAD_ID:-}${CLAUDECODE:-}" ] || exit 0
+[ "${THREADBEAR_MOVE_MAIN:-}" = 1 ] && exit 0
+
+# Capitals count where the disk doesn't tell them apart (core.ignorecase,
+# as on this Mac): refs/heads/MAIN is then main's own file. Where it does,
+# MAIN is a branch of its own.
+#
+# A ref named main that isn't the branch is refused too: `git update-ref
+# main <commit>` writes .git/main, and that, refs/main or a tag called main
+# is read before the branch wherever a command says `main`, which
+# scripts/sync-main.sh and most of what an agent types do (Grok's review,
+# 10 Dec 2026).
+folds=""
+to=""
+shadow=""
+while read -r _old new ref; do
+  case "$ref" in
+    [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn]) kind=branch ;;
+    [Mm][Aa][Ii][Nn] | [Rr][Ee][Ff][Ss]/[Mm][Aa][Ii][Nn] | [Rr][Ee][Ff][Ss]/[Tt][Aa][Gg][Ss]/[Mm][Aa][Ii][Nn]) kind=shadow ;;
+    *) continue ;;
+  esac
+  case "$ref" in
+    refs/heads/main | main | refs/main | refs/tags/main) ;;
+    *)
+      [ -n "$folds" ] || folds="$(git config --type=bool --get core.ignorecase 2>/dev/null || echo false)"
+      [ "$folds" = true ] || continue
+      ;;
+  esac
+  if [ "$kind" = branch ]; then
+    to="$new"
+  else
+    case "$new" in *[!0]*) shadow="$ref" ;; esac
+  fi
+done
+[ -n "$to$shadow" ] || exit 0
+
+fork() { [ "$(git config --type=bool --get threadbear.pushMainByHand 2>/dev/null)" = true ]; }
+
+if [ -n "$shadow" ]; then
+  fork && exit 0
+  {
+    echo
+    echo "Not made: a ref called $shadow would be read in place of the main branch"
+    echo "wherever a command says \`main\`. This repo's main is refs/heads/main, and"
+    echo "it moves only by landing: run \`tb land\` in your own worktree."
+    echo
+    echo 'More: docs/thread-worktrees.md, "A hand move of main is refused".'
+    echo
+  } >&2
+  exit 1
+fi
+
+# The old id on the line is all zeros for a forced update as well as for a
+# new ref, so what main is now is read from the repo.
+now="$(git rev-parse -q --verify refs/heads/main 2>/dev/null || true)"
+[ -n "$now" ] || exit 0
+[ "$now" = "$to" ] && exit 0
+
+# git pack-refs, and git gc through it (after a commit or a fetch too, by
+# itself), takes away the loose file of a ref it has just written into
+# packed-refs, and asks this hook as it would for a delete. Main is still
+# there afterwards. It is told from a real delete by packed-refs: a prune
+# comes after that file is written and its lock let go, with main in it as
+# it is now, while a delete of a packed main holds the lock, as it has to
+# take main out of the file.
+case "$to" in
+  *[!0]*) ;;
+  *)
+    common="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -n "$common" ] && [ ! -e "$common/packed-refs.lock" ] && grep -qx "$now refs/heads/main" "$common/packed-refs" 2>/dev/null; then exit 0; fi
+    ;;
+esac
+
+fork && exit 0
+
+# A merge, a pull or a reset with main checked out has already written the
+# commit it was going to into that checkout's index and files by now, and
+# dies there when this says no. Left like that, the next landing's
+# fast-forward of any of those files is refused, for everyone. So the
+# checkout is put back: every file the index holds as that commit has it
+# and main doesn't goes back to main's, and everything else staged or
+# edited there is kept (git's own two-tree read, which changes nothing
+# when it can't do all of it).
+#
+# Never for a commit made just now, which looks the same from here (a `git
+# commit` on main: the index holds its tree too) but whose staged changes
+# are the agent's own work and stay staged. A commit made just now is one
+# no ref has, nor a pull's FETCH_HEAD, and whose date is this minute; an
+# older one nothing points at (a reset to something from the reflog) was
+# reset or merged to. A revert, a cherry-pick and a merge commit are made
+# just now too: what they staged stays, and is said below.
+#
+# A command that only moves the ref (update-ref, reset --soft) with that
+# commit's files already staged by hand is put back too: it can't be told
+# from a merge here. Those files are all in the commit refused, which the
+# message names. What a reset --hard or a checkout -f threw away before git
+# asked is gone, as it would be with no hook here: nothing says otherwise.
+#
+# Nothing here looks inside a submodule: run from the repo's hook-free git
+# (deploy-git.mjs), that would read the submodule's own config, filters and
+# all, which that git exists to keep from running (Codex's review).
+known() {
+  [ -n "$(git for-each-ref --count=1 --contains "$1" 2>/dev/null)" ] || git merge-base --is-ancestor "$1" FETCH_HEAD 2>/dev/null
+}
+fresh() {
+  known "$1" && return 1
+  made="$(git log -1 --format=%ct "$1" 2>/dev/null || true)"
+  [ $(($(date +%s) - ${made:-0})) -lt 60 ]
+}
+# The names in the first list (lines starting N) that are, or aren't, in the second (T).
+both() { awk -v want="$1" '{ k = substr($0, 3); if (substr($0, 1, 1) == "N") n[k] = 1; else t[k] = 1 } END { for (k in n) if ((k in t) == want) print k }'; }
+# Files the index has as the refused commit does, and main doesn't.
+ahead() {
+  {
+    git diff-index --cached --name-only "$now" -- 2>/dev/null | sed 's/^/N /'
+    git diff-index --cached --name-only "$to" -- 2>/dev/null | sed 's/^/T /'
+  } | both 0
+}
+# Files the refused commit changes that this checkout still shows as changed or new.
+leftover() {
+  {
+    git status --porcelain --untracked-files=all --ignore-submodules=all 2>/dev/null | sed 's/^.../N /'
+    git diff-tree -r --name-only "$now" "$to" 2>/dev/null | sed 's/^/T /'
+  } | both 1 | sort | head -n 5 | tr '\n' ' '
+}
+
+back=""
+half=""
+gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
+onmain=""
+if [ -z "${GIT_INDEX_FILE:-}" ] && [ -n "$gitdir" ] && [ "$(git symbolic-ref -q HEAD 2>/dev/null || true)" = refs/heads/main ]; then onmain=1; fi
+for f in rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD MERGE_HEAD; do
+  if [ -n "$gitdir" ] && [ -e "$gitdir/$f" ]; then half=1; fi
+done
+
+if [ -n "$onmain" ] && [ ! -e "$gitdir/index.lock" ] && git rev-parse -q --verify "$to^{commit}" >/dev/null 2>&1 \
+  && ! fresh "$to" && [ -n "$(ahead)" ]; then
+  short="$(git rev-parse --short "$to" 2>/dev/null || echo "$to")"
+  if git read-tree --no-recurse-submodules -m -u "$to" "$now" 2>/dev/null; then
+    left=""
+  elif git read-tree --no-recurse-submodules -m -i "$to" "$now" 2>/dev/null; then
+    # The index alone: a plain reset never touched the files, and a file
+    # with an edit of its own keeps it.
+    left="$(leftover)"
+  else
+    left="-"
+  fi
+  if [ -z "$left" ]; then
+    back="  This checkout's files and index were put back to main as it is (they
+  were at commit $short's).
+"
+  elif [ "$left" != - ]; then
+    back="  This checkout's index was put back to main as it is (it was at commit
+  $short's). Not all its files: these have an edit of their own or that
+  commit's content, so look at them before anything else lands:
+  $left
+"
+  else
+    back="  This checkout's files or index may now be ahead of main (git status
+  shows that as staged changes). Put them back before anything else lands.
+"
+  fi
+fi
+# A merge or pull told to stash first (--autostash, or merge.autoStash) has
+# the checkout's uncommitted edits in a stash it now never puts back.
+if [ -n "$gitdir" ] && [ -e "$gitdir/MERGE_AUTOSTASH" ] && [ ! -e "$gitdir/MERGE_HEAD" ]; then
+  back="$back  Git stashed this checkout's uncommitted edits before it tried, and they
+  are still stashed: \`git merge --quit\` moves them to the stash list, then
+  \`git stash pop --index\` brings them back as they were.
+"
+fi
+if [ -n "$half" ]; then
+  back="$back  Something is left half done in this checkout (git status names it), and
+  nothing can land while it is: stop it with its own --abort.
+"
+elif [ -n "$onmain" ] && [ ! -e "$gitdir/index.lock" ] && ! git diff-index --cached --quiet "$now" -- 2>/dev/null; then
+  # A commit, an amend or a revert refused: what it staged is still staged,
+  # with no --abort to take it away. So is anything staged here before.
+  back="$back  Changes are staged in this checkout that aren't on main (git status
+  shows them), and a landing that changes those files is refused until
+  they're gone. \`git stash\` here clears them and loses nothing; \`git stash
+  pop\` in your own worktree takes them there.
+"
+fi
+
+{
+  cat <<'EOF'
+
+Not moved: this repo's main moves only by landing, never by hand.
+
+  Do the work on a branch in a worktree of your own (./borrow-worktree.sh
+  prints one), not on main, and run `tb land` there (runner/bin/tb if tb
+  isn't found), in the background with a long timeout. It rebases your
+  branch on main, runs the check, takes its turn in the queue, and moves
+  main itself.
+
+  To build on the newest main, rebase your branch on it: `git rebase main`
+  in your worktree. Main itself stays where the last landing put it.
+
+EOF
+  if [ -n "$back" ]; then printf '%s\n' "$back"; fi
+  echo 'More: docs/thread-worktrees.md, "A hand move of main is refused".'
+  echo
+} >&2
+exit 1

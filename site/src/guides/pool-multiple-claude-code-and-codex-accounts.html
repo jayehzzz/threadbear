@@ -1,0 +1,51 @@
+<!--page {"title": "Pool multiple Claude Code and Codex accounts without hitting limits · Threadbear", "description": "Group multiple Claude Code and Codex logins into pools in Threadbear so threads automatically switch accounts when rate limits hit and wait cleanly for resets.", "path": "/guides/pool-multiple-claude-code-and-codex-accounts", "article": true} -->
+    <article class="legal doc">
+      <nav class="guide-crumb" aria-label="Breadcrumb"><a href="/">Home</a><span>/</span><a href="/guides">Guides</a><span>/</span><span aria-current="page">Account pools</span></nav>
+      <h1>Pool multiple Claude Code and Codex accounts without hitting limits</h1>
+      <p class="lede">When you run parallel coding agents across personal and work subscriptions, hitting a 5-hour or weekly usage limit in the middle of a task breaks your flow. Threadbear lets you group logins into pools so threads switch automatically and carry on where they left off.</p>
+
+      <div class="guide-shot">
+        {{mac mac-accounts}}
+      </div>
+
+      <h2>How login pools work in Threadbear</h2>
+      <p>Threadbear uses your default Claude Code login (<code>~/.claude</code>) and Codex login (<code>~/.codex</code>) straight away, and lets you add extra logins in separate folders without copying tokens or pasting API keys. Once you group logins into a pool in <strong>Settings &gt; Pools</strong>:</p>
+      <ul>
+        <li><strong>Use expiring quota first:</strong> a new thread in a pool starts on the login with room whose weekly limit resets soonest, so leftover weekly usage gets spent instead of going to waste.</li>
+        <li><strong>Automatic mid-turn failover:</strong> if a login runs out before or partway through a turn, Threadbear moves the thread to another login in the same pool that offers the model and carries on from where it stopped, leaving a quiet note in the conversation.</li>
+        <li><strong>Clean waiting when everything is full:</strong> if every eligible login in the pool is out of room, the thread pauses and resumes by itself once a limit resets, or you can click <strong>Continue now</strong> to pick another pool with room.</li>
+        <li><strong>Keep work and personal separate:</strong> you can bind a pool to specific folders so work repositories always start on work logins and personal projects stay on personal ones.</li>
+      </ul>
+
+      <h2>Adding extra Claude Code or Codex logins</h2>
+      <p>Create a folder under <code>accounts</code> in Threadbear's data directory (for example <code>claude-1</code> or <code>codex-1</code>) and sign in using the official CLI:</p>
+      <pre><code>CLAUDE_CONFIG_DIR=~/Library/Application\ Support/Threadbear/accounts/claude-1 claude</code></pre>
+      <p>Run <code>/login</code> inside Claude Code (or <code>CODEX_HOME=&lt;folder&gt; codex login</code> for Codex). The new login appears in Threadbear's account menu and Usage panel within seconds. If you already keep a separate Claude folder such as <code>~/.claude-personal</code>, you can point <code>claudeLogins</code> in <code>runner.json</code> at it directly instead of moving it.</p>
+
+      <h2>Avoid 28-day re-logins with year-long tokens</h2>
+      <p>Standard Claude Code sign-ins expire after 28 days, which can break overnight scheduled runs. In Threadbear's Usage panel, any Claude login offers <strong>Year-long token</strong>, which runs <code>claude setup-token</code> in Terminal and saves the token in that login's own folder (readable only by your user account). Threadbear also warns you three days before a login or token expires.</p>
+      <p>If you run Threadbear on a second computer (such as a Linux server or spare Mac), the Runners panel can optionally send your year-long Claude tokens sealed to that machine's key so you do not have to sign every box in by hand.</p>
+
+      <h2>Track limits and context across all providers</h2>
+      <p>The Usage panel shows remaining 5-hour and weekly room across your Claude, Codex, Grok and Gemini logins side by side, along with spend for OpenCode. Inside each thread, a context ring beside the send button shows how full the model's context window is, and long idle Claude threads past 200k tokens compact automatically before waking after the prompt cache expires.</p>
+
+      <h2>Related guides and docs</h2>
+      <ul class="guide-links">
+        <li><a href="/docs/accounts">Full Accounts, pools and Usage documentation</a></li>
+        <li><a href="/guides/open-source-claude-code-desktop-app">Open-source desktop app for Claude Code, Codex, OpenCode &amp; Gemini</a></li>
+        <li><a href="/guides/approve-claude-code-from-iphone-and-android">Approve Claude Code and Codex from your iPhone or Android phone</a></li>
+        <li><a href="/docs/schedules">Scheduling recurring runs across pools and machines</a></li>
+      </ul>
+
+      <section class="guide-cta" aria-labelledby="pools-install-heading">
+        <h2 id="pools-install-heading">Try Threadbear on your own logins</h2>
+        <p>Threadbear is free and MIT-licensed. Paste this prompt into Claude Code or Codex to audit the repo and set up your own copy.</p>
+        <figure class="prompt-card">
+          <figcaption>{{icon terminal-window}}For Claude Code or Codex</figcaption>
+          <pre class="prompt-box" id="prompt"><code>{{prompt}}</code></pre>
+          <div class="prompt-actions">
+            {{copyButton}}
+          </div>
+        </figure>
+      </section>
+    </article>

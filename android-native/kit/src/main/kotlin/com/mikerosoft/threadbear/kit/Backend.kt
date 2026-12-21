@@ -312,8 +312,10 @@ class PhoneBackend(
         images: List<String>,
         settings: NewThreadSettings,
         videos: List<PhoneVideoUpload> = emptyList(),
+        startKey: String? = null,
     ): String {
         val a = mutableListOf<Pair<String, JsonElement>>("text" to JsonPrimitive(text))
+        startKey?.let { a += "startKey" to JsonPrimitive(it) }
         settings.model?.let { a += "model" to JsonPrimitive(it) }
         settings.effort?.let { a += "effort" to JsonPrimitive(it) }
         settings.accountId?.let { a += "accountId" to JsonPrimitive(it) }

@@ -10,7 +10,7 @@
 //   desktop/scripts/remote.sh tinker-desk --desk --perf -- bash -c 'cd desktop &&
 //     cargo build --release -p threadbear-gpui &&
 //     THREADBEAR_BUILT_ON=here scripts/make-bundle.sh "${CARGO_TARGET_DIR:-target}/release" /tmp/tb-relaunch/Threadbear\ GPUI.app /tmp &&
-//     cd .. && node features/tools/relaunch-perf.ts "/tmp/tb-relaunch/Threadbear GPUI.app"'
+//     cd .. && node features/tools/relaunch-perf.ts "/tmp/tb-relaunch/Threadbear.app"'
 //
 // macOS lets an app opened through Launch Services come to the front only
 // when what asked for it is in front (ADEMark runs from Ghostty, in front).

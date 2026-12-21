@@ -23,7 +23,7 @@ import path from 'node:path';
 import { followOptions } from './module-scan.ts';
 import type { PermissionMode } from './protocol.ts';
 import { untrustedGitSync } from './safe-git.ts';
-import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, reachOf, reachOfCommand, Reads, trustedProgramDirs } from './script-trust.ts';
+import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, MAX_READ_BYTES, reachOf, reachOfCommand, Reads, readUpTo, trustedProgramDirs } from './script-trust.ts';
 import { allowCommand } from './shell-allowlist.ts';
 import { IS_WINDOWS, realPath } from './platform.ts';
 import { recording } from './look-record.ts';
@@ -40,7 +40,7 @@ export const CLAUDE_PATCH_ID = 'claude-settings';
 // installed yourself. extraKnownMarketplaces is in (a marketplace can be
 // fetched by a command, or with a headersHelper), and so is its alias
 // additionalMarketplaces.
-export const COMMAND_KEYS = [
+const COMMAND_KEYS = [
   'hooks',
   'statusLine',
   'subagentStatusLine',
@@ -62,7 +62,7 @@ export const COMMAND_KEYS = [
 // CLAUDE_CODE_USE_BEDROCK with its endpoint, OTEL_* exporters) or load
 // code (NODE_OPTIONS, PATH), and new ones come with each release, so the
 // whole block counts rather than a list of known ones.
-export const ASK_KEYS = [...COMMAND_KEYS, 'env'] as const;
+const ASK_KEYS = [...COMMAND_KEYS, 'env'] as const;
 
 // What lets tools run without the approval card: `permissions` (allow
 // rules, additionalDirectories, defaultMode and anything else in it but
@@ -74,7 +74,6 @@ export const ASK_KEYS = [...COMMAND_KEYS, 'env'] as const;
 // allow rules before the runner's canUseTool, so from an untrusted repo
 // they'd skip the card that Ask mode is for (Gautam's scan, 6 Nov: F2, F8,
 // F15).
-export const GRANT_KEYS = ['permissions', 'sandbox'] as const;
 
 // The parts of `permissions` that only ever ask more or allow less, which
 // count for nothing and stay in an untrusted folder's settings.
@@ -225,7 +224,12 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   for (const file of md.files) {
     let bytes: Buffer;
     try {
-      bytes = fs.readFileSync(file);
+      const got = readUpTo(file, MAX_READ_BYTES);
+      if (got === 'big') {
+        incomplete ??= `${path.relative(dir, file)} is over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
+        continue;
+      }
+      bytes = got;
     } catch {
       continue;
     }
@@ -249,7 +253,10 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   const bins = follow.resolvedBins.filter((f) => !isStandardRuntimeBinary(f, home));
   const lines = [
     ...follow.files.map((f) => {
-      const h = sha256(readOr(f));
+      const bytes = readOr(f);
+      // Too big or not a plain file now: a hash of it would be a constant.
+      if (bytes === 'big') incomplete ??= `${path.relative(dir, f)} is over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
+      const h = sha256(bytes === 'big' ? 'too big' : bytes);
       shas[shown(f, real, dir)] ??= h;
       // A path with a space, a newline, a quote or a backslash in it goes
       // in as JSON (starting with a quote, which a plain one can't), so
@@ -1067,6 +1074,10 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
     }
     if (out.size > MAX_NAMED) return { files: [...out], resolvedBins: [...resolvedBins], problem: `its commands reach more than ${MAX_NAMED} files, more than Threadbear hashes.` };
   }
+  // A file it needed and didn't read (over the cap, or not a file at all):
+  // what that says can't be known, so neither can what runs.
+  const huge = [...reads.tooBig][0];
+  if (huge) problem ??= `its commands reach ${huge}, over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file, more than Threadbear reads.`;
   return { files: [...out].sort(), resolvedBins: [...resolvedBins].sort(), ...(problem ? { problem } : {}) };
 }
 
@@ -1397,10 +1408,15 @@ export function settingsNamedPaths(file: string, dir: string, home: string = os.
   return [...out];
 }
 
+// Not past MAX_READ_BYTES, nor anything but a file, before anything's
+// trusted (Daybreak 254's reviews): either reads as a file that isn't
+// plain JSON.
 function readJson(file: string): { ok: true; value: unknown; sha256: string } | { ok: false; text: string; sha256: string } | undefined {
   let bytes: Buffer;
   try {
-    bytes = fs.readFileSync(file);
+    const got = readUpTo(file, MAX_READ_BYTES);
+    if (got === 'big') return { ok: false, text: `(over ${MAX_READ_BYTES / 1024 / 1024} MB or not a plain file)`, sha256: 'big' };
+    bytes = got;
   } catch {
     return undefined;
   }
@@ -1470,9 +1486,9 @@ function realpath(p: string): string {
   return realPath(p);
 }
 
-function readOr(file: string): Buffer {
+function readOr(file: string): Buffer | 'big' {
   try {
-    return fs.readFileSync(file);
+    return readUpTo(file, MAX_READ_BYTES);
   } catch {
     return Buffer.from('missing');
   }

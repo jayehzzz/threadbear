@@ -28,7 +28,7 @@ function shotsOf(option: DesignReview['options'][number]) {
 // What the phone may see of a draft: the picks, notes and reply. Not its
 // pictures, which are local paths; an answer from the phone keeps the ones
 // saved on the Mac (withSavedImages in runner/reviews.ts).
-export function phoneDraft(d: ReviewDraft) {
+function phoneDraft(d: ReviewDraft) {
   return {
     notes: d.notes ?? {},
     ...(d.pickedId !== undefined ? { pickedId: d.pickedId } : {}),
@@ -69,7 +69,8 @@ export function phoneReview(review: DesignReview, noPreview: ReadonlySet<string>
     ...(review.recommended ? { recommended: review.recommended } : {}),
     draft: { ...phoneDraft(review.response ?? review.draft), nextMark: Math.max(0, ...(review.draft.marks ?? []).map((m) => m.n)), markCount: review.draft.marks?.length ?? 0 },
     options: review.options.map((option) => ({
-      id: option.id, title: option.title,
+      id: option.id, title: option.question ? `${option.question} · ${option.title}${option.suggested ? ' ★' : ''}`.slice(0,200).replace(/[\uD800-\uDBFF]$/, '') : option.title,
+      ...(option.question ? {question:option.question, optionTitle:option.title, suggested:!!option.suggested} : {}),
       // A shot's own note goes with the option's: the phone has one place for them.
       ...(optionWords(option) ? { note: optionWords(option) } : {}),
       ...(option.reference ? { reference: true } : {}),

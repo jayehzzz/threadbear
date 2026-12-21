@@ -26,17 +26,22 @@ Then('the transcript shows a reply starting {string}', async function (this: Thr
   await this.until(`a reply starting "${words}"`, (d) => d.transcript.rows.some((r) => r.kind === 'assistant' && r.text.startsWith(words)));
 });
 
-// The activity bar's Runners, Updates and Connectors panels (runners,
-// updates and connectors.feature, and rails.feature for their buttons). Each
-// panel's lines are what it draws, as both apps' dumps give them.
-const panelKey = (name: string) => name.toLowerCase() as 'runners' | 'updates' | 'connectors';
+// The activity bar's Updates panel (updates.feature, and rails.feature for
+// its button). Its lines are what it draws, as both apps' dumps give them.
+// Runners and Connectors, panels until 11 Dec 2026, are sections of Settings
+// with steps of their own (runners.steps.ts, connectors.steps.ts).
+const panelKey = (name: string) => name.toLowerCase() as 'updates';
 
 When('I click {string} at the foot of the activity bar', async function (this: ThreadbearWorld, title: string) {
-  // Connectors and Runners are only there once the runner has said, which can
-  // come after the threads. Their tooltips start with the title, then a line
-  // on what's going on ("Runners\nBoth online").
+  // Its tooltip starts with the title, then a line on what's going on.
   await this.until(`${title} in the activity bar`, (d) => d.rails?.activity.some((b) => b.title === title));
   await this.app.do({ cmd: 'click', tipPrefix: `${title}\n` });
+});
+
+Then('the activity bar has no {string} button', async function (this: ThreadbearWorld, title: string) {
+  const bar = await this.until('the activity bar drawn', (d) =>
+    d.rails?.activity.some((button) => button.title === 'Updates') && d.rails.activity);
+  assert.ok(!bar.some((button) => button.title === title), `the activity bar has a ${title} button`);
 });
 
 When('I open the {word} panel', async function (this: ThreadbearWorld, name: string) {

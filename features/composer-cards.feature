@@ -66,6 +66,15 @@ Feature: The open card in the composer
     And I press Return
     Then the transcript shows my message "1. Accept the new agreement in App Store Connect"
 
+  @card.answers
+  Scenario: A decision row keeps its description with the answer
+    When I open the thread "Morning brief"
+    And the agent there finishes a long reply that asks for a decision
+    Then the decision shows "Ship it" with "Use the new depth matte for the next build"
+    And the decision shows "Keep testing" with "Run one more benchmark clip first"
+    When I press answer 2 of ask 1 on the card
+    Then ask 1 on the card is answered "Keep testing"
+
   @card.collapse
   Scenario: Scrolling past the open card shows a sticky bar that jumps back to it
     When I open the thread "Morning brief"
@@ -79,6 +88,7 @@ Feature: The open card in the composer
   @card.done
   Scenario: Scrolling past the open done card shows a sticky bar with Jump, Archive and picked follow-ups
     When I open the thread "Morning brief"
+    And I click "Highlights" in the right rail
     And the agent there finishes a long reply that is done with follow-ups
     Then the open decision card is on screen with no sticky bar
     When I tick follow-up 1 on the card
@@ -144,6 +154,23 @@ Feature: The open card in the composer
     Then the card in the composer says "Done"
     And the done card lists "4 commits it made in convex-native-v7 aren't pushed" as still open
 
+  # Mike picked B of three mockups (17 Dec 2026): the bubble's chips in the
+  # done card's words, for the PRs and threads its rows name. A chip opens
+  # what it stands for and never ticks its row.
+  @card.done
+  Scenario: A done card's rows draw the PRs and threads they name as chips
+    When I open the thread "Tidy the imports in the uploader"
+    And the agent there finishes done with follow-ups linking the PR "https://github.com/acme/app/pull/72" and the thread "Ship the beta to TestFlight" as "the beta"
+    And the runner finds the PR "https://github.com/acme/app/pull/72" unmerged on "Tidy the imports in the uploader"
+    Then the card offers the follow-up "Check uploads #72 for reviewer comments [pr: uploads #72]"
+    And the card offers the follow-up "Then pick up the beta [thread: the beta]"
+    And the done card shows "[pr: app #72] isn't merged" still open
+    When I click the chip "uploads #72" on the done card
+    Then the PR "https://github.com/acme/app/pull/72" is open as a normal panel beside Highlights
+    And no follow-up on the card is ticked
+    When I click the chip "the beta" on the done card
+    Then the open thread is "Ship the beta to TestFlight"
+
   @planned.exp.looseends
   Scenario: What's still open follows the runner's check while the thread is open
     When I open the thread "Tidy the imports in the uploader"
@@ -163,6 +190,12 @@ Feature: The open card in the composer
     And the runner restarts
     Then the app is connected again
     And the done card lists "2 files in the worktree aren't committed" as still open
+
+  @card.review
+  Scenario: A missing verdict is visible above the reply
+    When I open the thread "Tidy the imports in the uploader"
+    And the agent there finishes a turn without a review verdict
+    Then the transcript's review line says "Not reviewed · No verdict received"
 
   @card.review
   Scenario: Another lab's findings show in the transcript, not on the done card
@@ -198,7 +231,19 @@ Feature: The open card in the composer
     When I send my picks
     Then the transcript shows my message "2. Check who gets the beta" with the chip "picture: Picture 1"
 
-  # Through the answer's own button, which moves a paged card on to the
+  # A page out of sight isn't drawn, so the cursor left in its box took
+  # keys and Voice Type's paste nowhere (16 Dec 2026).
+  @card.somethingelse
+  Scenario: Paging on from a Something else box takes the cursor to the next ask's box
+    When I open the thread "Ship the beta to TestFlight"
+    And I write "Done" as my own answer to ask 1
+    And I pick answer 0 of ask 2 on the card
+    And I press "page:1" on the card
+    And I type "Later" where the cursor is
+    Then ask 2 on the card is answered "something else: \"Later\""
+    And ask 1 on the card is answered "something else: \"Done\""
+
+  # Through the answer's own row, which moves a paged card on to the
   # next ask, so Return finds the one still open already in front.
   @card.returnflow
   Scenario: Return beeps when the ask still open is the one in front
@@ -218,3 +263,25 @@ Feature: The open card in the composer
     Then the card in the composer says "Needs you"
     When I rest on link 1 of ask 1 on the card
     Then the card shows the peek "See the list of repos | github.com/alex-example?tab=repositories"
+
+  @card.somethingelse @card.answers
+  Scenario: A repeated question keeps my draft when its position changes
+    When I open the thread "Ship the beta to TestFlight"
+    And I write "Only internal testers" as my own answer to ask 2
+    And the next turn asks about the beta group again before a new question
+    Then the card in the composer asks "1. Check who gets the beta"
+    And the card in the composer asks "2. When should the beta go out?"
+    And ask 1 on the card is answered "something else: \"Only internal testers\""
+
+  # A rule an agent wants changed (propose_rule with the line it replaces):
+  # a short question, the old line in a block struck through, the new one in
+  # a block under it, and the rule's own button beside Skip.
+  @card.needsyou @card.answers
+  Scenario: A rule change shows the old rule and the new one under the question
+    When I open the thread "Ship the beta to TestFlight"
+    And the next turn asks to replace one of my rules
+    Then the rule card asks "Replace this rule in your global rules?"
+    And the rule card takes out "- For a Slack link, run slack-read."
+    And the rule card puts in "- For a Slack link, try the connector first, then slack-read."
+    When I pick answer 1 of ask 1 on the card
+    Then ask 1 on the card is answered "Replace"

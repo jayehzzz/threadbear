@@ -36,6 +36,10 @@ enum DictationEngine: String, CaseIterable {
 final class WhisperModel: NSObject {
     static let shared = WhisperModel()
 
+    /// Whisper's loading into memory, about a second, so the dictation drawer
+    /// says so rather than "Typing it out" (WhisperEngine.loaded).
+    var loading = false
+
     nonisolated private static let base = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/"
 
     nonisolated struct File: Sendable {
@@ -112,6 +116,8 @@ final class WhisperModel: NSObject {
     func delete() {
         try? FileManager.default.removeItem(at: Self.fileURL)
         try? FileManager.default.removeItem(at: Self.encoderURL)
+        try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent("weights-alone"))
+        try? FileManager.default.removeItem(at: Self.folder.appendingPathComponent("encoder-ready"))
         refresh()
     }
 

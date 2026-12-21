@@ -168,11 +168,16 @@ pub fn typed(text: &str) -> Option<Typed> {
 /// What the palette offers partway through a message: skills the agent can
 /// run when it reads one named there. A CLI's own commands, and skills that
 /// only run as the start of a message, do nothing there (claude -p, 9 Nov
-/// 2026; `SlashPalette.midMessage`).
+/// 2026; `SlashPalette.midMessage`). And `/council`, the one command of
+/// Threadbear's that does something there: the agent reads it and asks the
+/// council itself (ask_council), so someone dictating needn't lead with it.
 pub fn mid_message(commands: &[SlashCommand]) -> Vec<SlashCommand> {
     commands
         .iter()
-        .filter(|c| c.is_skill() && c.user_only != Some(true))
+        .filter(|c| {
+            (c.is_skill() && c.user_only != Some(true))
+                || (c.is_threadbear() && c.name == "council")
+        })
         .cloned()
         .collect()
 }

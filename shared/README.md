@@ -15,8 +15,11 @@ checks the copy is the same bytes.
 - `rich/`: Pele, the diagram library for `rich` blocks, and its licence.
   The desktop app builds it in (desktop/web/src/mac/rich.rs). The iPhone app (`ios/Threadbear/Rich`) and
   Android (`android-native/app/src/main/assets`) keep copies.
-- `icons/threadbear.png`: the bear, 1024 px, that the site's icons, the runner
-  launcher's icon and the mock runner's sample project icon are made from.
+- `icons/threadbear.png`: the bear, 1024 px, the one icon everything uses: the
+  Mac bundle, the site's icons, the runner launcher and the mock runner's
+  sample project icon are made from it. When it changes, copy it to the
+  iPhone's and Android's icons and bump the icon version in
+  `runner/launcher/build-launcher.sh`.
 
 Not here: the mock runner (`mock-runner/`, its own package), the real-screen
 test tools (`features/tools`), Sentry's package (`ios/SentryBinary`).

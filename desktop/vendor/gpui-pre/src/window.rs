@@ -4475,8 +4475,10 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let a11y_index = self.a11y.prepaint_index();
         let result = f(self);
         if result.is_err() {
+            self.a11y.truncate(a11y_index);
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -7304,6 +7306,12 @@ impl Window {
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Enable accessibility tree construction from the next test frame.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn activate_a11y_for_test(&mut self) {
+        self.a11y.activate_for_test();
     }
 
     /// Debug representation of the last frame's accessibility information.

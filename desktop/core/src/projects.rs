@@ -529,17 +529,6 @@ impl<'a> Sections<'a> {
         Sections { sections, unfiled }
     }
 
-    /// Moves the projects with a coordinator to the top, each group keeping
-    /// its order, and says how many there are: the lists draw them apart.
-    pub fn coordinated_first(&mut self, coordinated: &HashSet<&str>) -> usize {
-        self.sections
-            .sort_by_key(|s| !coordinated.contains(s.project.id.as_str()));
-        self.sections
-            .iter()
-            .take_while(|s| coordinated.contains(s.project.id.as_str()))
-            .count()
-    }
-
     pub fn section(&self, id: &str) -> Option<&Section<'a>> {
         self.sections.iter().find(|s| s.project.id == id)
     }
@@ -1340,35 +1329,6 @@ mod tests {
             "Goal Ship v2 by 1.5 weeks"
         );
         assert_eq!(first_sentence("   "), "");
-    }
-
-    #[test]
-    fn coordinated_projects_come_first_in_their_own_order() {
-        let projects = vec![project("a", "A"), project("b", "B"), project("c", "C")];
-        let threads = vec![
-            thread("t1", 1., &["a"]),
-            thread("t2", 2., &["b"]),
-            thread("t3", 3., &["c"]),
-        ];
-        let mut built = Sections::build(&projects, &threads, NOW);
-        let order = |s: &Sections| {
-            s.sections
-                .iter()
-                .map(|s| s.id().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(order(&built), ["a", "b", "c"]);
-        assert_eq!(
-            built.coordinated_first(&HashSet::from(["c", "b", "gone"])),
-            2
-        );
-        assert_eq!(order(&built), ["b", "c", "a"]);
-        assert_eq!(
-            built.order(),
-            ["t2", "t3", "t1"],
-            "the arrow keys follow it"
-        );
-        assert_eq!(built.coordinated_first(&HashSet::new()), 0);
     }
 
     #[test]

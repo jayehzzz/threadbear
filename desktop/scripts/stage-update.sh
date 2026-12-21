@@ -7,7 +7,8 @@
 #   desktop/scripts/stage-update.sh <checkout> [--next <dir>]
 #
 # <checkout> is the repo whose main to build; --next is where the bundle goes
-# (default ~/Applications/.Threadbear GPUI.app.next). Only what's committed on
+# (default ~/Applications/.Threadbear.app.next, or .Threadbear GPUI.app.next
+# for an app still installed under that name; the app always says). Only what's committed on
 # main is built, from a clone of its own under
 # ~/Library/Caches/Threadbear/update-desktop, so nothing an agent has in the
 # checkout gets into the app, and an agent's own builds there aren't waited on.
@@ -44,7 +45,8 @@
 set -euo pipefail
 
 CHECKOUT=""
-NEXT_DIR="$HOME/Applications/.Threadbear GPUI.app.next"
+NEXT_DIR="$HOME/Applications/.Threadbear.app.next"
+[[ ! -d "$HOME/Applications/Threadbear GPUI.app" ]] || NEXT_DIR="$HOME/Applications/.Threadbear GPUI.app.next"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --next) NEXT_DIR="$2"; shift ;;

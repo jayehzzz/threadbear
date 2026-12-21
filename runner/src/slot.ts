@@ -85,7 +85,7 @@ export const SLOT_FIELDS = ['removedAt', 'cleanupOwed', 'spare', 'tornDownAt'] a
 export type SlotField = (typeof SLOT_FIELDS)[number];
 type Raw = Partial<Record<SlotField, unknown>>;
 
-export type SlotMarks = {
+type SlotMarks = {
   tornDownAt?: string;
   stray?: Raw;
 };

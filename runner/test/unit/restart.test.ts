@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { CloudIdle, cloudDelay } from '../../src/cloud-idle.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -496,6 +497,7 @@ test('background shells and subagents hold an idle restart until they finish', a
   // result, and then the restart goes ahead.
   s.out({ kind: 'tasks', tasks: [] });
   s.out({ kind: 'cliTurn' });
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -518,6 +520,7 @@ test('when background work ends, the restart also waits for the turn the CLI sta
   s.out({ kind: 'cliTurn', note: 'Background command "npm run e2e" completed' });
   await tick();
   assert.equal(state.restarts, 0, 'the turn is running');
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -555,6 +558,7 @@ test('background work that ends during a turn: the restart waits for the turn th
   assert.equal(state.restarts, 0, 'not between the result and the CLI turn');
   assert.deepEqual(r.status().pendingRestart?.waitingFor, [thread.id]);
   s.out({ kind: 'cliTurn', note: 'Background command "npm run e2e" completed' });
+  s.text('m_wake', 'Tests passed.');
   s.result();
   await tick();
   assert.equal(state.restarts, 1);
@@ -1007,7 +1011,7 @@ test('every CLI gets THREADBEAR_THREAD_ID, THREADBEAR_HOME and THREADBEAR_RUNNER
   const saved = process.env.THREADBEAR_THREAD_ID;
   process.env.THREADBEAR_THREAD_ID = 'the-parent-thread';
   try {
-    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn, sandboxProblem: () => undefined }).start(
+    new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn }).start(
       {
         threadId: 't1',
         cwd: dir,
@@ -1104,4 +1108,61 @@ for (const release of [undefined, '20261121T000000Z-abc1234']) test(`a handover'
   const n = notices(h).at(-1)!;
   assert.ok(n.startsWith('The runner is restarting'), 'the apps read this prefix as a restart under way');
   assert.equal(n.includes('onto a new release'), Boolean(release), n);
+});
+
+test('the server may enable idle exit only on this Fly machine and within the trial limits', () => {
+  const policy = { machineId: 'fly-1', seconds: 300 };
+  assert.equal(cloudDelay('fly-1', policy), 300_000);
+  for (const machine of [undefined, '', 'fly-2']) assert.equal(cloudDelay(machine, policy), undefined);
+  for (const seconds of [0, 1, 10.5, 7201, NaN, '30']) assert.equal(cloudDelay('fly-1', { ...policy, seconds }), undefined);
+  assert.equal(cloudDelay('fly-1', undefined), undefined);
+});
+
+test('all threads must idle for the full interval, including command handling during the final flush', async () => {
+  let generation = 1;
+  let work = 2;
+  let closes = 0;
+  let checks = 0;
+  const idle = new CloudIdle({
+    ready: () => work ? null : { generation, delay: 10_000 },
+    prepare: async () => { checks++; if (checks === 1) generation++; return true; },
+    close: () => { closes++; },
+  });
+  await idle.poll(0);
+  work--;
+  await idle.poll(20_000);
+  assert.equal(checks, 0);
+  work--;
+  await idle.poll(21_000);
+  await idle.poll(30_999);
+  assert.equal(checks, 0);
+  await idle.poll(31_000);
+  assert.equal(closes, 0);
+  await idle.poll(32_000);
+  await idle.poll(42_000);
+  await idle.poll(52_000);
+  assert.equal(closes, 1);
+  assert.equal(checks, 2);
+});
+
+test('pending work, a missing flush receipt, or a turn started during a slow check prevents exit', async () => {
+  let busy = false;
+  let checks = 0;
+  const wait = Promise.withResolvers<boolean>();
+  const idle = new CloudIdle({
+    ready: () => busy ? null : { generation: 0, delay: 10_000 },
+    prepare: async () => {
+      if (++checks === 1) return false;
+      if (checks === 2) throw Error('not synced');
+      return wait.promise;
+    },
+    close: () => assert.fail('busy runner exited'),
+  });
+  for (const now of [0, 10_000, 11_000, 21_000, 22_000]) await idle.poll(now);
+  const checking = idle.poll(32_000);
+  await idle.poll(65_000);
+  assert.equal(checks, 3);
+  busy = true;
+  wait.resolve(true);
+  await checking;
 });

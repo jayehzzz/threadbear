@@ -1,0 +1,141 @@
+{
+  "release": "2026-12-15",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Answer once",
+      "text": "If you answer a question in another thread, the librarian can tick it off here too. Expand “Worked for…” to see where you answered it.",
+      "media": {
+        "type": "clip",
+        "src": "answered.mp4",
+        "poster": "answered.webp",
+        "width": 1356,
+        "height": 796,
+        "alt": "The default theme question disappears. A note under Worked for 12s says you chose dark in the Design thread."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Zoom in on a picture",
+      "text": "Pinch or hold ⌘ and scroll in the picture viewer, side pane or review pane. Drag to look around and double-click to fit the picture again.",
+      "credit": "Andres Gutierrez",
+      "media": {
+        "type": "clip",
+        "src": "zoom.mp4",
+        "poster": "zoom.webp",
+        "width": 2160,
+        "height": 1396,
+        "alt": "A pinch zooms in on the librarian bear’s glasses and glowing eye. A double-click fits the whole picture back in the viewer."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Updates from related threads",
+      "text": "When one thread fixes a problem another is working on, the librarian can pass the news along. An idle thread gets a note to read next time.",
+      "media": {
+        "type": "clip",
+        "src": "related.mp4",
+        "poster": "related.webp",
+        "width": 1356,
+        "height": 478,
+        "alt": "The invoice export thread gets a note from Billing saying both missing names are in the PDFs."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Cheaper research subagents",
+      "text": "Turn this on in Recipes to ask agents to use smaller models for searches and reading logs. Helpers that write code or debug still use your main model.",
+      "media": {
+        "type": "clip",
+        "src": "research.mp4",
+        "poster": "research.webp",
+        "width": 1330,
+        "height": 624,
+        "alt": "Add recipe changes to an On switch for Cheaper research subagents."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Where did the week’s quota go?",
+      "text": "The Weekly step back recipe now checks which threads, schedules and helpers used the most tokens.",
+      "media": {
+        "type": "clip",
+        "src": "weekly.mp4",
+        "poster": "weekly.webp",
+        "width": 1320,
+        "height": 1220,
+        "alt": "The Weekly step back example points out two nightly schedules that used 31% of the week’s quota."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Switch pools in a narrow window",
+      "text": "When space is tight in New thread, click the pool name under the message box to switch pools. Click +N to see any logins that don’t fit.",
+      "media": {
+        "type": "clip",
+        "src": "compact.mp4",
+        "poster": "compact.webp",
+        "width": 1112,
+        "height": 792,
+        "alt": "The Claude pool menu opens below the message box with five pools to choose from."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "More room for the activity chart",
+      "text": "In a narrow New thread pane, click … under the chart to change the time interval or break down your activity by project, model, provider, pool or account.",
+      "media": {
+        "type": "clip",
+        "src": "chart.mp4",
+        "poster": "chart.webp",
+        "width": 1104,
+        "height": 772,
+        "alt": "The menu under the activity grid shows the breakdowns and a choice of hour, day, week or month."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "New Codex models in the picker",
+      "text": "Opening the desktop model picker now checks for new Codex models on this machine, at most once a minute.",
+      "media": {
+        "type": "clip",
+        "src": "models.mp4",
+        "poster": "models.webp",
+        "width": 920,
+        "height": 880,
+        "alt": "GPT-6.3-Astra appears at the top of the refreshed Codex list and is selected for a new thread."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "The bear behind the glasses",
+      "text": "The green bear from the app icon now appears throughout Threadbear, including in Librarian and Scheduled.",
+      "media": {
+        "type": "clip",
+        "src": "bear.mp4",
+        "poster": "bear.webp",
+        "width": 688,
+        "height": 630,
+        "alt": "The green bear in Scheduled and the librarian bear in glasses at a card catalogue."
+      }
+    }
+  ],
+  "added": [
+    "A new thread gets a short summary of up to three related threads so its agent can check what’s already been done. Sharing between threads stays off on cloud runners."
+  ],
+  "changed": [
+    {
+      "text": "Threadbear now checks Claude usage about every ten minutes without using tokens. A year-long token needs a regular sign-in for the same account on this machine to get background updates.",
+      "credit": "Yukihiro Shinoda"
+    },
+    "With automatic updates on, Threadbear checks for stable Codex releases every five minutes and verifies each download. Running threads finish their turn on the old version."
+  ],
+  "fixed": [
+    "Macs sharing a Claude login now use the same retry time after a spend limit. Queued work could wait until the weekly reset.",
+    "On Mac and Linux, allowing Claude to read your SSH folder could block every shell command in Auto, Ask before edits and Plan first.",
+    {
+      "text": "On macOS 26.1, trusting an agent plugin could fail with a permissions error.",
+      "credit": "Kensuke Yanase"
+    }
+  ]
+}

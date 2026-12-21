@@ -124,6 +124,12 @@ test('pools and new threads skip a signed-out login, whatever its room', () => {
   const ok = account('claude-3', { usage: { ...usage, windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 20 }] } });
   assert.equal(loginOk(out), false);
   assert.equal(roomWord(out, NOW), 'signed out');
+  // Blocked with room still showing: the reading's reset is when it's back,
+  // unless the block is a spend limit, which no window measures.
+  const resets = iso(NOW + 3 * 3600_000);
+  const refused: Account['usage'] = { windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 71, resetsAt: resets }], readAt: iso(NOW), source: 'live', blocked: true };
+  assert.match(roomWord(account('claude-4', { usage: refused }), NOW), /^out until /);
+  assert.equal(roomWord(account('claude-4', { usage: { ...refused, notice: 'Individual spend limit reached' } }), NOW), 'out');
   const pool = { id: 'claude', title: 'Claude', accountIds: ['claude-1', 'claude-3'] };
   assert.equal(pickInPool(pool, [out, ok], { provider: 'claude', prefer: 'claude-1' }), 'claude-3');
   assert.equal(pickInPool(pool, [out, ok], { provider: 'claude', current: 'claude-1' }), 'claude-3');

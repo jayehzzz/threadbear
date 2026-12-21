@@ -10,12 +10,13 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { readRegular } from './fsutil.ts';
 import type { CommandOutcome } from './patches.ts';
-import { convexCloudUrl, convexDeploymentName, findUp, isConvexProject, parseEnvValue, readEnvValue } from './patches.ts';
+import { convexCloudUrl, convexDeploymentName, convexLocalUrl, findUp, isConvexProject, parseEnvValue, readEnvValue } from './patches.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 
 export type ConvexKey = { deployment: string; deploymentUrl: string; adminKey: string };
-export type ConvexDeploymentChoice = { deployment: string; deploymentUrl: string; label: string };
+type ConvexDeploymentChoice = { deployment: string; deploymentUrl: string; label: string };
 export type ConvexDeployments = { deployments: ConvexDeploymentChoice[]; note?: string };
 // A sign-in started from the panel (`panels.convexLogin`). `url` is the page
 // to approve it on, `code` the one that page shows.
@@ -23,10 +24,14 @@ export type ConvexLogin = { state: 'idle' | 'waiting' | 'done' | 'failed'; url?:
 type Run = (command: string, cwd: string) => Promise<CommandOutcome>;
 // 'bad' only when the deployment said the key is no good (revoked).
 type CheckKey = (deploymentUrl: string, adminKey: string) => Promise<'ok' | 'bad'>;
+// The name of the Convex backend answering at a local address, or nothing.
+type RunningName = (deploymentUrl: string) => Promise<string | undefined>;
 export type ConvexKeysOptions = {
   configFile?: string; // the CLI's login, ~/.convex/config.json
   login?: string[]; // the sign-in command, for tests
   checkKey?: CheckKey;
+  runningName?: RunningName;
+  olderStateDir?: string; // where older CLIs keep local deployments, ~/.convex/convex-backend-state
   loginTimeoutMs?: number;
 };
 
@@ -41,7 +46,7 @@ export const CONVEX_CLI = `${shellQuote(process.execPath)} ${shellQuote(convexBi
 export const CONVEX_BIN = convexBin;
 
 // secrets/made-deploy-keys: the names of deploy keys this Mac made, one a line.
-export function recordMadeKey(secretsDir: string, name: string): void {
+function recordMadeKey(secretsDir: string, name: string): void {
   try {
     fs.appendFileSync(path.join(secretsDir, 'made-deploy-keys'), name + '\n', { mode: 0o600 });
   } catch {
@@ -161,7 +166,7 @@ export class ConvexKeys {
 
   private async listDeployments(folder: string, configured: { deployment: string; deploymentUrl: string }, type?: string): Promise<ConvexDeployments> {
     const deployments: ConvexDeploymentChoice[] = [{ ...configured,
-      label: type === 'dev' ? 'Development' : type === 'prod' ? 'Production' : 'Configured' }];
+      label: type === 'dev' ? 'Development' : type === 'prod' ? 'Production' : type === 'local' ? 'Local' : 'Configured' }];
     const notes: string[] = [];
     const failed: string[] = [];
     // The CLI resolves the project's default dev/prod with its own login.
@@ -206,6 +211,13 @@ export class ConvexKeys {
   // team its owner is, for the message when this login can't reach it.
   async key(deployment: string, folder: string, renew = false, at: { deploymentUrl?: string; team?: string } = {}): Promise<string> {
     if (convexDeploymentName(deployment) !== deployment) throw new Error(`"${deployment}" isn't a Convex deployment name.`);
+    // A loopback address only ever gets a local deployment's own key, by
+    // the name the CLI gives every one of them: never a cloud one's.
+    const local = at.deploymentUrl && convexLocalUrl(at.deploymentUrl);
+    if (local) {
+      if (!deployment.startsWith('local-')) throw new Error(`"${deployment}" isn't a local Convex deployment's name.`);
+      return this.localKey(deployment, folder, local);
+    }
     const file = path.join(this.dir, `${deployment}.json`);
     const saved = readSaved(file);
     if (saved && !renew) {
@@ -220,6 +232,43 @@ export class ConvexKeys {
     const made = this.make(deployment, folder, file, saved?.name, at.team).finally(() => this.pending.delete(deployment));
     this.pending.set(deployment, made);
     return made;
+  }
+
+  // A local deployment's admin key: the one the Convex CLI made with it and
+  // keeps beside its data, so there's none to make, save or renew. The
+  // project's folder may be a stranger's clone, so (Codex and Gemini review,
+  // 11 Dec 2026): the key is read first, and only the CLI's own file for
+  // this deployment and port counts (readLocalAdminKey), so a folder without
+  // one has nothing asked of this Mac's ports on its say-so; and it's handed
+  // over only while a backend at that address says it's that deployment.
+  // The port is whatever the project's env file names, and another
+  // project's backend may have it (or nothing, with convex dev stopped),
+  // which the dashboard would show as a blank failure.
+  private async localKey(deployment: string, folder: string, url: string): Promise<string> {
+    const where = tildePath(folder);
+    const adminKey = readLocalAdminKey(deployment, folder, Number(new URL(url).port));
+    if (!adminKey) {
+      // An older Convex CLI's deployment, which it goes on keeping under
+      // ~/.convex: say so, rather than send Mike round a convex dev that
+      // changes nothing (Opus review, 11 Dec 2026). Looked for, never read.
+      if (fs.existsSync(path.join(this.opts.olderStateDir ?? path.join(os.homedir(), '.convex', 'convex-backend-state'), deployment))) {
+        throw new RpcError(ErrorCode.other, `${deployment} was set up by an older Convex CLI, which keeps it under ~/.convex, where Threadbear doesn't read its key. Use Open in browser for it, or pick another deployment from the menu above.`);
+      }
+      throw new RpcError(ErrorCode.other, `Couldn't find the key the Convex CLI keeps for ${deployment} at ${url} (in ${where}/.convex, where a current convex package keeps it). Run npx convex dev there and press Try again, or pick another deployment from the menu above.`);
+    }
+    const start = `Start it with npx convex dev in ${where} and press Try again, or pick another deployment from the menu above.`;
+    const running = await (this.opts.runningName ?? fetchInstanceName)(url);
+    if (running === undefined) {
+      throw new RpcError(ErrorCode.other, `${deployment} is a local deployment, and it isn't running on ${this.shortHost}. ${start}`);
+    }
+    if (running !== deployment) {
+      const other = convexDeploymentName(running) === running ? `another local Convex deployment, ${running},` : 'something else';
+      throw new RpcError(ErrorCode.other, `${deployment} is a local deployment, and ${other} is running at its address (${url}). ${start}`);
+    }
+    if (await (this.opts.checkKey ?? checkAdminKey)(url, adminKey) === 'bad') {
+      throw new RpcError(ErrorCode.other, `The key the Convex CLI keeps for ${deployment} doesn't open it any more. Run npx convex dev in ${where} again, then press Try again.`);
+    }
+    return adminKey;
   }
 
   private async make(deployment: string, folder: string, file: string, oldName: string | undefined, team?: string): Promise<string> {
@@ -268,6 +317,58 @@ function readSaved(file: string): { name: string; adminKey: string } | undefined
   } catch {
     return undefined;
   }
+}
+
+// The admin key the Convex CLI keeps for a project's local deployment, in
+// the project's own .convex/local/default/config.json (one deployment at a
+// time, named in the file: convex/src/cli/lib/localDeployment/filePaths.ts,
+// 1.49). A cloned repo writes the project's folder, and the key goes to a
+// port it names, so only the CLI's own file counts: a plain small file, not
+// a link and not through a linked folder (one could point at another
+// project's key, or at Threadbear's saved cloud keys, which have an adminKey
+// too), saying this deployment on this port, with a key in this
+// deployment's name (`<name>|...`, as every local one's is). Not the
+// folder per deployment older CLIs kept under ~/.convex: any project could
+// name one of those and get its key (Codex review, 11 Dec 2026).
+function readLocalAdminKey(deployment: string, folder: string, port: number): string | undefined {
+  const dir = path.join(folder, '.convex', 'local', 'default');
+  try {
+    if (fs.realpathSync(dir) !== path.join(fs.realpathSync(folder), '.convex', 'local', 'default')) return undefined;
+    const text = readRegular(path.join(dir, 'config.json'), 64 * 1024, { noFollow: true })?.toString('utf8');
+    const config = text ? JSON.parse(text) : undefined;
+    if (config?.deploymentName !== deployment || config?.ports?.cloud !== port) return undefined;
+    return typeof config.adminKey === 'string' && config.adminKey.startsWith(`${deployment}|`) ? config.adminKey : undefined;
+  } catch {
+    return undefined; // Not there, or not the CLI's.
+  }
+}
+
+// Which Convex backend answers at a local address: every one says its
+// deployment's name at /instance_name. Nothing if none does in time.
+async function fetchInstanceName(deploymentUrl: string): Promise<string | undefined> {
+  try {
+    const res = await fetch(new URL('/instance_name', deploymentUrl), { redirect: 'error', signal: AbortSignal.timeout(3000) });
+    if (!res.ok || !res.body) return undefined;
+    // A name is short: whatever else has the port doesn't get to fill the
+    // runner's memory with its answer.
+    const reader = res.body.getReader();
+    let text = '';
+    const decoder = new TextDecoder();
+    while (text.length <= 200) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel().catch(() => {});
+    return text.trim().slice(0, 200);
+  } catch {
+    return undefined;
+  }
+}
+
+function tildePath(dir: string): string {
+  const home = os.homedir();
+  return dir === home || dir.startsWith(home + path.sep) ? '~' + dir.slice(home.length) : dir;
 }
 
 // What the CLI says when it has no login, or one that's expired or revoked

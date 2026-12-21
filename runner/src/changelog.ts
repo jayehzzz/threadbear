@@ -19,7 +19,7 @@ export const CHANGELOG_SITES: Record<string, string> = {
   'github.com/mikecann/threadbear': 'https://threadbear.mikecann.app',
 };
 
-export type ChangelogCard = {
+type ChangelogCard = {
   kind: 'added' | 'changed' | 'fixed';
   title: string;
   text: string;
@@ -28,7 +28,7 @@ export type ChangelogCard = {
   clip?: true;
 };
 
-export type ChangelogRelease = {
+type ChangelogRelease = {
   tag: string; // release/2026-11-16
   link: string; // that release on the page
   highlights: ChangelogCard[];
@@ -43,7 +43,7 @@ export type ReleaseChangelog = {
   releases: ChangelogRelease[]; // the ones the page has, newest first
 };
 
-export const CHANGELOG_TIMEOUT_MS = 15_000;
+const CHANGELOG_TIMEOUT_MS = 15_000;
 // The feed is about 20 KB for 20 releases; anything near this isn't it.
 const MAX_FEED_BYTES = 512 * 1024;
 const RELEASE = /^\d{4}-\d{2}-\d{2}$/;

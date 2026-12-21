@@ -31,6 +31,12 @@
       {"name": "compact", "source": "cli"},
       {"name": "tdd", "source": "skill"},
       {"name": "alert-duty", "source": "skill", "userOnly": true}
+    ],
+    "withCouncil": [
+      {"name": "model", "source": "threadbear"},
+      {"name": "council", "source": "threadbear"},
+      {"name": "council", "source": "cli"},
+      {"name": "tdd", "source": "skill"}
     ]
   },
   "cases": [
@@ -55,6 +61,7 @@
     {"name": "mid-message: only skills the agent may run", "input": {"op": "midMessage", "list": "midMessage"}, "expect": ["tdd"]},
     {"name": "mid-message: every skill when none is start-only", "input": {"op": "midMessage", "list": "desktop"}, "expect": ["code-review", "deslop", "ship"]},
     {"name": "mid-message: a start-only skill is left out", "input": {"op": "midMessage", "list": "android"}, "expect": ["deslop"]},
+    {"name": "mid-message: Threadbear's /council, which the agent acts on, and no other command", "input": {"op": "midMessage", "list": "withCouncil"}, "expect": ["council", "tdd"]},
     {"name": "matches: names that start with it, then contain it, then descriptions", "input": {"op": "matches", "list": "mac", "query": "co", "category": "all", "recent": []}, "expect": ["compact", "context", "code-review", "deslop"]},
     {"name": "matches: ignoring case", "input": {"op": "matches", "list": "mac", "query": "CO", "category": "all", "recent": []}, "expect": ["compact", "context", "code-review", "deslop"]},
     {"name": "matches: skills only", "input": {"op": "matches", "list": "mac", "query": "", "category": "skills", "recent": []}, "expect": ["code-review", "deslop"]},

@@ -34,8 +34,20 @@ When('I press the bar\'s {string}', async function (this: ThreadbearWorld, words
   await this.app.do({ cmd: 'click', tip: 'Review the options the agent made beside the thread' });
 });
 
+// The list fills from a reviews.list call after the bar's click
+// (review_window.rs, toggle_pending_reviews), so the row may not be there yet
+// (CI, 10 Dec): keep trying until it is.
 When('I press the review {string} in the bar\'s list', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'click', title });
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      await this.app.do({ cmd: 'click', title });
+      return;
+    } catch (e) {
+      if (!(e instanceof Error && /no button called/.test(e.message)) || Date.now() > deadline) throw e;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
 });
 
 Then('the review beside the thread is answered with {string}', async function (this: ThreadbearWorld, id: string) {

@@ -24,9 +24,9 @@ import { win32Helper } from './win32-helper.ts';
 export const SWEEP_MS = 30_000;
 // How long it stays awake after the last thread stops working.
 export const LINGER_MS = 3 * 60_000;
-export const LOW_BATTERY = 15;
+const LOW_BATTERY = 15;
 // How often the battery is read while awake (a spawn, so not every sweep).
-export const BATTERY_EVERY_MS = 2 * 60_000;
+const BATTERY_EVERY_MS = 2 * 60_000;
 
 export type Power = { onBattery: boolean; percent?: number };
 

@@ -39,6 +39,37 @@ impl TaskViewMode {
 /// Menu actions dispatched from the slide-over Task Detail Drawer.
 #[derive(Clone, Debug)]
 pub(crate) enum TaskMenuAction {
+    OpenTask(String),
+    /// A row's right-click Open: the drawer, on either Tasks view.
+    OpenRow {
+        project_id: String,
+        task_id: String,
+    },
+    /// A row's right-click thread line, as the drawer's thread button.
+    Discuss {
+        project_id: String,
+        task_id: String,
+    },
+    /// Copies the words to the clipboard (a title, `#12`).
+    Copy(String),
+    /// A row's right-click Delete…: asks, then deletes it for good.
+    Delete {
+        project_id: String,
+        task_id: String,
+    },
+    SortProjects(crate::task_workspace::ProjectSort),
+    FilterProjects(crate::task_workspace::ProjectFilter),
+    SortTasks(threadbear_core::task_view::TaskSort),
+    GroupTasks(threadbear_core::task_view::TaskGroup),
+    LayTasksOut(threadbear_core::task_calendar::TaskLayout),
+    ToggleShown(crate::task_workspace::Shown),
+    /// A saved view's menu, or a chip of the draft (task_views.rs).
+    View(crate::task_views::ViewAction),
+    ToggleProject {
+        project_id: String,
+        task_id: String,
+        member: String,
+    },
     SetState {
         project_id: String,
         task_id: String,
@@ -105,8 +136,15 @@ pub(crate) struct TaskUndo {
 
 #[derive(Default)]
 pub(crate) struct TasksState {
+    pub(crate) activity: crate::task_activity::TaskActivityState,
     /// The runner has the experiment on (`tasks.list`'s `on`).
     pub(crate) on: bool,
+    pub(crate) workspace: bool,
+    pub(crate) page: crate::task_workspace::Workspace,
+    /// The Tasks button's right-click popover (`task_badge.rs`).
+    pub(crate) badge_popover: Option<FocusHandle>,
+    // Secondary project views never duplicate the authoritative storage groups.
+    pub(crate) memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
@@ -131,7 +169,8 @@ pub(crate) struct TasksState {
     pub(crate) title_edit: Option<TaskTitleEdit>,
     pub(crate) details_edit: Option<TaskDetailsEdit>,
     pub(crate) custom_list_input: Option<(String, Entity<InputState>, Subscription)>,
-    pub(crate) due_input: Option<(String, Entity<InputState>, Subscription)>,
+    pub(crate) due_picker: Option<crate::due_calendar::DuePicker>,
+    pub(crate) due_closed_outside: crate::due_calendar::ClosedOutside,
     pub(crate) link_input: Option<(String, Entity<InputState>, Subscription)>,
     pub(crate) subtask_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Resolution-note fields for open questions.
@@ -141,7 +180,10 @@ pub(crate) struct TasksState {
     /// Most recent resolve/drop action, offered as a one-click Undo.
     pub(crate) last_undo: Option<TaskUndo>,
     next_undo: u64,
-    generation: u64,
+    pub(crate) generation: u64,
+    /// Each thread's most pressing open task, for the Inbox's rows and its
+    /// Priority first order (inbox_priority.rs), and what it was built from.
+    pub(crate) thread_index: crate::inbox_priority::ThreadIndexCache,
     list_generation: u64,
     updated_during_load: HashSet<String>,
     optimistic_during_load: HashMap<String, ProjectTask>,
@@ -154,6 +196,26 @@ impl Threadbear {
     }
 
     pub(crate) fn tasks_for(&self, project_id: &str) -> &[ProjectTask] {
+        if !self.task_workspace_on() {
+            return self.storage_tasks_for(project_id);
+        }
+        self.tasks
+            .memberships
+            .get_or_init(|| {
+                let mut index: HashMap<String, Vec<ProjectTask>> = HashMap::new();
+                for task in self.tasks.by_project.values().flatten() {
+                    for member in task.memberships() {
+                        index.entry(member.clone()).or_default().push(task.clone());
+                    }
+                }
+                index
+            })
+            .get(project_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn storage_tasks_for(&self, project_id: &str) -> &[ProjectTask] {
         self.tasks
             .by_project
             .get(project_id)
@@ -162,10 +224,21 @@ impl Threadbear {
     }
 
     pub(crate) fn task_for(&self, project_id: &str, task_id: &str) -> Option<ProjectTask> {
-        self.tasks_for(project_id)
-            .iter()
-            .find(|t| t.id == task_id)
-            .cloned()
+        // The drawer can stay open after removing the project it opened in.
+        // Only the original storage group is permanent.
+        if self.task_workspace_on() {
+            self.tasks
+                .by_project
+                .values()
+                .flatten()
+                .find(|t| t.id == task_id)
+                .cloned()
+        } else {
+            self.storage_tasks_for(project_id)
+                .iter()
+                .find(|t| t.id == task_id)
+                .cloned()
+        }
     }
 
     /// What a task's linked thread is doing, for its status. Archived and
@@ -216,10 +289,13 @@ impl Threadbear {
                 }
                 let updated = std::mem::take(&mut this.tasks.updated_during_load);
                 let optimistic = std::mem::take(&mut this.tasks.optimistic_during_load);
+                let workspace = this.tasks.workspace;
+                this.tasks.memberships.take();
                 match result {
                     Ok(value) => {
                         let on = value["on"].as_bool() == Some(true);
                         this.tasks.on = on || !updated.is_empty();
+                        this.tasks.workspace = on && value["workspace"] == true;
                         this.tasks.generation += 1;
                         let mut by_project: HashMap<String, Vec<ProjectTask>> = HashMap::new();
                         for t in decode_list(&value["tasks"]) {
@@ -231,13 +307,28 @@ impl Threadbear {
                             &updated,
                             &optimistic,
                         );
+                        if this.tasks.workspace {
+                            this.make_starter_views_once(cx);
+                        }
                     }
                     Err(_) => {
                         if updated.is_empty() {
                             this.tasks.on = false;
+                            this.tasks.workspace = false;
                             this.tasks.by_project.clear();
                         }
                     }
+                }
+                if workspace != this.tasks.workspace {
+                    this.apply_shortcuts(cx);
+                    this.sync_menus(cx);
+                    if !this.tasks.workspace {
+                        this.new_thread.task = None;
+                    }
+                }
+                this.notify_task_panes(cx);
+                if !this.tasks.workspace && this.mode == crate::shell::SidebarMode::Tasks {
+                    this.set_mode(crate::shell::SidebarMode::Inbox, cx);
                 }
                 cx.notify();
             })
@@ -275,11 +366,16 @@ impl Threadbear {
                 self.tasks.last_undo = None;
             }
         }
+        self.tasks.memberships.take();
         self.tasks.by_project.insert(project_id.to_owned(), list);
+        if self.tasks.workspace {
+            self.notify_task_panes(cx);
+        }
         cx.notify();
     }
 
     fn replace_task(&mut self, task: ProjectTask) {
+        self.tasks.memberships.take();
         let list = self
             .tasks
             .by_project
@@ -301,8 +397,9 @@ impl Threadbear {
     /// Applies a server-returned task only when it isn't older than what is
     /// already stored (so an earlier RPC reply cannot regress a newer
     /// `tasks.updated` notification).
-    fn replace_task_if_newer(&mut self, task: ProjectTask) {
+    pub(crate) fn replace_task_if_newer(&mut self, task: ProjectTask) {
         self.tasks.optimistic_during_load.remove(&task.id);
+        self.tasks.memberships.take();
         let list = self
             .tasks
             .by_project
@@ -319,7 +416,7 @@ impl Threadbear {
     /// closed intermediate tasks to match the runner's Drop cascade
     /// (`project-tasks-store.ts`).
     fn open_descendants(&self, project_id: &str, parent_id: &str) -> Vec<ProjectTask> {
-        let all = self.tasks_for(project_id);
+        let all = self.storage_tasks_for(project_id);
         let mut out = Vec::new();
         let mut seen = HashSet::from([parent_id.to_owned()]);
         let mut frontier = vec![parent_id.to_owned()];
@@ -738,6 +835,10 @@ impl Threadbear {
         if task.id.starts_with("pending:") || self.tasks.discussing.is_some() {
             return;
         }
+        if self.task_workspace_on() {
+            self.stage_task_thread(task, window, cx);
+            return;
+        }
         let project = self.project(project_id).cloned();
         let project_title = project
             .as_ref()
@@ -899,7 +1000,7 @@ impl Threadbear {
         self.tasks.next_pending += 1;
         let pending_id = format!("pending:{}", self.tasks.next_pending);
         let order = self
-            .tasks_for(project_id)
+            .storage_tasks_for(project_id)
             .iter()
             .filter(|t| t.parent_id == parent_id)
             .map(|t| t.order)
@@ -917,6 +1018,12 @@ impl Threadbear {
         if let Some(ref pid) = parent_id {
             pending_json["parentId"] = json!(pid);
             wire["parentId"] = json!(pid);
+            if self.task_workspace_on() {
+                if let Some(parent) = self.task_for(project_id, pid) {
+                    pending_json["projectIds"] = json!(parent.memberships());
+                    wire["projectIds"] = json!(parent.memberships());
+                }
+            }
         }
         let pending: ProjectTask = match serde_json::from_value(pending_json) {
             Ok(t) => t,
@@ -929,6 +1036,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
+                this.tasks.memberships.take();
                 if let Some(list) = this.tasks.by_project.get_mut(&project_id) {
                     list.retain(|t| t.id != pending_id);
                 }
@@ -956,6 +1064,9 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         let changed = self.tasks.selected.get(project_id).cloned() != task_id;
+        if self.tasks.workspace {
+            self.tasks.activity.reset_timeline();
+        }
         match task_id {
             Some(id) => {
                 self.tasks
@@ -982,7 +1093,7 @@ impl Threadbear {
             self.tasks.title_edit = None;
             self.tasks.details_edit = None;
             self.tasks.custom_list_input = None;
-            self.tasks.due_input = None;
+            self.tasks.due_picker = None;
             self.tasks.link_input = None;
             self.tasks.drawer_scroll.set_offset(Point::default());
         }
@@ -1003,7 +1114,7 @@ impl Threadbear {
         self.tasks.title_edit.is_some()
             || self.tasks.details_edit.is_some()
             || self.tasks.custom_list_input.is_some()
-            || self.tasks.due_input.is_some()
+            || self.tasks.due_picker.is_some()
             || self.tasks.link_input.is_some()
     }
 
@@ -1094,6 +1205,69 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         match action {
+            TaskMenuAction::SortProjects(sort) => {
+                self.settings.saved.task_project_sort = Some(sort);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::FilterProjects(filter) => {
+                self.settings.saved.task_project_filter = Some(filter);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::SortTasks(sort) => self.choose_task_order(Some(sort), None, cx),
+            TaskMenuAction::GroupTasks(group) => self.choose_task_order(None, Some(group), cx),
+            TaskMenuAction::View(action) => self.run_view_action(action, window, cx),
+            TaskMenuAction::LayTasksOut(layout) => {
+                self.settings.saved.task_layout = Some(layout);
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::ToggleShown(shown) => {
+                let saved = &mut self.settings.saved;
+                let switch = match shown {
+                    crate::task_workspace::Shown::Closed => &mut saved.task_show_closed,
+                    crate::task_workspace::Shown::SubtaskRows => &mut saved.task_subtask_rows,
+                    crate::task_workspace::Shown::AgentAdded => &mut saved.task_hide_agent_added,
+                };
+                *switch = Some(!switch.unwrap_or(false));
+                self.save_settings_soon(cx);
+                cx.notify();
+            }
+            TaskMenuAction::OpenTask(id) => self.open_workspace_task(&id, window, cx),
+            TaskMenuAction::OpenRow {
+                project_id,
+                task_id,
+            } => self.select_project_task(&project_id, Some(task_id), cx),
+            TaskMenuAction::Discuss {
+                project_id,
+                task_id,
+            } => {
+                if let Some(task) = self.task_for(&project_id, &task_id) {
+                    self.discuss_project_task(&project_id, &task, window, cx);
+                }
+            }
+            TaskMenuAction::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            TaskMenuAction::Delete {
+                project_id,
+                task_id,
+            } => self.ask_delete_task(&project_id, &task_id, window, cx),
+            TaskMenuAction::ToggleProject {
+                project_id,
+                task_id,
+                member,
+            } => {
+                if let Some(task) = self.task_for(&project_id, &task_id) {
+                    let mut ids = task.memberships().to_vec();
+                    if ids.contains(&member) {
+                        ids.retain(|id| id != &member);
+                    } else {
+                        ids.push(member);
+                    }
+                    let fields = Map::from_iter([("projectIds".into(), json!(&ids))]);
+                    self.patch_project_task(&task, move |t| t.project_ids = Some(ids), fields, cx);
+                }
+            }
             TaskMenuAction::SetState {
                 project_id,
                 task_id,
@@ -1180,6 +1354,9 @@ impl Threadbear {
                 project_id,
                 task_id,
             } => {
+                // From a row's right-click the name box is in the drawer,
+                // so the drawer opens on the task first.
+                self.select_project_task(&project_id, Some(task_id.clone()), cx);
                 self.start_custom_task_list(&project_id, &task_id, window, cx);
             }
             TaskMenuAction::SetOwner {
@@ -1900,6 +2077,7 @@ impl Threadbear {
                 let is_selected = selected_id.as_deref() == Some(task.id.as_str());
                 let pid = task.project_id.clone();
                 let tid = task.id.clone();
+                let (menu_pid, menu_id) = (pid.clone(), tid.clone());
                 let closed = task.state.closed();
                 let run_badge = self.task_run_badge(&task);
                 col = col.child(
@@ -1977,12 +2155,16 @@ impl Threadbear {
                             ),
                         format!("Inspect #{} ({})", task.number, row_status.heading()),
                     )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            let next = if is_selected { None } else { Some(tid.clone()) };
-                            this.select_project_task(&pid, next, cx);
-                        },
-                    )),
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let next = if is_selected { None } else { Some(tid.clone()) };
+                        this.select_project_task(&pid, next, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.open_task_row_menu(&menu_pid, &menu_id, ev.position, window, cx);
+                        }),
+                    ),
                 );
             }
             board = board.child(col);
@@ -2072,7 +2254,11 @@ impl Threadbear {
         })
     }
 
-    fn render_page_task_undo(&self, undo: &TaskUndo, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_page_task_undo(
+        &self,
+        undo: &TaskUndo,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let link = style::link_text(cx);
         let faint = style::faint_text(cx);
         let hover = style::hover_fill(cx);
@@ -2214,7 +2400,7 @@ impl Threadbear {
                 .id(SharedString::from(format!("task-tick-{}", task.id)))
                 .flex_none()
                 .cursor_pointer()
-                .child(status_icon(status, cx)),
+                .child(status_or_filling(task, status, cx)),
             if pending {
                 "Adding it"
             } else if closed {
@@ -2247,6 +2433,7 @@ impl Threadbear {
         let removed_color = style::removed_text(cx);
         let select_pid = task.project_id.clone();
         let select_id = task.id.clone();
+        let (menu_pid, menu_id) = (task.project_id.clone(), task.id.clone());
 
         let kind_mark = if task.is_question() {
             Some(("questionmark.circle", style::needs_you(cx)))
@@ -2291,6 +2478,7 @@ impl Threadbear {
                     .truncate()
                     .text_size(px(style::size::LABEL))
                     .when(closed, |s| s.text_color(faint).line_through())
+                    .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
             )
             .child(
@@ -2355,6 +2543,12 @@ impl Threadbear {
                     this.select_project_task(&select_pid, next, cx);
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.open_task_row_menu(&menu_pid, &menu_id, ev.position, window, cx);
+                }),
+            )
             .into_any_element()
     }
 
@@ -2560,6 +2754,46 @@ pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
     }
 }
 
+/// A grey bar pulsing where a value will go while the runner's model fills
+/// it in (`ProjectTask::auto_filling`), as the sidebar's loading rows do.
+/// `look` is `filling_look(cx)`, taken before any closure that draws one.
+pub(crate) fn filling_bar(
+    id: impl Into<ElementId>,
+    width: f32,
+    (color, still): (Hsla, bool),
+) -> AnyElement {
+    let bar = div()
+        .flex_none()
+        .w(px(width))
+        .h(px(14.))
+        .rounded(px(5.))
+        .bg(color);
+    if still {
+        return bar.into_any_element();
+    }
+    bar.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1400))
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |el, delta| el.opacity(1. - delta * 0.6),
+    )
+    .into_any_element()
+}
+
+/// The bar's colour, and whether it holds still (Reduce motion).
+pub(crate) fn filling_look(cx: &App) -> (Hsla, bool) {
+    (style::primary_opacity(cx, 0.09), cx.reduce_motion())
+}
+
+/// The status mark, or a small turning arc while the model fills it in.
+pub(crate) fn status_or_filling(task: &ProjectTask, status: Status, cx: &App) -> AnyElement {
+    if task.auto_filling.is_empty() || task.state.closed() {
+        return status_icon(status, cx);
+    }
+    crate::spinner::TurningArc::new(12., style::secondary_text(cx)).into_any_element()
+}
+
 /// A task's status as a small mark: an empty ring to do, a half-filled one in
 /// progress, a faint ring waiting, a filled dot needing Mike, a filled ring
 /// with a tick closed.
@@ -2590,11 +2824,7 @@ pub(crate) fn status_icon(status: Status, cx: &App) -> AnyElement {
         Status::Todo => ring(style::secondary_text(cx)).into_any_element(),
         Status::Done | Status::Dropped => icons::symbol("checkmark.circle.fill")
             .with_size(px(13.))
-            .text_color(if status == Status::Done {
-                style::accent(cx)
-            } else {
-                style::faint_text(cx)
-            })
+            .text_color(status_color(status, cx))
             .into_any_element(),
     }
 }

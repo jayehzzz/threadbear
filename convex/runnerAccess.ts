@@ -174,6 +174,8 @@ export const ACCESS: Record<string, Access> = {
   artifactDataWatch: 'owner',
   artifactAccessRequests: 'owner',
   artifactVisibilityOf: 'owner',
+  artifactsList: 'owner',
+  artifactPreview: 'owner',
   resolveArtifactAccessRequest: 'owner',
   upsertThreads: 'own',
   setPresence: 'own',
@@ -198,6 +200,20 @@ export const ACCESS: Record<string, Access> = {
   listTokens: 'owner',
   revokeToken: 'owner',
   appendMessages: 'own',
+  // The archive's text files (archive.ts): a runner's own threads only, and a
+  // runner key only once the owner allows it (allowTextUploads). Never a box's.
+  textUploadUrl: 'own',
+  addText: 'own',
+  dropText: 'own',
+  textMarks: 'own',
+  textUsage: 'own',
+  nums: 'own',
+  textThread: 'own',
+  discardText: 'own',
+  allowTextUploads: 'owner',
+  // The archive's limits (API 152): the owner's alone to see and set.
+  textLimits: 'owner',
+  setLimits: 'owner',
   messageHeads: 'own',
   setProjects: 'own',
   upsertProjects: 'own',
@@ -238,15 +254,20 @@ export const ACCESS: Record<string, Access> = {
   pools: 'shared',
   savePools: 'owner',
   adoptPools: 'owner',
-  // Shared memory (API 84, memorySync.ts): every runner reads the main
-  // Mac's files, but only the main key writes them, as they brief every
-  // agent everywhere. A runner key's own saves are offers, read by the
-  // main key alone.
+  // Shared memory (API 84, memorySync.ts): only the main key writes the
+  // files, as they brief every agent everywhere, and only the runners it
+  // has switched on read them (API 144): a runner key asks for its own
+  // runner alone, and gets nothing until then. A runner key's own saves
+  // are offers, read by the main key alone.
   putMemory: 'owner',
-  memorySince: 'shared',
+  memorySince: 'own',
   offerMemory: 'own',
   memoryOffers: 'owner',
   takeMemoryOffers: 'owner',
+  // Which runners get the main Mac's memory: a runner key that could set it
+  // could give itself all of it.
+  setRunnerMemoryAccess: 'owner',
+  listRunnerMemoryAccess: 'owner',
   pendingCommands: 'own',
   takeCommand: 'own',
   finishCommand: 'own',
@@ -266,7 +287,9 @@ export const ACCESS: Record<string, Access> = {
   setUserPrefs: 'owner',
   // Project tasks (API 122): each runner its own projects' tasks.
   projectTasks: 'own',
+  taskActivity: 'own',
   putProjectTasks: 'own',
+  deleteProjectTasks: 'own',
   threadIndexSince: 'owner',
   otherRunnersThreads: 'owner',
   addRunnerKey: 'owner',
@@ -541,7 +564,7 @@ const OTHER_HORIZON_MS = 31 * DAY;
 const SKEW_MS = HOUR;
 
 type UsageWindowDoc = { kind: string; title: string; remainingPercent: number; resetsAt?: string; detail?: string };
-export type UsageDoc = { windows: UsageWindowDoc[]; readAt: string; source: string; stale?: boolean; blocked?: boolean; notice?: string };
+export type UsageDoc = { windows: UsageWindowDoc[]; readAt: string; source: string; stale?: boolean; blocked?: boolean; spendLimitUntil?: string; notice?: string };
 
 /**
  * A runner key's usage reading as it may stand: read no later than now

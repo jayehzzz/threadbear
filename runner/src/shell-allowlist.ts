@@ -87,7 +87,7 @@ export type AllowOptions = FollowOptions & {
 };
 
 // The most of a command this reads; a longer one fails closed.
-export const MAX_COMMAND_BYTES = 64 * 1024;
+const MAX_COMMAND_BYTES = 64 * 1024;
 const MAX_NESTING = 16;
 const MAX_DEPTH = 12;
 const MAX_VISITS = 600;
@@ -1572,7 +1572,7 @@ class Allow {
     this.files.add(real);
     let pkg: { scripts?: Record<string, unknown> };
     try {
-      pkg = JSON.parse(this.reads.text(real) ?? '') as typeof pkg;
+      pkg = this.reads.json(real) as typeof pkg;
     } catch {
       this.refuse(ctx, line, `runs a package script, and ${this.rel(f)} can't be read.`);
     }

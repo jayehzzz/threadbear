@@ -10,6 +10,7 @@
 import { test, mock, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { call, load, memoryBackend, RELAY } from '../helpers/convex-memory.ts';
+import { alertPayload } from '../../../relay/convex/apnsMessage.ts';
 
 const relay = load('relay', RELAY);
 const http = load('http', RELAY).__default as { routes: { path: string; method: string; handler: (ctx: unknown, req: Request) => Promise<Response> }[] };
@@ -33,22 +34,24 @@ function relayHttp() {
       assert.ok(String(fn).startsWith('internal.relay.') && relay[name], `unexpected mutation ${String(fn)}`);
       return call(b.ctx, relay[name], args);
     },
-    runAction: async (fn: unknown) => {
+    runAction: async (fn: unknown, args: Record<string, unknown>) => {
       assert.match(String(fn), /^internal\.(apns|fcm)\.(send|clear)$/);
+      actions.push({ fn: String(fn), args });
       return answer;
     },
   };
-  const post = async (path: '/send' | '/clear', i: { installId: string; installKey: string }) => {
+  const actions: { fn: string; args: Record<string, unknown> }[] = [];
+  const post = async (path: '/send' | '/clear', i: { installId: string; installKey: string }, extra: Record<string, unknown> = {}) => {
     const route = http.routes.find((r) => r.path === path && r.method === 'POST')!;
     const req = new Request(`https://relay.example${path}`, {
       method: 'POST',
       headers: { authorization: `Bearer ${i.installId}.${i.installKey}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ deviceToken: 'ab12', environment: 'production', threadId: 't1' }),
+      body: JSON.stringify({ deviceToken: 'ab12', environment: 'production', threadId: 't1', ...extra }),
     });
     return (await route.handler(actx, req)).status;
   };
   const hourBad = (installId: string) => b.rows('installs').find((r) => r.installId === installId)?.hourBad ?? 0;
-  return { b, post, hourBad, answer: (a: Answer) => (answer = a) };
+  return { b, post, hourBad, actions, answer: (a: Answer) => (answer = a) };
 }
 
 async function install(r: ReturnType<typeof relayHttp>) {
@@ -96,4 +99,40 @@ test('many clears that went through never stop the sends after them', async () =
   const i = await install(r);
   for (let k = 0; k < BAD_TOKEN_SENDS_PER_HOUR * 3; k++) assert.equal(await r.post('/clear', i), 200, `clear ${k}`);
   assert.equal(await r.post('/send', i), 200, 'a real notification still goes');
+});
+
+// Codex Security, 12 Dec 2026 (finding 250): /send took a plaintext title
+// and body for an iPhone, so an install that knew another backend's phone's
+// token could put words of its choosing on it under Threadbear's name. No
+// backend ever sent them (convex/push.ts seals the text or sends none), so
+// they're gone: the alert in the clear is always the relay's stand-in.
+test('/send never forwards a caller\'s plaintext title or body', async () => {
+  const r = relayHttp();
+  const i = await install(r);
+  assert.equal(await r.post('/send', i, { title: 'Your Apple ID is locked', body: 'Sign in at evil.example' }), 200);
+  assert.equal(await r.post('/send', i, { title: 'x', body: 'y', encrypted: 'c2VhbGVk' }), 200);
+  for (const a of r.actions) {
+    assert.equal(a.fn, 'internal.apns.send');
+    assert.equal('title' in a.args || 'body' in a.args, false, JSON.stringify(a.args));
+  }
+  assert.equal(r.actions[1]!.args.encrypted, 'c2VhbGVk');
+  // And what goes to Apple is the stand-in, the sealed text only in `e`.
+  const sent = JSON.parse(alertPayload('t1', 'c2VhbGVk'));
+  assert.deepEqual(sent.aps.alert, { title: 'Threadbear', body: 'A thread needs you' });
+  assert.equal(sent.e, 'c2VhbGVk');
+  assert.equal(sent.aps['mutable-content'], 1);
+  assert.equal(JSON.parse(alertPayload('t1')).aps['mutable-content'], undefined);
+});
+
+test("an iPhone payload over Apple's 4 KB goes with the stand-in alone rather than not at all", () => {
+  const size = (s: string) => new TextEncoder().encode(s).length;
+  const base = size(alertPayload('t1', 'x'));
+  const fits = 'x'.repeat(4096 - base + 1);
+  assert.equal(size(alertPayload('t1', fits)), 4096);
+  assert.equal(JSON.parse(alertPayload('t1', fits)).e, fits);
+  const over = JSON.parse(alertPayload('t1', fits + 'x'));
+  assert.equal(over.e, undefined);
+  assert.equal(over.aps['mutable-content'], undefined);
+  assert.deepEqual(over.aps.alert, { title: 'Threadbear', body: 'A thread needs you' });
+  assert.equal(over.threadId, 't1');
 });

@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use threadbear_client::runner::Client;
 use threadbear_core::reducer::{DesignReview, ImageRef, ReviewDraft, ReviewOption};
-use threadbear_core::review::{self as rules, ReviewSession};
+use threadbear_core::review::{self as rules, QuestionAction, ReviewSession};
 
 /// The panel's id in the dock: one for each thread, showing its review.
 const PANEL_PREFIX: &str = "threadbear.review:";
@@ -413,6 +413,7 @@ pub(crate) struct ReviewPane {
     showing: bool,
     /// What opening it changed of the dock's widths, to put back.
     widened: Option<threadbear_dock::Widened>,
+    tab_positions: HashMap<String, usize>,
     strip: ScrollHandle,
     /// The save a moment after the last tick.
     save_timer: Option<Task<()>>,
@@ -472,6 +473,7 @@ impl ReviewPane {
             drawn: Rc::new(Cell::new((0, Bounds::default()))),
             showing: false,
             widened: None,
+            tab_positions: HashMap::new(),
             strip: ScrollHandle::new(),
             save_timer: None,
             save_task: None,
@@ -572,6 +574,7 @@ impl ReviewPane {
     /// Another review in this one's place, on the same option if it has one.
     fn take(&mut self, review: DesignReview, cx: &mut Context<Self>) {
         let cache = reviews(cx).drafts.clone();
+        self.tab_positions.clear();
         self.option = self.option.min(review.options.len().saturating_sub(1));
         self.session = ReviewSession::new(&self.thread_id, review, cache);
         (self.shot, self.time) = (0, None);
@@ -611,7 +614,12 @@ impl ReviewPane {
                 return;
             }
             self.session.receive(review);
-        } else if !self.is_remote && review.is_pending() && review.created_at > has.created_at {
+        } else if !self.is_remote
+            && !self.session.submitting()
+            && review.is_pending()
+            && review.created_at > has.created_at
+            && !(has.is_pending() && has.options.iter().any(|o| o.question.is_some()))
+        {
             // The agent's next one (the same options changed as asked, say).
             self.take(review, cx);
         } else {
@@ -638,10 +646,24 @@ impl ReviewPane {
         if option >= self.review().options.len() || option == self.option {
             return;
         }
+        if let Some(q) = self
+            .review()
+            .options
+            .get(self.option)
+            .and_then(|o| o.question.clone())
+        {
+            self.tab_positions.insert(q, self.option);
+        }
         self.option = option;
         (self.shot, self.time) = (0, None);
         self.native.reset_option();
-        self.strip.scroll_to_item(option);
+        let group = &self.review().options[option].question;
+        self.strip.scroll_to_item(
+            self.review().options[..option]
+                .iter()
+                .filter(|o| &o.question == group)
+                .count(),
+        );
         self.tell_box(cx);
         cx.notify();
     }
@@ -779,7 +801,10 @@ impl ReviewPane {
             || self.load_error.is_some()
             || !self.review().is_pending()
             || self.session.submitting()
-            || (draft.picked_ids.is_empty() && !draft.none)
+            || (draft.picked_ids.is_empty()
+                && !draft.none
+                && draft.none_for.is_empty()
+                && draft.later.is_empty())
         {
             return None;
         }
@@ -789,7 +814,13 @@ impl ReviewPane {
                 .iter()
                 .filter_map(|id| {
                     let option = self.review().options.iter().find(|o| &o.id == id)?;
-                    Some((id.clone(), option.title.clone()))
+                    Some((
+                        id.clone(),
+                        option.question.as_ref().map_or_else(
+                            || option.title.clone(),
+                            |q| format!("{q} · {}", option.title),
+                        ),
+                    ))
                 })
                 .collect(),
             none: draft.none,
@@ -933,6 +964,25 @@ impl ReviewPane {
         composer: WeakEntity<Composer>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(question) = self
+            .session
+            .draft()
+            .unanswered_question(&self.review().options)
+        {
+            let question = question.to_owned();
+            self.open_question(&question, cx);
+            self.session.error = Some(format!("Choose an option for {question} before sending."));
+            cx.notify();
+            return false;
+        }
+        if !self.session.draft().later.is_empty()
+            && self.session.draft().picked_ids.is_empty()
+            && self.session.draft().none_for.is_empty()
+        {
+            self.session.error = Some("Answer at least one question before sending.".into());
+            cx.notify();
+            return false;
+        }
         let typed = !words.is_empty() || !images.is_empty();
         // Pictures alone still need their places said.
         let reply = if words.is_empty() {
@@ -1072,6 +1122,182 @@ impl ReviewPane {
         })
     }
 
+    fn open_question(&mut self, question: &str, cx: &mut Context<Self>) {
+        if self
+            .review()
+            .options
+            .get(self.option)
+            .and_then(|o| o.question.as_deref())
+            == Some(question)
+        {
+            return;
+        }
+        let options = &self.review().options;
+        let index = self
+            .tab_positions
+            .get(question)
+            .copied()
+            .filter(|&i| {
+                options
+                    .get(i)
+                    .is_some_and(|o| o.question.as_deref() == Some(question))
+            })
+            .or_else(|| {
+                options.iter().position(|o| {
+                    o.question.as_deref() == Some(question)
+                        && self.session.shown_draft().picked_ids.contains(&o.id)
+                })
+            })
+            .or_else(|| {
+                options
+                    .iter()
+                    .position(|o| o.question.as_deref() == Some(question))
+            });
+        if let Some(i) = index {
+            self.go(i, cx);
+        }
+    }
+
+    fn render_questions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let draft = self.session.shown_draft();
+        let mut tabs = h_flex()
+            .id("review-questions")
+            .w_full()
+            .flex_none()
+            .overflow_x_scroll()
+            .p(px(8.))
+            .gap(px(6.));
+        let mut seen = HashSet::new();
+        for (i, option) in self.review().options.iter().enumerate() {
+            let Some(q) = &option.question else { continue };
+            if !seen.insert(q) {
+                continue;
+            }
+            let active = self.review().options[self.option].question.as_ref() == Some(q);
+            let picked = self
+                .review()
+                .options
+                .iter()
+                .find(|o| o.question.as_ref() == Some(q) && draft.picked_ids.contains(&o.id));
+            let label = if let Some(choice) = picked {
+                format!("✓ {q} · {}", choice.title)
+            } else if draft.none_for.contains(q) || draft.none {
+                format!("✓ {q} · None")
+            } else if draft.later.contains(q) {
+                format!("{q} · Later")
+            } else {
+                q.clone()
+            };
+            let key = q.clone();
+            tabs = tabs.child(
+                tipped(
+                    div()
+                        .id(("review-question", i))
+                        .flex_1()
+                        .min_w(px(124.))
+                        .rounded(px(7.))
+                        .py(px(7.))
+                        .px(px(10.))
+                        .text_size(px(size::WORK))
+                        .text_center()
+                        .truncate()
+                        .cursor_pointer()
+                        .when(active, |s| s.bg(p.hairline))
+                        .when(!active, |s| {
+                            s.text_color(p.secondary).hover(move |s| s.bg(p.hover))
+                        })
+                        .child(label),
+                    format!("Review {q}"),
+                )
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.open_question(&key, cx)),
+                ),
+            );
+        }
+        tabs.into_any_element()
+    }
+
+    fn render_question_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let current = &self.review().options[self.option];
+        let Some(q) = current.question.as_ref() else {
+            return div().into_any_element();
+        };
+        let draft = self.session.draft();
+        let mut row = h_flex()
+            .w_full()
+            .flex_none()
+            .px(px(16.))
+            .py(px(4.))
+            .gap(px(6.))
+            .text_size(px(size::DETAIL));
+        for (id, action, label, selected) in [
+            (
+                "review-reject",
+                QuestionAction::None,
+                "None of these",
+                draft.none_for.contains(q),
+            ),
+            (
+                "review-later",
+                QuestionAction::Later,
+                "Decide later",
+                draft.later.contains(q),
+            ),
+        ] {
+            let key = q.clone();
+            row = row.child(
+                tipped(
+                    div()
+                        .id(id)
+                        .px(px(9.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover))
+                        .text_color(if selected { p.accent } else { p.secondary })
+                        .child(if selected {
+                            format!("✓ {label}")
+                        } else {
+                            label.into()
+                        }),
+                    format!("{label} for {q}"),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.session.toggle_question(&key, action) {
+                        this.edited(cx);
+                    }
+                })),
+            );
+        }
+        row = row.child(div().flex_1());
+        if !current.reference {
+            let id = current.id.clone();
+            let picked = draft.picked_ids.contains(&id);
+            row = row.child(
+                tipped(
+                    div()
+                        .id("review-pick-current")
+                        .px(px(12.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .bg(p.hairline)
+                        .hover(move |s| s.bg(p.hover))
+                        .cursor_pointer()
+                        .child(if picked { "✓ Picked" } else { "Pick this" }),
+                    format!(
+                        "{} {}",
+                        if picked { "Unpick" } else { "Choose" },
+                        current.title
+                    ),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(&id, cx))),
+            );
+        }
+        row.into_any_element()
+    }
+
     /// The strip along the bottom: each option's small picture, to show it,
     /// over its name with its tick.
     fn render_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1094,6 +1320,9 @@ impl ReviewPane {
             .overflow_x_scroll()
             .track_scroll(&self.strip);
         for (index, option) in review.options.iter().enumerate() {
+            if option.question != review.options[self.option].question {
+                continue;
+            }
             let on = index == self.option;
             let ticked = picked.contains(&option.id);
             let shots = option.all_shots();
@@ -1130,7 +1359,7 @@ impl ReviewPane {
                 );
             // The agent's pick, on its picture where the eye goes first and
             // no long name can push it out of sight (Mike's pick, 5 Dec).
-            if review.recommended.as_deref() == Some(option.id.as_str()) {
+            if option.suggested || review.recommended.as_deref() == Some(option.id.as_str()) {
                 picture = picture.child(
                     h_flex()
                         .absolute()
@@ -1417,13 +1646,24 @@ impl Render for ReviewPane {
             bar
         });
         let show_strip =
-            !self.loading && self.load_error.is_none() && !self.review().options.is_empty();
+            !self.loading && self.load_error.is_none() && self.option < self.review().options.len();
         v_flex()
             .id("review-pane")
             .size_full()
             .bg(cx.theme().background)
+            .when(
+                show_strip && self.review().options[self.option].question.is_some(),
+                |s| s.child(self.render_questions(cx)),
+            )
             .child(div().flex_1().min_h_0().w_full().child(body))
             .children(error)
+            .when(
+                show_strip
+                    && !self.is_remote
+                    && self.session.editable()
+                    && self.review().options[self.option].question.is_some(),
+                |s| s.child(self.render_question_actions(cx)),
+            )
             .when(show_strip, |s| s.child(self.render_strip(cx)))
     }
 }
@@ -1838,6 +2078,118 @@ impl Composer {
         }
     }
 
+    fn add_question_chips(
+        &self,
+        mut row: Stateful<Div>,
+        pane: &Entity<ReviewPane>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let green = style::tick_green(cx);
+        let review = pane.read(cx).review();
+        let draft = pane.read(cx).session.draft();
+        if review.options.iter().any(|o| o.question.is_some()) && self.editing.is_none() {
+            let unanswered = draft.unanswered_question(&review.options);
+            let count = draft.picked_ids.len() + draft.none_for.len();
+            let current = review
+                .options
+                .get(pane.read(cx).option)
+                .and_then(|o| o.question.as_deref());
+            if let Some(q) = unanswered.filter(|q| Some(*q) != current) {
+                let target = pane.clone();
+                let key = q.to_owned();
+                row = row.child(
+                    tipped(
+                        div()
+                            .id("review-next-question")
+                            .flex_none()
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(px(size::CHIP))
+                            .text_color(style::control_accent(cx))
+                            .child(format!("Review {q} →")),
+                        format!("Go to {q}"),
+                    )
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        target.update(cx, |p, cx| p.open_question(&key, cx))
+                    })),
+                );
+            } else if unanswered.is_none()
+                && count > 0
+                && pane.read(cx).session.can_submit()
+                && self.can_send(cx)
+            {
+                let words = match count {
+                    1 => "Send 1 answer".to_owned(),
+                    2 => "Send both".to_owned(),
+                    n => format!("Send {n} answers"),
+                };
+                let expected = review.id.clone();
+                row = row.child(
+                    tipped(
+                        div()
+                            .id("review-send-answers")
+                            .flex_none()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(px(size::CHIP))
+                            .bg(style::control_accent(cx))
+                            .text_color(style::on_accent_text(cx))
+                            .child(words),
+                        "Send the answers with your message",
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            if this.review_pane_picks(cx).is_some_and(|(pane, _)| {
+                                pane.read(cx).review().id == expected
+                                    && pane.read(cx).session.can_submit()
+                            }) && this.editing.is_none()
+                            {
+                                this.send(window, cx);
+                            }
+                        },
+                    )),
+                );
+            }
+        }
+        for (list, action, label) in [
+            (&draft.none_for, QuestionAction::None, "None"),
+            (&draft.later, QuestionAction::Later, "Later"),
+        ] {
+            for q in list {
+                let text = format!("{q} · {label} ×");
+                let key = q.clone();
+                let target = pane.clone();
+                row = row.child(
+                    tipped(
+                        div()
+                            .id(SharedString::from(format!("question-action-{q}")))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(green.opacity(0.14))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .text_size(px(size::CHIP))
+                            .cursor_pointer()
+                            .child(text),
+                        format!("Take back the answer for {q}"),
+                    )
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        target.update(cx, |p, cx| {
+                            if p.session.toggle_question(&key, action) {
+                                p.edited(cx);
+                            }
+                        })
+                    })),
+                );
+            }
+        }
+        row
+    }
+
     /// Over the box: the ticks, so it's plain they go with the message, each
     /// with × to take it back, and what's on show beside the thread.
     pub(crate) fn render_review_pane_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1873,6 +2225,7 @@ impl Composer {
                 .iter()
                 .map(|(id, title)| (Some(id.clone()), format!("{id} \u{00B7} {title}")))
                 .collect();
+            row = self.add_question_chips(row, &pane, cx);
             if picks.none {
                 chips.push((None, "None of them".to_owned()));
             }

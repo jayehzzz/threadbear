@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { execFileSync } from 'node:child_process';
@@ -174,6 +175,128 @@ test('a saved key that Convex says is revoked is replaced by itself; the check o
   await keys.key('calm-cat-1', '/proj', false, { deploymentUrl: 'https://calm-cat-1.convex.cloud.evil.example' });
   assert.equal(checked.length, 2);
   assert.equal(cli.calls.length, 3);
+});
+
+// Mike's Threadbear folder (11 Dec 2026): its .env.local named a local
+// deployment, so the panel loaded Convex's own dashboard, whose sign-in went
+// to the browser and failed there.
+test('a local deployment hands over the key the Convex CLI keeps for it, only while that deployment is the one running', async () => {
+  const folder = tmpDir();
+  const cli = fakeCli();
+  let running: string | undefined = 'local-alex-walkies';
+  let verdict: 'ok' | 'bad' = 'ok';
+  const asked: string[] = [];
+  const checked: string[] = [];
+  const keys = new ConvexKeys(path.join(folder, 'keys'), cli.run, 'Alexs-MacBook.local', {
+    runningName: async (url) => { asked.push(url); return running; },
+    checkKey: async (url) => { checked.push(url); return verdict; } });
+  const at = { deploymentUrl: 'http://127.0.0.1:3210' };
+  const cliConfig = path.join(folder, '.convex', 'local', 'default', 'config.json');
+  const good = { ports: { cloud: 3210, site: 3211 }, adminKey: 'local-alex-walkies|localsecret', deploymentName: 'local-alex-walkies' };
+  fs.mkdirSync(path.dirname(cliConfig), { recursive: true });
+  fs.writeFileSync(cliConfig, JSON.stringify(good));
+  assert.equal(await keys.key('local-alex-walkies', folder, false, at), 'local-alex-walkies|localsecret');
+  assert.equal(await keys.key('local-alex-walkies', folder, true, at), 'local-alex-walkies|localsecret', 'the CLI owns it: nothing to renew');
+  assert.deepEqual([...new Set(asked)], ['http://127.0.0.1:3210']);
+  assert.deepEqual([...new Set(checked)], ['http://127.0.0.1:3210']);
+  assert.deepEqual(cli.calls, [], 'no key is made on Convex');
+  assert.ok(!fs.existsSync(path.join(folder, 'keys')), 'and none is saved');
+
+  const fails = async (deployment = 'local-alex-walkies', where = folder) => keys.key(deployment, where, false, at).then(() => assert.fail('got a key'), (e: RpcError) => e);
+  // convex dev isn't running.
+  running = undefined;
+  let e = await fails();
+  assert.equal(e.code, ErrorCode.other);
+  assert.equal(e.message, `local-alex-walkies is a local deployment, and it isn't running on alexs-macbook. Start it with npx convex dev in ${folder.replace(os.homedir(), '~')} and press Try again, or pick another deployment from the menu above.`);
+  // Another project's backend has the port, or something that isn't Convex.
+  running = 'anonymous-agent';
+  assert.match((await fails()).message, /^local-alex-walkies is a local deployment, and another local Convex deployment, anonymous-agent, is running at its address \(http:\/\/127\.0\.0\.1:3210\)\. Start it with npx convex dev in /);
+  running = '<html>hello</html>';
+  e = await fails();
+  assert.match(e.message, /and something else is running at its address/);
+  assert.ok(!e.message.includes('html'), 'what a stranger on the port says stays out of the panel');
+  assert.equal(checked.length, 2, 'the key goes nowhere unless its own deployment answers');
+
+  // The running deployment refuses the saved key.
+  running = 'local-alex-walkies';
+  verdict = 'bad';
+  assert.match((await fails()).message, /doesn't open it any more\. Run npx convex dev in /);
+  verdict = 'ok';
+  assert.equal(await keys.key('local-alex-walkies', folder, false, at), 'local-alex-walkies|localsecret');
+  assert.deepEqual(cli.calls, []);
+});
+
+// The project's folder may be a stranger's clone, with a listener of its own
+// on the port its env file names (Codex and Gemini review, 11 Dec 2026).
+test('only the CLI\'s own file for this deployment and port is a local key: nothing a cloned repo points at', async () => {
+  const asked: string[] = [];
+  const keys = new ConvexKeys(path.join(tmpDir(), 'keys'), fakeCli().run, 'mac', {
+    runningName: async (url) => { asked.push(url); return 'local-alex-walkies'; }, checkKey: async (url) => { asked.push(url); return 'ok'; } });
+  const at = { deploymentUrl: 'http://127.0.0.1:3210' };
+  const good = { ports: { cloud: 3210 }, adminKey: 'local-alex-walkies|localsecret', deploymentName: 'local-alex-walkies' };
+  const project = (config?: unknown) => {
+    const folder = tmpDir();
+    fs.mkdirSync(path.join(folder, '.convex', 'local', 'default'), { recursive: true });
+    if (config !== undefined) fs.writeFileSync(path.join(folder, '.convex', 'local', 'default', 'config.json'), typeof config === 'string' ? config : JSON.stringify(config));
+    return folder;
+  };
+  const refused = async (folder: string, why: string, deployment = 'local-alex-walkies') => {
+    const e = await keys.key(deployment, folder, false, at).then(() => assert.fail(`got a key: ${why}`), (err: RpcError) => err);
+    assert.match(e.message, /^Couldn't find the key the Convex CLI keeps for /, why);
+  };
+  assert.equal(await keys.key('local-alex-walkies', project(good), false, at), 'local-alex-walkies|localsecret');
+  asked.length = 0;
+  await refused(project(), 'no file');
+  await refused(project('not json'), 'not json');
+  await refused(project({ ...good, deploymentName: 'local-alex-other' }), 'another deployment\'s file');
+  await refused(project({ ...good, deploymentName: undefined }), 'a file that names no deployment');
+  await refused(project({ ...good, ports: { cloud: 4567 } }), 'the CLI started it on another port');
+  // Threadbear's own saved cloud keys are { name, adminKey }.
+  await refused(project({ name: 'threadbear-panel-mac-abc123', adminKey: 'dev:calm-cat-1|cloudsecret' }), 'a saved cloud key\'s shape');
+  await refused(project({ ...good, adminKey: 'prod:calm-cat-1|cloudsecret' }), 'a key in another deployment\'s name');
+  // A link to a real file elsewhere: another project's, or a saved key.
+  const victim = project(good);
+  if (!IS_WINDOWS) {
+    const linkedFile = project();
+    fs.symlinkSync(path.join(victim, '.convex', 'local', 'default', 'config.json'), path.join(linkedFile, '.convex', 'local', 'default', 'config.json'));
+    await refused(linkedFile, 'config.json is a link');
+    for (const part of ['.convex', path.join('.convex', 'local'), path.join('.convex', 'local', 'default')]) {
+      const linkedDir = tmpDir();
+      fs.mkdirSync(path.dirname(path.join(linkedDir, part)), { recursive: true });
+      fs.symlinkSync(path.join(victim, part), path.join(linkedDir, part));
+      await refused(linkedDir, `${part} is a link`);
+    }
+    const endless = project();
+    fs.symlinkSync('/dev/zero', path.join(endless, '.convex', 'local', 'default', 'config.json'));
+    await refused(endless, 'a file that never ends');
+  }
+  await refused(project({ ...good, adminKey: `local-alex-walkies|${'x'.repeat(70_000)}` }), 'a huge file');
+  assert.deepEqual(asked, [], 'and nothing on this Mac is asked anything for a folder without the CLI\'s file');
+  // An older CLI keeps a deployment under ~/.convex instead, and goes on
+  // doing so: that's said, not a convex dev that would change nothing, and
+  // its key there isn't read (any project could name it).
+  const older = path.join(tmpDir(), 'convex-backend-state');
+  fs.mkdirSync(path.join(older, 'local-alex-walkies'), { recursive: true });
+  fs.writeFileSync(path.join(older, 'local-alex-walkies', 'config.json'), JSON.stringify({ ports: { cloud: 3210 }, adminKey: 'local-alex-walkies|older' }));
+  const olderKeys = new ConvexKeys(path.join(tmpDir(), 'keys'), fakeCli().run, 'mac', { olderStateDir: older, runningName: async () => 'local-alex-walkies', checkKey: async () => 'ok' });
+  await assert.rejects(olderKeys.key('local-alex-walkies', project(), false, at), /local-alex-walkies was set up by an older Convex CLI, which keeps it under ~\/\.convex, where Threadbear doesn't read its key\. Use Open in browser/);
+  // A cloud deployment's name never gets a key for a loopback address, and
+  // its saved key isn't looked at.
+  await assert.rejects(keys.key('calm-cat-1', project({ ...good, deploymentName: 'calm-cat-1', adminKey: 'calm-cat-1|x' }), false, at), /isn't a local Convex deployment's name/);
+
+});
+
+test('a local deployment is listed as Local, beside the project\'s cloud ones', async () => {
+  const folder = tmpDir();
+  fs.writeFileSync(path.join(folder, '.env.local'), 'CONVEX_DEPLOYMENT=local:local-alex-walkies\nCONVEX_URL=http://127.0.0.1:3210\n');
+  const keys = new ConvexKeys(path.join(folder, 'keys'), async (command) => ({ ok: true, text: JSON.stringify(command.includes('--deployment prod')
+    ? 'https://busy-bear-2.convex.cloud' : 'https://calm-cat-1.convex.cloud'), truncated: false, durationMs: 1 }));
+  const configured = { deployment: 'local-alex-walkies', deploymentUrl: 'http://127.0.0.1:3210' };
+  assert.deepEqual((await keys.deployments(folder, configured)).deployments, [
+    { ...configured, label: 'Local' },
+    { deployment: 'calm-cat-1', deploymentUrl: 'https://calm-cat-1.convex.cloud', label: 'Development' },
+    { deployment: 'busy-bear-2', deploymentUrl: 'https://busy-bear-2.convex.cloud', label: 'Production' },
+  ]);
 });
 
 // Stands in for `convex login --login-flow poll`: prints the page and code

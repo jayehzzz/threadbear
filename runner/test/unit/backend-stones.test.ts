@@ -15,7 +15,7 @@ import { tmpDir } from '../helpers/tmp.ts';
 import { load } from '../helpers/convex-memory.ts';
 
 // Plain .mjs (Node built-ins only, as deploy-backend.mjs), loaded as deploy-steps' tests load theirs.
-const { backfillsAt, lastJson, rearmCursor, withStepping } = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'backend-stones.mjs')).href);
+const { backfillsAt, isBackfillDone, lastJson, rearmCursor, withStepping } = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'backend-stones.mjs')).href);
 const ROOT = path.join(import.meta.dirname, '..', '..', '..');
 
 function repo() {
@@ -65,6 +65,26 @@ test("the stepping stone is this repo's own stepping.ts with the names in, and t
   const listed = backfillsAt(ROOT, 'HEAD') as string[];
   const migrations = fs.readFileSync(path.join(ROOT, 'convex', 'migrations.ts'), 'utf8');
   for (const name of listed) assert.match(migrations, new RegExp(`\\b${name}\\b`), `${name} has a backfill`);
+});
+
+test('only a confirmed pending backfill or a deployment without migrations:done needs a stepping stone', () => {
+  const cwd = tmpDir();
+  const cli = path.join(cwd, 'node_modules', '.bin', 'convex');
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  const check = (body: string, timeoutMs?: number) => {
+    fs.writeFileSync(cli, body);
+    return isBackfillDone('tokenState', ['--prod'], { cwd, env: {} }, timeoutMs);
+  };
+  assert.equal(check(`console.log(JSON.stringify(process.argv.slice(2)) === JSON.stringify(['run', 'migrations:done', '{"name":"tokenState"}', '--prod']))`), true);
+  assert.equal(check('console.log(false)'), false);
+  assert.equal(check(`console.error("Could not find function for 'migrations:done'"); process.exit(1)`), false);
+  assert.equal(check(`console.error("No functions found."); process.exit(1)`), false);
+  assert.throws(() => check('console.error("request timed out"); process.exit(1)'), /could not check tokenState/i);
+  assert.throws(() => check('console.error("Invalid authorization header: private-value"); process.exit(1)'), (e: Error) =>
+    /check the Convex deploy key/i.test(e.message) && !e.message.includes('private-value'));
+  assert.throws(() => check('console.log("no answer")'), /could not check tokenState/i);
+  // Even a CLI that printed true and then hung must release the deploy lock.
+  assert.throws(() => check('console.log(true); process.on("SIGTERM", () => {}); setTimeout(() => {}, 1500)', 150), /timed out/i);
 });
 
 test("convex run's answer is read from its last line of JSON", () => {

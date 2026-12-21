@@ -2,6 +2,20 @@
 
 Part of the runner protocol. [docs/protocol.md](../protocol.md) has the rules for all of it and which file each section is in.
 
+## New threads from a disconnected phone
+
+From backend API 142, a text-only `phone:create` may include `startKey`,
+the first submission time in Unix milliseconds followed by a hyphen and
+a UUID. The phone saves the text, target and settings locally before
+submission. Each retry uses the same key. For this pairing the backend
+returns the existing command id even after the command has finished.
+If there's no matching command it accepts keys up to 20 hours old
+(with 5 minutes of clock skew ahead), shorter than retention after
+completion. This prevents a delayed retry recreating a pruned command.
+After acceptance the phone follows `phone:command` by id. Losing that
+receipt never triggers a fresh create. A phone without a known API 142
+backend keeps the original online flow.
+
 ## Pictures in a message
 
 A message's words can say where its pictures go. `[Picture N]` in the
@@ -31,9 +45,10 @@ picture straight after the first marker that names it (Claude: an image
 block between text blocks; Codex: a `localImage` item between text
 items). The marker stays in the words, so the agent can say "picture 2"
 and mean the one Mike does. A picture no marker names goes before the
-words, as every picture did before (an older app's or phone's). A marker naming no picture, or one already placed, is just
-words. Text left with nothing but spaces between two pictures is left
-out, as the Claude API turns down a text block of only whitespace. A
+words, as every picture did before (an older app's or phone's). Inside a
+backticked absolute path, a marker is part of the filename. A marker naming
+no picture, or one already placed, is just words. The runner omits spaces
+between pictures because Claude rejects whitespace-only text blocks. A
 message of pictures and no words sends `text: ""`, the pictures in their
 order.
 
@@ -60,6 +75,27 @@ less are synced back to `replyImages` (`src: "video:N"`) so the phone and web
 can play them in the transcript; larger ones stay on the Mac and appear as
 video file chips. All chunk files in Convex are tracked in `commandFiles` and
 deleted when the command finishes, cancels, expires or lapses.
+
+## Send fast once
+
+The desktop may give a local
+`threads.create` or `threads.send` the provider in `fastOnce`. Only the
+owner can request it. An ordinary send omits it. It applies to one new
+turn, never to steering, a thread preference, a schedule or a different
+provider a pool picked. At dispatch the actual login and model must still
+offer Fast. Otherwise the message goes at normal speed with a note.
+Claude uses a temporary flag cleared at the result, Codex uses
+`turn/start.serviceTierForTurn`. Neither changes the user's saved settings.
+Older runners advertise no support and ignore the field.
+
+The desktop can also send `persistentOnce: true` on either request when
+`hello.supportsPersistentOnce` is true. The two one-turn options are
+mutually exclusive. The same local user and fresh turn rules apply.
+Only a Codex model listing `persistent` can run it. The runner checks
+again after pool selection and announces a fallback to normal effort.
+The option travels with the queued message. Codex remembers effort, so
+the next turn explicitly restores the normal level, including on resume.
+An existing thread's explicit effort stays unchanged.
 
 ## Queued calls
 
@@ -185,6 +221,12 @@ was typed, and the runner decides (`runner/src/slash-commands.ts`):
   id or title (and for Claude, its aliases). With no argument, or one that
   doesn't match, a `system.note` says what the thread is on and the
   choices.
+- **`/council <question>`, both providers, while the `council` experiment
+  is on** (off, the name goes to the CLI like any other). The runner
+  starts a council from the thread (below, "A council"). `/council
+  finish` has its chair decide on what there is, `/council stop` ends
+  one with no answer, and `/council` alone gets a `system.note` saying
+  how to use it.
 - **Claude.** Everything else goes to the CLI as typed, which runs its own
   commands and skills and answers the ones it can't ("isn't available in
   this environment"). `/help`, `/rewind`, `/resume`, `/login`, `/logout`,
@@ -207,8 +249,12 @@ command sent during a turn waits in the queue rather than steering into
 it, and nothing goes in front of its text (the phone's line, project news
 wait for the next message).
 
+A picker that offers commands partway through a message offers only
+what does something there: skills the agent can run when it reads one
+named, and `/council` (the agent reads it and calls `ask_council`).
+
 `threads.commands` lists what the picker shows: Threadbear's (`/model`,
-`/effort`, and Codex's mapped ones), then the CLI's for the thread's login
+`/effort`, `/council` while its experiment is on, and Codex's mapped ones), then the CLI's for the thread's login
 and folder, with Claude's terminal-only ones left out. Claude's come from
 the live session's `supportedCommands()`, or a CLI started with no prompt
 in the folder (a second or two); Codex's are its `skills/list`. Cached for
@@ -246,6 +292,132 @@ looks for the file: `skills/<name>/SKILL.md`, then `commands/<name>.md`
 (a `:` in the name is a folder), under the login's config folder for
 `user` and the thread's folder's `.claude` for `project`. Codex's
 `skills/list` gives the path and scope itself (`repo` is `project`).
+
+
+### A council
+
+`/council <question>` (experiment `council`, docs/council-plan.md "What is
+built") is a command the runner answers, whose turn stays open for the
+few seconds it takes to copy the thread's folder for each seat: a
+`system.note` "Council · starting", then one naming who sits ("Council ·
+round 1: ..."), then `turn.completed`. Nothing goes to the thread's own
+agent.
+
+- **Everyone working is a thread.** Each is an ordinary thread with
+  `startedBy: { kind: 'thread', label: 'Council', threadId: <the asking
+  thread> }`, so a client lists them under the thread that asked as it
+  does any thread another started. Their titles are `Council · seat A ·
+  <lab>`, `Council · chair · the measurement` (the chair session that
+  picks what to measure), `Council · Evidence 1 · run by seat A` (the
+  thread that runs a measurement) and `Council · chair`. A seat's folder
+  is its own copy of the asking thread's folder (`<data
+  dir>/folder-copies/<id>`), a measurement's thread has a fresh copy,
+  and both chairs' is the asking thread's. A seat's thread takes more
+  than one message: the script it is asked to write and each attack
+  round arrive as `user.message`s with `origin: 'runner'`.
+- **The asking thread waits under Running.** It is snoozed with one
+  `waitingOn` entry per thread the current stage is waiting for, each
+  marked `council: true`, so `waitState` is `onThreads`. Unlike other
+  waits, one of them finishing wakes nobody: the runner reads the
+  replies itself. A `system.note` opens each stage, and its text starts
+  with the stage's name: "Council · picking a measurement: ...",
+  "Council · measuring: ..." (once for the script, once for the run),
+  "Council · round 2: ..." (and "round 3"), "Council · the chair is
+  deciding: ...". A stage that was skipped or ran out of time says so
+  in the next stage's note.
+- **A message from the user meanwhile is a fact.** Until the chair is
+  deciding, `threads.send` to the asking thread is answered by the
+  runner: `user.message`, `turn.started`, a `system.note` ("Council ·
+  round 1: your message is a fact for the council, ..."), and
+  `turn.completed`. No CLI turn runs, the thread goes back to its wait,
+  and the text reaches the seats in their next round's message. Once
+  the chair is deciding, a message starts an ordinary turn there with a
+  `system.note` that the council is still going, and the answer's turn
+  follows whatever the thread is doing when it arrives.
+- **The answer is two turns the runner writes, the second with a card
+  of its own.** When the council got as far as an answer, the thread
+  first gets `user.message` with `origin: 'runner'` and `wakeReason:
+  "The council's work"`, then `turn.started`, one `assistant.text`
+  (`final: true`) and `turn.completed`. That text opens `### What the
+  council did` and holds the long part: each measurement's pass mark
+  and output in a fenced block under `**Evidence N**`, the fresh-eyes
+  note, and what wasn't done. Straight after it, and alone for a
+  council that gave no answer, comes `user.message` with `origin:
+  'runner'` and `wakeReason: 'The council answered'`, whose text is the
+  run in one line ("Council worked for 9 minutes: 2 models, 2 rounds, 1
+  measurement.", or "The council gave no answer."), then `turn.started`
+  and one `assistant.text` with `final: true` and `summary: true`. It
+  opens `## Council's answer`, `## The council ran short` or `## The
+  council gave no answer`, then the one line again, who sat under each
+  letter and each thread as `thread:<id>`. Being the summary of a turn
+  the runner started, it is the one reply of the stretch back to the
+  user's `/council` (needs-you.md, "The summary"): a client that folds
+  finished work shows it and the card, with the first turn, the runner's
+  two messages and the stage notes inside the line of work above them. A
+  split into two texts of one turn showed both as the reply, the long
+  one over the decision (19 Dec 2026). Last, `turn.completed` (outcome `completed`, and `durationMs` the
+  council's whole run, so a client's "Worked for 9m" over the answer is its time) with
+  `needs: 'you'` and one ask, as an agent's `end_turn` gives: "What
+  should this thread do with the council's answer?" with the options
+  "Write the plan" and "Test the disputed point" and a note for each.
+  An answer to it is an ordinary message to the thread's agent, which is
+  handed the council's answer with it (and what each button asks of it).
+  The ask has no options when the agent can't be told (a seat had less
+  access than the thread has now) or the council gave no answer, and
+  only "Write the plan" when it ran short. No CLI turn runs. A client
+  that draws an agent's card and a runner's wake reason needs nothing new.
+- **Two chips while it runs.** The asking thread's summary `actions`
+  gains `council.finish` ("Finish now") and `council.stop` ("Stop
+  council"), both `kind: 'prompt'` with `patch: 'council'`, and
+  `patches` gains `{ id: 'council', source: 'builtin' }`, as a thread's
+  worktree gives it Land. `actions.run` on one sends its prompt
+  (`/council finish`, `/council stop`), so a press is the command.
+  `council.finish` goes once it has been taken or the chair is deciding,
+  and both go when the council ends. A client with no action chips (the
+  phone, the website, a thread reached through the relay) has the two
+  commands and Stop.
+- **Asked by the thread's own agent.** While the experiment is on, a
+  thread's agent has an `ask_council` tool (`question`, optional `facts`
+  it has checked, and `why` in one line; never its own preferred answer).
+  A council's own threads and a review thread aren't offered it, and it
+  only works during the agent's own turn. It starts the same run in that
+  turn: a `system.note` "Council · starting, asked by this thread's
+  agent: <why>" (or "... agent on its own: <why>"), then the note naming
+  who sits, and the tool's result tells the agent to end its turn. When
+  that turn ends the thread waits as it does after `/council`. The
+  runner reads the user's own messages of that turn from the thread's
+  events: if one names a council (the word, `/council` partway through a
+  message, the chip's message below), the council is the user's.
+  Otherwise it is the agent's own, and the runner allows one of those
+  between two of the user's messages (`runner.json` `councilOwnLimit`
+  raises it), refusing the next with words for the agent to pass on.
+  When it ends, the work and the answer arrive as the same two turns,
+  but the answer's turn has no card: a third message follows it,
+  `origin: 'runner'` with `wakeReason: 'The council it asked answered'`,
+  which hands the answer to the agent and starts its turn, and what the
+  thread needs after that is that turn's `end_turn`. If a seat had less
+  access than the thread has by then, the agent isn't woken and the
+  answer ends on the user's card, as after `/council`.
+- **A chip that asks for one.** While a thread waits on the user with a
+  card that has a choice of two or more (and no council runs there, and
+  the card isn't the council's own), its `actions` gain `council.ask`
+  ("Ask the council"), `kind: 'prompt'` with `patch: 'council'`. Its
+  prompt is a message to the thread's agent, in the user's name, asking
+  it to put the open question to the council with `ask_council`.
+- **Finishing early.** `/council finish` is answered by the runner with
+  a `system.note` ("Council · finishing early: ..."). Whatever was
+  working is interrupted, a seat's reply that was already a whole answer
+  counts, and the chair starts at once on what there is, with no
+  measurement or attack round still to come. Its stage note starts
+  "Council · finishing early", and the answer says "You finished it
+  early, during round 1, so ..." with the stages that were left out.
+  With one answer in, it ends as "The council ran short". Once the chair
+  is deciding the command changes nothing and a note says so.
+- **Stopping.** `/council stop`, `threads.interrupt` on the asking thread
+  while it has no turn, archiving it or deleting it all end the council
+  at any stage: a `system.note` "The council stopped: ..." and the
+  thread leaves its wait. Its threads' turns are interrupted and the
+  threads archived.
 
 ## Context breakdown
 
@@ -400,13 +572,12 @@ Words with a ceiling below Full that its agent may not have read stay held
 after their turn: until a turn of its agent's completes or new work from
 Mike (or a sender with Full) starts one, the runner's own carry-ons (the
 network or a login back, a restart, stopped work, a lapsed card, a shell
-nudge) carry the lowest such ceiling (`carryCeiling`; a coordinator's
-helper goes by its run's instead), and a message a Stop saved for Mike's
+nudge) carry the lowest such ceiling (`carryCeiling`), and a message a Stop saved for Mike's
 next one keeps its own (`interruptedCeilings`), which the combined message
 carries when it's merged in, so a raise meanwhile has them withheld with a
 `system.note` rather than sent at the raised mode. Raised to Full by Mike
 (not an agent) while a turn runs, and its model goes on after the CLI has
-taken Full (a Claude CLI once it acks the mode with its sandbox off, an ACP
+taken Full (a Claude CLI once it acks the mode, an ACP
 agent once it's in its Full session mode with no switch going; never a
 Codex turn, whose sandbox stays as it started; not a compaction), that
 turn ends `carryCeiling` as it ends, unless it was stopped or the thread is
@@ -482,6 +653,49 @@ preview matches, threads with the words in any of their `messages` rows
 phone keeps each thread the phone has in its own section, and puts the
 rest after its archived ones. An older phone sends no `everywhere` and gets
 what it did before.
+
+## Asking for a thread
+
+The Open Anything box (⌘K) can be told what a thread is about in a
+sentence, for when its name won't come: "the thread uploading the footage
+from filming today" found "Upload SF office takes to Bruce" (Mike, 10 Dec
+2026, who had typed `footage`, got eight other threads, and started a new
+thread to ask where it was). A name he's sure of still opens as before,
+with no model call. It was the `askBox` experiment from 10 to 15 Dec 2026;
+a runner from then with it off answers `off: "experiment"`.
+
+`ask.threads` hands the words to the runner's small model (Haiku, on the
+pool, as the librarian's other calls are) with a list of candidates, one
+line each: the first 8 characters of its id, its state (running, open,
+hibernating, archived), when it last did anything, its title, the
+librarian's brief and its search words. The candidates are every thread
+that isn't archived, the 50 archived ones that did something most
+recently, and the 100 other archived ones that share most words with the
+text (title, brief, search words and last reply, common words left out).
+A thread in a private folder is never listed, and other runners' threads
+aren't: only this runner's own.
+
+```ts
+type AskHit = {
+  threadId: string
+  sure: boolean     // the model would bet on this one; false is a maybe
+  brief?: string    // the librarian's line on where it's up to, when it has one
+}
+```
+
+The answer is at most 3 hits, best first, and none when nothing fits. Only
+a first hit that is `sure` may be opened without the user picking it.
+
+The model's process takes about half a second to start and the answer
+about two (measured 10 Dec 2026: 0.7 s to the first token, then a second
+of the model thinking, which the CLI has no switch for on Haiku). So the
+app sends `ask.warm` as the box opens and again after each answer while
+it's still up: the runner starts the process then, on the login the call
+would use, and the next `ask.threads` writes its question to it. One warm
+process at a time, stopped after 90 seconds unasked, when the runner
+stops, and never left behind by an ask that used it. With none warm,
+`ask.threads` starts one and waits. Each ask is one line in the model
+ledger (`feature: "ask"`).
 
 ## Searching Agent Archive
 
@@ -597,11 +811,14 @@ itself), the runner checks:
   its worktree that has a remote, which no remote branch contains;
 - `unmerged`: commits it pushed there that are on an `origin` branch but
   not on `origin/HEAD` (or `origin/main`, `origin/master`), one line per
-  branch, at most three. For a GitHub remote the runner asks `gh pr list
-  -R <owner/repo> --head <branch>` (from a temp folder, so the repo's git
+  branch, at most three. For a GitHub remote the runner asks `gh api
+  repos/<owner/repo>/pulls` for the newest PR from `origin`'s owner's
+  branch (from a temp folder, so the repo's git
   config never runs; kept a minute): an open PR names itself ("PR #1092 in
-  website is still a draft"), and a merged or closed one whose head is
-  still the branch's tip drops the line, as a squash merge leaves the
+  website is still a draft"), by the GitHub name of the repo it's in, not
+  the checkout's folder (a worktree's can be anything), and a merged or
+  closed one whose head is still the branch's tip drops the line, as a
+  squash merge leaves the
   commits off main (one from before newer pushes doesn't). In a fork (an
   `upstream` remote that's another GitHub repo) it asks there too, for a PR
   from `origin`'s owner: an open one names itself, one merged at the
@@ -658,6 +875,20 @@ check still going). It's checked again, for a card that has one, after an
 action runs on the thread (Land), when a client subscribes to it (at most
 every 5 seconds), and when a thread it started completes a turn or is
 archived. Clients show an unknown `kind` as its `text`.
+
+An `unmerged` one naming an open PR also has `url` (the PR's address,
+`https://github.com/<owner>/<repo>/pull/<n>`, in the repo the PR is in:
+`upstream`'s for a fork), `label` (the chip's words, `<repo> #<n>`, as
+`components-submissions-directory #59`) and `after` (the words after it,
+`isn't merged` or `is still a draft`). Two checkouts of one GitHub repo
+(a clone and a worktree with another folder name) give one line, as the
+check keeps only the first loose end for each `url` (since 17 Dec 2026,
+when one PR showed twice under two folder names). `text` is still the
+whole line, for older apps. A client that knows these fields draws
+`label` as a PR chip opening `url`, then `after`; one that doesn't
+shows `text`. They stay on this runner's summary: the backend row (below)
+keeps only `kind`, `text`, `threadId` and `at`, so the phone, the website
+and another runner's relay show `text`.
 
 The Mac app lists them under "Still open" (a `thread` one links
 `thread:<id>`); `scheduled` ones alone go under "Coming back". With none
@@ -748,7 +979,10 @@ its wakes rarely had anything to say. A wait the agent asks for itself
 When a turn finishes for good (completed, `needs: "nothing"`, nothing
 queued or running, no card waiting, no lab review of it started or owed,
 and not putting itself away with `archive`, `snooze` or `waitFor`), and the
-thread's `startedBy.kind` is `thread`, it isn't `detached`, its `next` is
+thread's `startedBy.kind` is `thread`, it isn't `detached` (unless
+`startedBy.passedBack` says another runner passes its replies back to its
+starter, and that starter isn't on this runner: runners.md, "New threads
+there"), its `next` is
 empty and Mike has had nothing to do with it, the runner gathers its loose
 ends as the done card does (above). A `detached` thread is left in the
 inbox. `create_thread`'s `nested: false` is Mike asking for a thread of his
@@ -921,13 +1155,30 @@ own secret questions were declined (Codex approvals). Now:
   `reason` (what it's for and where to find it), `placeholder?` and
   `timeoutMinutes?` (default 10, at most 60). It puts a card up and
   waits. The agent never gets the value: it gets a file path, an owner-only
-  file under `<home>/secrets/asked/` (0600 in a 0700 folder), plus an
+  file in the folder beside the data folder, `<home>/../.asked-<name>/`
+  (`.asked-Threadbear` beside `Threadbear`; 0600 in a 0700 folder), plus an
   askpass helper beside it (`<file>.askpass`, 0700, a two-line script that
   prints the file), so `SUDO_ASKPASS=<helper> sudo -A ...`, `SSH_ASKPASS`
   and `GIT_ASKPASS` work without the value ever being in a command line.
   Otherwise the agent reads the file inside its command
   (`TOKEN="$(cat <file>)" wrangler whoami`). The tool's text tells it
-  never to print it. Declined, timed out, or the turn stopped: it says so,
+  never to print it. The folder is outside the data folder so a thread
+  below Full access can use its answer too (18 Dec 2026): in `secrets/`,
+  where answers went before, the secrets guard refused them, and anything
+  inside the data folder is refused next to a wildcard (a `?` in a URL).
+  In Auto, Claude's classifier is told an answer is the session's to use
+  inside a command, without printing it, and the folder isn't to be listed,
+  searched or changed beyond deleting its own answer. Below Full access
+  no file tool (Read, Glob, Grep, Write, Edit) reaches the folder, a
+  Codex or ACP agent's write there is a code write, and a copy the runner
+  makes for a thread refuses an answer it opened as it does a key. The
+  folder is used only if it's the runner's own (made owner-only, not a
+  link, this account's); otherwise, as where the folder above can't be
+  written (`/var/lib/threadbear`), answers go in `secrets/asked/` as
+  before, Full access only. Answers still in `secrets/asked/` from before
+  are swept there as before. A program a thread runs can still list the
+  folder and read another thread's answer from the last 24 hours, as it
+  can read Threadbear's keys (SECURITY.md, the same-user boundary). Declined, timed out, or the turn stopped: it says so,
   and the agent can ask again.
 - **What the card promises.** The value is kept out of the chat, not out
   of the agent's reach: its commands can read the file, and a command

@@ -9,6 +9,9 @@ export type Row = {
   expanded?: boolean;
   /** A schedule's or another thread's message, folded: the words its line shows. */
   gist?: string;
+  /** A system note on its own (rows/note.rs): its kind, whether it's a
+   * warning, the words on its pill and the facts its box lists. */
+  note?: { kind: string; warning: boolean; pill: string; facts: [string, string][] };
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -85,6 +88,10 @@ export type Dump = {
     keyboard?: boolean;
     /** The section key currently being dragged to reorder, if any (GPUI only). */
     dragging?: string | null;
+    /** Title of the open section currently pinned as a sticky header, if any (GPUI only). */
+    stickySection?: string | null;
+    /** Vertical scroll offset of the Threads sidebar list in points (GPUI only). */
+    scrollTop?: number;
   };
   /** The line under the bar when the thread can't go on where it is (LimitBanner). */
   limit?: { text: string; button?: string | null; carryOn?: string | null } | null;
@@ -105,7 +112,21 @@ export type Dump = {
   threadPicker?: { query: string; threads: { id: string; title: string; folder: string }[]; picked?: string | null } | null;
   /** ⌘K's box while it's up: what's typed, each group's entries as their
    *  lines read ("Inbox | ⌘1"), and the pick's title. */
-  anything?: { query: string; groups: { title: string; items: string[] }[]; picked?: string | null; recent: string[] } | null;
+  anything?: {
+    query: string;
+    /** The words the groups are for: behind `query` while a search is out. */
+    matched?: string;
+    groups: { title: string; items: string[]; note?: string | null }[];
+    /** The threads listed that something else started: the symbol in each
+     *  one's icon (the sidebar's) and what hovering its row says. */
+    startedBy?: { group: string; title: string; symbol: string; tip: string }[];
+    picked?: string | null;
+    /** The pick is one of the threads the librarian found. */
+    pickedFound?: boolean;
+    recent: string[];
+    /** Describing a thread to the librarian. */
+    librarian?: { on: boolean; state: 'quiet' | 'offer' | 'looking' | 'found' | 'failed'; found: { title: string; detail: string; brief?: string | null; sure: boolean }[] };
+  } | null;
   /** The Move sheet while it's up. */
   moveSheet?: { title: string; subtitle: string; folder: string; login: string; problems: string[]; leftBehind: string[]; clone?: string | null; cloneFrom?: string | null; asking: boolean; canMove: boolean } | null;
   decisions?: string[] | null;
@@ -163,7 +184,7 @@ export type Dump = {
     slidOff: string | null;
     cardArrived: number | null;
     confetti?: { anchor: string; popped: boolean } | null;
-    /** The answer whose button last filled, as "ask:option" from 0. */
+    /** The answer whose tick last animated, as "ask:option" from 0. */
     answerFilled?: string | null;
     /** How many pictures have dropped into the box. */
     picturesDropped?: number | null;
@@ -179,8 +200,8 @@ export type Dump = {
   /** The panel bar's title line and its buttons' tips. */
   header?: { title?: string; renaming?: boolean; backTip?: string; forwardTip?: string; shared?: boolean };
   /** The activity bar and the right rail, as drawn. */
-  rails?: { activity: RailButton[]; right: RailButton[] };
-  /** What the activity bar's Runners, Updates and Connectors panels say, a line each. */
+  rails?: { activity: RailButton[]; right: RailButton[]; names?: boolean };
+  /** What Settings › Runners, the Updates panel and Settings › Connectors say, a line each. `shown` for the two in Settings: the window is on that section. */
   runners?: PanelLines;
   updates?: PanelLines;
   connectors?: PanelLines;
@@ -204,18 +225,19 @@ export type Dump = {
 };
 
 export type Rect = { x: number; y: number; width: number; height: number };
-export type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; start: Rect; end?: { x: number; y: number } | null; onHeading: boolean; landed: boolean; landedBox?: Rect | null };
+type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; start: Rect; end?: { x: number; y: number } | null; onHeading: boolean; landed: boolean; landedBox?: Rect | null };
 
 /** `dot` is the accent dot (something only you can do), `quietDot` the grey one. */
 /** `nextVersion` (Updates only): what its icon shows of the next version, a turning ring while it's on its way and green once it's ready. */
-export type RailButton = { title: string; tip?: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
+type RailButton = { title: string; tip?: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
 
 /** One of the activity bar's panels: whether it's on show, and what it says. */
 /** `docked`: in the layout, in front of its tab group or behind another tab (GPUI only). */
-export type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
+type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
   readonly name: 'gpui';
+  getAppTempDir(): string;
   start(): Promise<void>;
   /** Runs one command and returns its result line. Throws if it failed. */
   do(cmd: Record<string, unknown>, timeoutSeconds?: number): Promise<string>;

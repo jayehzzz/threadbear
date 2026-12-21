@@ -21,7 +21,9 @@
 #                 when deploy/launcher files changed, plus
 #                 the desktop app's core and client tests when
 #                 desktop/ changed, the unused exports check
-#                 (scripts/unused-exports.mjs) when any code changed,
+#                 (scripts/unused-exports.mjs) when any code changed, the
+#                 counts a change raised in eslint-suppressions.json
+#                 (scripts/check-suppressions.mjs) when it changed,
 #                 the public site's build (site/)
 #                 when it or the guide changed, and the GPUI specs'
 #                 pairing check (features/verify-pairing.mjs) when a
@@ -65,7 +67,9 @@
 # --runner so self-update checks can still run on a Linux host. The iPhone app's ThreadbearKit
 # tests run with any of the options when ios/ or shared/cases changed
 # (IOS_NEEDS, below), --quick included, so
-# `tb land` runs them (MicTapTests guards a crash the phone hit twice).
+# `tb land` runs them (MicTapTests guards a crash the phone hit twice). The
+# iPhone app itself is built for the simulator the same way when something
+# it compiles changed (IOS_APP_NEEDS, "iphone app build").
 # (The Swift Mac app's build and tests went with app/ and dock/, 2 Dec 2026.)
 #
 # A Swift step that prints nothing for 10 minutes, or runs for an hour, is
@@ -302,16 +306,18 @@ elif [ "$E2E" = 1 ] && [ "$LOCAL" = 0 ]; then
   echo "--e2e runs on this Mac, which has the claude login it needs."
 fi
 
-# Running locally inside a macOS Seatbelt sandbox (Claude's Ask/Auto shell
-# sandbox) breaks steps that nest sandbox-exec (ThreadbearKit,
-# hang_sample_sandbox), ditto --hfsCompression (package_preview) and ps
-# (perf-lock-queue). Fail fast instead of burning tens of minutes on
+# Running locally inside a macOS Seatbelt sandbox breaks steps that nest
+# sandbox-exec (ThreadbearKit, hang_sample_sandbox), ditto --hfsCompression
+# (package_preview) and ps (perf-lock-queue). Threadbear doesn't put a
+# thread's shell in one (Mike, 17 Dec 2026), so it's Claude Code's own
+# sandbox, turned on in the user's Claude settings, a Codex turn's, or
+# another tool's. Fail fast instead of burning tens of minutes on
 # sandbox-only failures; `--only` can still run narrow checks that work there.
 if [ "$(uname -s)" = Darwin ] && [ -z "$ONLY" ] && [ -x /usr/bin/sandbox-exec ] && [ -x /usr/bin/true ]; then
   SANDBOX_ERR="$(/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2>&1)"
   if [ $? -ne 0 ] && plain "$SANDBOX_ERR" 'sandbox_apply|Operation not permitted'; then
-    echo "check.sh cannot run locally inside a macOS sandbox (Claude's Ask/Auto shell sandbox blocks nested sandbox-exec, ps and ditto)." >&2
-    echo "Run \`tb land\` (which asks on a card to land outside the sandbox), click Land, switch the thread to Full access, or pass --only for targeted checks." >&2
+    echo "check.sh cannot run locally inside a macOS sandbox, which blocks nested sandbox-exec, ps and ditto. Threadbear doesn't sandbox a thread's shell, so this one is Claude Code's own (turned on under \"sandbox\" in your Claude settings), a Codex turn's, or another tool's." >&2
+    echo "Click Land in Threadbear (from a thread below Full access, \`tb land\` asks on a card instead), turn Claude Code's sandbox off in its settings, send a new message after switching a Codex thread to Full access, or pass --only for targeted checks." >&2
     exit 1
   fi
 fi
@@ -412,6 +418,10 @@ links_out() {
 # didn't have, the kit's tests didn't run as nothing under ios/ had
 # changed, and the iPhone app stopped building on main.
 IOS_NEEDS="^ios/|^shared/cases/$(links_out ios '.')"
+# What the iPhone app's build compiles (ios/Threadbear.xcodeproj): its two
+# targets' synchronized folders (Threadbear/, NotificationService/), their
+# entitlements (Config/) and the three local packages, plus the same links.
+IOS_APP_NEEDS="^ios/(Threadbear|Threadbear\.xcodeproj|NotificationService|Config|ThreadbearKit|SentryBinary|WhisperBinary)/$(links_out ios '.')"
 
 skip() {
   in_part "$1" || return 0
@@ -663,6 +673,11 @@ runner_unit_tests() {
         return
       fi
       targets=("${ran[@]}")
+      # Older Node 24 reports the helper as the file that passed.
+      case "$("$NODE" --version)" in
+        v24.[0-9].*|v24.1[0-9].*|v24.2[01].*)
+          echo "Use Node 24.22 or later to cache passes for tests declared in helpers. Those files may run again." >&2 ;;
+      esac
       record=(--test-reporter=./test/helpers/passed-files-reporter.mjs --test-reporter-destination="$passed")
       if [ "$skipped" -gt 0 ]; then
         note="  (skipped $skipped test files that passed with what they read now)"
@@ -844,12 +859,19 @@ for dir in . runner mock-runner features; do
     rm "$link"
   fi
 done
-if [ ! -d "$ROOT/runner/node_modules" ]; then
+# npm writes the hidden lock at the end. An interrupted install can leave
+# the directory behind without any binaries. Never run ci through a link.
+packages_ready() {
+  [ -f "$1/node_modules/.package-lock.json" ] && return 0
+  if [ -L "$1/node_modules" ]; then rm "$1/node_modules"; fi
+  return 1
+}
+if ! packages_ready "$ROOT/runner"; then
   step "runner packages" "$ROOT/runner" npm ci --no-audit --no-fund
 fi
-# The runner's tests load convex/server and the state machines library from
-# the root's packages (test/helpers/convex-memory.ts), --runner too.
-if [ "$RUNNER_ONLY" = 1 ] && [ ! -d "$ROOT/node_modules" ]; then
+# Runner tests import Convex code, so even the runner typecheck needs
+# the root packages on a fresh checkout.
+if ! packages_ready "$ROOT"; then
   step "convex packages" "$ROOT" npm ci --no-audit --no-fund
 fi
 step "runner typecheck" "$ROOT/runner" npm run typecheck
@@ -858,9 +880,6 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # parse. A quote slip in a tool went unnoticed until it was next run (2 Nov).
   step "mock runner parse" "$ROOT" bash -c 'for f in mock-runner/*.mjs; do node --check "$f" || exit 1; done'
   # The Convex functions (convex/), against the generated types in git.
-  if [ ! -d "$ROOT/node_modules" ]; then
-    step "convex packages" "$ROOT" npm ci --no-audit --no-fund
-  fi
   step "convex typecheck" "$ROOT" npm run convex:typecheck
   step "web typecheck" "$ROOT" npm run web:typecheck
   step "web tests" "$ROOT" npm run web:test
@@ -897,7 +916,24 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # every old one of that rule in the file, so a single new `any` read as
   # dozens (Ville, 22 Nov). The log says so.
   if [ "$FAILED" != "$lint_before" ] && [ -f "$LOGS/lint.log" ]; then
-    printf '\nA file over its count in eslint-suppressions.json shows every old problem of that rule in it, not just the new one.\nFix the one this change added (git diff shows which); the rest were there before. Never hand-edit the file: npx eslint <file> --suppress-rule <rule> records one that must stay.\n' >>"$LOGS/lint.log"
+    printf '\nA file over its count in eslint-suppressions.json shows every old problem of that rule in it, not just the new one.\nFix the one this change added (git diff shows which); the rest were there before. Never hand-edit the file (a count raised by hand fails the "lint suppressions" step): npx eslint <file> --suppress-rule <rule> records one that must stay.\n' >>"$LOGS/lint.log"
+  fi
+  # A count in eslint-suppressions.json this change raised, or an entry it
+  # added, has to be what ESLint finds (scripts/check-suppressions.mjs says
+  # why): one bumped by hand past the real number is slack the next problems
+  # hide in, and the lint above passes it. Only when the file changed from
+  # main, and it lints just the files whose counts rose; nothing rose, no
+  # lint. A check host's copy has no history, so main's copy of the file
+  # comes with it (scripts/check-remote.sh, .check-suppressions-base).
+  # grep to /dev/null, not -q (see links_out).
+  if printf '%s\n' "$CHANGED" | grep -x 'eslint-suppressions\.json' >/dev/null; then
+    SUPPRESSIONS_BASE=()
+    if [ -n "${THREADBEAR_CHECK_CHANGED_FILE:-}" ]; then
+      SUPPRESSIONS_BASE=(--base-file "$(dirname "$THREADBEAR_CHECK_CHANGED_FILE")/.check-suppressions-base")
+    fi
+    step "lint suppressions" "$ROOT" node scripts/check-suppressions.mjs ${SUPPRESSIONS_BASE[@]+"${SUPPRESSIONS_BASE[@]}"}
+  elif in_part "lint suppressions"; then
+    printf 'skip  %-20s (%s)\n' "lint suppressions" "eslint-suppressions.json is as main has it"
   fi
   # An export nothing imports any more: dead code, or an old API left for the
   # next agent to copy (Mike, 8 Dec 2026). scripts/unused-exports.mjs reads
@@ -921,13 +957,14 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   else
     skip "site build" "nothing the site reads changed"
   fi
-  # The GPUI specs (features/) line up with their step files, and every
-  # scenario has a features.md id tag of its own: the Desktop workflow's
-  # first step. On 13 Nov a spec tagged on its Feature line only passed
-  # tb land, then failed that workflow on all three systems and held up
-  # every desktop landing after it. Plain node, no packages, under a second.
+  if needed '^features/|^docs/gpui-port/features\.md$|^desktop/scripts/own-folder\.ts$' \
+    && ! packages_ready "$ROOT/features"; then
+    step "features packages" "$ROOT/features" npm ci --no-audit --no-fund
+  fi
+  # The Desktop workflow checks the GPUI specs' tags and step definitions
+  # before it builds the app. Run the same check before landing changes.
   if needed '^features/|^docs/gpui-port/features\.md$'; then
-    step "feature pairing" "$ROOT/features" node verify-pairing.mjs
+    step "feature pairing" "$ROOT/features" npm run check
   else
     skip "feature pairing" "no spec, step file or features.md changed"
   fi
@@ -935,22 +972,9 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # error in one showed up only when the Desktop workflow ran that spec
   # (features/tsconfig.json). A few seconds.
   if needed '^features/|^desktop/scripts/own-folder\.ts$'; then
-    if [ ! -d "$ROOT/features/node_modules" ]; then
-      step "features packages" "$ROOT/features" npm ci --no-audit --no-fund
-    fi
     step "features typecheck" "$ROOT/features" npm run typecheck
   else
     skip "features typecheck" "nothing under features/ changed"
-  fi
-fi
-runner_unit_tests
-if [ "$RUNNER_ONLY" = 0 ] && in_part "runner deploy tests"; then
-  if [ "$(uname -s)" != Darwin ]; then
-    printf 'skip  %-20s (%s)\n' "runner deploy tests" "macOS only: uses plutil and codesign"
-  elif needed '^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)'; then
-    step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
-  else
-    skip "runner deploy tests" "nothing they cover changed"
   fi
 fi
 # The desktop app's Rust (desktop/, the GPUI port), when something it reads
@@ -1095,6 +1119,65 @@ if [ "$RUNNER_ONLY" = 0 ] && in_part "desktop format"; then
     skip "desktop format" "nothing in desktop/ changed"
   fi
 fi
+
+report_failures_and_exit() {
+  printf '%s' "$FAILED" | while IFS='|' read -r name log; do
+    # The failures themselves first: a failing test can be hundreds of
+    # lines above the end of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
+    # node test runner's ✖ and "not ok", tsc's "error TS").
+    # (swift colours its output even into a file, so that comes off first.)
+    failures="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -nE ': error[: ]|^error(\[E[0-9]+\])?:|error TS[0-9]|'"'"' failed \(|^not ok|✖|✘|\.\.\. FAILED$|panicked at' | head -n 20)"
+    if [ -n "$failures" ]; then
+      echo
+      echo "--- $name: what failed (line: text) in $log"
+      printf '%s\n' "$failures"
+    fi
+    echo
+    echo "--- $name: end of $log"
+    tail -n 30 "$log"
+  done
+  # What failed, as a whole ./check.sh --only command: run by hand it's the
+  # quick way to see a fix work. It names check.sh, as tb land takes no
+  # --only and an agent told just "--only" tried it there (19 Nov). tb land
+  # reads this line off a group's failed check to run
+  # just that on each of the group's landings alone (worktrees.ts, findBroken).
+  AGAIN=""
+  while IFS='|' read -r name log; do
+    [ -n "$name" ] || continue
+    if [ "$name" = "runner unit tests" ] && [ -n "$UNIT_FAILED_FILES" ]; then name="$name=$UNIT_FAILED_FILES"; fi
+    AGAIN="$AGAIN${AGAIN:+;}$name"
+  done <<EOF_FAILED
+$FAILED
+EOF_FAILED
+  if [ -n "$AGAIN" ] && plain "$AGAIN" "$ONLY_CHARS"; then
+    echo
+    echo "To run only what failed again: ./check.sh --only \"$AGAIN\""
+  fi
+  [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
+  echo
+  echo "Logs kept in $LOGS; rm -rf it when you're done."
+  exit 1
+}
+
+# Keep the ordinary failure report for group isolation. A targeted rerun
+# needs a verdict on every named step, even after the first one fails.
+if [ "$QUICK" = 1 ] && [ "$RUNNER_ONLY" = 0 ] && [ "$E2E" = 0 ] && [ -n "$FAILED" ] \
+  && [ -z "$ONLY" ] && [ "$ALL" = 0 ] && [ "$FRESH" = 0 ]; then
+  echo "Quick check stopped before the slow steps."
+  report_failures_and_exit
+fi
+
+runner_unit_tests
+if [ "$RUNNER_ONLY" = 0 ] && in_part "runner deploy tests"; then
+  if [ "$(uname -s)" != Darwin ]; then
+    printf 'skip  %-20s (%s)\n' "runner deploy tests" "macOS only: uses plutil and codesign"
+  elif needed '^runner/(scripts/[^/]*\.(mjs|sh)$|launch\.mjs$|launcher/|test/deploy/|src/(convex-admin|platform|rpc-auth|safe-git|secure-url|startup-env|system-tools|trusted-fs)\.ts$)'; then
+    step "runner deploy tests" "$ROOT/runner" bash test/deploy/run.sh
+  else
+    skip "runner deploy tests" "nothing they cover changed"
+  fi
+fi
+
 if [ "$RUNNER_ONLY" = 0 ]; then
   if ! needed "$DESKTOP_NEEDS"; then
     skip "desktop core tests" "nothing desktop/ reads changed"
@@ -1139,7 +1222,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
       CARGO="$ROOT/desktop/scripts/shared-cargo/cargo"
     fi
     # The client's tests start the mock runner, which needs its packages.
-    if [ -n "$CARGO" ] && [ ! -d "$ROOT/mock-runner/node_modules" ]; then
+    if [ -n "$CARGO" ] && ! packages_ready "$ROOT/mock-runner"; then
       step "mock runner packages" "$ROOT/mock-runner" npm ci --no-audit --no-fund
     fi
     cargo_step "desktop core tests" test --locked --no-fail-fast -p threadbear-core -p threadbear-client
@@ -1193,7 +1276,7 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   fi
 fi
 # The iPhone app's logic and source checks (ios/ThreadbearKit), on the Mac.
-# The app itself only builds with Xcode; ios/scripts/sim-shots.sh does that.
+# The app itself is built by the step after this one ("iphone app build").
 # Convex's Swift library (convex-swift) ships for Apple silicon only, so
 # on an Intel Mac the kit can't build at all.
 if [ "$RUNNER_ONLY" = 1 ]; then
@@ -1206,6 +1289,51 @@ elif needed "$IOS_NEEDS"; then
   swift_test_step "iphone kit tests" "$ROOT/ios/ThreadbearKit" "${LIMITED[@]}" swift test --disable-keychain
 else
   skip "iphone kit tests" "nothing in ios/ changed"
+fi
+# The iPhone app itself, which the kit's tests never compile: on 18 Dec 2026
+# 8d78cb9a4 landed with ios/Threadbear/Composer.swift declaring LinkChips
+# twice, and the check passed. Built for the simulator with none booted,
+# unsigned, and arm64 only: Convex's libconvexmobile.a has no x86_64 slice,
+# so a generic simulator build fails to link. Its derived data stays between
+# runs, so only a cold build takes minutes: on a check host beside the kit's
+# build folder (THREADBEAR_CHECK_BUILD_DIR, scripts/check-remote.sh),
+# elsewhere in this account's caches, checked private first
+# (ios/scripts/private-dir.mjs; Tinker Desk has two accounts). One
+# Threadbear build at a time on the machine (scripts/one-build.sh), the
+# wait for that outside the step's time limits. Its log is just the errors
+# and xcodebuild's verdict; the whole output is kept beside it.
+iphone_app_build() {
+  local want="$1" full="$LOGS/iphone-app-build-full.log" dd rc
+  shift
+  dd="$("$NODE" "$ROOT/ios/scripts/private-dir.mjs" "$want")" || return 1
+  "$ROOT/scripts/one-build.sh" "${LIMITED[@]}" "$@" -derivedDataPath "$dd" build >"$full" 2>&1
+  rc=$?
+  sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$full" | grep -E '(^| )error:|^\*\* BUILD (SUCCEEDED|FAILED)|^limit-step:' | awk '!seen[$0]++' | head -n 40
+  if [ "$rc" != 0 ]; then
+    grep -qE '(^| )error:' "$full" || tail -n 30 "$full"
+    echo "xcodebuild's whole output: $full"
+  fi
+  return "$rc"
+}
+if [ "$RUNNER_ONLY" = 1 ]; then
+  :
+elif ! in_part "iphone app build"; then
+  :
+elif ! needed "$IOS_APP_NEEDS"; then
+  skip "iphone app build" "nothing the iPhone app builds from changed"
+elif [ -n "$NO_XCODE" ] || ! command -v xcodebuild >/dev/null 2>&1; then
+  printf 'skip  %-20s (needs Xcode, which isn'"'"'t here)\n' "iphone app build"
+elif ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then
+  printf 'skip  %-20s (Xcode here has no iOS Simulator SDK)\n' "iphone app build"
+else
+  if [ -n "${THREADBEAR_CHECK_BUILD_DIR:-}" ]; then
+    IOS_APP_DD="$THREADBEAR_CHECK_BUILD_DIR/iphone-app"
+  else
+    IOS_APP_DD="$HOME/Library/Caches/Threadbear/ios-builds/check"
+  fi
+  step "iphone app build" "$ROOT/ios" iphone_app_build "$IOS_APP_DD" xcodebuild -project Threadbear.xcodeproj \
+    -scheme Threadbear -configuration Debug -sdk iphonesimulator -arch arm64 ONLY_ACTIVE_ARCH=YES \
+    CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
 fi
 if [ "$E2E" = 1 ]; then
   # Claude's first, then Codex's (codex*.e2e.test.ts: the conversation
@@ -1228,43 +1356,6 @@ if [ "$E2E" = 1 ]; then
   fi
 fi
 
-if [ -n "$FAILED" ]; then
-  printf '%s' "$FAILED" | while IFS='|' read -r name log; do
-    # The failures themselves first: a failing test can be hundreds of
-    # lines above the end of its log (XCTest's "error:" and "failed (", Swift Testing's ✘, the
-    # node test runner's ✖ and "not ok", tsc's "error TS").
-    # (swift colours its output even into a file, so that comes off first.)
-    failures="$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | grep -nE ': error[: ]|^error(\[E[0-9]+\])?:|error TS[0-9]|'"'"' failed \(|^not ok|✖|✘|\.\.\. FAILED$|panicked at' | head -n 20)"
-    if [ -n "$failures" ]; then
-      echo
-      echo "--- $name: what failed (line: text) in $log"
-      printf '%s\n' "$failures"
-    fi
-    echo
-    echo "--- $name: end of $log"
-    tail -n 30 "$log"
-  done
-  # What failed, as a whole ./check.sh --only command: run by hand it's the
-  # quick way to see a fix work. It names check.sh, as tb land takes no
-  # --only and an agent told just "--only" tried it there (19 Nov). tb land
-  # reads this line off a group's failed check to run
-  # just that on each of the group's landings alone (worktrees.ts, findBroken).
-  AGAIN=""
-  while IFS='|' read -r name log; do
-    [ -n "$name" ] || continue
-    if [ "$name" = "runner unit tests" ] && [ -n "$UNIT_FAILED_FILES" ]; then name="$name=$UNIT_FAILED_FILES"; fi
-    AGAIN="$AGAIN${AGAIN:+;}$name"
-  done <<EOF_FAILED
-$FAILED
-EOF_FAILED
-  if [ -n "$AGAIN" ] && plain "$AGAIN" "$ONLY_CHARS"; then
-    echo
-    echo "To run only what failed again: ./check.sh --only \"$AGAIN\""
-  fi
-  [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
-  echo
-  echo "Logs kept in $LOGS; rm -rf it when you're done."
-  exit 1
-fi
+if [ -n "$FAILED" ]; then report_failures_and_exit; fi
 [ -z "$ONLY" ] || echo "--only ran: \"$ONLY_RAN\""
 rm -rf "$LOGS"

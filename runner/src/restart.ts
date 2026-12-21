@@ -25,8 +25,8 @@ import { currentLink, pointCurrentAt, readState, releaseExists, releaseHome } fr
 import type { TimerHandle } from './clock.ts';
 import type { UpdateStatus } from './update.ts';
 
-export type RestartWhen = 'idle' | 'now';
-export type ResumeRequest = { threadId: string; text: string };
+type RestartWhen = 'idle' | 'now';
+type ResumeRequest = { threadId: string; text: string };
 
 // A resume as saved. release is the release the request expected to come
 // back on (deploy-runner.sh's), so a thread resumed on another one (after a
@@ -68,7 +68,7 @@ export type RestartFile = {
 
 export type RestartParams = { when?: RestartWhen; resume?: ResumeRequest; reason?: string; release?: string; backgroundWaitMs?: number; cancel?: boolean };
 
-export type Background = { threadId: string; tasks: string[] };
+type Background = { threadId: string; tasks: string[] };
 
 // runner.restart's result. background is the background work among the
 // threads it waits for, so the scripts can name it; note says what a cancel
@@ -116,12 +116,14 @@ export type RunnerStatus = {
   secretCheck?: SecretCheckStatus;
   // Agent Archive's sync, with the archive experiment on (agent-archive.ts; main.ts adds it).
   archive?: ArchiveStatus;
+  // The thread index, with archiveSearch on (archive-search.ts; main.ts adds it).
+  archiveSearch?: import('./archive-search.ts').ArchiveStatus;
   // Dialogs on this Mac's screen and Full Disk Access (mac-screen.ts; main.ts adds it).
   macScreen?: MacScreenStatus;
 };
 
-export const RESUME_MAX_AGE_MS = 15 * 60_000;
-export const RESUMES_PER_HOUR = 3;
+const RESUME_MAX_AGE_MS = 15 * 60_000;
+const RESUMES_PER_HOUR = 3;
 const HOUR_MS = 60 * 60_000;
 // How a resume shows in the thread, so one already there isn't sent again.
 const RESUME_WAKE_REASON = 'The runner restarted';
@@ -151,13 +153,13 @@ export function resumesPath(home: string): string {
 // restart.json is retired when the primary starts, and restart.done.json
 // when it's marked good, so another restart before the thread came across
 // would otherwise lose them.
-export function deferredResumesPath(home: string): string {
+function deferredResumesPath(home: string): string {
   return path.join(paths.run(home), 'deferred-resumes.json');
 }
 
 // This runner's own bin/ (the release's, or the checkout's when run from
 // source). Threads get threadBinDir's, below.
-export const BIN_DIR = path.resolve(import.meta.dirname, '..', 'bin');
+const BIN_DIR = path.resolve(import.meta.dirname, '..', 'bin');
 
 // The bin/ a thread's PATH starts with. A CLI outlives the runner that
 // started it (the runner updates itself onto main several times a day) and
@@ -974,7 +976,7 @@ export function takeResume(home: string, threadId: string, now: number, replaces
 
 // How many times the thread has been resumed in the last hour, without
 // recording anything.
-export function resumesInLastHour(home: string, threadId: string, now: number): number {
+function resumesInLastHour(home: string, threadId: string, now: number): number {
   return (recentResumes(home, now)[threadId] ?? []).length;
 }
 

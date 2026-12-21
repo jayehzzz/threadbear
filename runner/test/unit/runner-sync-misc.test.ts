@@ -1,9 +1,8 @@
-// Small runner + Convex sync tests (coordinator sync, remote reset hints, share ordering).
+// Small runner + Convex sync tests (remote reset hints, share ordering).
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { COORDINATORS_API_VERSION, forBackend, toThreadDoc, RESET_HINT_API_VERSION, toAccountDoc, ConvexSync, BACKEND_API_VERSION, SETTLE_MS, type ThreadDoc } from '../../src/sync.ts';
-import { toIndexRow } from '../../src/thread-index.ts';
+import { RESET_HINT_API_VERSION, toAccountDoc, ConvexSync, BACKEND_API_VERSION, SETTLE_MS, type ThreadDoc } from '../../src/sync.ts';
 import { load } from '../helpers/convex-memory.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
@@ -11,43 +10,27 @@ import { nullLogger } from '../../src/log.ts';
 import type { Account } from '../../src/protocol.ts';
 import path from 'node:path';
 
-describe('coordinator-sync', () => {
-  test('coordinator metadata reaches phones and remote Macs, and old backends receive normal rows', () => {
-    const h = makeHarness();
-    const { thread } = h.runner.create({ text: 'Coordinate the project', accountId: 'claude-3' });
-    const awake = { ...thread, coordinatorProjectId: 'p_threadbear' };
-    const awakeDoc = toThreadDoc(awake, 'r1', h.clock.now());
-    assert.equal(awakeDoc.coordinatorProjectId, 'p_threadbear');
-    assert.equal(awakeDoc.view, 'inbox');
-    assert.equal(forBackend(awakeDoc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
-    const idleDoc = toThreadDoc({ ...awake, waitState: 'hibernating' }, 'r1', h.clock.now());
-    assert.equal(idleDoc.coordinatorProjectId, 'p_threadbear');
-    assert.equal(idleDoc.view, 'hibernating');
-    const t = { ...awake, snoozedUntil: new Date(h.clock.now() + 3600_000).toISOString(), starredAt: thread.lastActivityAt };
-    const doc = toThreadDoc(t, 'r1', h.clock.now());
-    assert.equal(doc.coordinatorProjectId, 'p_threadbear');
-    assert.equal(doc.view, 'inbox');
-    assert.equal(forBackend(doc, COORDINATORS_API_VERSION, h.clock.now()).coordinatorProjectId, 'p_threadbear');
-    const old = forBackend(doc, COORDINATORS_API_VERSION - 1, h.clock.now());
-    assert.equal(old.coordinatorProjectId, undefined);
-    assert.equal(old.view, 'inbox');
-    const oldUnstarred = forBackend(toThreadDoc({ ...awake, snoozedUntil: t.snoozedUntil }, 'r1', h.clock.now()), COORDINATORS_API_VERSION - 1, h.clock.now());
-    assert.equal(oldUnstarred.coordinatorProjectId, undefined);
-    assert.equal(oldUnstarred.view, 'hibernating');
-    assert.equal(toIndexRow(t).coordinatorProjectId, 'p_threadbear');
-    assert.equal(toIndexRow(t, true, true, true, true, true, true, true, false).coordinatorProjectId, undefined);
-    assert.equal(toThreadDoc({ ...t, archivedAt: t.lastActivityAt }, 'r1', h.clock.now()).view, 'den');
-  });
-
-  test('bad coordinator hints are omitted rather than moving an ordinary thread', () => {
-    const h = makeHarness();
-    const { thread } = h.runner.create({ text: 'Ordinary work', accountId: 'claude-3' });
-    for (const bad of ['', '  ', 12, null, {}]) {
-      const t = { ...thread, coordinatorProjectId: bad as string };
-      assert.equal(toThreadDoc(t, 'r1', h.clock.now()).coordinatorProjectId, undefined);
-      assert.equal(toIndexRow(t).coordinatorProjectId, undefined);
-    }
-  });
+test('Claude retry time travels through shared usage only on backends that accept it', async () => {
+  const { memoryBackend, call } = await import('../helpers/convex-memory.ts');
+  const sync = load('sync');
+  const b = memoryBackend();
+  const spendLimitUntil = new Date(Date.now() + 4 * 3600_000).toISOString();
+  const login: Account = {
+    id: 'claude-3', provider: 'claude', title: 'Alex', email: 'alex@example.net', configDir: '/tmp/three',
+    usage: { windows: [], readAt: new Date().toISOString(), source: 'live', blocked: true, spendLimitUntil },
+  };
+  const { spendLimitUntil: _until, ...legacy } = login.usage!;
+  assert.deepEqual(toAccountDoc(login, 138).usage, legacy);
+  const prev = process.env.RUNNER_KEY;
+  process.env.RUNNER_KEY = 'owner-key';
+  try {
+    await call(b.ctx, sync.upsertAccounts, { key: 'owner-key', runnerId: 'b2c3d4e5f6a7', removed: [], accounts: [toAccountDoc(login, BACKEND_API_VERSION)] });
+    const rows = await call(b.ctx, sync.sharedUsage, { key: 'owner-key', runnerId: 'm5aaaaaaaaaa' }) as { usage: Account['usage'] }[];
+    assert.equal(rows[0].usage?.spendLimitUntil, spendLimitUntil);
+  } finally {
+    if (prev === undefined) delete process.env.RUNNER_KEY;
+    else process.env.RUNNER_KEY = prev;
+  }
 });
 
 describe('reset-hint-remote', () => {

@@ -10,7 +10,7 @@ import type { Logger } from './log.ts';
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
-export const LOG_CAP_BYTES = 20 * 1024 * 1024; // the same cap Agent Archive's logs have
+const LOG_CAP_BYTES = 20 * 1024 * 1024; // the same cap Agent Archive's logs have
 // Pasted images are copied into the thread when the message is sent
 // (runner.ts sendTo), so the inbox copy only matters for a draft.
 const INBOX_KEEP_MS = 7 * DAY;

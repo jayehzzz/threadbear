@@ -136,6 +136,43 @@ pub(crate) fn open_menu_items(cx: &mut App) -> Vec<Vec<String>> {
     }
 }
 
+/// A scripted click at a point in the main window's own points (`click-at`)
+/// that lands on the floating popup over it: clicked there instead, at the
+/// same spot on screen, as a person's click would be. When filming the popup
+/// is its own panel (`supported`), so a click sent to the main window went
+/// under the menu. None when no popup is open or the point isn't on it.
+#[cfg(all(target_os = "macos", feature = "automation"))]
+pub(crate) fn click_at_main(main: &Window, at: Point<Pixels>, cx: &mut App) -> Option<String> {
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    if ACTIVE_GEN.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let host = HOST.with(|h| h.borrow().as_ref().map(|host| host.window))?;
+    let mf = crate::window_menu::ns_window(main)?.frame();
+    // Screen points, AppKit's way up: the main window's content fills its
+    // frame (the title bar is drawn in it).
+    let (sx, sy) = (
+        mf.origin.x + f64::from(f32::from(at.x)),
+        mf.origin.y + mf.size.height - f64::from(f32::from(at.y)),
+    );
+    host.update(cx, |_, window, cx| {
+        let pf = crate::window_menu::ns_window(window)?.frame();
+        let (x, y) = (sx - pf.origin.x, pf.origin.y + pf.size.height - sy);
+        if x < 0. || y < 0. || x > pf.size.width || y > pf.size.height {
+            return None;
+        }
+        let p = point(px(x as f32), px(y as f32));
+        window.render_frame(cx);
+        window.pointer_move(p, None, cx);
+        window.render_frame(cx);
+        window.pointer_down(p, MouseButton::Left, cx);
+        window.pointer_up(p, MouseButton::Left, cx);
+        Some(format!("click-at ok, in the menu at {x:.0} {y:.0}"))
+    })
+    .ok()
+    .flatten()
+}
+
 /// Starts the background native-event listener once at app launch.
 pub(crate) fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]

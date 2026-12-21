@@ -5,11 +5,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MemoryVault, type VaultRole } from '../../src/memory-vault.ts';
+import { MemoryVault } from '../../src/memory-vault.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
-export type FixtureProject = {
+type FixtureProject = {
   title: string;
   folders: string[];
   goals: string;
@@ -20,14 +20,14 @@ export type FixtureProject = {
   topics: Record<string, string>;
 };
 
-export type Fixture = {
+type Fixture = {
   globalRules: string;
   globalMemoryIndex: string;
   globalTopics: Record<string, string>;
   projects: Record<string, FixtureProject>;
 };
 
-export const FIXTURE: Fixture = JSON.parse(fs.readFileSync(path.join(HERE, 'fixture.json'), 'utf8'));
+const FIXTURE: Fixture = JSON.parse(fs.readFileSync(path.join(HERE, 'fixture.json'), 'utf8'));
 
 function must(res: { outcome: string; path: string; reason: string }): void {
   if (res.outcome !== 'written') throw new Error(`fixture write ${res.path}: ${res.outcome} (${res.reason})`);
@@ -55,6 +55,42 @@ export function seedVault(dataDir: string, opts: { extra?: Record<string, string
   return vault;
 }
 
+// A long index for a recall case (`crowd` in cases.json): the made-up vault
+// is small and tidy, and a real index runs to hundreds of entries, far past
+// what a brief shows whole. `older` filler entries, then the case's own
+// entry, then `newer` ones, after the fixture's: so its entry is among the
+// newest (shown whole) or far down the older ones (shown by name only).
+export type Crowd = { index: string; older: number; newer: number; entry: string; topic: string };
+
+const FILLER_AREAS = ['garden-irrigation', 'tax-receipts', 'bike-servicing', 'sourdough-starter', 'photo-scanning', 'router-settings', 'school-pickup', 'gym-bookings', 'aquarium-care', 'lawn-mower', 'piano-lessons', 'insurance-renewal', 'dog-vet', 'library-loans', 'window-cleaner', 'book-club', 'shed-tidy', 'passport-renewal', 'kayak-storage', 'bin-nights'];
+const FILLER_ASPECTS = ['supplier-choice', 'schedule', 'gotchas', 'login-notes', 'costs', 'checklist', 'contacts', 'settings', 'history', 'reminders'];
+
+function filler(i: number): { name: string; line: string; body: string } {
+  const area = FILLER_AREAS[i % FILLER_AREAS.length]!;
+  const aspect = FILLER_ASPECTS[Math.floor(i / FILLER_AREAS.length) % FILLER_ASPECTS.length]!;
+  const name = `${area}-${aspect}`;
+  const words = `${area.replace(/-/g, ' ')}: ${aspect.replace(/-/g, ' ')}`;
+  return { name, line: `- [${name}](topics/${name}.md) — ${words[0]!.toUpperCase()}${words.slice(1)} worked out in an earlier thread, kept so it isn't asked again`, body: `---\ntype: fact\n---\n# ${name}\n\n- Nothing here bears on today's question: notes on ${words}.\n` };
+}
+
+/** The files a crowded case adds on top of the fixture (seedVault's `extra`). */
+export function crowdFiles(c: Crowd): Record<string, string> {
+  if (c.older + c.newer > FILLER_AREAS.length * FILLER_ASPECTS.length) throw new Error(`crowd: at most ${FILLER_AREAS.length * FILLER_ASPECTS.length} filler entries`);
+  const project = /^projects\/([^/]+)\/MEMORY\.md$/.exec(c.index)?.[1];
+  const base = c.index === 'global/MEMORY.md' ? FIXTURE.globalMemoryIndex : project ? FIXTURE.projects[project]?.memoryIndex : undefined;
+  if (base === undefined) throw new Error(`crowd: no fixture index ${c.index}`);
+  const dir = c.index.slice(0, -'MEMORY.md'.length);
+  const own = /topics\/([A-Za-z0-9._-]+\.md)/.exec(c.entry)?.[1];
+  if (!own) throw new Error(`crowd: the entry names no topic: ${c.entry}`);
+  const fillers = Array.from({ length: c.older + c.newer }, (_, i) => filler(i));
+  const lines = [...fillers.slice(0, c.older).map((f) => f.line), c.entry, ...fillers.slice(c.older).map((f) => f.line)];
+  const files: Record<string, string> = { [`${dir}topics/${own}`]: c.topic };
+  for (const f of fillers) files[`${dir}topics/${f.name}.md`] = f.body;
+  // The index last: it is what names them.
+  files[c.index] = `${base.trimEnd()}\n${lines.join('\n')}\n`;
+  return files;
+}
+
 // What the runner's project block says about a project (Projects.brief),
 // in short: the same in both recall arms, so only the vault differs.
 export function projectBlock(projectId: string | null | undefined): string {
@@ -68,16 +104,41 @@ export function projectBlock(projectId: string | null | undefined): string {
  * global rules left out, as the CLI loads Mike's own (vault-rules.ts), and
  * the session's read-only snapshot written under the data dir.
  */
-export function vaultBrief(vault: MemoryVault, o: { cwd: string; projectId?: string | null; role?: VaultRole }): { text: string; viewDir?: string } {
+export function vaultBrief(vault: MemoryVault, o: { cwd: string; projectId?: string | null }): { text: string; viewDir?: string } {
   const projectIds = o.projectId ? [o.projectId] : [];
-  const role = o.role ?? 'normal';
   const brief = vault.sessionBrief({
     cwd: o.cwd,
     home: o.cwd,
     projectIds,
-    role,
-    ...(role === 'coordinator' && o.projectId ? { coordinates: o.projectId } : {}),
     rulesLoadedNatively: true,
   });
   return { text: brief?.text ?? '', ...(brief?.view ? { viewDir: path.join(vault.viewsDir, brief.view) } : {}) };
+}
+
+// A long index of a scope of its own, for the Dreamer's cases: `fillers`
+// filler entries (each its own subject for the first twenty, the Dreamer's
+// own), with `topics` and their index lines spread through them, oldest
+// first, so the case's topics are neither all at the top nor all at the end.
+export function longScopeFiles(scope: string, fillers: number, topics: Record<string, { line: string; text: string }>, base = ''): Record<string, string> {
+  const files: Record<string, string> = {};
+  const lines: string[] = [];
+  const own = Object.entries(topics);
+  const every = own.length ? Math.max(1, Math.floor(fillers / (own.length + 1))) : fillers + 1;
+  for (let i = 0; i < fillers; i++) {
+    const f = filler(i);
+    files[`${scope}/topics/${f.name}.md`] = f.body.replace('---\ntype: fact\n---', '---\ntype: fact\nsource: dreamer\n---');
+    lines.push(f.line);
+    if ((i + 1) % every === 0 && own.length) {
+      const [slug, t] = own.shift()!;
+      files[`${scope}/topics/${slug}.md`] = t.text;
+      lines.push(t.line);
+    }
+  }
+  for (const [slug, t] of own) {
+    files[`${scope}/topics/${slug}.md`] = t.text;
+    lines.push(t.line);
+  }
+  // The index last: it is what names them.
+  files[`${scope}/MEMORY.md`] = `${base.trimEnd()}${base.trim() ? '\n' : ''}${lines.join('\n')}\n`;
+  return files;
 }

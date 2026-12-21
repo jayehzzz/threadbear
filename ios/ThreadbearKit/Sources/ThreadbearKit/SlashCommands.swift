@@ -96,9 +96,11 @@ public enum SlashPalette {
     /// What the palette offers partway through a message: skills the agent
     /// can run when it reads one named there. A CLI's own commands, and
     /// skills that only run as the start of a message, do nothing there
-    /// (claude -p, 9 Nov 2026).
+    /// (claude -p, 9 Nov 2026). And `/council`, the one command of
+    /// Threadbear's that does something there: the agent reads it and asks
+    /// the council itself (ask_council).
     public static func midMessage(_ commands: [SlashCommand]) -> [SlashCommand] {
-        commands.filter { $0.isSkill && $0.userOnly != true }
+        commands.filter { ($0.isSkill && $0.userOnly != true) || ($0.isThreadbear && $0.name == "council") }
     }
 
     /// The command being typed, without its slash, while the message is

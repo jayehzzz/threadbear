@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { picturesSaid, placePictures, unplacedPictures, withoutCountLine } from '../../src/pictures.ts';
+import { keepPictureMarkers } from '../../src/reviews.ts';
 import type { ImageRef } from '../../src/protocol.ts';
 
 const red: ImageRef = { path: '/media/red.png', mediaType: 'image/png' };
@@ -15,6 +16,15 @@ test('each picture goes straight after the marker naming it, the marker kept in 
     { image: blue },
     { text: ' please' },
   ]);
+});
+
+test('a file name cannot claim a later picture when its own preview fails', () => {
+  for (const file of ['`/tmp/logo [Picture 1].svg`', '`C:\\art\\logo [Picture 1].svg`']) {
+    const text = file + ' then [Picture 1]';
+    assert.deepEqual(placePictures(text, [red]), [{ text }, { image: red }]);
+    assert.equal(picturesSaid(file).count, 0);
+    assert.equal(keepPictureMarkers(text, [false]), file + ' then [Picture 1 unavailable]');
+  }
 });
 
 test('the markers can name pictures out of order', () => {

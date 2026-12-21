@@ -78,12 +78,13 @@ test('saved messages survive a restart and picture numbers stay attached to thei
   const { thread } = h.runner.create({ text: 'earlier [Picture 1]', images: [first], accountId: 'claude-3' });
   stop(h, thread.id);
   const h2 = h.restart();
-  h2.runner.send(thread.id, 'latest [Picture 1]', [image()]);
+  h2.runner.send(thread.id, 'latest [Picture 1] `/tmp/logo [Picture 1].svg`', [image()]);
   const sent = h2.adapter.last.sent.at(-1)!;
   assert.match(sent.text, /earlier \[Picture 1\][\s\S]*latest \[Picture 2\]/);
   assert.equal(sent.images.length, 2);
+  assert.ok(sent.text.includes('`/tmp/logo [Picture 1].svg`'));
   const parts = placePictures(sent.text, sent.images);
-  assert.deepEqual(parts.map(p => 'image' in p ? p.image.path : p.text.includes('earlier [Picture 1]') ? 'earlier' : 'latest'), ['earlier', sent.images[0].path, 'latest', sent.images[1].path]);
+  assert.deepEqual(parts.map(p => 'image' in p ? p.image.path : p.text.includes('earlier [Picture 1]') ? 'earlier' : 'latest'), ['earlier', sent.images[0].path, 'latest', sent.images[1].path, 'latest']);
 });
 
 test('messages steered into a turn before it started are saved individually', () => {

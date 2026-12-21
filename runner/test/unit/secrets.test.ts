@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
-import { SecretStore, SECRET_TTL_MS, openSealed, seal } from '../../src/secrets.ts';
+import { ownFolder, SecretStore, SECRET_TTL_MS, openSealed, seal } from '../../src/secrets.ts';
+import { paths } from '../../src/config.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { WROTE_INSTEAD } from '../../src/runner.ts';
 // NTFS has no modes: a file in the user's profile is already private to them (chmodSafe in src/platform.ts).
@@ -48,11 +49,14 @@ test('the store makes one key pair, keeps it, and opens what is sealed to it', (
   assert.equal(b.open(seal(pub, VALUE, 'ap1'), 'ap1'), VALUE);
 });
 
-test('an answer goes to an owner-only file, with an askpass helper that prints it', () => {
-  const dir = tmpDir();
-  const store = new SecretStore(dir);
+test('an answer goes to an owner-only file in its own folder, outside secrets/, with an askpass helper that prints it', () => {
+  const root = tmpDir();
+  const dir = path.join(root, 'secrets');
+  const store = new SecretStore(dir, Date.now, path.join(root, 'asked'));
   const { file, askpass } = store.write(VALUE);
   assert.equal(path.dirname(file), store.dir);
+  assert.equal(store.dir, path.join(root, 'asked'));
+  assert.ok(path.relative(dir, file).startsWith('..'), 'not inside secrets/');
   if (!IS_WINDOWS) assert.equal(fs.statSync(store.dir).mode & 0o777, 0o700);
   if (!IS_WINDOWS) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(fs.readFileSync(file, 'utf8'), VALUE);
@@ -62,18 +66,76 @@ test('an answer goes to an owner-only file, with an askpass helper that prints i
   assert.notEqual(second.file, file, 'each answer gets a file of its own');
 });
 
-test('the sweep removes files older than a day and nothing else', () => {
-  const dir = tmpDir();
+// The answers folder is beside the data folder, not in it (config.ts
+// paths.answers): it's used only if it's this account's own folder, never
+// through a link, and where it can't be, answers go in secrets/asked.
+test("answers go in secrets/asked when the folder beside is a link or can't be made, and a link is never swept through", () => {
+  const root = tmpDir();
+  const secrets = path.join(root, 'secrets');
+  const elsewhere = path.join(root, 'elsewhere');
+  fs.mkdirSync(elsewhere);
+  const old = path.join(elsewhere, 'e'.repeat(32));
+  fs.writeFileSync(old, 'not an answer of ours');
+  const past = new Date(Date.now() - SECRET_TTL_MS - 60_000);
+  fs.utimesSync(old, past, past);
+  const mode = fs.statSync(elsewhere).mode;
+  const beside = path.join(root, '.asked-Threadbear');
+  fs.symlinkSync(elsewhere, beside, 'dir');
+  const store = new SecretStore(secrets, Date.now, beside);
+  assert.equal(store.dir, path.join(secrets, 'asked'));
+  const { file } = store.write(VALUE);
+  assert.equal(path.dirname(file), path.join(secrets, 'asked'));
+  assert.deepEqual(fs.readdirSync(elsewhere), ['e'.repeat(32)], 'nothing written through the link');
+  assert.equal(fs.statSync(elsewhere).mode, mode, 'not chmodded');
+  store.sweep();
+  assert.ok(fs.existsSync(old), 'nothing swept through the link');
+  const nowhere = new SecretStore(secrets, Date.now, path.join(root, 'missing', 'parent', '.asked-x'));
+  assert.equal(path.dirname(nowhere.write('x').file), path.join(secrets, 'asked'), "a folder that can't be made");
+});
+
+test('a folder of answers is used only while it is owner-only and not a link', () => {
+  const root = tmpDir();
+  const dir = path.join(root, '.asked-x');
+  assert.ok(ownFolder(dir, true));
+  if (!IS_WINDOWS) {
+    fs.chmodSync(dir, 0o770);
+    assert.ok(!ownFolder(dir, false), 'group can write it: not read or swept');
+    assert.ok(ownFolder(dir, true), 'made owner-only again before a write');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  }
+  const link = path.join(root, '.asked-y');
+  fs.symlinkSync(dir, link, 'dir');
+  assert.ok(!ownFolder(link, true) && !ownFolder(link, false));
+});
+
+test('the answers folder is beside the real data folder, named without its leading dots', () => {
+  const root = fs.realpathSync(tmpDir());
+  assert.equal(paths.answers(path.join(root, 'Threadbear')), path.join(root, '.asked-Threadbear'));
+  assert.equal(paths.answers(path.join(root, 'Threadbear') + path.sep), path.join(root, '.asked-Threadbear'));
+  assert.equal(paths.answers(path.join(root, '.threadbear')), path.join(root, '.asked-threadbear'));
+  const real = path.join(root, 'volume', 'Threadbear');
+  fs.mkdirSync(real, { recursive: true });
+  fs.symlinkSync(real, path.join(root, 'linked'), 'dir');
+  assert.equal(paths.answers(path.join(root, 'linked')), path.join(root, 'volume', '.asked-Threadbear'));
+  assert.equal(path.basename(paths.answers(path.parse(root).root)), '.asked-threadbear', 'a data folder at the root');
+});
+
+test('the sweep removes files older than a day and nothing else, in secrets/asked too, where answers went before', () => {
+  const root = tmpDir();
+  const dir = path.join(root, 'secrets');
   let now = Date.now();
-  const store = new SecretStore(dir, () => now);
+  const store = new SecretStore(dir, () => now, path.join(root, 'asked'));
+  const legacy = path.join(dir, 'asked', 'f'.repeat(32));
+  fs.mkdirSync(path.dirname(legacy), { recursive: true });
+  fs.writeFileSync(legacy, 'from before');
   const old = store.write('old');
   const stranger = path.join(store.dir, 'notes.txt');
   fs.writeFileSync(stranger, 'not ours');
   const past = new Date(now - SECRET_TTL_MS - 60_000);
-  for (const p of [old.file, old.askpass, stranger]) fs.utimesSync(p, past, past);
+  for (const p of [old.file, old.askpass, stranger, legacy]) fs.utimesSync(p, past, past);
   const fresh = store.write('fresh');
-  assert.equal(store.sweep(), 2);
-  assert.ok(!fs.existsSync(old.file) && !fs.existsSync(old.askpass));
+  assert.equal(store.sweep(), 3);
+  assert.ok(!fs.existsSync(old.file) && !fs.existsSync(old.askpass) && !fs.existsSync(legacy));
   assert.ok(fs.existsSync(fresh.file) && fs.existsSync(stranger));
   now += SECRET_TTL_MS + 60_000;
   assert.equal(store.sweep(), 2);

@@ -76,7 +76,7 @@ export function evaluateBorrowEligibility(input: BorrowEligibilityInput): Borrow
   return { kind: 'reclaim', why, scratch };
 }
 
-export type BorrowReclaimPhase =
+type BorrowReclaimPhase =
   | 'eligible'
   | 'scratchReset'
   | 'preChecked'

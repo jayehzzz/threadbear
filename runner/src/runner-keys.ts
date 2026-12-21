@@ -1,4 +1,4 @@
-// `tb runner add|list|logins|revoke|check|rotate-owner` (docs/protocol/keys.md, "Runner keys"): on the main
+// `tb runner add|list|logins|memory|revoke|check|rotate-owner` (docs/protocol/keys.md, "Runner keys"): on the main
 // Mac, whose secrets/convex-key is the owner key, makes a key for one other
 // runner. That key acts as its runner alone on the backend, so a second Mac
 // no longer holds a copy of the key that can do everything. Straight to the
@@ -32,7 +32,7 @@ type Flags = { ssh?: string; out?: string; id?: string; json?: boolean; finish?:
 // characters or escape sequences (which could rewrite the terminal), no
 // zero-width or direction marks, one line, cut short. Never put in a
 // command for Mike to run: rows are referred to by number instead.
-export function clean(s: unknown, max = 160): string {
+function clean(s: unknown, max = 160): string {
   const one = String(s ?? '')
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\u001b[@-_]/g, '')
@@ -135,7 +135,7 @@ export async function listDeployKeys(url: string, token: string | undefined, fet
 // (secrets/made-deploy-keys: setup's and the Convex panel's): the only ones
 // rotate-owner takes as this Mac's without Mike looking. A name alone,
 // hostname and all, says nothing about where copies of a key are.
-export function madeDeployKeys(home: string): Set<string> {
+function madeDeployKeys(home: string): Set<string> {
   try {
     return new Set(fs.readFileSync(path.join(home, 'secrets', 'made-deploy-keys'), 'utf8').split('\n').map((l) => l.trim()).filter(Boolean));
   } catch {
@@ -315,8 +315,9 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
     if (sub === 'add' && localOnly(url)) return fail(`This Mac's backend is on this Mac only (${url}, from setup --self-hosted --local), so another Mac can't reach it. To add one, move it somewhere the other Mac can reach first: ./threadbear setup --self-hosted --tailnet, or --self-hosted --url and --site-url (docs/self-hosting.md).`);
     if (sub === 'add') return await add(rest[0], f, call, deps.ssh ?? realSsh, print, fail, url, cfg.sync.runnerId, cfg.sync.site);
     if (sub === 'logins') return await logins(rest, f, call, print, fail);
+    if (sub === 'memory') return await memory(rest, f, call, print, fail, cfg.sync.runnerId);
     // After a rotation, what the old key could have left (auditCommand).
-    return fail('tb runner add <name> --ssh <host> | --out <file> [--id <runnerId>], tb runner list, tb runner logins [<runnerId> <provider:email>... | none], tb runner revoke <runnerId>, tb runner check [--ssh <host>], or tb runner rotate-owner [--finish].');
+    return fail('tb runner add <name> --ssh <host> | --out <file> [--id <runnerId>], tb runner list, tb runner logins [<runnerId> <provider:email>... | none], tb runner memory [<runnerId> on|off], tb runner revoke <runnerId>, tb runner check [--ssh <host>], or tb runner rotate-owner [--finish].');
   } catch (e) {
     return fail((e as Error).message);
   }
@@ -450,6 +451,33 @@ async function logins(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
   return 0;
 }
 
+// `tb runner memory`: which runners with a key of their own get this Mac's
+// memory (its rules and memory notes: the sharedMemory files and the memory
+// vault's), as the switch on each card in Settings > Runners sets it
+// (memory-access.ts; convex/sync.ts setRunnerMemoryAccess). The backend takes
+// only this Mac's word, and gives a runner the files only once it's `on`.
+// `off` also has that runner remove the copy it has, so it's how one never
+// chosen is cleared: the app's switch shows both as off.
+type MemoryRow = { runnerId: string; name: string; access: string };
+async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation', fn: string, a: Record<string, unknown>) => Promise<unknown>, print: (s: string) => void, fail: (s: string) => number, ownId: string | undefined): Promise<number> {
+  const [id, word, ...more] = rest;
+  if (id === undefined) {
+    const rows = ((await call('query', 'sync:listRunnerMemoryAccess', {})) ?? []) as MemoryRow[];
+    if (f.json) return print(JSON.stringify(rows, null, 2)), 0;
+    if (!rows.length) return print('No other runner with a key of its own has connected, so there is nobody to give memory to.'), 0;
+    const said = (a: string) => (a === 'on' ? 'on' : a === 'off' ? 'off' : 'not chosen (gets nothing, and keeps any copy it already has)');
+    for (const r of rows) print(`${clean(r.runnerId, 64)}  ${clean(r.name, 60)}  ${said(r.access)}`);
+    print("tb runner memory <runnerId> on gives that runner this Mac's rules and memory notes; off stops that and has it remove its copy.");
+    return 0;
+  }
+  if (!validRunnerId(id)) return fail(`${JSON.stringify(clean(id, 80))} isn't a runner id: tb runner memory lists them.`);
+  if (id === ownId) return fail(`${id} is this Mac's own runner id: the memory is its own already.`);
+  if ((word !== 'on' && word !== 'off') || more.length) return fail(`Say on or off: tb runner memory ${id} on.`);
+  await call('mutation', 'sync:setRunnerMemoryAccess', { runnerId: id, access: word });
+  print(word === 'on' ? `Runner ${id} gets this Mac's memory now, within a minute or so of its next check (with shared memory or the memory vault on there).` : `Runner ${id} gets none of this Mac's memory now, and removes the copy it has at its next check (files changed there since stay).`);
+  return 0;
+}
+
 const ROTATING = 'RUNNER_KEY_NEXT is set on the deployment, so two main keys work. Finish rotating with tb runner rotate-owner --finish (after restarting this runner on the new key).';
 
 async function listKeys(call: (kind: 'query' | 'mutation', fn: string, a: Record<string, unknown>) => Promise<unknown>) {
@@ -569,7 +597,7 @@ async function rotateOwner(home: string, key: string, f: Flags, call: (kind: 'qu
 // How recently a runner must have heartbeated for rotate-owner to count it
 // as still running on the main key. One not seen for longer is a Mac
 // that's gone (or a lost one, which rotating should cut off anyway).
-export const ON_MAIN_KEY_SEEN_MS = 30 * 24 * 60 * 60 * 1000;
+const ON_MAIN_KEY_SEEN_MS = 30 * 24 * 60 * 60 * 1000;
 const REVOKE_SLACK_MS = 2 * 60 * 1000; // two heartbeats
 
 // Runners other than this Mac's that rotating the main key would cut off:

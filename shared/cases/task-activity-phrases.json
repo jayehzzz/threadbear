@@ -1,0 +1,33 @@
+{
+  "about": "A task activity change in words, for the timeline in the task drawer: the runner writes a change as short parts joined by \" · \" (runner/src/task-activity.ts, listTaskChanges), and each app reads every part back as a phrase: a verb, maybe a highlighted value with its tone, and the rest (\"from To do\"). input is the body, expect the phrases in order. tone is status:<state>, priority:<level>, date or plain. Copies: desktop/core/src/task_activity.rs (phrases), ios/ThreadbearKit/Sources/ThreadbearKit/TaskActivityWords.swift, web/src/task-activity.ts.",
+  "platforms": ["desktop", "ios", "web"],
+  "cases": [
+    {"name":"a status move","input":"To do → Waiting","expect":[{"verb":"moved this to","value":"Waiting","tone":"status:waiting","rest":"from To do"}]},
+    {"name":"a status move is coloured by where it went","input":"Waiting → Done","expect":[{"verb":"moved this to","value":"Done","tone":"status:done","rest":"from Waiting"}]},
+    {"name":"a status move and a link","input":"In progress → Waiting · Linked thread","expect":[{"verb":"moved this to","value":"Waiting","tone":"status:waiting","rest":"from In progress"},{"verb":"linked a thread"}]},
+    {"name":"priority raised","input":"Linked thread · priority medium → high","expect":[{"verb":"linked a thread"},{"verb":"raised priority to","value":"High","tone":"priority:high","rest":"from Medium"}]},
+    {"name":"priority lowered","input":"priority high → low","expect":[{"verb":"lowered priority to","value":"Low","tone":"priority:low","rest":"from High"}]},
+    {"name":"priority set","input":"priority none → urgent","expect":[{"verb":"set priority to","value":"Urgent","tone":"priority:urgent"}]},
+    {"name":"priority cleared","input":"priority high → none","expect":[{"verb":"cleared the priority"}]},
+    {"name":"due date moved","input":"due 2026-12-14 → 2026-12-21","expect":[{"verb":"moved the due date to","value":"21 Dec","tone":"date","rest":"from 14 Dec"}]},
+    {"name":"due date set","input":"due none → 2026-01-05","expect":[{"verb":"set the due date to","value":"5 Jan","tone":"date"}]},
+    {"name":"due date with a time","input":"due none → 2026-03-09T09:00:00.000Z","expect":[{"verb":"set the due date to","value":"9 Mar","tone":"date"}]},
+    {"name":"due date cleared","input":"due 2026-01-05 → none","expect":[{"verb":"cleared the due date"}]},
+    {"name":"list moved","input":"list Backlog → Up next","expect":[{"verb":"moved this to","value":"Up next","tone":"plain","rest":"from Backlog"}]},
+    {"name":"list set","input":"list none → Milestone 1","expect":[{"verb":"put this in","value":"Milestone 1","tone":"plain"}]},
+    {"name":"list cleared","input":"list Backlog → none","expect":[{"verb":"took this off Backlog"}]},
+    {"name":"kind set","input":"kind none → bug","expect":[{"verb":"set the kind to","value":"bug","tone":"plain"}]},
+    {"name":"type changed","input":"type task → question","expect":[{"verb":"changed the type to","value":"question","tone":"plain","rest":"from task"}]},
+    {"name":"edits with no value","input":"Changed tags · Changed description · Changed order","expect":[{"verb":"changed the tags"},{"verb":"edited the description"},{"verb":"reordered this"}]},
+    {"name":"moved under another task","input":"Changed parent","expect":[{"verb":"moved this under another task"}]},
+    {"name":"unlinked","input":"Unlinked thread","expect":[{"verb":"unlinked a thread"}]},
+    {"name":"created","input":"Created Record a clip","expect":[{"verb":"created this"}]},
+    {"name":"renamed","input":"Renamed “Old” to “New name”","expect":[{"verb":"renamed this to “New name”"}]},
+    {"name":"given to someone","input":"Owner unassigned → Pat","expect":[{"verb":"gave this to","value":"Pat","tone":"plain","rest":"from unassigned"}]},
+    {"name":"given to you","input":"Owner Pat → you","expect":[{"verb":"gave this to","value":"you","tone":"plain","rest":"from Pat"}]},
+    {"name":"given to an agent","input":"Owner you → agent","expect":[{"verb":"gave this to","value":"an agent","tone":"plain","rest":"from you"}]},
+    {"name":"unassigned","input":"Owner Pat → unassigned","expect":[{"verb":"unassigned this"}]},
+    {"name":"an owner named like a state is not a status move","input":"Owner Done → Waiting","expect":[{"verb":"gave this to","value":"Waiting","tone":"plain","rest":"from Done"}]},
+    {"name":"anything else keeps the runner's words","input":"Something new","expect":[{"verb":"something new"}]}
+  ]
+}

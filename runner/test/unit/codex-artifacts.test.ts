@@ -287,3 +287,42 @@ test('in box mode, with no worker, the check reads in its own thread', async () 
   fs.writeFileSync(binary, 'altered');
   assert.equal(cold.check(folder, pins), false);
 });
+
+import { verifyCodexBundle } from '../../src/updates/codex-provenance.ts';
+import launcher from '../fixtures/codex/provenance.json' with { type: 'json' };
+import native from '../fixtures/codex/provenance-darwin-arm64.json' with { type: 'json' };
+
+test('real npm provenance binds the Codex tag, package and platform before any download runs', () => {
+  const version = '0.177.4';
+  assert.equal(verifyCodexBundle(launcher, version, 'launcher'), '95fa206d85fdb833c0c416c8b15c7545b918ab09a2dc8afc12d6393bfc9cdc2dbf970d30153f7580dc61e763efde30329958c6ebbb79c41c96126b37217eeba7');
+  assert.match(verifyCodexBundle(native, version, 'darwin-arm64'), /^[a-f0-9]{128}$/);
+  assert.throws(() => verifyCodexBundle(launcher, '0.177.5', 'launcher'));
+  assert.throws(() => verifyCodexBundle(native, version, 'launcher'));
+  assert.throws(() => verifyCodexBundle(native, version, 'linux-arm64'));
+  const changed = structuredClone(launcher);
+  changed.dsseEnvelope.payload = Buffer.from('{}').toString('base64');
+  assert.throws(() => verifyCodexBundle(changed, version, 'launcher'));
+  const unlogged = structuredClone(native);
+  unlogged.verificationMaterial.tlogEntries = [];
+  assert.throws(() => verifyCodexBundle(unlogged, version, 'darwin-arm64'));
+});
+
+test('a file read within a clock tick of its last change is re-read next time, not trusted from the cache', async (t) => {
+  // Linux stamps times from a coarse clock, so a same-size rewrite in the
+  // tick a read began in keeps the file's identity: that read isn't reused.
+  const { folder } = install();
+  const file = path.join(folder, ARCHIVES, 'launcher.tgz');
+  assert.equal((await digestArchive(file)).racy, true);
+  const later = Date.now() + 10_000;
+  t.mock.method(Date, 'now', () => later);
+  assert.equal((await digestArchive(file)).racy, false);
+});
+
+test('signed SHA-512 digests also protect reused archives and extracted files', () => {
+  const { folder, pins, binary } = install();
+  for (const target of Object.keys(pins)) pins[target] = crypto.createHash('sha512').update(fs.readFileSync(path.join(folder, ARCHIVES, target + '.tgz'))).digest('hex');
+  const integrity = new CodexIntegrity();
+  assert.equal(integrity.check(folder, pins), true);
+  fs.writeFileSync(binary, 'changed');
+  assert.equal(integrity.check(folder, pins), false);
+});

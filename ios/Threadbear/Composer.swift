@@ -74,16 +74,17 @@ struct Composer: View {
             DictationNotes(dictation: dictation)
                 .frame(maxWidth: .infinity, alignment: .leading)
             // What's typed (or Apple's dictation typing as it goes) stays in
-            // sight above the bar.
+            // sight above the drawer.
             if hearing, !text.isEmpty { field.disabled(sending) }
-            HStack(alignment: .bottom, spacing: 8) {
-                // While it's hearing, the whole box is the waveform and its
-                // stop, as squeezed beside the text it was too cramped to read
-                // (Mike, 7 Nov).
-                Group {
-                    if hearing {
-                        ComposerListeningBar(dictation: dictation)
-                    } else {
+            // While it's hearing, the whole bottom is the dictation drawer,
+            // Send and all: squeezed beside the text the bar was too cramped to
+            // read (Mike, 7 Nov), and its stop too small (18 Dec).
+            if hearing {
+                DictationDrawer(dictation: dictation)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                HStack(alignment: .bottom, spacing: 8) {
+                    Group {
                         if model.canSendPhotos {
                             PhotoMenu(words: words) {
                                 Image(systemName: "plus.circle")
@@ -96,49 +97,50 @@ struct Composer: View {
                             .accessibilityLabel(model.canSendVideos ? "Add a photo or video" : "Add a photo")
                         }
                         field
-                        // Grey like Add a photo, as only Send has the accent; red while listening.
+                        // Grey like Add a photo, as only Send has the accent.
                         DictateButton(text: $text, dictation: dictation, idleTint: .secondary) {
                             Image(systemName: "mic")
                                 .font(.system(size: 22))
                                 .frame(width: 30, height: 30)
                         }
                         .frame(minHeight: 30)
-                        .accessibilityLabel(dictation.isListening ? "Stop dictating" : "Dictate")
+                        .accessibilityLabel("Dictate")
                     }
-                }
-                // Nothing more in while it goes: the box empties when it lands,
-                // taking anything added meanwhile with it (Mike, 7 Nov).
-                .disabled(sending)
-                if let onStop, running, words.message.isEmpty, photos.isEmpty, adding == 0, !sending, !hearing {
-                    Button(action: onStop) {
-                        if stopping {
-                            ProgressView().frame(width: 30, height: 30)
-                        } else {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 30))
+                    // Nothing more in while it goes: the box empties when it lands,
+                    // taking anything added meanwhile with it (Mike, 7 Nov).
+                    .disabled(sending)
+                    if let onStop, running, words.message.isEmpty, photos.isEmpty, adding == 0, !sending, !hearing {
+                        Button(action: onStop) {
+                            if stopping {
+                                ProgressView().frame(width: 30, height: 30)
+                            } else {
+                                Image(systemName: "stop.circle.fill")
+                                    .font(.system(size: 30))
+                            }
                         }
-                    }
-                    // Once is enough: it's on its way until the turn stops.
-                    .disabled(stopping)
-                    .accessibilityLabel(stopping ? "Stopping" : "Stop")
-                } else {
-                    Button(action: send) {
-                        // Spinning until the backend has it: a photo can take a while
-                        // to go up on mobile data, and words alone wait on the server.
-                        if sending {
-                            ProgressView().frame(width: 30, height: 30)
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 30))
+                        // Once is enough: it's on its way until the turn stops.
+                        .disabled(stopping)
+                        .accessibilityLabel(stopping ? "Stopping" : "Stop")
+                    } else {
+                        Button(action: send) {
+                            // Spinning until the backend has it: a photo can take a while
+                            // to go up on mobile data, and words alone wait on the server.
+                            if sending {
+                                ProgressView().frame(width: 30, height: 30)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 30))
+                            }
                         }
+                        // Not with a photo still on its way, which would be left behind.
+                        // Nor with Whisper still to type out what was said.
+                        .disabled((words.message.isEmpty && photos.isEmpty) || sending || adding > 0 || dictation.holdsWords)
+                        .accessibilityLabel("Send")
                     }
-                    // Not with a photo still on its way, which would be left behind.
-                    // Nor with Whisper still to type out what was said.
-                    .disabled((words.message.isEmpty && photos.isEmpty) || sending || adding > 0 || dictation.holdsWords)
-                    .accessibilityLabel("Send")
                 }
             }
         }
+        .animation(.snappy(duration: 0.25), value: hearing)
         .padding(.horizontal)
         .padding(.vertical, 8)
         .background(.bar)
@@ -237,72 +239,5 @@ struct LinkChipButtons: View {
                 .accessibilityHint("Opens \(page.host() ?? "the page") in the browser")
             }
         }
-    }
-}
-
-/// The reply box while dictating: the waveform across the box, the time so
-/// far and a stop, or Whisper typing it out once stopped.
-private struct ComposerListeningBar: View {
-    let dictation: Dictation
-
-    var body: some View {
-        // Not a disabled button while typing out: that dims it past reading.
-        if dictation.isTranscribing {
-            HStack(spacing: 12) {
-                ProgressView()
-                Text("Typing it out").foregroundStyle(.secondary)
-                Spacer()
-            }
-            .modifier(BarShape())
-            .accessibilityElement(children: .combine)
-        } else {
-            Button { dictation.finish() } label: {
-                HStack(spacing: 12) {
-                    TimelineView(.periodic(from: .now, by: 1.0 / 15)) { context in
-                        HStack(spacing: 12) {
-                            Waveform(levels: dictation.level.shown)
-                            Text(elapsed(at: context.date)).monospacedDigit()
-                        }
-                    }
-                    Image(systemName: "stop.circle.fill").font(.system(size: 26))
-                }
-                .foregroundStyle(.red)
-                .modifier(BarShape())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Stop dictating")
-        }
-    }
-
-    private func elapsed(at now: Date) -> String {
-        let seconds = Int(now.timeIntervalSince(dictation.startedAt ?? now))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-}
-
-/// The bar's box, the same size and shape as the text box it stands in for.
-private struct BarShape: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
-            .frame(minHeight: 40)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-}
-
-/// The mic's last moments as bars spread across the width they're given.
-private struct Waveform: View {
-    let levels: [Float]
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 0) {
-            ForEach(Array(levels.enumerated()), id: \.offset) { index, value in
-                if index > 0 { Spacer(minLength: 2) }
-                Capsule().frame(width: 3, height: 3 + CGFloat(value) * 20)
-            }
-        }
-        .frame(maxWidth: .infinity, minHeight: 24)
-        .animation(.linear(duration: 1.0 / 15), value: levels)
     }
 }

@@ -85,7 +85,7 @@ export type Run = (cmd: string, args: string[], opts?: { env?: Record<string, st
 
 // In its own process group, so a deadline also stops what it started
 // (ssh-sk-helper, and the Touch ID prompt with it).
-export const runCommand: Run = (cmd, args, opts = {}) =>
+const runCommand: Run = (cmd, args, opts = {}) =>
   new Promise((resolve, reject) => {
     const group = process.platform !== 'win32';
     const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...opts.env }, detached: group });

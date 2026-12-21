@@ -230,6 +230,39 @@ pub(crate) fn open_in_chrome_profile(url: &str, directory: &str, cx: &mut App) {
     system_open(&web, cx);
 }
 
+/// A web page in a new tab of one of Chrome's windows, brought to the
+/// front, for a pick from "Open in Chrome ›": BrowserBear's extension in
+/// that window's profile opens it (`CHROME_OPEN_COMMAND`). Only a web
+/// address goes, as with a profile. If the window has closed since the menu
+/// opened, or BrowserBear can't, the page goes to the default browser. A
+/// scripted app asks too: its BrowserBear is the specs' stand-in, never the
+/// real one (`agent_browser::HOME`).
+pub(crate) fn open_in_chrome_window(url: &str, profile: &str, window: i64, cx: &mut App) {
+    let LinkKind::Web(web) = policy::link_kind(url) else {
+        open_web(url, cx);
+        return;
+    };
+    let profile = profile.to_owned();
+    cx.spawn(async move |cx| {
+        let page = web.clone();
+        let opened = cx
+            .background_executor()
+            .spawn(async move {
+                crate::agent_browser::ask_once(
+                    threadbear_core::reply_links::CHROME_OPEN_COMMAND,
+                    serde_json::json!({ "profile": profile, "windowId": window, "url": page }),
+                    std::time::Duration::from_secs(5),
+                )
+                .is_ok()
+            })
+            .await;
+        if !opened {
+            cx.update(|cx| system_open(&web, cx));
+        }
+    })
+    .detach();
+}
+
 /// The running Chrome's bundle, if there is one.
 #[cfg(target_os = "macos")]
 fn running_chrome() -> Option<String> {

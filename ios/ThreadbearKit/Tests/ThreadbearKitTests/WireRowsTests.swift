@@ -170,6 +170,13 @@ import Testing
         put(&f, "looseEnds", list(t.looseEnds) { (e: PhoneLooseEnd) -> [String: JSONValue] in
             ["kind": .string(e.kind), "text": .string(e.text), "threadId": s(e.threadId), "at": s(e.at)]
         })
+        if let d = t.doneTasks {
+            var x: [String: JSONValue] = [:]
+            put(&x, "closes", list(d.closes) { (c: PhoneDoneTasks.Close) -> [String: JSONValue] in
+                ["taskId": .string(c.taskId), "number": n(c.number), "title": .string(c.title), "on": .bool(c.on)]
+            })
+            put(&f, "doneTasks", x)
+        }
         if let r = t.review {
             var x: [String: JSONValue] = ["reviewer": .string(r.reviewer), "passed": .bool(r.passed), "rounds": n(r.rounds)]
             put(&x, "findings", list(r.findings) { (g: PhoneReviewFinding) -> [String: JSONValue] in

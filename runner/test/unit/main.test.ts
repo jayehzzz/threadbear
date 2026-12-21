@@ -15,7 +15,7 @@ import { nullLogger } from '../../src/log.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { checkStateFile } from '../../src/schedule-check.ts';
 import { Scheduler } from '../../src/schedules.ts';
-import { patiently } from '../helpers/patience.ts';
+import { PATIENCE_MS, patiently } from '../helpers/patience.ts';
 import { appRestartsPath } from '../../src/app-restarts.ts';
 
 const RUNNER_DIR = path.join(import.meta.dirname, '..', '..');
@@ -120,6 +120,39 @@ test('a thread waiting on an app restart gets its summary while the runner start
   }
 });
 
+async function connectOwner(port: number, token: string): Promise<RunnerClient> {
+  // Under load the runner's peer process lookup can time out and close with
+  // 4503 ("try again"); retry until PATIENCE_MS as error-restart.test.ts does.
+  const end = Date.now() + PATIENCE_MS;
+  for (;;) {
+    let client: RunnerClient | undefined;
+    try {
+      client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+      await client.call('hello', { client: 'test', version: '1' });
+      return client;
+    } catch (e) {
+      const closing = /^connection not open \(state [23]\)/.test(e instanceof Error ? e.message : '');
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const code =
+        client?.closeInfo?.code ??
+        (closing && client
+          ? (
+              await Promise.race([
+                client.waitClosed(),
+                new Promise<undefined>((r) => {
+                  timer = setTimeout(() => r(undefined), 500);
+                  timer.unref();
+                }),
+              ]).finally(() => clearTimeout(timer))
+            )?.code
+          : undefined);
+      client?.close();
+      if ((code !== 4503 && !/\(4503\)/.test(String(e))) || Date.now() > end) throw e;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+}
+
 for (const createdAway of [false, true]) test(`the production scheduler runs a draining thread's check in its approved folder (created ${createdAway ? 'after' : 'before'} handover)`, async () => {
   const home = tmpDir();
   const cwd = fs.realpathSync(tmpDir());
@@ -155,13 +188,16 @@ for (const createdAway of [false, true]) test(`the production scheduler runs a d
   let client: RunnerClient | undefined;
   try {
     const port = await primary.listening;
-    client = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+    client = await connectOwner(port, token);
     const { threads } = await client.call('threads.list', { include: ['inbox'] });
     assert.equal(threads.find((t: { id: string }) => t.id === thread.id)?.onOldRunner, true, fs.readFileSync(path.join(home, 'runner.log'), 'utf8'));
     schedule ??= (await client.call('schedules.create', params)).schedule;
     assert.ok(schedule, 'the primary returned the schedule');
     const state = checkStateFile(home, schedule.id);
-    await patiently(() => fs.existsSync(state));
+    // A check put off ('later': the thread's folder not known here yet, as
+    // the handover settles) waits for the scheduler's next 30 s tick, so on a
+    // loaded box one PATIENCE_MS can run out across two of them (Dec 2026).
+    await patiently(() => fs.existsSync(state), 20, 3 * PATIENCE_MS);
     assert.equal(fs.readFileSync(state, 'utf8').trim(), cwd, primary.out());
     const saved = new PatchTrust({ file: path.join(home, 'patch-trust.json') });
     assert.equal(saved.checkApproved(check, cwd).approved, true);

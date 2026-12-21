@@ -8,10 +8,10 @@ import path from 'node:path';
 import { readJsonSync } from '../fsutil.ts';
 import { VERSION_RE, type Exec, type FetchText } from './exec.ts';
 
-export const CLAUDE_RELEASES = 'https://downloads.claude.ai/claude-code-releases';
+const CLAUDE_RELEASES = 'https://downloads.claude.ai/claude-code-releases';
 // What `claude update` prints, exiting 0, when another Claude holds the
 // installer's lock. Nothing changed; try again later.
-export const CLAUDE_LOCKED = /Another Claude process \(PID \d+\) is currently running/i;
+const CLAUDE_LOCKED = /Another Claude process \(PID \d+\) is currently running/i;
 
 // The version new sessions start: the link's target, or `claude --version`
 // for an install that isn't a link. Undefined when there's no claude.

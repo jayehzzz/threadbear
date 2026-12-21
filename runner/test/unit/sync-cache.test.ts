@@ -1301,7 +1301,6 @@ test('THREAD_DOC_SHAPE preserves every populated top-level and nested field, and
     keywords: 'sync convex',
     archivedAt: '2026-11-30T01:00:00.000Z',
     starredAt: '2026-11-30T00:30:00.000Z',
-    coordinatorProjectId: 'p1',
     costUsd: 1.25,
     projects: [{ id: 'p1', title: 'Threadbear' }],
     working: 'Testing',

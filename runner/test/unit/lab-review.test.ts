@@ -26,7 +26,7 @@ function setup(o: { on?: boolean; accounts?: typeof ACCOUNTS; cfg?: Record<strin
 
 // Ten lines of code changed in one file, as the CLI reports an edit.
 function codeDiff(file = 'src/app.ts', lines = 10) {
-  return { type: 'edit.diff', itemId: `d-${file}`, path: file, hunks: [{ oldStart: 1, oldLines: lines / 2, newStart: 1, newLines: lines / 2, lines: [...Array(lines / 2)].flatMap((_, i) => [`-old ${i}`, `+new ${i}`]) }] };
+  return { type: 'edit.diff' as const, itemId: `d-${file}`, path: file, hunks: [{ oldStart: 1, oldLines: lines / 2, newStart: 1, newLines: lines / 2, lines: [...Array(lines / 2)].flatMap((_, i) => [`-old ${i}`, `+new ${i}`]) }] };
 }
 
 // A turn in a thread: Alex's message (or none), the edits, end_turn and a reply.
@@ -85,7 +85,7 @@ test('labReview: a Claude code change is reviewed on Codex, then the thread wake
   // review thread is put away.
   const rs = h.codex.sessions.find((s) => s.opts.threadId === reviewId)!;
   rs.init();
-  turn(h, reviewId, { session: rs, reply: 'src/app.ts:3 drops the session on refresh.' });
+  turn(h, reviewId, { session: rs, input: { needs: 'nothing', findings: FINDINGS }, reply: 'src/app.ts:3 drops the session on refresh.' });
   const woke = h.runner.get(id);
   assert.equal(woke.snoozedUntil, undefined);
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1);
@@ -118,7 +118,7 @@ test('labReview: at most LAB_REVIEW_ROUNDS reviews until Alex writes again', () 
     if (!w) return false;
     const rs = h.codex.sessions.find((s) => s.opts.threadId === w.threadId)!;
     rs.init();
-    turn(h, w.threadId, { session: rs, reply: 'One more issue.' });
+    turn(h, w.threadId, { session: rs, input: { needs: 'nothing', findings: [{ claim: 'One more issue.' }] }, reply: 'One more issue.' });
     return true;
   };
   turn(h, id, { diffs: [codeDiff()] });
@@ -529,7 +529,7 @@ test('labReview: a scheduled run that woke an archived thread goes back once its
   const reviewId = t.waitingOn![0].threadId;
   const rs = h.codex.sessions.find((x) => x.opts.threadId === reviewId)!;
   rs.init();
-  turn(h, reviewId, { session: rs, reply: 'Nothing wrong with it.' });
+  turn(h, reviewId, { session: rs, input: { needs: 'nothing', findings: [] }, reply: 'Nothing wrong with it.' });
   // It wakes with the findings, deals with them and has nothing for Alex.
   turn(h, id, { reply: 'The review found nothing.' });
   t = h.runner.get(id);
@@ -624,17 +624,170 @@ test('labReview: findings only disputed or left get no further round, and Alex w
   assert.equal(t.labReview?.findings.length, 0, 'a new ask starts a new ledger');
 });
 
-test('labReview: a reviewer that gives no verdict still wakes the agent with its reply, and nothing is enforced', () => {
+test('labReview: one reminder in the same thread can recover an explicit pass', () => {
   const h = setup();
   const id = start(h);
   turn(h, id, { diffs: [codeDiff()] });
-  finishReview(h, id, { needs: 'nothing' }, 'src/app.ts:3 drops the session.');
+  const { reviewId, rs } = reviewSession(h, id);
+  rs.result();
+  assert.equal(reviewsOf(h, id)[0]?.threadId, reviewId);
+  const reminder = h.events(reviewId).filter(e => e.type === 'user.message').at(-1);
+  assert.equal(reminder.origin, 'runner');
+  assert.match(reminder.text, /end_turn.*findings/);
+  turn(h, reviewId, { input: { needs: 'nothing', findings: [] } });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  assert.equal(h.runner.threads.get(id)!.rec.labReview?.passed, true);
+  assert.equal(h.runner.threads.size, 2);
+});
+
+test('labReview: one backup at most, even if silent or out of usage with a third login available', () => {
+  for (const end of ['silent', 'limit', 'findings', 'archived', 'reminder limit']) {
+    const h = withOpenCode(setup({ accounts: [...withCodex(), OPENCODE], cfg: { labReviewers: [{ provider: 'opencode' }, { provider: 'codex' }] } }));
+    const id = start(h);
+    turn(h, id, { diffs: [codeDiff()] });
+    const first = reviewSession(h, id);
+    first.rs.text('r1', 'Check refresh handling.');
+    first.rs.result();
+    assert.equal(reviewsOf(h, id)[0]?.threadId, first.reviewId);
+    if (end === 'reminder limit') first.rs.result('failed', undefined, 'out of usage', { errorKind: 'usageLimit' });
+    else first.rs.result();
+    const backup = reviewSession(h, id);
+    assert.equal(h.runner.get(backup.reviewId).accountId, 'codex-main');
+    assert.ok(h.runner.get(first.reviewId).archivedAt);
+    assert.match(h.events(backup.reviewId).find(e => e.type === 'user.message').text, /\+new 0/);
+    if (end === 'limit') backup.rs.result('failed', undefined, 'out of usage', { errorKind: 'usageLimit' });
+    else if (end === 'archived') h.runner.update({ threadId: backup.reviewId, archived: true });
+    else if (end === 'findings') turn(h, backup.reviewId, { input: { needs: 'nothing', findings: FINDINGS } });
+    else backup.rs.result();
+    assert.equal(h.runner.get(id).snoozedUntil, undefined);
+    assert.equal(h.runner.threads.size, 3);
+    assert.ok(h.runner.get(backup.reviewId).archivedAt);
+    const ledger = h.runner.threads.get(id)!.rec.labReview!;
+    assert.equal(ledger.rounds, 1);
+    assert.equal(ledger.passed, false);
+    const msg = h.events(id).filter(e => e.type === 'user.message').at(-1).text;
+    assert.ok(msg.includes(first.reviewId.slice(0, 8)));
+    assert.match(msg, /Check refresh handling/);
+    if (end === 'findings') assert.equal(ledger.findings.length, FINDINGS.length);
+    else {
+      assert.equal(ledger.unstructured, true);
+      assert.match(msg, /no verdict/i);
+      assert.doesNotMatch(msg, /found nothing/);
+    }
+  }
+});
+
+test('labReview: no eligible backup still wakes the agent with the first reply, and nothing is enforced', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const first = finishReview(h, id, { needs: 'nothing' }, 'src/app.ts:3 drops the session.');
+  for (const account of ['claude-main', 'claude-3']) h.runner.noteRanDry(account);
+  assert.equal(reviewsOf(h, id)[0]?.threadId, first);
+  reviewSession(h, id).rs.result();
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
   assert.match(msg, /drops the session/);
   assert.doesNotMatch(msg, /"outcome"/);
   assert.equal(h.runner.reviewOwes(id), undefined);
   turn(h, id, {});
   assert.equal(lastCard(h, id).review.unstructured, true);
+});
+
+test('labReview: a reminder held by a folder check survives a restart and an archive request', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  const reviewer = h.runner.threads.get(reviewId)!;
+  const looks = h.runner as unknown as { needsPreLook(st: unknown): boolean; startPreLook(): void };
+  looks.needsPreLook = st => st === reviewer;
+  looks.startPreLook = () => {};
+  turn(h, reviewId, { session: rs, input: { needs: 'nothing', archive: true } });
+  assert.equal(reviewer.rec.archivedAt, undefined);
+  assert.equal(reviewer.rec.queue.length, 1);
+  h.runner.flush();
+  const next = h.restart();
+  assert.match(next.events(reviewId).filter(e => e.type === 'user.message').at(-1).text, /Your review finished without a verdict/);
+  assert.equal(next.runner.threads.get(reviewId)!.rec.queue.length, 0);
+});
+
+test('labReview: a Codex reviewer held for outside content never queues a blocked reminder', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  h.runner.threads.get(reviewId)!.rec.outside = { source: 'email', since: '2026-12-15T01:00:00Z' };
+  rs.result();
+  assert.ok(h.runner.threads.get(reviewId)!.rec.finished);
+  assert.equal(h.runner.threads.get(reviewId)!.rec.reviewReminder, undefined);
+});
+
+test('labReview: a queued reminder does not follow a move, Stop or an archive', () => {
+  for (const action of ['move', 'stop', 'archive']) {
+    const h = setup();
+    const id = start(h);
+    turn(h, id, { diffs: [codeDiff()] });
+    const { reviewId, rs } = reviewSession(h, id);
+    const reviewer = h.runner.threads.get(reviewId)!;
+    const looks = h.runner as unknown as { needsPreLook(st: unknown): boolean; startPreLook(): void };
+    looks.needsPreLook = st => st === reviewer;
+    looks.startPreLook = () => {};
+    rs.text('r1', 'Check the refresh path.');
+    rs.result();
+    assert.equal(reviewer.rec.queue.length, 1);
+    if (action === 'stop') h.runner.interrupt(reviewId, { byMike: true });
+    else if (action === 'archive') h.runner.update({ threadId: reviewId, archived: true });
+    else reviewer.rec.cwd = tmpDir();
+    looks.needsPreLook = () => false;
+    if (action !== 'archive') h.runner.kickQueue(reviewer);
+    assert.equal(h.events(reviewId).filter(e => e.type === 'user.message').length, 1);
+    if (action !== 'stop') {
+      assert.equal(h.runner.threads.get(id)!.rec.labReview?.unstructured, true);
+      assert.match(h.events(id).filter(e => e.type === 'user.message').at(-1).text, /Check the refresh path/);
+    }
+  }
+});
+
+test('labReview: a moved reviewer gets no reminder about the old checkout', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  h.runner.threads.get(reviewId)!.rec.cwd = tmpDir();
+  rs.result();
+  assert.equal(h.events(reviewId).filter(e => e.type === 'user.message').length, 1);
+  assert.equal(h.runner.threads.get(id)!.rec.labReview?.unstructured, true);
+});
+
+test('labReview: a reviewer that made an edit returns its warning without a reminder', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  rs.out({ kind: 'event', event: codeDiff('review-edit.ts') });
+  rs.result();
+  assert.equal(h.events(reviewId).filter(e => e.type === 'user.message').length, 1);
+  assert.match(h.events(id).filter(e => e.type === 'user.message').at(-1).text, /review-edit\.ts/);
+});
+
+test('labReview panel: a missing verdict keeps the other findings and never counts as a pass', () => {
+  const h = setup({ cfg: { ...PANEL } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 200)] });
+  const [silent, other] = reviewsOf(h, id);
+  finishOne(h, other.threadId, { needs: 'nothing', findings: FINDINGS });
+  for (const account of ['claude-main', 'claude-3']) h.runner.noteRanDry(account);
+  finishOne(h, silent.threadId, { needs: 'nothing' }, 'Check the first reply.');
+  assert.ok(h.runner.get(id).snoozedUntil);
+  h.codex.sessions.find(s => s.opts.threadId === silent.threadId)!.result();
+  const ledger = h.runner.threads.get(id)!.rec.labReview!;
+  assert.equal(ledger.unstructured, true);
+  assert.equal(ledger.passed, false);
+  assert.equal(ledger.findings.length, FINDINGS.length);
+  const msg = h.events(id).filter(e => e.type === 'user.message').at(-1).text;
+  assert.match(msg, /gave no verdict/);
+  assert.match(msg, /Check the first reply/);
+  assert.match(msg, /Drops the session/);
 });
 
 test('labReview: fixes in the last round are marked as unchecked on the card', () => {
@@ -729,6 +882,8 @@ test("labReview: a reviewer's later turn without a verdict doesn't stand on its 
   const rs = h.codex.sessions.find((s) => s.opts.threadId === reviewId)!;
   rs.init();
   turn(h, reviewId, { session: rs, reply: 'The tests I left running failed: src/app.ts:3 throws.', input: { needs: 'nothing' } });
+  assert.equal(rec.reviewVerdict, undefined);
+  turn(h, reviewId, { session: rs, input: { needs: 'nothing', findings: FINDINGS } });
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
   assert.doesNotMatch(msg, /found nothing that holds up/);
   assert.match(msg, /throws/);
@@ -921,6 +1076,8 @@ test('labReview: a review that ends without end_turn still wakes the agent with 
   const { reviewId, rs } = reviewSession(h, id);
   rs.text('r1', 'peek.css:2 leaves a gap under the sheet.');
   rs.result();
+  assert.ok(h.runner.get(id).snoozedUntil);
+  turn(h, reviewId, { session: rs, input: { needs: 'nothing', findings: [{ claim: 'Layout gap.' }] } });
   assert.equal(h.runner.get(id).snoozedUntil, undefined, 'awake');
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
   assert.match(msg, /peek\.css:2 leaves a gap/);
@@ -961,7 +1118,11 @@ test('labReview: a pass given earlier does not stand for a review turn that ends
     h.runner.threads.get(reviewId)!.rec.reviewVerdict = { findings: [] };
     rs.text('r1', 'The tests failed: src/app.ts:3 drops the session.');
     if (end === 'failed') rs.result('failed', undefined, 'the model returned an error');
-    else rs.result();
+    else {
+      rs.result();
+      assert.equal(h.runner.threads.get(reviewId)!.rec.reviewVerdict, undefined);
+      turn(h, reviewId, { session: rs, input: { needs: 'nothing', findings: FINDINGS } });
+    }
     const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
     assert.doesNotMatch(msg, /found nothing that holds up/, end);
     assert.match(msg, /drops the session/, end);
@@ -1037,7 +1198,7 @@ test('labReview: a reviewer out of usage hands the round to the next lab at once
   // Codex's review comes back as any review does.
   const rs = h.codex.sessions.find((s) => s.opts.threadId === nextId)!;
   rs.init();
-  turn(h, nextId, { session: rs, reply: 'src/app.ts:3 drops the session on refresh.' });
+  turn(h, nextId, { session: rs, input: { needs: 'nothing', findings: FINDINGS }, reply: 'src/app.ts:3 drops the session on refresh.' });
   assert.equal(h.runner.get(id).snoozedUntil, undefined);
   const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
   assert.match(msg, /Codex reviewed the change/);
@@ -1132,6 +1293,23 @@ test('labReview: a review that hibernates for something it asked for is not fini
   turn(h, reviewId, { session: rs, input: { needs: 'nothing', snooze: '2h' }, reply: 'Waiting on CI.' });
   assert.ok(h.runner.get(id).snoozedUntil, 'the reviewed thread still waits');
   assert.equal(h.runner.get(reviewId).archivedAt, undefined);
+});
+
+test('labReview: a silent reviewer handed over after its parent gets its reminder on the new runner', async () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  const handed: string[] = [];
+  await h.runner.beginDrain([reviewId], { onHandedOver: x => handed.push(x) });
+  rs.result();
+  await tick();
+  assert.deepEqual(handed, [reviewId]);
+  const next = h.restart();
+  next.runner.reconcileWaits();
+  assert.equal(reviewsOf(next, id)[0]?.threadId, reviewId);
+  assert.equal(next.runner.get(reviewId).archivedAt, undefined);
+  assert.match(next.events(reviewId).filter(e => e.type === 'user.message').at(-1).text, /Your review finished without a verdict/);
 });
 
 test('labReview: a review that fails on a runner handing over still releases the thread it reviews', () => {
@@ -1353,6 +1531,25 @@ test('labReview panel: a model OpenCode reaches for another lab is named by that
 });
 
 // From Codex's and Gemini's review of the panel (19 Nov 2026).
+
+test('labReview panel: reopening a reviewer cannot backfill a missing verdict', () => {
+  const h = setup({ cfg: { ...PANEL } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 200)] });
+  const [a, b] = reviewsOf(h, id).map(w => w.threadId);
+  for (const account of ['claude-main', 'claude-3']) h.runner.noteRanDry(account);
+  finishOne(h, a, { needs: 'nothing' });
+  h.codex.sessions.find(s => s.opts.threadId === a)!.result();
+  assert.ok(h.runner.get(a).archivedAt);
+  // An older runner saved the finished wait without a verdict field.
+  delete h.runner.threads.get(id)!.rec.pendingReview!.find(w => w.threadId === a)!.done!.verdict;
+  h.clock.advance(1000);
+  turn(h, a, { text: 'Check something else', input: { needs: 'nothing', findings: [] } });
+  finishOne(h, b, { needs: 'nothing', findings: [] });
+  const ledger = h.runner.threads.get(id)!.rec.labReview!;
+  assert.equal(ledger.passed, false);
+  assert.equal(ledger.unstructured, true);
+});
 
 test('labReview panel: a reviewer done while the others work is put away at once', () => {
   const h = setup({ cfg: { ...PANEL } });

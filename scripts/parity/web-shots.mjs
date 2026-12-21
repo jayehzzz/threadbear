@@ -51,8 +51,11 @@ try {
     let missing = t.shows;
     const until = Date.now() + 20000;
     while (Date.now() < until) {
-      const { result } = await cdp.send('Runtime.evaluate', { expression: 'document.body ? document.body.innerText : ""', returnByValue: true });
-      missing = t.shows.filter((w) => !String(result.value).includes(w));
+      // A card of several asks may show one at a time (web/src/ask-pager.ts,
+      // as the Mac does): read every page, then go back to the first for the
+      // picture. The Mac's check reads the card's data, so sees them all too.
+      const text = await allPages(cdp);
+      missing = t.shows.filter((w) => !text.includes(w));
       if (!missing.length) break;
       await new Promise((r) => setTimeout(r, 500));
     }
@@ -73,6 +76,24 @@ try {
   try {
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   } catch {}
+}
+
+// The page's text, with each page of a paged asks card in it.
+async function allPages(cdp) {
+  const read = async (expression) => (await cdp.send('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+  let text = String(await read('document.body ? document.body.innerText : ""'));
+  let turned = 0;
+  for (; turned < 20; turned++) {
+    const clicked = await read(`(() => { const b = document.querySelector('button[aria-label="Next ask"]'); if (!b || b.disabled) return false; b.click(); return true; })()`);
+    if (!clicked) break;
+    await new Promise((r) => setTimeout(r, 150));
+    text += '\n' + String(await read('document.body.innerText'));
+  }
+  for (let i = 0; i < turned; i++) {
+    await read(`document.querySelector('button[aria-label="Previous ask"]')?.click()`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return text;
 }
 
 async function waitFor(get, ms, what) {

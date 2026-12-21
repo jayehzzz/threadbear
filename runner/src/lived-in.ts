@@ -82,7 +82,7 @@ function inside(dir: string, parent: string): boolean {
 }
 
 // The slot folders under `threads` that hold one of `folders`.
-export function slotsLivedIn(threads: string, folders: string[]): string[] {
+function slotsLivedIn(threads: string, folders: string[]): string[] {
   const forms = [...new Set([path.resolve(threads), realPath(path.resolve(threads))])];
   const out = new Set<string>();
   for (const f of folders) {

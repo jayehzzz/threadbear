@@ -11,7 +11,7 @@ export function firstSince(at: number): number {
   return at - CHANGES_MARGIN_MS;
 }
 
-export function sortInbox<R extends InboxRow>(rows: Iterable<R>): R[] {
+function sortInbox<R extends InboxRow>(rows: Iterable<R>): R[] {
   return [...rows].sort((a, b) => b.lastActivityMs - a.lastActivityMs);
 }
 

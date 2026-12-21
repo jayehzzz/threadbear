@@ -38,13 +38,14 @@ Feature: A project's own tasks and open questions
     And the project's Tasks say 6 open
 
   @projects.tasks @highlights.projects
-  Scenario: A thread in the project shows its questions and tasks in Highlights, and All opens the page
+  Scenario: Highlights shows project questions and tasks, and All opens the project’s Tasks view
     When I open the thread "Rename the Settings tabs"
     Then the project brief for "Threadbear" lists the question "Pick a sidebar layout for tasks" first
     And the project brief for "Threadbear" lists the task "Relay keys"
     And the project brief for "Threadbear" counts 5 open tasks
     When I press the control "Open Threadbear's tasks"
     Then the project page "Threadbear" is open
+    And the project's subview is "tasks"
     And the project's Tasks say 5 open
 
   @projects.tasks @highlights.projects

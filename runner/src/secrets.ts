@@ -1,5 +1,5 @@
 // Secrets an agent asks Mike for (docs/protocol/threads.md, "Secrets"): where an
-// answer is written, the askpass helper beside it, the 24-hour sweep, and
+// answer is written (its own folder, outside secrets/: config.ts paths.answers), the askpass helper beside it, the 24-hour sweep, and
 // the key pair the phone seals its answers to. The value lives only in the
 // file: nothing here logs it, and errors never include it.
 import crypto from 'node:crypto';
@@ -10,9 +10,6 @@ import { pipeline } from 'node:stream/promises';
 export const SECRET_TTL_MS = 24 * 60 * 60 * 1000;
 export const SECRET_TIMEOUT_DEFAULT_MIN = 10;
 export const SECRET_TIMEOUT_MAX_MIN = 60;
-// What the card says the value is for, so it can't promise more than the
-// file delivers: the agent's commands can read it.
-export const SECRET_PRIVACY_NOTE = "Kept out of chat, in a private file this agent's commands can read for 24 hours";
 
 const FILE_NAME = /^[0-9a-f]{32}(\.askpass)?$/;
 const KEY_FILE = 'secret-box.key';
@@ -28,29 +25,68 @@ export type SecretFiles = { file: string; askpass: string };
 export class SecretStore {
   private key?: crypto.KeyObject;
   private sweepTimer?: NodeJS.Timeout;
+  // Which thread each answer was for, in memory only: connectors.saveClient
+  // takes only the calling thread's own answers (shared-connectors.ts).
+  private owners = new Map<string, string>();
 
   private readonly secretsDir: string;
+  private readonly answersDir: string;
+  private writeBeside = true;
   private readonly now: () => number;
   // Told each answer as it's written, in memory only: the runner masks it from
   // what goes to Convex from this moment (src/secret-values.ts).
   onWritten?: (value: string) => void;
 
-  constructor(secretsDir: string, now: () => number = Date.now) {
+  // Answers go in `answersDir`, the runner's paths.answers. Before 18 Dec
+  // 2026 they went in secrets/asked, where a thread below Full access was
+  // refused them with the rest of that folder; that one is still swept
+  // until its last answers go, and it's where answers go when `answersDir`
+  // can't be this runner's own folder (ownFolder). Left out (tests that
+  // only need the key), answers stay in secrets/asked.
+  constructor(secretsDir: string, now: () => number = Date.now, answersDir: string = path.join(secretsDir, ASKED_DIR)) {
     this.secretsDir = secretsDir;
+    this.answersDir = answersDir;
     this.now = now;
   }
 
-  get dir(): string {
+  private get legacyDir(): string {
     return path.join(this.secretsDir, ASKED_DIR);
+  }
+
+  // Where answers go: `answersDir` if it is, or can be made (`make`), this
+  // runner's own folder; else secrets/asked, where a thread below Full
+  // access can't use them but nothing else can reach them either.
+  private pick(make: boolean): string {
+    return this.writeBeside && this.answersDir !== this.legacyDir && ownFolder(this.answersDir, make) ? this.answersDir : this.legacyDir;
+  }
+
+  get dir(): string {
+    return this.pick(false);
+  }
+
+  // New answers stay in secrets/asked from now on: the folder beside couldn't
+  // be made private (Windows, main.ts). Ones from before are still swept.
+  keepInSecrets(): void {
+    this.writeBeside = false;
+  }
+
+  // Both folders an answer of this runner's can be in, for reading one
+  // back (connectors' saveClient): the one it was written to may not be
+  // the one answers would go to now.
+  dirs(): string[] {
+    return [...new Set([this.pick(false), this.legacyDir])];
   }
 
   // Writes an answer to a new owner-only file and its askpass helper.
   // `wx` never follows or replaces an existing path.
-  write(value: string): SecretFiles {
-    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(this.dir, 0o700);
+  write(value: string, owner?: string): SecretFiles {
+    const dir = this.pick(true);
+    if (dir === this.legacyDir) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(dir, 0o700);
+    }
     const name = crypto.randomBytes(16).toString('hex');
-    const file = path.join(this.dir, name);
+    const file = path.join(dir, name);
     const askpass = `${file}.askpass`;
     this.onWritten?.(value);
     fs.writeFileSync(file, value, { flag: 'wx', mode: 0o600 });
@@ -62,24 +98,47 @@ export class SecretStore {
       fs.rmSync(file, { force: true });
       throw e;
     }
+    if (owner) this.owners.set(name, owner);
     return { file, askpass };
   }
 
-  // Removes files older than a day. Returns how many went.
+  // The thread an answer file (its name) was written for, if this runner
+  // wrote it since it started.
+  ownerOf(name: string): string | undefined {
+    return this.owners.get(name);
+  }
+
+  // An answer that was used up and deleted.
+  forget(name: string): void {
+    this.owners.delete(name);
+  }
+
+  // Removes files older than a day, here and in the old folder. Returns how
+  // many went.
   sweep(): number {
+    let removed = 0;
+    // Only a folder that's this runner's own: never through a link to
+    // somewhere else, or in a folder another account made.
+    if (this.answersDir !== this.legacyDir && ownFolder(this.answersDir, false)) removed += this.sweepDir(this.answersDir);
+    removed += this.sweepDir(this.legacyDir);
+    return removed;
+  }
+
+  private sweepDir(dir: string): number {
     let names: string[];
     try {
-      names = fs.readdirSync(this.dir);
+      names = fs.readdirSync(dir);
     } catch {
       return 0;
     }
     let removed = 0;
     for (const name of names) {
       if (!FILE_NAME.test(name)) continue;
-      const p = path.join(this.dir, name);
+      const p = path.join(dir, name);
       try {
         if (this.now() - fs.statSync(p).mtimeMs <= SECRET_TTL_MS) continue;
         fs.rmSync(p, { force: true });
+        this.owners.delete(name);
         removed++;
       } catch {
         // gone already
@@ -164,6 +223,44 @@ export class SecretStore {
 
 }
 
+// Whether `dir` is a folder of this account's own, not a link (made, owner
+// only, when `make` and it isn't there). Answers sit beside the data folder
+// (config.ts paths.answers), where a link or a folder someone else made
+// could be waiting: mkdir and chmod would follow the one, and the other
+// would let its owner read them (Gemini's review, 18 Dec 2026). False
+// whenever it can't be made (a parent only root can write, as with
+// /var/lib/threadbear), so answers go in secrets/asked instead.
+export function ownFolder(dir: string, make: boolean): boolean {
+  if (make) {
+    try {
+      fs.mkdirSync(dir, { mode: 0o700 });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return false;
+    }
+  }
+  let st: fs.Stats | undefined;
+  try {
+    st = fs.lstatSync(dir, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+  if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+  // Windows has no owner here: main.ts makes it private (win-acl.ts).
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    if (!make) return false;
+    // Checked again: some filesystems take a chmod and change nothing (Opus's
+    // review, 18 Dec 2026).
+    try {
+      fs.chmodSync(dir, 0o700);
+      if ((fs.lstatSync(dir).mode & 0o077) !== 0) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function rawPublic(k: crypto.KeyObject): Buffer {
   return (k.export({ type: 'spki', format: 'der' }) as Buffer).subarray(SPKI_PREFIX.length);
 }
@@ -226,7 +323,7 @@ function bytesKey(shared: Buffer, epk: Buffer, recipient: Buffer, info: string):
   return Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.concat([epk, recipient]), Buffer.from(info, 'utf8'), 32));
 }
 
-export function openBytes(privateKey: crypto.KeyObject, sealed: Buffer, info: string): Buffer {
+function openBytes(privateKey: crypto.KeyObject, sealed: Buffer, info: string): Buffer {
   const fail = () => new Error("The moved thread's bundle couldn't be opened.");
   if (sealed.length < 32 + 12 + 16) throw fail();
   try {

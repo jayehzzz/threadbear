@@ -103,6 +103,45 @@ pub fn matches(
     found
 }
 
+/// Avoid suggesting tasks when the number names an issue or pull request.
+pub fn task_query<'a>(text: &str, typed: &'a Typed) -> Option<&'a str> {
+    (!crate::task_mentions::named_otherwise(&text[..typed.start])).then_some(&typed.query)
+}
+
+/// Exact numbers first, then the current thread and its projects.
+pub fn task_rank(
+    query: &str,
+    number: u32,
+    title: &str,
+    linked: bool,
+    local: bool,
+) -> Option<(bool, bool, bool)> {
+    let digits = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
+    let exact = if digits {
+        let label = number.to_string();
+        if !label.starts_with(query) {
+            return None;
+        }
+        label == query
+    } else {
+        if !query.is_empty() && !title.to_lowercase().contains(query) {
+            return None;
+        }
+        false
+    };
+    Some((!exact, !linked, !local))
+}
+
+pub trait PickerItem: Clone {
+    fn picker_id(&self) -> &str;
+}
+
+impl PickerItem for Arc<ThreadSummary> {
+    fn picker_id(&self) -> &str {
+        &self.id
+    }
+}
+
 /// What the composer keeps for its # picker: the thread the arrows are on,
 /// and the text Esc closed it at (closed until the text changes).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,31 +152,28 @@ pub struct PickerState {
 
 /// The thread Return would pick: the one the arrows are on if it's still
 /// listed, else the first.
-pub fn picked<'a>(
-    matches: &'a [Arc<ThreadSummary>],
-    state: &PickerState,
-) -> Option<&'a Arc<ThreadSummary>> {
+pub fn picked<'a, T: PickerItem>(matches: &'a [T], state: &PickerState) -> Option<&'a T> {
     matches
         .iter()
-        .find(|t| state.selected.as_deref() == Some(t.id.as_str()))
+        .find(|t| state.selected.as_deref() == Some(t.picker_id()))
         .or_else(|| matches.first())
 }
 
 /// What a key does: Up and Down move the pick, Esc closes the picker at
 /// `text`, and Return or Tab give the thread to put in.
-pub fn handle_key(
+pub fn handle_key<T: PickerItem>(
     key: PaletteKey,
-    matches: &[Arc<ThreadSummary>],
+    matches: &[T],
     state: &mut PickerState,
     text: &str,
-) -> Option<Arc<ThreadSummary>> {
+) -> Option<T> {
     let index = matches
         .iter()
-        .position(|t| state.selected.as_deref() == Some(t.id.as_str()))
+        .position(|t| state.selected.as_deref() == Some(t.picker_id()))
         .unwrap_or(0);
     let mut select = |i: usize| {
         if let Some(t) = matches.get(i) {
-            state.selected = Some(t.id.clone());
+            state.selected = Some(t.picker_id().to_owned());
         }
     };
     match key {
@@ -253,6 +289,24 @@ mod tests {
             .map(|i| thread(&format!("t{i}"), "x", "/x", &format!("{i:03}")))
             .collect();
         assert_eq!(matches(&all, "", None).len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn numbers_rank_before_prefixes_and_github_numbers_stay_literal() {
+        assert!(task_query("check PR #27", &typed("check PR #27", 12).unwrap()).is_none());
+        assert!(task_query("issue #27", &typed("issue #27", 9).unwrap()).is_none());
+        assert_eq!(
+            task_query("see #27", &typed("see #27", 7).unwrap()),
+            Some("27")
+        );
+        assert!(
+            task_rank("27", 27, "title", false, false) < task_rank("27", 270, "title", true, true)
+        );
+        assert!(task_rank("27", 2, "title", true, true).is_none());
+        assert!(
+            task_rank("task", 27, "My Task", true, false)
+                < task_rank("task", 27, "My Task", false, true)
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@
  */
 
 import type * as apns from "../apns.js";
+import type * as apnsMessage from "../apnsMessage.js";
 import type * as crons from "../crons.js";
 import type * as fcm from "../fcm.js";
 import type * as fcmMessage from "../fcmMessage.js";
@@ -26,6 +27,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   apns: typeof apns;
+  apnsMessage: typeof apnsMessage;
   crons: typeof crons;
   fcm: typeof fcm;
   fcmMessage: typeof fcmMessage;

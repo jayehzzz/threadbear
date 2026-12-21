@@ -64,6 +64,7 @@ Feature: Getting around the app
   @menu.file
   Scenario: The File menu starts a new thread
     Then the "File" menu has "New Thread" on "⌘N"
+    And the "File" menu has "New Tab" on "⌘T"
 
   @menu.view
   Scenario: The View menu has the zoom and panel items

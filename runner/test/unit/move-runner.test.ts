@@ -71,6 +71,43 @@ test('a thread moves whole: its log, its queue and its Claude session carry on i
   assert.ok(paths.includes('thread/thread.json') && paths.includes('thread/events.ndjson'));
   assert.ok(paths.includes(`transcript/${sid}.jsonl`) && paths.includes(`transcript/${sid}/subagents/agent-1.jsonl`));
   r.plan = plan;
+  // Only files belonging to this session travel with it.
+  const project = path.join(tDir, 'projects', projectDirName(realpath(work)));
+  fs.mkdirSync(path.join(project, 'memory'), { recursive: true });
+  const local = path.join(project, 'memory', 'MEMORY.md');
+  fs.writeFileSync(local, 'local');
+  for (const extra of ['memory/MEMORY.md', 'other.jsonl', 'other/subagents/example.jsonl']) {
+    await assert.rejects(t.runner.placeMove(r, [...packed.entries, { path: 'transcript/' + extra, data: Buffer.from('example') }]), /session transcript/);
+    assert.equal(fs.readFileSync(local, 'utf8'), 'local');
+    assert.equal(fs.existsSync(path.join(project, sid + '.jsonl')), false);
+  }
+  const existing = path.join(project, sid + '.jsonl');
+  fs.writeFileSync(existing, 'earlier session');
+  await t.runner.placeMove(r, packed.entries);
+  const staged = JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8'));
+  assert.equal(staged.handoff.rebuilt, true);
+  assert.notEqual(staged.nativeSessionId, sid);
+  assert.equal(staged.sessionUsed, false);
+  await t.runner.discardMove(r);
+  assert.equal(fs.readFileSync(existing, 'utf8'), 'earlier session');
+  fs.unlinkSync(existing);
+  const rotated = { ...r, info: { ...info, sessionId: '9d104985-ce19-4d43-b460-118e54624328' } };
+  await t.runner.placeMove(rotated, packed.entries);
+  assert.equal(fs.existsSync(existing), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(t.home, 'moves', r.moveId, 'thread', 'thread.json'), 'utf8')).handoff.rebuilt, true);
+  await t.runner.discardMove(rotated);
+  // Claude can start after the move was requested. Rollback must leave a
+  // retry able to resume the session, even after a restart during copying.
+  const early = { ...r, info: { ...info } };
+  delete early.info.sessionId;
+  await t.runner.placeMove(early, packed.entries);
+  const placement = path.join(t.home, 'moves', r.moveId, 'placed.json');
+  const saved = JSON.parse(fs.readFileSync(placement, 'utf8'));
+  fs.writeFileSync(placement, JSON.stringify({ ...saved, whole: false, transcript: [] }));
+  await t.runner.discardMove(r);
+  assert.equal(fs.existsSync(path.join(project, sid)), false);
+  assert.equal(fs.existsSync(existing), false);
+  assert.equal(fs.readFileSync(local, 'utf8'), 'local');
   await t.runner.placeMove(r, packed.entries);
   assert.equal(t.runner.threads.has(id), false, 'not one of its threads before the switch');
 

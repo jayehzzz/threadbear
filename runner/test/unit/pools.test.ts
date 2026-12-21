@@ -19,6 +19,8 @@ import {
   loginOk,
   isBackup,
   nextLogin,
+  nextSpendLimitWait,
+  SPEND_LIMIT_MAX_WAIT_MS,
   parseResetIn,
   pickInPool,
   poolForFolder,
@@ -265,4 +267,20 @@ test('same provider wins even on backup; main and backup provider order is stabl
   assert.equal(nextLogin(pool, accounts, { accountId: 'c', provider: 'claude' }, NOW).accountId, 'g');
   pool.backup!.g = false;
   assert.equal(nextLogin(pool, accounts, { accountId: 'c', provider: 'claude' }, NOW).accountId, 'g');
+});
+
+test('a spend limit refused again straight after its wait waits twice as long, up to six hours', () => {
+  const now = 1_800_000_000_000;
+  const first = nextSpendLimitWait(undefined, now);
+  assert.deepEqual(first, { wait: UNKNOWN_WAIT_MS, until: now + UNKNOWN_WAIT_MS });
+  // Another thread on the login hears the same refusal: the wait stands.
+  assert.equal(nextSpendLimitWait(first, now + 60_000), first);
+  // The try a minute after the wait is refused too.
+  const second = nextSpendLimitWait(first, first.until + WAIT_SLACK_MS);
+  assert.equal(second.wait, 2 * UNKNOWN_WAIT_MS);
+  let last = second;
+  for (let i = 0; i < 6; i++) last = nextSpendLimitWait(last, last.until + WAIT_SLACK_MS);
+  assert.equal(last.wait, SPEND_LIMIT_MAX_WAIT_MS);
+  // Refused long after the last wait ended: a new run of them.
+  assert.equal(nextSpendLimitWait(last, last.until + UNKNOWN_WAIT_MS + 1).wait, UNKNOWN_WAIT_MS);
 });

@@ -1,0 +1,189 @@
+{
+  "release": "2026-12-13",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Open a thread in a tab",
+      "text": "Right-click a thread and choose Open in New Tab. Press ⌘T (Ctrl+T on Windows and Linux) to keep the thread you’re reading in a tab and start a new one.",
+      "credit": "hdob-macko",
+      "media": {
+        "type": "clip",
+        "src": "thread-tabs.mp4",
+        "poster": "thread-tabs.webp",
+        "width": 550,
+        "height": 406,
+        "alt": "A new tab opens beside a thread about uploads. A click on the uploads tab brings the conversation back."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Chart your threads and tokens",
+      "text": "At the bottom of a new thread, click the totals to see your threads or token use over time. Token counts by project or model are estimates.",
+      "media": {
+        "type": "clip",
+        "src": "activity.mp4",
+        "poster": "activity.webp",
+        "width": 876,
+        "height": 236,
+        "alt": "The last 90 days of token use shown as a grid, bars and a graph. The menu offers a breakdown by project, model, provider, pool or account."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Usage bars under the message box",
+      "text": "In a new thread, logins sit together by pool. The bars show how much of each five-hour and weekly allowance is left.",
+      "media": {
+        "type": "image",
+        "src": "pool-bars.webp",
+        "width": 652,
+        "height": 449,
+        "alt": "Logins grouped by pool under the message box, with two thin bars under each Claude login."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Names under the icons",
+      "text": "The left bar labels each icon when the window is tall enough.",
+      "media": {
+        "type": "image",
+        "src": "left-bar.webp",
+        "width": 395,
+        "height": 820,
+        "alt": "The left bar with a name under each icon, from Threads at the top to Settings at the bottom."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Connectors moved to Settings",
+      "text": "A dot on the gear means a service needs you to sign in. Click the gear to go straight to Connectors.",
+      "media": {
+        "type": "image",
+        "src": "connections.webp",
+        "width": 880,
+        "height": 458,
+        "alt": "A blue dot beside Connectors in Settings and a Connect button beside Sentry, whose sign-in has expired."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Your machines in Settings",
+      "text": "Open Settings > Runners to see which machines are online. Drag them into the order you want or pick where new threads start.",
+      "media": {
+        "type": "image",
+        "src": "runners.webp",
+        "width": 880,
+        "height": 458,
+        "alt": "Settings shows four runners online, the threads running on the laptop and This Mac as the default."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Auto-fix on the pull request tab",
+      "text": "The button shows whether Auto-fix is on. Use its menu to change it for this PR or set the default for future ones.",
+      "media": {
+        "type": "clip",
+        "src": "auto-fix.mp4",
+        "poster": "auto-fix.webp",
+        "width": 327,
+        "height": 312,
+        "alt": "Choosing On for this pull request turns the Auto-fix button green."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Choose which repos get Auto-fix",
+      "text": "By default, Auto-fix only starts for pull requests a thread opens in your own repos. Add or exclude repos in Settings > Code review > Pull requests.",
+      "media": {
+        "type": "image",
+        "src": "repos.webp",
+        "width": 660,
+        "height": 172,
+        "alt": "Under Pull requests, acme is in Also in these repos and Never in these repos is empty."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Keep a thread’s access after an email",
+      "text": "Settings > General > Emails lets you turn off “Hold a thread after an email”. Threads then keep their usual access, including Full access, and existing holds lift straight away.",
+      "media": {
+        "type": "image",
+        "src": "email.webp",
+        "width": 660,
+        "height": 108,
+        "alt": "The Hold a thread after an email switch turned on under Emails."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Who started a thread?",
+      "text": "Open Anything (⌘K) now shows a different icon for threads started by a schedule, a tool or another thread. Hover to see which one.",
+      "media": {
+        "type": "clip",
+        "src": "started-by.mp4",
+        "poster": "started-by.webp",
+        "width": 708,
+        "height": 230,
+        "alt": "Hovering over the paw beside Rename the Settings tabs shows that the Uploads thread started it and why."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Shorter forecasts in Usage",
+      "text": "Usage tells you how early you might run out or how much you’ll have left when your allowance resets. Hover over the forecast for exact times.",
+      "media": {
+        "type": "clip",
+        "src": "forecast.mp4",
+        "poster": "forecast.webp",
+        "width": 708,
+        "height": 240,
+        "alt": "Hovering over About 60% unused, resets Wed shows the exact reset time and how much the login uses each day."
+      }
+    },
+    {
+      "kind": "fixed",
+      "title": "Check a picture before you send it",
+      "text": "Clicking a thumbnail in a new thread now opens the picture across the whole window.",
+      "media": {
+        "type": "clip",
+        "src": "picture.mp4",
+        "poster": "picture.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "A thumbnail in the message box opens a picture of a green bear across the window, then closes back to the draft."
+      }
+    },
+    {
+      "kind": "fixed",
+      "title": "The menu closes when you switch threads",
+      "text": "Switching threads with the keyboard now dismisses the previous thread’s … menu.",
+      "media": {
+        "type": "clip",
+        "src": "menu.mp4",
+        "poster": "menu.webp",
+        "width": 888,
+        "height": 432,
+        "alt": "The menu on a thread about a Share button disappears as the TestFlight thread opens."
+      }
+    }
+  ],
+  "added": [
+    "Pick Local in the Convex panel to open your local dashboard. If the deployment isn’t running, the panel tells you how to start it."
+  ],
+  "changed": [
+    "Threadbear checks for new models every hour, so you can pick one without restarting the runner.",
+    "The Mac app is now called Threadbear in Finder and the menu bar. The phone apps, website, web app and runner now use the same green bear icon.",
+    "Usage and the chart in a new thread now count tokens from Grok and from Gemini on Antigravity.",
+    "Threadbear checks quiet pull requests less often. If it turned on Auto-fix for you, it stops watching after 30 quiet days.",
+    "If you picked a file for a project’s icon, the librarian now updates the icon when the picture changes."
+  ],
+  "fixed": [
+    "The librarian no longer replaces your project notes with an apology when a model can’t shorten them.",
+    "OpenCode threads could stop mid-thought after a tool finished if the model took more than a minute to reply.",
+    "When Claude hits a spend limit, all your machines now show the wait for that login. A fresh usage reading can no longer cut it short.",
+    "An iPhone notification that’s too long to deliver now arrives with a shorter message.",
+    "Security: If a plugin’s skills change, Threadbear waits for you to trust them again. Check Settings > Plugins to turn existing skills-only plugins back on.",
+    "Security: Threadbear now checks for unauthorised changes to the email watcher’s scripts and standing decisions before using them.",
+    "Security: On a Mac, Claude could read the runner’s secrets without Full access. Threadbear now blocks that access.",
+    "Security: Someone could delay notification sign-ups or put their own words in a Threadbear alert on your iPhone."
+  ]
+}

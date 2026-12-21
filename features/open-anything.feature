@@ -25,6 +25,25 @@ Feature: Open Anything
     Then the box lists "Rename the Settings tabs | thread" under "Recent"
 
   @nav.openanything
+  Scenario: A thread something else started has that mark where its icon goes
+    When I open the thread "Rename the Settings tabs"
+    And I press "k" with "cmd"
+    Then the box marks "Rename the Settings tabs" with "pawprint", saying "Started by another thread: Uploads (fixing a hook it hit)"
+    When I type "cloudflare tunnel" in the Open Anything box
+    Then the box has no mark on "Set up the Cloudflare tunnel for the preview server"
+
+  @nav.openanything
+  Scenario: A whole word in a thread title beats a shorter prefix on Return
+    Given there's a thread called "When is the last bus?" with the id "thread_bus"
+    And there's a thread called "Buses" with the id "thread_buses"
+    When I press "k" with "cmd"
+    And I type "bus" in the Open Anything box
+    Then the box lists the thread "Buses"
+    And the box's pick is "When is the last bus?"
+    When I press Return in the Open Anything box
+    Then the open thread is "When is the last bus?"
+
+  @nav.openanything
   Scenario: Typing finds a thread by name, archived ones too, and Return opens it
     When I press "k" with "cmd"
     And I type "cloudflare tunnel" in the Open Anything box
@@ -46,31 +65,6 @@ Feature: Open Anything
     And the open thread is "Rename the Settings tabs"
     When I press "k" with "cmd"
     Then the Open Anything box is up
-
-  # Experiment runnerScreens: a runner with a screen address (the mock gives
-  # mac-mini one) has its screen in the box, by typing, not under Go to.
-  @nav.openanything
-  Scenario: Typing "screen" finds a runner's screen, and Return opens it in the browser
-    When I press "k" with "cmd"
-    And I type "screen" in the Open Anything box
-    Then the box's pick is "mac-mini's screen"
-    When I press Return in the Open Anything box
-    Then the app opened "https://mac-mini.example.ts.net:6901/?token=handwritten"
-    And the Open Anything box is down
-
-  # One whose own shared screen is up opens it signed in, from the address
-  # its runner answers (screen.open).
-  @nav.openanything
-  Scenario: A runner's own shared screen opens from the box
-    Given laptop's screen is on
-    When I open the Runners panel
-    And I open laptop's details in the Runners panel
-    Then the Runners panel shows "Share its screen: on" under "laptop"
-    When I press "k" with "cmd"
-    And I type "laptop's screen" in the Open Anything box
-    Then the box's pick is "laptop's screen"
-    When I press Return in the Open Anything box
-    Then the app opened "https://laptop.example.ts.net:6901/?token=mock-screen-password"
 
   @nav.openanything
   Scenario: A panel opens where it's from, with its button lit
@@ -131,3 +125,122 @@ Feature: Open Anything
     When I open Settings on "keyboard"
     Then Settings lists "Open Anything: ⌘K" under Keyboard
     And Settings lists "Open Anything (second key): ⌘P" under Keyboard
+
+  # Asking for a thread (docs/protocol/threads.md, "Asking for a thread"): a
+  # thread whose name won't come can be described in a sentence, and the
+  # runner's small model says which it is. Mike typed "footage" for a thread
+  # called "Upload SF office takes to Bruce" and got eight others (10 Dec).
+  # The mock's TB_MOCK_ASK has no model: a description with "upload" or
+  # "crash" in it finds "Make uploads resume after a crash", sure, then a
+  # thread this app hasn't got and "Draft the release notes for 0.4" as a
+  # maybe; one with "poster" or "flyer" finds the poster thread as a maybe;
+  # one with "offline" fails; anything else finds nothing.
+
+  # A name opens as it always has: nothing of the librarian's shows, and
+  # the runner's model is never asked.
+  @nav.openanything.ask @ask-box
+  Scenario: A name shows nothing from the librarian
+    When I press "k" with "cmd"
+    And I type "usage" in the Open Anything box
+    Then the box's pick is "Usage"
+    And the box shows nothing from the librarian
+    When I type "rename the settings" in the Open Anything box
+    Then the box's pick is "Rename the Settings tabs"
+    And the box shows nothing from the librarian
+    And the librarian was never asked which thread
+
+  # "uploads" finds threads but none is named for it, so the librarian is
+  # one quiet row under them, and the pick stays where it was.
+  @nav.openanything.ask @ask-box
+  Scenario: Words that find threads but name none offer the librarian, and Tab asks
+    When I press "k" with "cmd"
+    And I type "uploads" in the Open Anything box
+    Then the box lists "Ask the librarian | ⇥" under "Librarian"
+    And the box's pick is "Make uploads resume after a crash"
+    And the box's pick is one of its own
+    When I press Tab
+    Then the librarian finds "Make uploads resume after a crash | running"
+    And the box's pick is the librarian's "Make uploads resume after a crash"
+    And the box lists the thread "Make uploads resume after a crash"
+
+  @nav.openanything.ask @ask-box
+  Scenario: The arrows reach the librarian's row, and Return on it asks
+    When I press "k" with "cmd"
+    And I type "uploads" in the Open Anything box
+    Then the box lists "Ask the librarian | ⇥" under "Librarian"
+    When I press the down arrow until the box's pick is "Ask the librarian"
+    And I press Return in the Open Anything box
+    Then the Open Anything box is up
+    And the librarian finds "Make uploads resume after a crash | running"
+
+  @nav.openanything.ask @ask-box
+  Scenario: A sentence is asked by itself, and the thread it finds has the librarian's line under it
+    When I press "k" with "cmd"
+    And I type "the one about uploads failing halfway" in the Open Anything box
+    Then the librarian finds "Make uploads resume after a crash | running"
+    And the librarian says "Uploads pick up from the last finished chunk. Waiting on you to try a forced quit." under "Make uploads resume after a crash"
+    And the librarian finds "Draft the release notes for 0.4" as a maybe
+    And the librarian finds 2 threads
+    And the box's pick is the librarian's "Make uploads resume after a crash"
+    And the runner was warmed as the box opened and again after the answer
+    When I press Return in the Open Anything box
+    Then the open thread is "Make uploads resume after a crash"
+    And the Open Anything box is down
+
+  @nav.openanything.ask @ask-box
+  Scenario: ⌘Return on a thread the librarian found opens it in a panel of its own
+    When I press "k" with "cmd"
+    And I type "the one about uploads failing halfway" in the Open Anything box
+    Then the box's pick is the librarian's "Make uploads resume after a crash"
+    When I press ⌘Return in the Open Anything box
+    Then "Make uploads resume after a crash" is in a panel of its own, showing its transcript
+
+  @nav.openanything.ask @ask-box @slow-ask
+  Scenario: Return while the librarian is looking opens the thread it's sure of
+    When I press "k" with "cmd"
+    And I type "the one about uploads failing halfway" in the Open Anything box
+    Then the librarian is looking
+    And the box's pick is "Looking…"
+    When I press Return in the Open Anything box
+    Then the Open Anything box is up
+    And the open thread is "Make uploads resume after a crash"
+    And the Open Anything box is down
+
+  @nav.openanything.ask @ask-box @slow-ask
+  Scenario: An answer the librarian isn't sure of waits to be picked
+    When I press "k" with "cmd"
+    And I type "that flyer for the meetup night" in the Open Anything box
+    Then the librarian is looking
+    When I press Return in the Open Anything box
+    Then the librarian finds "Make a poster for the meetup" as a maybe
+    And the box's pick is the librarian's "Make a poster for the meetup"
+    And the Open Anything box is up
+    When I press Return in the Open Anything box
+    Then the open thread is "Make a poster for the meetup"
+
+  @nav.openanything.ask @ask-box @slow-ask
+  Scenario: An answer for words since changed is dropped
+    When I press "k" with "cmd"
+    And I type "the one about uploads failing halfway" in the Open Anything box
+    Then the librarian is looking
+    When I type "where I left the garden shed plans" in the Open Anything box
+    Then the librarian answers "No thread like that"
+    And the librarian finds 0 threads
+
+  @nav.openanything.ask @ask-box
+  Scenario: Nothing like it, or a model that didn't answer, says so
+    When I press "k" with "cmd"
+    And I type "where I left the garden shed plans" in the Open Anything box
+    Then the librarian answers "No thread like that"
+    When I type "the offline sync thing from yesterday" in the Open Anything box
+    Then the librarian answers "The librarian's model didn't answer in 20 seconds."
+
+  @nav.openanything.ask
+  Scenario: With no model to ask the box is as it always was
+    When I press "k" with "cmd"
+    And I type "uploads" in the Open Anything box
+    Then the box lists the thread "Make uploads resume after a crash"
+    And the box shows nothing from the librarian
+    When I type "the one about uploads failing halfway" in the Open Anything box
+    Then the box shows nothing from the librarian
+    And the librarian was never asked which thread

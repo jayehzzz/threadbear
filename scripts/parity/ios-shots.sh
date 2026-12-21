@@ -13,6 +13,15 @@ set -euo pipefail
 URL=$1 SEED=$2 OUT=$3
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$OUT"
+# An Xcode update (the App Store does them by itself) leaves its first-launch
+# packages to install, which needs an admin password: until then xcodebuild
+# and simctl wait on it, and the 16 Dec run sat there two hours with an empty
+# log. Say so and stop instead.
+if ! why=$(xcodebuild -checkFirstLaunchStatus 2>&1); then
+  [[ -n "$why" ]] && echo "$why"
+  echo "Xcode $(xcodebuild -version 2>/dev/null | head -1) isn't ready on $(hostname -s); after an update, run: sudo xcodebuild -runFirstLaunch"
+  exit 1
+fi
 NAME="Threadbear Parity"
 SIM=$(xcrun simctl list devices available | grep -F "    $NAME (" | grep -oE "[0-9A-F-]{36}" | head -1 || true)
 if [[ -z "$SIM" ]]; then
@@ -43,7 +52,7 @@ i=0
 results=()
 for id in $(python3 -c 'import json,sys; [print(t["threadId"]) for t in json.load(open(sys.argv[1]))["threads"]]' "$SEED"); do
   i=$((i + 1))
-  xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear -ThreadbearPair "$LINK" -ThreadbearOpen "$id" >/dev/null
+  xcrun simctl launch --terminate-running-process "$SIM" com.mikecann.threadbear -ThreadbearPair "$LINK" -ThreadbearOpen "$id" -ThreadbearNotesOpen >/dev/null
   # Pairing, the live query and the thread's first page: until its words
   # show, or 25 s. Never under 4 s, so a card still settling isn't caught
   # half drawn.

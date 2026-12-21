@@ -235,6 +235,7 @@ pub struct Diff {
     annotations: Rc<Annotations>,
     annotation_content: Option<AnnotationRenderer>,
     decorations: Rc<Decorations>,
+    search_match: Option<(DiffLinePosition, std::ops::Range<usize>)>,
     gutter_markers: Rc<GutterMarkers>,
     gutter_marker_content: Option<MarkerRenderer>,
     on_add_annotation: Option<RangeHandler>,
@@ -267,6 +268,7 @@ impl Diff {
             annotations: Rc::default(),
             annotation_content: None,
             decorations: Rc::default(),
+            search_match: None,
             gutter_markers: Rc::default(),
             gutter_marker_content: None,
             on_add_annotation: None,
@@ -274,6 +276,12 @@ impl Diff {
             on_line_hover: None,
         }
     }
+    /// Marks the current match in display bytes, without disturbing selection.
+    pub fn search_match(mut self, position: DiffLinePosition, range: std::ops::Range<usize>) -> Self {
+        self.search_match = Some((position, range));
+        self
+    }
+
     /// Shows the original and modified line-number lanes. Default is true.
     pub fn line_number(mut self, value: bool) -> Self {
         self.line_number = value;
@@ -584,6 +592,7 @@ fn render_diff(
         annotations: props.annotations.clone(),
         annotation_content: props.annotation_content,
         decorations: props.decorations,
+        search_match: props.search_match,
         gutter_markers: props.gutter_markers,
         gutter_marker_content: props.gutter_marker_content.filter(|_| marker_lane),
         lane_width,
@@ -831,6 +840,7 @@ struct CodePresentation {
     annotations: Rc<Annotations>,
     annotation_content: Option<AnnotationRenderer>,
     decorations: Rc<Decorations>,
+    search_match: Option<(DiffLinePosition, std::ops::Range<usize>)>,
     gutter_markers: Rc<GutterMarkers>,
     /// Set only while the marker lane is shown.
     gutter_marker_content: Option<MarkerRenderer>,
@@ -1572,6 +1582,18 @@ fn line_highlights(
                 },
             )
         }));
+    }
+    if let Some((position, range)) = &code.search_match
+        && *position == code.position(file, side, ix)
+        && line.display().get(range.clone()).is_some()
+    {
+        highlights.push((
+            range.clone(),
+            HighlightStyle {
+                background_color: Some(cx.theme().warning.opacity(0.65)),
+                ..Default::default()
+            },
+        ));
     }
     if selected {
         highlights.push((

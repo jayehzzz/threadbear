@@ -19,7 +19,7 @@ import { AGENT_MESSAGE_PREFIX } from '../protocol.ts';
 import { experimentOn } from '../experiments.ts';
 import { lowerMode } from '../access.ts';
 
-export const NESTED_THREADS = 'nestedThreads';
+const NESTED_THREADS = 'nestedThreads';
 
 // What the starter is handed with the reports (deliverHeld, and with a
 // wait's wake in hibernation.ts).

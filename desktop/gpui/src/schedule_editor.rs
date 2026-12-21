@@ -255,9 +255,13 @@ impl Threadbear {
 
     /// Editing a schedule from its row (`editSchedule`).
     pub(crate) fn edit_schedule(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(schedule) = self.schedule(id).cloned() else {
-            return;
-        };
+        if let Some(state) = self.schedule_editor_state(id) {
+            self.open_schedule_editor(state, window, cx);
+        }
+    }
+
+    fn schedule_editor_state(&self, id: &str) -> Option<EditorState> {
+        let schedule = self.schedule(id)?.clone();
         let away = self.editor_away_name(&schedule);
         let mut state = EditorState {
             schedule_id: Some(id.to_owned()),
@@ -304,7 +308,23 @@ impl Threadbear {
         // What the editor shows for it, so a save that leaves it alone sends none.
         state.opened_cwd = Some(state.cwd.clone());
         state.opened_login = (state.pool_id.clone(), state.account_id.clone());
-        self.open_schedule_editor(state, window, cx);
+        Some(state)
+    }
+
+    pub(crate) fn inline_schedule_editor(
+        &self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ScheduleEditor>> {
+        let state = self.schedule_editor_state(id)?;
+        let app = cx.entity().downgrade();
+        let client = self.client.clone();
+        Some(cx.new(|cx| {
+            let mut editor = ScheduleEditor::new(app, client, state, None, window, cx);
+            editor.inline = true;
+            editor
+        }))
     }
 
     fn open_schedule_editor(
@@ -383,6 +403,7 @@ pub(crate) struct ScheduleEditor {
     preview: Option<Result<Preview, String>>,
     /// The newest preview asked for; an older answer is dropped.
     asks: u64,
+    inline: bool,
     saving: bool,
     save_error: Option<String>,
     /// The model picker, the composer's own (`ModelPickerView`), made when
@@ -515,6 +536,7 @@ impl ScheduleEditor {
             local_cwd,
             preview: None,
             asks: 0,
+            inline: false,
             saving: false,
             save_error: None,
             picker: None,
@@ -842,6 +864,7 @@ impl ScheduleEditor {
                                 } else {
                                     app.schedule_reply(&reply);
                                 }
+                                app.finish_inline_edit(me);
                                 still_open = app
                                     .schedule_editor
                                     .as_ref()
@@ -870,6 +893,16 @@ impl ScheduleEditor {
     }
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline {
+            let me = cx.entity_id();
+            if let Some(app) = self.app.upgrade() {
+                app.update(cx, |app, cx| {
+                    app.finish_inline_edit(me);
+                    cx.notify();
+                });
+            }
+            return;
+        }
         window.close_dialog(cx);
         if let Some(app) = self.app.upgrade() {
             app.update(cx, |app, cx| {
@@ -1702,7 +1735,11 @@ impl Render for ScheduleEditor {
                     .label("Cancel")
                     .small()
                     .outline()
-                    .tooltip("Close without saving (Esc)")
+                    .tooltip(if self.inline {
+                        "Discard changes"
+                    } else {
+                        "Close without saving (Esc)"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
             )
             .child(
@@ -1726,7 +1763,9 @@ impl Render for ScheduleEditor {
         v_flex()
             .id("schedule-editor")
             .gap(px(16.))
-            .child(div().text_size(px(15.)).font_semibold().child(header))
+            .when(!self.inline, |s| {
+                s.child(div().text_size(px(15.)).font_semibold().child(header))
+            })
             .child(v_flex().gap(px(6.)).children(rows))
             .when_some(self.save_error.clone(), |s, error| {
                 s.child(

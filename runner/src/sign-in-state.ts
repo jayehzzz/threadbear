@@ -80,7 +80,7 @@ type Reading = AuthStatus & { checkedAt: number };
 // What an account shows (Account.signedOut and loginEndsAt).
 export type SignInView = { signedOut?: true; loginEndsAt?: string };
 
-export type AuthExec = (file: string, args: string[], env: NodeJS.ProcessEnv, cwd?: string) => Promise<string>;
+type AuthExec = (file: string, args: string[], env: NodeJS.ProcessEnv, cwd?: string) => Promise<string>;
 
 // `claude auth status --json`'s answer. undefined when it isn't one.
 export function parseAuthStatus(stdout: string): AuthStatus | undefined {

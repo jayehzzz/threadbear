@@ -48,13 +48,13 @@ function screenText() {
 // pairs and opens at once can swap backends after the open was taken, and
 // the first scenario's picture is then the inbox (23 Nov run).
 run(['shell', 'am', 'start', '-S', '-W', '-n', 'com.mikerosoft.threadbear.android/.MainActivity',
-  '--es', 'parityUrl', url, '--es', 'parityToken', seed.token], { stdio: 'ignore' });
+  '--es', 'parityUrl', url, '--es', 'parityToken', seed.token, '--ez', 'notesOpen', 'true'], { stdio: 'ignore' });
 await sleep(4000);
 
 const results = [];
 for (const [i, t] of seed.threads.entries()) {
   run(['shell', 'am', 'start', '-S', '-W', '-n', 'com.mikerosoft.threadbear.android/.MainActivity',
-    '--es', 'parityUrl', url, '--es', 'parityToken', seed.token, '--es', 'threadId', t.threadId], { stdio: 'ignore' });
+    '--es', 'parityUrl', url, '--es', 'parityToken', seed.token, '--ez', 'notesOpen', 'true', '--es', 'threadId', t.threadId], { stdio: 'ignore' });
   // Never under 4 s, so a card still settling isn't caught half drawn.
   await sleep(4000);
   let missing = t.shows;

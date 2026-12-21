@@ -1,0 +1,132 @@
+<!doctype html><html><head><meta charset="utf-8"><style>*{box-sizing:border-box;margin:0}
+body{background:#1e1e1e;font:15px/1.5 -apple-system,"SF Pro Text",system-ui;color:#e6e4e1;padding:24px;width:940px}
+.win{background:#262626;border:1px solid #333;border-radius:12px;padding:22px 26px 20px}
+.title{font-weight:600;font-size:14px;color:#b5b2ad;margin-bottom:16px;display:flex;gap:8px;align-items:center}
+.user{background:#333;border-radius:14px;padding:10px 14px;margin:0 0 16px 220px;font-size:14.5px}
+.work{color:#9a9894;font-size:14px;margin-bottom:12px}
+.work .ch{color:#6f6d69;margin-left:6px}
+.msg p{margin-bottom:12px}
+.card{border:1px solid #3a3a3a;border-radius:12px;padding:14px 18px 12px;background:#282828;margin:0 0 14px}
+.card.blue{border-color:#3d5fae}
+.head{display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:14px;margin-bottom:10px}
+.dim{color:#8a8782;font-weight:400;font-size:12.5px}
+.row{display:grid;grid-template-columns:118px 1fr;gap:10px;padding:8px 0;border-top:1px solid #333;font-size:14.5px}
+.row .k{font-weight:600;font-size:13px}
+.k.ok{color:#7cc78a}.k.split{color:#e0b36b}.k.one{color:#b99cf0}
+.foot{border-top:1px solid #333;padding-top:10px;margin-top:2px;font-size:13px;color:#9a9894;display:flex;justify-content:space-between;align-items:center;gap:10px}
+a{color:#8fb4ff;text-decoration:none}
+.av{display:inline-flex;width:20px;height:20px;border-radius:6px;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#1b1b1b;vertical-align:-4px;margin-right:4px}
+.av.c{background:#d97757}.av.o{background:#e8e6e3}.av.g{background:#6ea0ff}.av.x{background:#9a9894}.av.f{background:#b99cf0}
+.b{display:inline-block;background:#383838;border:1px solid #474747;border-radius:8px;padding:5px 12px;font-size:13.5px;box-shadow:0 1px 2px rgba(0,0,0,.35);white-space:nowrap}
+.b.pri{background:#3478f6;border-color:#3478f6;color:#fff}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+.composer{margin-top:16px;background:#2d2d2d;border:1px solid #3a3a3a;border-radius:14px;padding:12px 14px;color:#77746f;font-size:14px;display:flex;justify-content:space-between;align-items:center}
+.pick{display:inline-flex;gap:4px;align-items:center;background:#333;border:1px solid #474747;border-radius:8px;padding:3px 9px;color:#d8d6d2;font-size:13px}
+.note{color:#8a8782;font-size:12.5px;margin-top:14px}
+.cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin-bottom:12px}
+.col{border:1px solid #3a3a3a;border-radius:12px;background:#282828;padding:12px 14px;font-size:14px;display:flex;flex-direction:column}
+.col .who{font-weight:600;font-size:13.5px;margin-bottom:8px;display:flex;justify-content:space-between}
+.col p{margin-bottom:8px}
+.col .btns{margin-top:auto}
+.bar{border:1px dashed #474747;border-radius:12px;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;font-size:14px;color:#b5b2ad}
+.rd{font-size:12px;letter-spacing:.02em;color:#8a8782;font-weight:600;margin:16px 0 6px;display:flex;align-items:center;gap:10px}
+.rd:after{content:"";flex:1;border-top:1px solid #353535}
+.turn{display:grid;grid-template-columns:150px 1fr;gap:10px;padding:6px 0;font-size:14.5px}
+.turn .w{font-weight:600;font-size:13.5px}
+.to{color:#8a8782;font-size:12.5px;font-weight:400}
+.chg{color:#7cc78a;font-size:12.5px}.hold{color:#e0b36b;font-size:12.5px}
+
+.off{display:none!important}
+.play{position:fixed;top:12px;right:16px;background:#3478f6;color:#fff;border:0;border-radius:8px;padding:6px 12px;font:600 13px -apple-system,system-ui;cursor:pointer;z-index:9}
+.live{display:inline-flex;align-items:center;gap:6px;color:#e0726b;font-size:12.5px;font-weight:600}
+.live i{width:7px;height:7px;border-radius:50%;background:#e0726b;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.25}}
+.chat{display:flex;flex-direction:column;gap:8px}
+.bub{display:grid;grid-template-columns:28px 1fr;gap:8px;align-items:start}
+.bub .av{width:26px;height:26px;border-radius:8px;font-size:12px;margin:2px 0 0}
+.bub .bx{background:#2f2f2f;border:1px solid #3a3a3a;border-radius:4px 14px 14px 14px;padding:7px 12px;font-size:14.5px;max-width:560px;justify-self:start}
+.bub .nm{font-size:12px;font-weight:600;color:#b5b2ad;margin-bottom:1px}
+.bub .nm .to{margin-left:4px}
+.bub.me{grid-template-columns:1fr}
+.bub.me .bx{justify-self:end;background:#3a3f4b;border-color:#4a5163;border-radius:14px 4px 14px 14px}
+.dots{display:inline-flex;gap:4px;padding:4px 0}
+.dots i{width:6px;height:6px;border-radius:50%;background:#8a8782;animation:bop 1s infinite}
+.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes bop{50%{transform:translateY(-3px);opacity:.5}}
+.rdv{font-size:12px;color:#8a8782;font-weight:600;margin:8px 0 2px;display:flex;align-items:center;gap:10px}
+.rdv:before,.rdv:after{content:"";flex:1;border-top:1px solid #353535}
+.fold{color:#9a9894;font-size:14px;margin:0 0 12px}
+.two{display:grid;grid-template-columns:390px 1fr;gap:0;margin:-22px -26px -20px}
+.two>.l{padding:22px 20px 20px 26px;border-right:1px solid #333}
+.two>.r{padding:16px 20px 20px;background:#232323;border-radius:0 12px 12px 0}
+.two .user{margin-left:60px}
+.pane{font-weight:600;font-size:13.5px;color:#b5b2ad;display:flex;justify-content:space-between;margin-bottom:12px}
+.seat{display:flex;justify-content:space-between;font-size:13.5px;padding:5px 0;border-top:1px solid #333}
+.st{font-size:12.5px;color:#8a8782}.st.ok{color:#7cc78a}
+.board{position:relative;height:322px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:12px}
+.camp{border:1px dashed #474747;border-radius:12px;padding:10px 12px;font-size:13px;font-weight:600;color:#b5b2ad;text-align:center}
+.camp.win{border:1px solid #4d8a5a;background:rgba(124,199,138,.06);color:#7cc78a}
+.tok{position:absolute;width:250px;transition:left .9s cubic-bezier(.3,1.3,.5,1),top .9s;background:#2f2f2f;border:1px solid #474747;border-radius:10px;padding:5px 9px;font-size:12.5px;line-height:1.35;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+.tok b{font-size:12.5px}
+.c0{left:11px}.c1{left:294px}.c2{left:577px}
+.r0{top:38px}.r1{top:107px}.r2{top:176px}.r3{top:245px}
+.tok.moved{border-color:#4d8a5a}
+
+.app{display:grid;grid-template-columns:210px 1fr;margin:-22px -26px -20px}
+.side{border-right:1px solid #333;padding:16px 12px;font-size:13px;background:#222;border-radius:12px 0 0 12px}
+.sec{font-size:11.5px;font-weight:600;color:#8a8782;margin:10px 6px 4px}
+.trow{padding:6px 8px;border-radius:8px;display:flex;justify-content:space-between;gap:6px;color:#d8d6d2}
+.trow.sel{background:#33373f}
+.trow small{display:block;color:#8a8782;font-size:11.5px}
+.spin{display:inline-block;width:10px;height:10px;border:2px solid #555;border-top-color:#b5b2ad;border-radius:50%;animation:sp 1s linear infinite;vertical-align:-1px;margin-right:5px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#3478f6;margin-right:6px}
+.main{padding:20px 24px}
+.wk{font-size:13px;color:#9a9894}
+.ft{font-size:12px;color:#8a8782;margin-top:3px}
+.bub .bx{max-width:520px}
+.stop{display:inline-flex;width:22px;height:22px;border-radius:50%;background:#e6e4e1;color:#222;align-items:center;justify-content:center;font-size:10px}
+/* picker */
+.pk{border:1px solid #474747;border-radius:12px;background:#2a2a2a;box-shadow:0 10px 30px rgba(0,0,0,.5);width:560px;margin:0 0 10px auto;overflow:hidden}
+.pools{display:flex;gap:6px;padding:10px 12px;border-bottom:1px solid #383838;font-size:13px}
+.pools span{padding:3px 10px;border-radius:7px;color:#9a9894}.pools .on{background:#3a3a3a;color:#e6e4e1}
+.pkb{display:grid;grid-template-columns:150px 1fr}
+.rail{border-right:1px solid #383838;padding:8px;font-size:13.5px}
+.rail div{padding:6px 9px;border-radius:7px;color:#b5b2ad}
+.rail .on{background:#31405f;color:#dfe8ff}
+.seats{padding:10px 14px;font-size:13.5px}
+.seats .s{display:flex;justify-content:space-between;padding:5px 0}
+.tick{display:inline-flex;width:15px;height:15px;border-radius:4px;background:#3478f6;color:#fff;font-size:10px;align-items:center;justify-content:center;margin-right:8px;vertical-align:-2px}
+.tick.no{background:none;border:1px solid #555}
+.pkf{border-top:1px solid #383838;padding:9px 14px;font-size:12.5px;color:#9a9894;display:flex;justify-content:space-between}
+
+.strip{font-size:12.5px;color:#9a9894;border:1px solid #383838;border-radius:10px;padding:7px 12px;margin-bottom:10px;display:flex;justify-content:space-between;gap:10px}
+.cl{font-size:13px;color:#b5b2ad;margin-top:2px}
+.cl b{color:#8a8782;font-weight:600}
+.ev{border:1px solid #4d6a8a;background:#242b33;border-radius:12px;padding:9px 13px;font-size:13.5px;margin-left:36px;max-width:560px}
+.ev .h{font-weight:600;font-size:13px;display:flex;justify-content:space-between;margin-bottom:4px}
+.ev table{border-collapse:collapse;width:100%}.ev td{padding:2px 0;border-top:1px solid #33404d}.ev td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.mid{display:flex;gap:8px;margin:12px 0 -8px}
+.mid .b{font-size:12.5px;padding:3px 10px}
+.bub .bx{max-width:540px}
+</style></head><body><button class="play" onclick="play()">▶ Play it</button><div class="win"><div class="app"><div class="side"><div class="sec">INBOX</div>
+<div class="trow sel off" data-t="16"><span><span class="dot"></span>Archive search index<small>Council's answer is ready</small></span><span class="dim">now</span></div>
+<div class="trow"><span>Slack sign-in broke<small>Needs you</small></span><span class="dim">1h</span></div>
+<div class="trow"><span>Scheduled tasks detail view</span><span class="dim">3d</span></div>
+<div class="sec" style="margin-top:16px">RUNNING</div>
+<div class="trow sel" data-t="0" data-end="16"><span><span class="spin"></span>Archive search index<small data-t="0" data-end="6.5" class="off">Council · round 1</small><small data-t="9" data-end="14">Council · round 2</small><small data-t="6.5" data-end="9" class="off">Council · measuring</small><small data-t="14" data-end="16" class="off">Council · summing up</small></span><span class="dim">4:12</span></div>
+<div class="trow"><span><span class="spin"></span>Threadbear Shorts</span><span class="dim">2:40</span></div></div><div class="main"><div class="user" style="margin-left:160px">/council Where should the archive's search index live?</div><div class="fold off" data-t="16">Council worked for 14m: 3 models, 2 rounds, 1 measurement<span class="ch" style="color:#6f6d69;margin-left:6px">› show it</span></div><div class="strip" data-t="0" data-end="16"><span>Opus · Codex · Gemini, each in its own copy of the repo · fresh eyes: Grok</span><span>limit 20 min</span></div><div data-t="0" data-end="16"><div class="chat"><div class="rdv" data-t="0">Round 1 · each explores alone</div><div class="bub" data-t="3"><span class="av c">O</span><div class="bx"><div class="nm">Opus</div>Keep the index as files in Convex.<div class="cl"><b>Rival:</b> rows in the Convex database</div><div class="cl"><b>Would settle it:</b> replay past searches on both</div><div class=ft>Read 7 files · 1 experiment ›</div></div></div><div class="bub" data-t="4"><span class="av o">C</span><div class="bx"><div class="nm">Codex</div>Index files in Convex, search runs inside Convex.<div class="cl"><b>Rival:</b> a full index on each Mac</div><div class="cl"><b>Would settle it:</b> replay past searches on both</div><div class=ft>Read 5 files · built a prototype ›</div></div></div><div class="bub" data-t="5"><span class="av g">G</span><div class="bx"><div class="nm">Gemini</div>Use Convex's own search and skip our index.<div class="cl"><b>Rival:</b> index only commands and paths</div><div class="cl"><b>Would settle it:</b> searches whose answer is in tool output</div><div class=ft>Read 6 files · 2 web pages ›</div></div></div><div class="bub" data-t="5.5"><span class="av x">X</span><div class="bx"><div class="nm">Grok · fresh eyes</div>Keep the foundation. Don't write your own file format if a library's fits.</div></div><div class="bub off" data-t="0" data-end="3"><span class="av c">O</span><div class="bx"><div class="nm">Opus</div><div class="wk off" data-t="0.0" data-end="1.5"><span class="spin"></span>Reading the archive plan</div><div class="wk off" data-t="1.5" data-end="3"><span class="spin"></span>Timing a partial file fetch</div></div></div><div class="bub off" data-t="0" data-end="4"><span class="av o">C</span><div class="bx"><div class="nm">Codex</div><div class="wk off" data-t="0.0" data-end="2.0"><span class="spin"></span>Searching the code for “index”</div><div class="wk off" data-t="2.0" data-end="4"><span class="spin"></span>Building a prototype index</div></div></div><div class="bub off" data-t="0" data-end="5"><span class="av g">G</span><div class="bx"><div class="nm">Gemini</div><div class="wk off" data-t="0.0" data-end="2.5"><span class="spin"></span>Reading the archive plan</div><div class="wk off" data-t="2.5" data-end="5"><span class="spin"></span>Searching the web: Convex search limits</div></div></div><div class="bub off" data-t="4" data-end="5.5"><span class="av x">X</span><div class="bx"><div class="nm">Grok · fresh eyes</div><div class="wk off" data-t="4.0" data-end="5.5"><span class="spin"></span>Given only the goal</div></div></div><div class="rdv" data-t="6.5">Evidence · chosen by the chair, run by Threadbear</div><div class="ev" data-t="8"><div class="h"><span>Evidence 1 · replayed 1,694 past searches</span><span class="chg">Checked by Gemini ✓</span></div><table><tr><td>Index files in Convex</td><td>87%</td></tr><tr><td>Full index on each Mac</td><td>87%</td></tr><tr><td>Convex's own search</td><td>84%</td></tr></table></div><div class="bub off" data-t="6.5" data-end="8"><span class="av f">F</span><div class="bx"><div class="nm">Threadbear</div><div class="wk"><span class="spin"></span>Running the replay</div></div></div><div class="rdv" data-t="9">Round 2 · each attacks the leading design</div><div class="bub" data-t="11"><span class="av g">G</span><div class="bx"><div class="nm">Gemini</div>Our own index beats Convex's search where it matters. I withdraw mine. <span class="chg">Changed, on Evidence 1</span></div></div><div class="bub off" data-t="12"><span class="av c">O</span><div class="bx"><div class="nm">Opus</div>Rows would give the phone search for free. <span class="hold">Holds</span><div class=ft>Checked the free plan's limits ›</div></div></div><div class="bub off" data-t="13"><span class="av o">C</span><div class="bx"><div class="nm">Codex</div>Files, and each Mac tidies its own. <span class="hold">Holds</span></div></div><div class="bub off" data-t="9" data-end="11"><span class="av g">G</span><div class="bx"><div class="nm">Gemini</div><div class="wk off" data-t="9.0" data-end="11"><span class="spin"></span>Reading the other designs, names hidden</div></div></div><div class="bub" data-t="9" data-end="12"><span class="av c">O</span><div class="bx"><div class="nm">Opus</div><div class="wk off" data-t="9.0" data-end="10.5"><span class="spin"></span>Reading the other designs, names hidden</div><div class="wk" data-t="10.5" data-end="12"><span class="spin"></span>Checking the free plan's limits</div></div></div><div class="bub off" data-t="9" data-end="13"><span class="av o">C</span><div class="bx"><div class="nm">Codex</div><div class="wk off" data-t="9.0" data-end="13"><span class="spin"></span>Reading the other designs, names hidden</div></div></div><div class="bub off" data-t="14" data-end="16"><span class="av f">F</span><div class="bx"><div class="nm">Chair</div><div class="wk off" data-t="14.0" data-end="16"><span class="spin"></span>Picking one design</div></div></div></div></div><div class="card blue off" data-t="16"><div class="head"><span><span class="av f">F</span>Council's answer</span><span class="dim">3 models + fresh eyes · 2 rounds · 14m · about 5× a normal message</span></div>
+<div class="row"><span class="k ok">Decision</span><span>Index as files in Convex, with the search running inside Convex.</span></div>
+<div class="row"><span class="k" style="color:#8fb4ff">Decided by</span><span>Evidence 1: files match a full index (87%) and beat Convex's own search (84%).</span></div>
+<div class="row"><span class="k split">Still disputed</span><span>Opus: rows would give the phone search for free. Nobody tested the cost.</span></div>
+<div class="row"><span class="k one">Built</span><span>Codex's prototype index, 212 lines &nbsp;<span class="b" style="font-size:12px;padding:2px 9px">Keep</span></span></div>
+<div class="btns"><span class="b pri">Write the plan</span><span class="b">Test the disputed point</span><span class="b">Ask a follow-up</span></div></div><div class="mid" data-t="0" data-end="16"><span class="b">Add a fact</span><span class="b">Finish now</span><span class="b">Stop</span></div><div class="composer"><span>Message</span><span data-t="0" data-end="16" class="stop">■</span></div></div></div></div><script>
+const S=650;let timers=[];
+function play(){timers.forEach(clearTimeout);timers=[];
+ const els=[...document.querySelectorAll('[data-t]')];
+ els.forEach(e=>e.classList.add('off'));
+ els.forEach(e=>{timers.push(setTimeout(()=>{e.classList.remove('off');e.scrollIntoView({block:'nearest',behavior:'smooth'})},e.dataset.t*S));
+  if(e.dataset.end)timers.push(setTimeout(()=>e.classList.add('off'),e.dataset.end*S));});
+ if(window.extra)extra();}
+
+if(location.hash==='#play')play();</script></body></html>

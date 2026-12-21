@@ -337,6 +337,14 @@ test("CodeRabbit's passive settings go through, unless one names a program", () 
   assert.throws(() => repoProofConfig([local('coderabbit.review.command')]), /must move/);
 });
 
+// A fork that pushes main by hand says so in its own repo's config
+// (scripts/git-hooks/pre-push), and the runner must still run git there.
+test("Threadbear's own switch goes through, unless a setting there names a program", () => {
+  const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
+  assert.doesNotThrow(() => repoProofConfig([local('threadbear.pushmainbyhand', 'true')]));
+  assert.throws(() => repoProofConfig([local('threadbear.hook')]), /must move/);
+});
+
 // Git for Windows starts helpers by name (ssh, git merge-file), and a script
 // run outside the runner (setup, deploy, merge-prepared) doesn't have the
 // runner's NoDefaultCurrentDirectoryInExePath (Gemini's second break-it

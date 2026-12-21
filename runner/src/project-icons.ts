@@ -27,10 +27,12 @@ export type IconCandidate = {
 
 const IMAGE_EXTS = new Set(['.png', '.svg', '.icns', '.ico', '.jpg', '.jpeg', '.webp']);
 // Never where a project keeps its own icon: dependencies, build output,
-// docs (mockups and screenshots) and tests.
+// docs (mockups and screenshots), tests, and examples, demos and templates
+// (an Expo template's placeholder icon once stood in for a whole repo's).
 const SKIP_DIRS = new Set([
   'node_modules', 'DerivedData', 'Pods', 'Carthage', 'vendor', 'out', 'coverage', 'target', 'venv', '__pycache__',
   'tmp', 'temp', 'docs', 'doc', 'screenshots', 'fixtures', 'Fixtures', 'test', 'tests', 'Tests', 'testdata', 'examples', 'example',
+  'demo', 'demos', 'sample', 'samples', 'template', 'templates',
 ]);
 // Folders that say nothing about whose icon is inside them.
 const GENERIC_DIRS = new Set([
@@ -39,12 +41,12 @@ const GENERIC_DIRS = new Set([
   'extension', 'packages', 'build', 'main', 'ui', 'branding', 'brand', 'logo', 'logos', 'design', 'graphics',
 ]);
 // Below this it's a guess not worth showing.
-export const MIN_SCORE = 45;
+const MIN_SCORE = 45;
 const MAX_DEPTH = 6;
 // Entries looked at per folder, so a huge folder can't hold the runner up.
 const MAX_ENTRIES = 40_000;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
-export const ICON_PX = 256;
+const ICON_PX = 256;
 
 // Finds the best picture in the folders, the first folder slightly
 // preferred (it's usually the project's main repo). `names` are words a
@@ -73,7 +75,7 @@ function better(a: IconCandidate, b: IconCandidate): boolean {
   return a.path.length < b.path.length;
 }
 
-export async function candidatesIn(root: string, words: string[] = []): Promise<IconCandidate[]> {
+async function candidatesIn(root: string, words: string[] = []): Promise<IconCandidate[]> {
   const out: IconCandidate[] = [];
   let seen = 0;
   const walk = async (dir: string, depth: number): Promise<void> => {
@@ -113,7 +115,7 @@ export async function candidatesIn(root: string, words: string[] = []): Promise<
 
 // How likely a file is to be the project's icon, from its name and where
 // it is; undefined when it isn't one at all.
-export async function scoreFile(full: string, rel: string, words: string[] = []): Promise<IconCandidate | undefined> {
+async function scoreFile(full: string, rel: string, words: string[] = []): Promise<IconCandidate | undefined> {
   const ext = path.extname(full).toLowerCase();
   if (!IMAGE_EXTS.has(ext)) return undefined;
   const name = path.basename(full, path.extname(full)).toLowerCase();

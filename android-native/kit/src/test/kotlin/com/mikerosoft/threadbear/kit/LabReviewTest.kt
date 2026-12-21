@@ -27,7 +27,8 @@ class LabReviewTest {
         assertEquals("Reviewed by Codex, 2 rounds: 1 open", LabReviewText.heading(open))
         assertEquals("Reviewed by Codex: nothing found", LabReviewText.heading(PhoneLabReview("Codex", passed = true, findings = emptyList())))
         assertEquals("Reviewed by a fresh Claude session: passed", LabReviewText.heading(PhoneLabReview("Claude", independent = false, passed = true, findings = ledger.findings)))
-        assertEquals("Reviewed by Codex: see its reply", LabReviewText.heading(ledger.copy(unstructured = true)))
+        assertEquals("Not reviewed · No verdict received", LabReviewText.heading(ledger.copy(unstructured = true, findings = emptyList())))
+        assertEquals("Review incomplete · Missing verdict", LabReviewText.heading(ledger.copy(unstructured = true)))
         assertEquals("Reviewed by Codex: last fixes not re-reviewed", LabReviewText.heading(ledger.copy(unchecked = true)))
     }
 

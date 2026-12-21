@@ -130,6 +130,7 @@ sub snapshot {
     }
 }
 my %probe_children;
+my $probe_limit = 2;
 sub carriers {
     my ($proof, $rows) = @_;
     # This descriptor is a lease capability, not a path/word in argv. Its
@@ -163,9 +164,11 @@ sub carriers {
             my $input = IO::Select->new($out, $err);
             my ($data, $errors) = ('', '');
             my $output_fd = fileno($out);
-            # Under load lsof can need more than 2 s; once cleanup has been
-            # stuck for 30 s, give it 10 rather than kill it every time.
-            my $deadline = clock_gettime(CLOCK_MONOTONIC) + (cleanup_age() >= 30 ? 10 : 2);
+            # Under load lsof can need more than 2 s; double the limit on a
+            # timeout up to 10 s (and give it 10 s once cleanup has run for
+            # 30 s) so a slow lsof finishes on the next try rather than being
+            # killed every 2 s for 30 s straight.
+            my $deadline = clock_gettime(CLOCK_MONOTONIC) + (cleanup_age() >= 30 ? 10 : $probe_limit);
             my $timed_out = 0;
             while ($input->count) {
                 my $left = $deadline - clock_gettime(CLOCK_MONOTONIC);
@@ -197,6 +200,7 @@ sub carriers {
                 }
             }
             $probe_seen{$_} = 1 for keys %found;
+            if ($timed_out || $done == 0) { $probe_limit = $probe_limit < 5 ? $probe_limit * 2 : 10; }
             if ($done == 0) { kill 'KILL', $pid; $probe_children{$pid} = 1; return (0, {}); }
             my $status = $?;
             # lsof exits 1 without diagnostics when no descriptor matches.

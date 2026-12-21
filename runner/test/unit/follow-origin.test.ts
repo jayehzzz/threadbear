@@ -207,6 +207,8 @@ test('followOriginOn reads runner.json each time, and only true counts', () => {
   assert.equal(followOriginOn(home), false);
   fs.writeFileSync(path.join(home, 'runner.json'), '{"followOrigin":true}');
   assert.equal(followOriginOn(home), true);
+  fs.writeFileSync(path.join(home, 'runner.json'), '\uFEFF{"followOrigin":true}');
+  assert.equal(followOriginOn(home), true);
   fs.writeFileSync(path.join(home, 'runner.json'), '{"followOrigin":"yes"}');
   assert.equal(followOriginOn(home), false);
   fs.writeFileSync(path.join(home, 'runner.json'), 'not json');

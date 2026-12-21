@@ -70,6 +70,7 @@ function makeRunnerRig(o: {
   extraTools?: import('../../src/adapters/codex/tools.ts').ToolDefinition[];
   clock?: FakeClock;
   env?: Record<string, string>;
+  sessionBusy?: (id: string) => boolean | 'unsure' | undefined;
 }) {
   const root = tmp();
   made.push(root);
@@ -90,6 +91,7 @@ function makeRunnerRig(o: {
     },
     backgroundShellPollMs: o.pollMs ?? 25,
     unsolicitedSettleMs: o.settleMs ?? { endTurn: 40, text: 80, idle: 180 },
+    ...(o.sessionBusy ? { sessionBusy: o.sessionBusy } : {}),
     ...(o.withEndTurn || o.extraTools
       ? {
           toolsFor: (threadId) => [
@@ -245,6 +247,51 @@ test('background shell exit -> wake grace -> OpenCode background wake opens cliT
     assert.equal(after.needs, 'you');
     assert.equal(after.waitState, 'needsYou');
     assert.equal(sectionOf(after.waitState!, false), 'inbox');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('a wake whose model thinks past the settle window after a tool result is not settled while opencode.db says the session is busy (21cbe433)', async () => {
+  const alive = new Set([42090]);
+  // OpenCode's session row: busy from the wake until its loop ends.
+  let busy = false;
+  let askedBusy = 0;
+  // The second ask finds the database locked: that counts as busy too.
+  const sessionBusy = () => (busy ? (++askedBusy === 2 ? 'unsure' as const : true) : false);
+  const rig = makeRunnerRig({ alivePids: alive, withEndTurn: true, pollMs: 20, settleMs: { endTurn: 40, endTurnWaitText: 60, text: 120, idle: 120 }, sessionBusy });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_clippy', pid: 42090, command: 'cargo clippy', description: 'Remote clippy' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+    alive.delete(42090);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    // The wake reads an outline, then the model thinks with nothing to stream.
+    busy = true;
+    sendWake(rig.session(), {
+      tool: { command: 'outline new_thread_stats.rs', output: 'L 437 fn paint_tiles' },
+      textGate: 'thinking',
+      text: 'Clippy is clean.',
+      endTurn: { headline: 'Clippy clean', needs: 'nothing' },
+    });
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.started').length === 2);
+    // Three settle windows pass with OpenCode busy.
+    await until(() => askedBusy >= 3);
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1, 'the wake is still on while OpenCode is busy');
+    assert.equal(rig.h.runner.get(thread.id).status, 'running');
+
+    // Its words come, and the loop ends: one wake turn, with the reply in it.
+    sendWakeGate(rig.session(), 'thinking');
+    busy = false;
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    const evs = rig.h.events(thread.id);
+    const wakeId = evs.filter((e) => e.type === 'turn.started')[1]!.turnId;
+    assert.ok(evs.some((e) => e.type === 'assistant.text' && e.turnId === wakeId && /Clippy is clean/.test(e.text)), 'the reply lands in the wake turn');
+    assert.equal(evs.filter((e) => e.type === 'turn.started').length, 2, 'no second wake turn for the late words');
   } finally {
     await rig.close();
   }

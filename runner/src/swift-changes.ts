@@ -80,7 +80,7 @@ export type Git = (cwd: string, args: string[]) => Promise<string>;
 // same checkout, reading its releases, so nothing its config names runs and
 // no replacement, graft or commit-graph changes what it reads (Gemini's
 // review of Daybreak 179 and 180).
-export const git: Git = (cwd, args) => gitAsync(cwd, args, { env: { GIT_OPTIONAL_LOCKS: '0' } });
+const git: Git = (cwd, args) => gitAsync(cwd, args, { env: { GIT_OPTIONAL_LOCKS: '0' } });
 
 const PATHS = ['--', 'app/', 'dock/'];
 
@@ -130,7 +130,7 @@ export async function scanSwiftChanges(checkout: string | undefined, run: Git = 
   return { state: 'ready', checkout, changes: changes.slice(0, MAX_CHANGES), ported };
 }
 
-export function isPorted(commit: string, ported: Set<string>): boolean {
+function isPorted(commit: string, ported: Set<string>): boolean {
   for (const id of ported) if (commit.startsWith(id)) return true;
   return false;
 }
@@ -322,7 +322,7 @@ ${HOW}
 Anything I say no to stays in the new app's Updates panel under "Not in the new app yet", where I can port it later or dismiss it.`;
 }
 
-export function portMessage(c: SwiftChange): string {
+function portMessage(c: SwiftChange): string {
   return `Rebuild one of my own changes to the old Swift Mac app (app/, dock/) in the new GPUI app (desktop/). The new app is different code, so it can't be copied, only rebuilt:
 
 ${line(c)}

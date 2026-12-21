@@ -6,6 +6,29 @@ Feature: Pictures from other Mac apps
     Given the app is connected to a runner with the demo threads
     And I open the thread "Morning brief"
 
+  @composer.svgpreviews @composer.filedrop
+  Scenario: An SVG sends both its editable path and a preview
+    When I drop the SVG logo into the composer
+    Then the composer holds 1 picture
+    When I press Return
+    Then my message includes the SVG path and its picture
+
+  @composer.svgpreviews @composer.filedrop
+  Scenario: When the SVG preview fails I can still send its path
+    When I drop an unreadable SVG into the composer
+    Then I can send the SVG path without a preview
+
+  @composer.filedrop
+  Scenario: Without SVG previews the file goes in as a path alone
+    When I drop the SVG logo into the composer
+    Then the composer contains only the SVG path
+    And the composer's chips are "file: logo.svg"
+
+  @composer.svgpreviews @windows-pending @linux-pending
+  Scenario: A temporary SVG still has a preview after the source app removes it
+    When I drop a temporary SVG and its source disappears
+    Then the composer holds 1 picture
+
   # Native file panels are outside the scripted app. On Mac, other files
   # are disabled by the panel; other platforms reject them before attaching.
   @composer.plus @manual
@@ -189,3 +212,11 @@ Feature: Pictures from other Mac apps
   Scenario: Redirects cannot fetch another local service
     When I drop a picture URL redirecting to a different local service
     Then the link has not been fetched
+
+  @composer.plus
+  Scenario: Attaching a picture from the menu bar keeps the draft
+    When I type "See the picture " in the composer
+    And I choose "Attach Images or Markdown…" from the menu bar
+    Then the composer holds 1 picture
+    When I press Return
+    Then the transcript shows my message "See the picture [Picture 1]"

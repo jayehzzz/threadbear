@@ -1,5 +1,4 @@
-// The keys shown beside the buttons while ⌘ is held. A script can't hold a
-// key down in the app, so both apps' `hints` command sets them as ⌘ would.
+// The hints command sends the modifier through the focused view.
 import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 

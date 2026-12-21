@@ -7,6 +7,7 @@ import { createPrivateKey, sign } from 'node:crypto';
 import http2 from 'node:http2';
 import { v } from 'convex/values';
 import { internalAction } from './_generated/server';
+import { alertPayload } from './apnsMessage';
 
 type ApnsConfig = { key: string; keyId: string; teamId: string; topic: string };
 
@@ -89,16 +90,12 @@ const vSent = v.object({ status: v.number(), reason: v.optional(v.string()) });
 // notification extension decrypts `e` into the real title and text with a
 // key only the phone and its own backend have.
 export const send = internalAction({
-  args: { deviceToken: v.string(), environment: vEnvironment, threadId: v.string(), encrypted: v.optional(v.string()), title: v.optional(v.string()), body: v.optional(v.string()) },
+  args: { deviceToken: v.string(), environment: vEnvironment, threadId: v.string(), encrypted: v.optional(v.string()) },
   returns: vSent,
   handler: async (_ctx, a): Promise<Sent> => {
     const cfg = apnsConfig();
     if (!cfg) return { status: 0, reason: 'relay not configured' };
-    const aps = a.encrypted
-      ? { alert: { title: 'Threadbear', body: 'A thread needs you' }, sound: 'default', 'mutable-content': 1, 'thread-id': a.threadId }
-      : { alert: { title: a.title ?? 'Threadbear', body: a.body ?? 'A thread needs you' }, sound: 'default', 'thread-id': a.threadId };
-    const payload = JSON.stringify({ aps, threadId: a.threadId, ...(a.encrypted ? { e: a.encrypted } : {}) });
-    return await post(cfg, a.environment, a.deviceToken, payload, 'alert');
+    return await post(cfg, a.environment, a.deviceToken, alertPayload(a.threadId, a.encrypted), 'alert');
   },
 });
 

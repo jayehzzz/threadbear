@@ -159,8 +159,20 @@ pub(crate) fn install(main: &mut Window, cx: &mut App) {
     cx.on_action(|_: &crate::shell::MinimizeWindow, cx| {
         with_front_window(cx, |window| window.minimize_window());
     });
+    // The same zoom as a double-click on a bar, so the two agree on whether
+    // the window is zoomed (threadbear_dock::platform::toggle_zoom). Once
+    // this is over: an action from a window's menu runs while GPUI has that
+    // window out to handle it, so it can't be had until then.
     cx.on_action(|_: &crate::shell::ZoomWindow, cx| {
-        with_front_window(cx, |window| window.zoom_window());
+        if let Some(front) = cx.active_window() {
+            cx.defer(move |cx| {
+                front
+                    .update(cx, |_, window, cx| {
+                        threadbear_dock::platform::toggle_zoom(window, cx);
+                    })
+                    .ok();
+            });
+        }
     });
     cx.on_action(|_: &crate::shell::BringAllToFront, cx| bring_all_to_front(cx));
     // Quit and Hide too: with Settings (or another window with no handlers of

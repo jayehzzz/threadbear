@@ -7,9 +7,10 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
-import type { RuleAsk } from './rule-cards.ts';
+import { askRuleOf, type RuleAsk } from './rule-cards.ts';
 import type { ThreadMoving } from './moves.ts';
 import type { SiblingNote } from './cross-thread.ts';
+import type { CouncilRecord } from './council.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
@@ -26,17 +27,17 @@ export type ReviewVerdict = { findings: Pick<LedgerFinding, 'severity' | 'claim'
 
 // `notOwner`: sent with a key or by an agent, not written by Mike
 // (runner/messages.ts fromMike), kept so it still isn't his once queued.
-export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true; notOwner?: true };
+export type QueuedSend = { persistentOnce?: true; fastOnce?: 'claude' | 'codex'; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true; notOwner?: true };
 
 // What thread.json holds: the public summary fields plus a few internal ones.
 // A report held for a thread from one it started (runner/nested.ts).
 // `ceiling`: the most access the starter may have when it's passed on
 // (runner/ceiling.ts).
 // `outside`: written while its sender read an email (runner/outside.ts).
-export type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode; outside?: string };
+type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode; outside?: string };
 // An email kept for a thread's next turn (runner/mail.ts).
 export type HeldMail = { text: string; at: string };
-export type PressNote = { id: string; line: string; told?: { seq: number; inFlight?: boolean } };
+type PressNote = { id: string; line: string; told?: { seq: number; inFlight?: boolean } };
 
 // A thread's press notes as read from disk, where another runner may have
 // written them (a moved thread's thread.json is the old runner's word):
@@ -46,7 +47,7 @@ export type PressNote = { id: string; line: string; told?: { seq: number; inFlig
 // Nov 2026, finding 96).
 const MAX_PRESSES = 20 + 200;
 const MAX_PRESS_LINE = 2000;
-export function cleanPresses(raw: unknown): PressNote[] | undefined {
+function cleanPresses(raw: unknown): PressNote[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: PressNote[] = [];
   for (const p of raw.slice(-MAX_PRESSES)) {
@@ -74,7 +75,7 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'pendingReview', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
 const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
+const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'labReviewSource', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -89,6 +90,8 @@ const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['labReview', 'findings', 'object'],
   ['labReview', 'panel', 'object'],
   ['reviewVerdict', 'findings', 'object'],
+  ['labReviewSource', 'reviewers', 'object'],
+  ['labReviewSource', 'tried', 'string'],
   ['ruleAsks', 'items', 'object'],
 ];
 // The longest a wake's line for the agent is (wake-when.ts, lateNews: the
@@ -99,10 +102,17 @@ function listOf(v: unknown, kind: 'object' | 'string' | 'number'): unknown[] | u
   if (!Array.isArray(v)) return undefined;
   return v.filter((x) => (kind === 'object' ? isObject(x) : typeof x === kind));
 }
+// A project coordinator's hidden helper thread, from before coordinators
+// were removed (16 Dec 2026). It was never in any list, so the runner leaves
+// its folder on disk and doesn't load it, rather than show it as a thread.
+export function retiredHelper(rec: ThreadRecord): boolean {
+  return typeof (rec as { coordinatorHelperFor?: unknown }).coordinatorHelperFor === 'string';
+}
+
 export function normaliseRecord(rec: Record<string, unknown>, trackChanged = true): boolean {
   const before = trackChanged ? JSON.stringify(rec) : undefined;
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
-  if (rec.modelFallback !== true || !rec.poolId) delete rec.modelFallback;
+  if (typeof rec.modelFallback !== 'boolean' || !rec.poolId) delete rec.modelFallback;
   if (rec.codexSessionMode !== 'regular' && rec.codexSessionMode !== 'web') delete rec.codexSessionMode;
   if (typeof rec.clearedAtSeq !== 'number' || !Number.isSafeInteger(rec.clearedAtSeq) || rec.clearedAtSeq < 0) delete rec.clearedAtSeq;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
@@ -122,8 +132,6 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     else delete obj[k];
   }
   if (isObject(rec.needs)) {
-    const { carriedFrom, seq } = rec.needs;
-    if (carriedFrom !== undefined && (typeof carriedFrom !== 'number' || !Number.isSafeInteger(carriedFrom) || carriedFrom < 1 || typeof seq !== 'number' || carriedFrom >= seq)) delete rec.needs.carriedFrom;
     const next = Array.isArray(rec.needs.next) ? rec.needs.next : undefined;
     if (!next || next.length < 2 || rec.needs.nextPick !== 'one') {
       delete rec.needs.nextPick;
@@ -135,13 +143,23 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
       delete rec.needs.nextSuggested;
     }
   }
+  // An ask's rule parts are drawn and sent on as text: one that isn't goes
+  // (its card's click is then refused, as it isn't what the proposal says).
+  if (isObject(rec.needs) && Array.isArray(rec.needs.asks)) {
+    for (const a of rec.needs.asks) {
+      if (!isObject(a) || a.rule === undefined) continue;
+      const rule = askRuleOf(a.rule);
+      if (rule) a.rule = rule;
+      else delete a.rule;
+    }
+  }
   // looseEnds is drawn from its ends; one without them is no check. The
   // Highlights need both their lists, so without either they start again.
   if (isObject(rec.looseEnds) && !Array.isArray(rec.looseEnds.ends)) delete rec.looseEnds;
   // Rule asks are read by their card's seq, each by its index, proposal and words.
   if (isObject(rec.ruleAsks)) {
     // Each is signed and checked against the signed proposal before Add does anything (rule-cards.ts).
-    const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
+    const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.replaces === undefined || (Array.isArray(h.replaces) && h.replaces.every((l) => typeof l === 'string'))) && (h.show === undefined || askRuleOf(h.show) !== undefined) && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
     if (typeof rec.ruleAsks.seq !== 'number' || !items.length) delete rec.ruleAsks;
     else rec.ruleAsks.items = items;
   }
@@ -167,6 +185,12 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   if (isObject(rec.finished) && rec.finished.reply !== undefined && typeof rec.finished.reply !== 'string') delete rec.finished.reply;
   if (isObject(rec.finished) && rec.finished.outside !== undefined && typeof rec.finished.outside !== 'string') delete rec.finished.outside;
   if (isObject(rec.reviewVerdict) && !Array.isArray(rec.reviewVerdict.findings)) delete rec.reviewVerdict;
+  if (!isObject(rec.reviewReminder) || typeof rec.reviewReminder.reply !== 'string' ||
+    typeof rec.reviewReminder.cwd !== 'string' || (rec.reviewReminder.outside !== undefined && typeof rec.reviewReminder.outside !== 'string')) delete rec.reviewReminder;
+  const source = rec.labReviewSource;
+  if (isObject(source) && (typeof source.turnId !== 'string' || !Number.isInteger(source.seq) ||
+    [source.ask, source.reply, source.cwd, source.outside].some(x => x !== undefined && typeof x !== 'string') ||
+    (source.backup !== undefined && (!isObject(source.backup) || typeof source.backup.from !== 'string' || typeof source.backup.to !== 'string')))) delete rec.labReviewSource;
   if (rec.presses !== undefined) {
     const presses = cleanPresses(rec.presses);
     if (presses) rec.presses = presses;
@@ -181,6 +205,12 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     const ok = typeof n.text === 'string' && n.text.length <= WAKE_NEWS_MAX && (n.check === undefined || typeof n.check === 'string') && (n.at === undefined || typeof n.at === 'string') &&
       (told === undefined || (isObject(told) && Number.isFinite(told.seq) && (told.inFlight === undefined || told.inFlight === true) && (told.deferred === undefined || told.deferred === true)));
     if (!ok) delete rec.wakeNews;
+  }
+  // A link tally another runner wrote (a move): counts only, never too many
+  // (MAX_THREAD_LINKS and MAX_LINK_KEY in cross-thread.ts).
+  if (rec.links !== undefined) {
+    const ok = isObject(rec.links) && Object.keys(rec.links).length <= 40 && Object.entries(rec.links).every(([k, v]) => k.length <= 200 && Number.isFinite(v));
+    if (!ok) delete rec.links;
   }
   if (rec.title !== undefined && typeof rec.title !== 'string') rec.title = String(rec.title);
   // A mark that isn't the shape the runner writes still marks it: the
@@ -243,8 +273,9 @@ export type ThreadRecord = {
   // The requested model survived validation. Defaults and older records
   // that didn't save its origin keep the usual pool spillover.
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
-  // The schedule accepts other models in its pool, including after a switch.
-  modelFallback?: true;
+  // Schedule opt-in (true: defer first prompt if pool is dry) or opt-out
+  // (false: wait for the exact model instead of falling back within the pool).
+  modelFallback?: boolean;
   // The most access it may have when its first message reaches its agent:
   // what the thread or schedule that started it had (new-threads.ts,
   // startCeiling). The name is from when only a schedule's had one.
@@ -277,6 +308,7 @@ export type ThreadRecord = {
   // When the thread last moved to its folder (cwd), if since it was made:
   // a slot lent out after this was lent from under it (lentFolder).
   cwdAt?: string;
+  eventWatch?: import('./event-watch.ts').EventWatch;
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // snoozedUntil is UNTIL_RESTART; start() wakes it
   untilRelease?: string; // with snoozedUntilRestart: only a start on another release wakes it
@@ -314,9 +346,12 @@ export type ThreadRecord = {
   // only what it says after that counts (hibernation.ts, waitMet). None on
   // a wait from before 3 Dec 2026, where all of it counts, as it did then.
   // `review`: the thread is a review of this one's change (runner/lab-review.ts).
+  // A null verdict records a missing one. Only old waits omit the field.
   // `by`: the waiting thread's access when it said to wait (hibernation.ts,
   // mayHear): what it asked to hear isn't passed on once it has more.
-  waitingOn?: { threadId: string; title: string; until?: string; seq?: number; review?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict; edited?: string[]; outside?: string } }[];
+  // `council`: one of its council's threads (runner/council.ts), whose
+  // finish wakes nobody: the council ends the wait itself.
+  waitingOn?: { threadId: string; title: string; until?: string; seq?: number; review?: true; council?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict | null; edited?: string[]; outside?: string } }[];
   // Hibernating until Mike's app restarts onto what its turn landed
   // (wait_for_app_restart), not for him: sent as awaitingAppRestart, so the
   // app keeps it under Running. Cleared with the rest of a wait.
@@ -331,20 +366,28 @@ export type ThreadRecord = {
   // turn's reply, for threads waiting on it, including on a runner it
   // moves to (runner/hibernation.ts, reconcileWaits). Cleared by any new
   // work (a message, a turn its CLI opens), so no clock is compared.
-  finished?: { at: string; reply?: string; outside?: string };
+  finished?: { at: string; reply?: string; outside?: string; retryReview?: true };
   // Review by another lab (runner/lab-review.ts): reviewOf is set on a
   // review thread (the thread whose change it checks), which never gets a
   // review of its own; labReviews counts the reviews since Mike last wrote.
   reviewOf?: string;
-  // Hidden runner-managed helper owned by a project coordinator's thread.
-  coordinatorHelperFor?: string;
   labReviews?: number;
+  // A council (council.ts, runner/council.ts): `council` is the latest one
+  // this thread asked for with /council, running or over, and `councilOf`
+  // is set on a seat's or the chair's thread (the thread that asked).
+  council?: CouncilRecord;
+  councilOf?: string;
+  // Councils its agent started on its own (ask_council) since the user's
+  // last message: the runner refuses past the limit (runner/council.ts).
+  councilOwn?: number;
   // The ledger of the review under way (lab-review.ts, LabLedger): its
   // findings and the agent's answers, until Mike next writes.
   labReview?: LabLedger;
   // On a review thread: the verdict its end_turn gave (findings), for the
   // thread it reviewed.
   reviewVerdict?: ReviewVerdict;
+  // First reply before asking once more for a verdict. Empty still counts.
+  reviewReminder?: { reply: string; cwd: string; outside?: string };
   // On a review thread: Mike stepped in (stopped it) or an authority/control-
   // ceiling check held it for him, so automatic review cleanup must never
   // archive it behind his back.
@@ -365,8 +408,9 @@ export type ThreadRecord = {
   // (lab-review.ts, replaceReviewer). `ask`: Mike's message it answered,
   // as the brief gave it; `cwd`: its folder then (moved since, it isn't
   // handed on); `reviewers`: who the round is on now; `tried`:
-  // logins that turned out out of usage or wouldn't start, this round.
-  labReviewSource?: { turnId: string; seq: number; cwd?: string; reply?: string; ask?: string; reviewers?: { threadId: string; accountId: string; provider: Provider }[]; tried?: string[] };
+  // logins already tried this round. One backup for a missing verdict
+  // across the panel. Only the original turn can supply earlier feedback.
+  labReviewSource?: { turnId: string; seq: number; cwd?: string; outside?: string; reply?: string; ask?: string; reviewers?: { threadId: string; accountId: string; provider: Provider }[]; tried?: string[]; backup?: { from: string; to: string; seq?: number } };
   snoozedByAgent?: true; // its snooze until a time was its agent's, not Mike's (place.ts)
   wakeOnEmptyInbox?: true; // Mike's "or if inbox empties": the Inbox emptying wakes it before its time (inbox-empty.ts)
   snoozedAt?: string; // when it was last put away, for how long it slept; may be stale once awake
@@ -449,7 +493,7 @@ export type ThreadRecord = {
   // its turn.completed and which of its asks he has ticked.
   // (A record from 11 to 13 Nov 2026 may also hold `open`, the agent's own
   // lines for the done card: nothing reads it now.)
-  needs?: { seq: number; needs: NeedsWho; asks?: Ask[]; carriedFrom?: number; ticked?: number[]; resolved?: number[]; afterJobs?: string[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number };
+  needs?: { seq: number; needs: NeedsWho; asks?: Ask[]; ticked?: number[]; resolved?: number[]; afterJobs?: string[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number };
   // Set when the folder, account or Codex session mode changes, or the record had to be
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set
@@ -457,7 +501,7 @@ export type ThreadRecord = {
   handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean; codexMode?: 'switched' | 'incompatible' };
   copied?: true; // a copy of a real thread on a dev runner's --clone-real data: never runs (real-copy.ts)
   sample?: true; // one of the tour's sample threads (Runner.samples): made up, never sent to
-  allowRules?: string[]; // "Always allow" rules, in the CLI's syntax
+  allowRules?: string[]; // "Always allow" rules, in the CLI's syntax (and a Claude shell rule's folder as `threadbear:cwd:`)
   queue: QueuedSend[];
   // User message seqs in the event log, saved by an early Stop for the next send.
   interruptedMessages?: number[];
@@ -480,8 +524,8 @@ export type ThreadRecord = {
   // The projects the native session has been told about (the brief, or a
   // line when it joined one), so it hears about each once.
   projectsTold?: string[];
-  // The projects whose memory vault scope (CREW.md, MEMORY.md, NOTES.md, and
-  // COORDINATOR.md for a coordinator) the native session has been given, so
+  // The projects whose memory vault scope (CREW.md, MEMORY.md, NOTES.md)
+  // the native session has been given, so
   // it gets each once (Runner.vaultNews); absent while the memoryVault
   // experiment was off when it started.
   vaultTold?: string[];
@@ -500,6 +544,10 @@ export type ThreadRecord = {
   ruleAsks?: { seq: number; items: RuleAsk[] };
   // What came of them, for its agent with the next message.
   ruleNews?: string[];
+  // The access Mike switched the thread to since its agent last heard from
+  // him, told with its next message (Runner.update): lifted to Full after an
+  // email, its agent still thought the sandbox blocked it (10 Dec 2026).
+  modeNews?: PermissionMode;
   // The hash of Mike's standing instructions the native session was last
   // told, so it hears each change once; 'cleared' or 'rewound' (instructions.ts).
   // Absent while it has never held any.
@@ -511,12 +559,17 @@ export type ThreadRecord = {
   // completes, and `seq` so an edit back past that message tells it again.
   presses?: PressNote[];
   // Related recent threads handed to a fresh thread with its first message
-  // (cross-thread.ts, crossThreadSharing experiment). `inFlight` until that
+  // (cross-thread.ts). `inFlight` until that
   // turn completes; `text`/`ceiling` kept only while inFlight for session retry.
   siblingsTold?: { seq: number; inFlight?: true; text?: string; ceiling?: PermissionMode };
   // Passive cross-thread updates queued by the librarian for this thread's
-  // next message (cross-thread.ts, crossThreadSharing experiment).
+  // next message (cross-thread.ts).
   siblingNotes?: SiblingNote[];
+  // GitHub PR/issue, Slack and Notion links in its messages, normalised
+  // (linkKeys), with how much each mattered: 2 a user message, 1 an agent
+  // reply. A fresh thread opening with one hears of this thread
+  // (matchLinkSiblings in cross-thread.ts).
+  links?: Record<string, number>;
   // Highest event seq of a direct user message from Mike, for anti-ping-pong
   // checks in cross-thread relays (cross-thread.ts).
   lastMikeSeq?: number;
@@ -576,7 +629,7 @@ export function cutOut(rec: Pick<ThreadRecord, 'rewinds' | 'withheldSeqs'>, seq:
   return (rec.rewinds?.some((r) => seq >= r.from && seq <= r.to) ?? false) || (rec.withheldSeqs?.includes(seq) ?? false);
 }
 
-export type ThreadProjectRecord = Omit<ThreadProject, 'title'>;
+type ThreadProjectRecord = Omit<ThreadProject, 'title'>;
 
 // A sub-agent as the summary shows it, plus where its transcript is: the
 // thread can change folder, account or session after it ran.

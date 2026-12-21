@@ -27,7 +27,7 @@ export function pictureNumber(url: string): number | undefined {
   return /^\d{1,3}$/.test(m) ? Number(m) : undefined;
 }
 
-export function videoNumber(url: string): number | undefined {
+function videoNumber(url: string): number | undefined {
   const m = url.startsWith(VIDEO_SCHEME) ? url.slice(VIDEO_SCHEME.length) : '';
   return /^\d{1,3}$/.test(m) ? Number(m) : undefined;
 }

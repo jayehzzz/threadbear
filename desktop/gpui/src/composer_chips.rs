@@ -52,7 +52,7 @@ pub(crate) struct AwayRunner {
 }
 
 impl ChipData {
-    fn settings(&self) -> Option<ChipSettings<'_>> {
+    pub(crate) fn settings(&self) -> Option<ChipSettings<'_>> {
         let thread = self.summary.as_ref()?;
         Some(ChipSettings {
             logins: &self.logins,
@@ -203,6 +203,13 @@ impl Composer {
         cx: &mut App,
     ) {
         let mut params = json!({ "permissionMode": mode });
+        // In the activity log by the mode picked: the menu's rows have no
+        // tooltip to name a click by, so a retro couldn't tell whether Mike
+        // lifted an email hold or only looked (11 Dec 2026).
+        crate::activity::menu_chosen(
+            Some(format!("Permission > {}", permission_title(mode))),
+            self.thread_id.clone(),
+        );
         if let Some(since) = lift_outside_since.filter(|s| !s.is_empty()) {
             params["liftOutsideSince"] = json!(since);
         }
@@ -230,7 +237,12 @@ impl Composer {
             if let Some(summary) = data.summary.as_ref() {
                 if let Some(outside) = summary.outside.as_ref() {
                     if matches!(summary.status.as_str(), "starting" | "running" | "waiting") {
-                        let (title, detail) = outside_lift_confirm_copy(outside);
+                        let (title, detail) =
+                            outside_lift_confirm_copy(outside, summary.status == "waiting");
+                        crate::activity::menu_chosen(
+                            Some("Permission > Full access, asked to lift the hold".into()),
+                            self.thread_id.clone(),
+                        );
                         let since = summary
                             .outside_at
                             .clone()
@@ -390,7 +402,10 @@ impl Composer {
     /// Picks files for "+" > Attach images or Markdown… (ComposerView.chooseImages),
     /// and for ⇧⌘A.
     pub(crate) fn attach_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = crate::composer_media::choose_images(window, cx);
+        if !self.can_take_pictures(cx) {
+            return;
+        }
+        let paths = crate::composer_media::choose_images(self.svg_previews(cx), window, cx);
         cx.spawn_in(window, async move |this, cx| match paths.await {
             Ok(Some(paths)) => {
                 this.update_in(cx, |this, window, cx| this.take_paths(paths, window, cx))
@@ -428,109 +443,6 @@ impl Composer {
 
     // ---- The row ----
 
-    /// The ordinary pool/model menu rendered as dialog form fields. Project
-    /// coordinators belong to this runner and always use its permissions.
-    pub(crate) fn render_coordinator_picker(
-        &mut self,
-        busy: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let data = self.chip_data(cx);
-        let Some(settings) = data.settings() else {
-            return div().into_any_element();
-        };
-        let uses_pools = settings.uses_pools();
-        let field_busy = busy || self.chips_busy(cx).0;
-        let label_color = style::secondary_text(cx);
-        let label = move |text: &'static str| {
-            div()
-                .w(px(48.))
-                .flex_none()
-                .text_right()
-                .text_size(px(size::LABEL))
-                .text_color(label_color)
-                .child(text)
-        };
-        let mut rows = v_flex().w_full().gap(px(10.));
-        if !uses_pools {
-            let composer = cx.entity().downgrade();
-            let trigger = CoordinatorFieldTrigger {
-                id: "coordinator-account-field".into(),
-                title: settings.account_chip_title().into(),
-                icon: Icon::from(IconName::CircleUser),
-                accent_icon: false,
-                tip: settings.account_chip_help().into(),
-                badge: settings.account_badge(),
-                busy: field_busy,
-                selected: false,
-            };
-            let field = if field_busy {
-                trigger.into_any_element()
-            } else {
-                Popover::new("coordinator-account")
-                    .trigger_style(StyleRefinement::default().w_full().min_w_0())
-                    .anchor(Anchor::BottomCenter)
-                    .trigger(trigger)
-                    .content(move |_, window, cx| {
-                        crate::composer_account::picker(composer.clone(), window, cx)
-                    })
-                    .into_any_element()
-            };
-            rows = rows.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(label("Login"))
-                    .child(div().flex_1().min_w_0().child(field)),
-            );
-        }
-        let model_trigger = CoordinatorFieldTrigger {
-            id: "coordinator-model-field".into(),
-            title: settings.model_chip_title().into(),
-            icon: model_chip_icon(&settings),
-            accent_icon: uses_pools && settings.pool().is_some(),
-            tip: settings.model_chip_help().into(),
-            badge: settings.model_chip_badge(),
-            busy: field_busy,
-            selected: false,
-        };
-        let model_field = if field_busy {
-            model_trigger.into_any_element()
-        } else {
-            let picker = self.picker_state(window, cx);
-            Popover::new("coordinator-model")
-                .trigger_style(StyleRefinement::default().w_full().min_w_0())
-                .anchor(Anchor::BottomCenter)
-                .trigger(model_trigger)
-                .content(move |_, _, _| div().m(gpui_kit::px(-12.)).child(picker.clone()))
-                .into_any_element()
-        };
-        rows = rows
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(label("Model"))
-                    .child(div().flex_1().min_w_0().child(model_field)),
-            )
-            .child(
-                div()
-                    .pl(px(60.))
-                    .text_size(px(size::DETAIL))
-                    .line_height(px(17.))
-                    .text_color(style::quiet_text(cx))
-                    .child(if uses_pools {
-                        "Runs on this Mac \u{00B7} Uses the same pool and model picker as a normal thread."
-                    } else {
-                        "Runs on this Mac \u{00B7} Uses the same login and model picker as a normal thread."
-                    }),
-            );
-        rows.into_any_element()
-    }
-
     pub(crate) fn render_controls(
         &mut self,
         send_button: AnyElement,
@@ -538,7 +450,15 @@ impl Composer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let data = self.chip_data(cx);
-        let mut row = h_flex().w_full().h(px(size::SEND_BUTTON)).gap(px(4.));
+        // Keep the chips in place. Send grows up into the gap under the text,
+        // leaving the bottom padding for its corner menu.
+        let send_button = div()
+            .flex_none()
+            .flex()
+            .items_end()
+            .h(px(size::COMPOSER_CONTROLS))
+            .child(send_button);
+        let mut row = h_flex().w_full().h(px(size::COMPOSER_CONTROLS)).gap(px(4.));
         let composer = cx.entity();
         // What leads the row depends on where the thread is (controls(remote:)
         // and its neighbours in ComposerControls.swift): this Mac's has "+".
@@ -659,6 +579,7 @@ impl Composer {
                 }
             }
         }
+        let has_settings = data.settings().is_some();
         if let Some(settings) = data.settings() {
             // With pools the runner picks the login, so there's no account chip.
             if !settings.uses_pools() {
@@ -671,18 +592,23 @@ impl Composer {
                 .child(chip_divider(cx));
             row = row.child(self.render_permission_chip(settings.permission_mode, &composer, cx));
         }
-        row = row.child(div().flex_1());
+        // The context ring sits with the chips, after a divider like theirs,
+        // rather than out by the send button.
         if let Some(meter) = data
             .summary
             .as_ref()
             .and_then(|t| ContextMeter::new(t.context_tokens, t.context_window))
         {
+            if has_settings {
+                row = row.child(chip_divider(cx));
+            }
             row = row.child(
                 div()
                     .flex_none()
                     .child(self.render_context_ring(meter, &data)),
             );
         }
+        row = row.child(div().flex_1());
         // In a narrow panel the chips' titles give way ("Claude · Fab…"),
         // never the send button, which stays inside the box (the Swift
         // chips' lineLimit and SendButton's layoutPriority).
@@ -1025,7 +951,14 @@ impl Composer {
             return trigger.into_any_element();
         }
         let picker = self.picker_state(window, cx);
+        let app = self.app.clone();
+        let runner = data.runner.clone();
         Popover::new("composer-model")
+            .on_open_change(move |open, _, cx| {
+                if *open {
+                    refresh_picker_models(&app, runner.clone(), cx);
+                }
+            })
             // Its chip's title may shrink to fit a narrow box.
             .trigger_style(StyleRefinement::default().min_w_0())
             // Centred over its chip, as an NSPopover opens.
@@ -1550,7 +1483,13 @@ pub(crate) fn picker_button(
         .icon(model_chip_icon(&settings))
         .dropdown_caret(true)
         .tooltip(settings.model_chip_help());
+    let app = host.app(cx);
     Popover::new(id)
+        .on_open_change(move |open, _, cx| {
+            if let Some(app) = app.as_ref().filter(|_| *open) {
+                refresh_picker_models(app, data.runner.clone(), cx);
+            }
+        })
         .anchor(Anchor::TopLeft)
         .trigger(button)
         .content(move |_, window, cx| div().m(gpui_kit::px(-12.)).child(picker(window, cx)))
@@ -1571,137 +1510,6 @@ fn model_chip_icon(settings: &ChipSettings<'_>) -> Icon {
             }
             None => crate::icons::provider_mark(&settings.provider),
         },
-    }
-}
-
-/// Full-width dropdown field trigger used inside the Add a coordinator dialog,
-/// opening the ordinary pool/model or login popover.
-#[derive(IntoElement)]
-struct CoordinatorFieldTrigger {
-    id: ElementId,
-    title: SharedString,
-    icon: Icon,
-    accent_icon: bool,
-    tip: SharedString,
-    badge: Option<ChipBadge>,
-    busy: bool,
-    selected: bool,
-}
-
-impl Selectable for CoordinatorFieldTrigger {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl RenderOnce for CoordinatorFieldTrigger {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let label: SharedString = if self.title.is_empty() {
-            self.tip.clone()
-        } else {
-            self.title.clone()
-        };
-        let fill = if cx.theme().mode.is_dark() {
-            style::primary_opacity(cx, 0.05)
-        } else {
-            style::button_fill(cx)
-        };
-        let icon_color = if self.accent_icon {
-            style::accent(cx)
-        } else {
-            style::faint_icon(cx)
-        };
-        let title_el = if let Some((pool, model)) = self.title.split_once(" \u{00B7} ") {
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap(px(5.))
-                .text_size(px(size::LABEL))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().foreground)
-                        .child(pool.to_owned()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(style::secondary_text(cx))
-                        .child(format!("\u{00B7} {model}")),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(size::LABEL))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(cx.theme().foreground)
-                .child(self.title)
-                .into_any_element()
-        };
-        h_flex()
-            .id(self.id)
-            .w_full()
-            .min_w_0()
-            .h(px(34.))
-            .px(px(10.))
-            .gap(px(8.))
-            .items_center()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(style::hairline(cx))
-            .bg(fill)
-            .when(!self.busy, |s| {
-                s.cursor_pointer()
-                    .hover(|h| h.bg(style::primary_opacity(cx, 0.09)))
-            })
-            .test_support()
-            .role(Role::Button)
-            .aria_label(label)
-            .tip(self.tip)
-            .child(div().flex_none().flex().child(if self.busy {
-                crate::spinner::Spinner::new()
-                    .color(style::secondary_text(cx))
-                    .with_size(px(13.))
-                    .into_any_element()
-            } else {
-                self.icon
-                    .with_size(px(14.))
-                    .text_color(icon_color)
-                    .into_any_element()
-            }))
-            .child(title_el)
-            .when_some(self.badge, |s, badge| {
-                let color = if badge.is_stop() {
-                    cx.theme().danger
-                } else {
-                    style::needs_you(cx)
-                };
-                s.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(size::DETAIL))
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(badge_words(&badge)),
-                )
-            })
-            .child(
-                div().flex_none().flex().child(
-                    Icon::from(IconName::ChevronDown)
-                        .with_size(px(12.))
-                        .text_color(style::faint_icon(cx)),
-                ),
-            )
     }
 }
 
@@ -1961,6 +1769,26 @@ struct PickerListing {
     starred_rows: Vec<StarredPickerRow>,
 }
 
+// The popover keeps its view between openings. Read on open, never on
+// construction or render. Remote choices come from the runner's mirror.
+pub(crate) fn refresh_picker_models(
+    app: &WeakEntity<Threadbear>,
+    runner: Option<String>,
+    cx: &mut App,
+) {
+    let Some(app) = app.upgrade() else { return };
+    if let Some(runner) = runner {
+        app.update(cx, |app, cx| app.load_remote_logins(runner, cx));
+        return;
+    }
+    let client = app.read(cx).client.clone();
+    cx.spawn(async move |_| {
+        // accounts.updated brings the list. Older runners keep their hourly sweep.
+        let _ = crate::call(client, "accounts.refreshModels", json!({})).await;
+    })
+    .detach();
+}
+
 impl ModelPickerView {
     pub(crate) fn new(host: PickerHost, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
@@ -1997,6 +1825,9 @@ impl ModelPickerView {
         carry_on: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(app) = self.host.app(cx) {
+            refresh_picker_models(&app, self.host.data(cx).runner, cx);
+        }
         self.from_limit = carry_on;
         self.pool = target.pool;
         self.provider = target.provider;
@@ -2145,7 +1976,7 @@ impl Render for ModelPickerView {
         let Some(listing) = self.listed(&data, cx) else {
             return div().into_any_element();
         };
-        let levels = settings.effort_levels();
+        let levels = settings.effort_bar_levels();
         let chosen = settings.effective_effort();
         let width = if pools { 392. } else { 380. };
         let rail = self.render_provider_rail(
@@ -3422,6 +3253,11 @@ pub(crate) fn login_pick(login: Option<String>, pool: &str, data: &ChipData) -> 
             json!({ "poolId": pool }),
         );
     };
+    // Only the local draft needs to remember which pool a shared login
+    // was pinned from. A running thread still sends just its account id.
+    if data.is_new && data.logins.pool(pool).is_some() {
+        return pick_change(|_| {}, json!({ "accountId": login, "pinSource": pool }));
+    }
     if settings.pool().is_none() && settings.account == login {
         return None;
     }
@@ -4059,7 +3895,7 @@ fn picker_lines_with(
     }
     lines.push("# Effort".to_owned());
     let chosen = settings.effective_effort();
-    for level in settings.effort_levels() {
+    for level in settings.effort_bar_levels() {
         let mut line = format!(
             "{}{}",
             if chosen.as_deref() == Some(level.as_str()) {
@@ -4280,7 +4116,7 @@ pub(crate) fn picker_click(
         }
     }
     if let Some(level) = settings
-        .effort_levels()
+        .effort_bar_levels()
         .into_iter()
         .find(|l| effort_title(l) == title)
     {

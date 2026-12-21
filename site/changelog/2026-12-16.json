@@ -1,0 +1,250 @@
+{
+  "release": "2026-12-16",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Find a thread in your own words",
+      "text": "Press ⌘K and describe what you remember. The librarian suggests up to three threads and tells you where you left off.",
+      "media": {
+        "type": "clip",
+        "src": "librarian.mp4",
+        "width": 1300,
+        "height": 604,
+        "alt": "Typing “the one about uploads failing halfway” finds the thread about resuming uploads after a crash.",
+        "poster": "librarian.webp"
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "All your Live pages",
+      "text": "Press ⌘6 to see the pages your agents have shown you, newest first. Search by title or hide pages you only opened once.",
+      "media": {
+        "type": "clip",
+        "src": "pages.mp4",
+        "width": 1854,
+        "height": 990,
+        "alt": "The Live pages list shows seven pages across two projects. Searching for “walk” leaves the Walk sharing RSVP.",
+        "poster": "pages.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Persistent mode for one message",
+      "text": "On a supported Codex model, click the little arrow on Send and choose “Send once in Persistent mode”. Your next message uses your usual effort.",
+      "media": {
+        "type": "clip",
+        "src": "send.mp4",
+        "width": 1070,
+        "height": 532,
+        "alt": "The Send menu offers Persistent mode for this message alongside the times you can send it later.",
+        "poster": "send.webp"
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Share a connection across agents",
+      "text": "In Settings, open Connectors and add a service. Sign in once and new sessions on this runner can use it across providers.",
+      "media": {
+        "type": "image",
+        "src": "connections.webp",
+        "width": 660,
+        "height": 296,
+        "alt": "Shared connections in Settings shows a Gmail account and the List labels action that Codex already has."
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Pick up where you were typing",
+      "text": "Switch projects while editing goals, state or notes and your draft stays put. When you come back you can carry on typing.",
+      "credit": "Wayne Sutton",
+      "media": {
+        "type": "clip",
+        "src": "draft.mp4",
+        "width": 1446,
+        "height": 570,
+        "alt": "An unfinished goal in Threadbear is still there after a visit to Photo sync. Typing continues at the end of the draft.",
+        "poster": "draft.webp"
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Keep a half-written answer",
+      "text": "If a new card asks the same question in a different place, the answer you typed goes with it.",
+      "credit": "UomoMacchina",
+      "media": {
+        "type": "clip",
+        "src": "answers.mp4",
+        "width": 1080,
+        "height": 1040,
+        "alt": "“Only internal testers” is still filled in when the beta group question comes up again on a new card.",
+        "poster": "answers.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Whole words come first",
+      "text": "In ⌘K, a whole word in a thread title beats the start of a longer word. Recent threads win ties.",
+      "media": {
+        "type": "clip",
+        "src": "whole.mp4",
+        "width": 1290,
+        "height": 782,
+        "alt": "A search for “bus” puts “When is the last bus?” above “Buses”.",
+        "poster": "whole.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Diagram controls on hover",
+      "text": "Move the pointer over a diagram or an HTML preview to see its controls. Move away to hide them.",
+      "media": {
+        "type": "clip",
+        "src": "toolbar.mp4",
+        "width": 1396,
+        "height": 544,
+        "alt": "A toolbar appears over a diagram and disappears when the pointer moves away.",
+        "poster": "toolbar.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Inbox count",
+      "text": "You can see how many threads are in your Inbox even when it’s open.",
+      "media": {
+        "type": "clip",
+        "src": "inbox.mp4",
+        "width": 780,
+        "height": 622,
+        "alt": "The number beside Inbox stays visible as the list folds and opens again.",
+        "poster": "inbox.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Context beside permissions",
+      "text": "Look next to the permissions button below your message to see how much context the thread has used.",
+      "media": {
+        "type": "clip",
+        "src": "context.mp4",
+        "width": 998,
+        "height": 1004,
+        "alt": "The context ring sits just after the permissions button in the message box.",
+        "poster": "context.webp"
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Room for a long first message",
+      "text": "On New thread, the login cards and activity chart scroll together so a long draft can’t push one over the other.",
+      "media": {
+        "type": "clip",
+        "src": "chart.mp4",
+        "width": 1480,
+        "height": 1440,
+        "alt": "After a long message goes into New thread, the activity chart stays below the login cards.",
+        "poster": "chart.webp"
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Missing review verdicts",
+      "text": "Threadbear asks again, then tries a backup if one’s available. If neither gives a verdict, the reply says “Not reviewed”.",
+      "credit": "Andres Gutierrez",
+      "media": {
+        "type": "image",
+        "src": "verdict.webp",
+        "width": 1344,
+        "height": 280,
+        "alt": "A review line above the reply reads “Not reviewed · No verdict received”."
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Long messages wrap around thread links",
+      "text": "Text without spaces now wraps inside your message even when you link to another thread.",
+      "credit": "しまぶー",
+      "media": {
+        "type": "image",
+        "src": "wrap.webp",
+        "width": 920,
+        "height": 438,
+        "alt": "Japanese text wraps across several lines after a link to the Tidy the imports thread."
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Check the thread link",
+      "text": "If a thread won’t open, the message now suggests checking the ID in the link.",
+      "credit": "しまぶー",
+      "media": {
+        "type": "clip",
+        "src": "link.mp4",
+        "width": 1470,
+        "height": 326,
+        "alt": "A link to a missing thread brings up a message about checking the thread ID.",
+        "poster": "link.webp"
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Dismiss an old app change",
+      "text": "In Updates, you can still dismiss a change from the old Mac app after clicking “Port this”.",
+      "credit": "Yukihiro Shinoda and Wayne Sutton",
+      "media": {
+        "type": "clip",
+        "src": "dismiss.mp4",
+        "width": 654,
+        "height": 382,
+        "alt": "Dismiss stays beside the change while a thread works on bringing it across.",
+        "poster": "dismiss.webp"
+      }
+    }
+  ],
+  "added": [
+    "If you paste a GitHub issue, pull request, Slack or Notion link into a new thread, the first reply can point you to a thread that worked on it in the past month."
+  ],
+  "changed": [
+    "If Codex already lists labels for the same Gmail account, click Apply in Connectors to hide the duplicate tool for that login.",
+    "Opening the model picker refreshes Claude models in the background. You can pick an OpenCode model while its effort options load.",
+    "Each approval on a Needs you card gets its own answers, even when there’s a link to a pull request."
+  ],
+  "fixed": [
+    "If a file or folder becomes a link, Threadbear asks again before running a command you marked “Always allow”.",
+    "Claude now loads a folder’s hooks only with Full access. A command with less access could change what a trusted hook ran.",
+    "Threadbear limits how much it reads from large files when checking whether to trust a folder.",
+    "Reply previews open files with spaces in their names when the link uses %20. The Live pages list also drops stale copies.",
+    "Waiting for a GitHub Actions run now survives a temporary loss of connection.",
+    "Codex no longer shows a warning banner when it skips settings in a folder you haven’t trusted.",
+    {
+      "text": "Archiving a thread on another machine could leave an “Untitled” row in your Inbox.",
+      "credit": "Wayne Sutton"
+    },
+    {
+      "text": "iPhone notifications now work when your Convex links use a custom domain.",
+      "credit": "Wayne Sutton"
+    },
+    {
+      "text": "Claude in Auto can preview an update without needing access to the runner’s private folder.",
+      "credit": "David Clark"
+    },
+    {
+      "text": "Moving a thread to a Fly runner could fail while copying its repository.",
+      "credit": "Wayne Sutton"
+    }
+  ]
+}

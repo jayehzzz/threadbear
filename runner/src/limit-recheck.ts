@@ -64,7 +64,7 @@ const POLL_SLACK_MS = 60_000;
 // dry: a turn ran it dry and the runner still holds it out (ranDry); then
 // only our own last try counts, as a turn's readings (on another model, or
 // the 402's own) keep coming and say nothing about whether it's back.
-// pollMs: the provider's turns bring no reading (Gemini), so it's read when
+// pollMs: the provider polls even with room (Gemini, Claude), when
 // the last reading, or try, is that old, out of room or not.
 export function dueForRecheck(account: Account, canRead: boolean, now: number, lastTried: number | undefined, o: { dry?: boolean; pollMs?: number } = {}): boolean {
   if (!canRead || account.signedOut || account.planEnded) return false;
@@ -139,7 +139,8 @@ export class LimitRecheck {
     if (this.stopped) return;
     const account = this.deps.accounts().find((a) => a.id === accountId);
     const adapter = account ? this.deps.adapters[account.provider] : undefined;
-    if (!adapter?.limitsPollMs || !adapter.readLimits) return;
+    // Claude's own turn already sent a rate_limit_event.
+    if (account?.provider === 'claude' || !adapter?.limitsPollMs || !adapter.readLimits) return;
     const at = this.deps.clock.now() + AFTER_TURN_DELAY_MS;
     this.wanted.set(accountId, Math.max(at, this.wanted.get(accountId) ?? 0));
     this.soonFor(accountId);
@@ -221,6 +222,13 @@ export class LimitRecheck {
     this.tried.set(account.id, now);
     this.retryAt.delete(account.id);
     const before = account.usage?.readAt;
+    // A token-only folder may have no regular sign-in of its own. Remember
+    // its reading now so a turn during this request wins there too.
+    const tokens = account.provider === 'claude'
+      ? this.deps.accounts()
+          .filter((a) => a.provider === 'claude' && a.yearToken && a.id !== account.id)
+          .map((a) => ({ id: a.id, configDir: a.configDir, email: a.email, readAt: a.usage?.readAt }))
+      : [];
     const run = (async () => {
       try {
         const l = await this.withDeadline(readLimits.call(adapter, account));
@@ -229,12 +237,14 @@ export class LimitRecheck {
         if (!l) return;
         // A turn's reading or a reset's that landed while this one was
         // out is newer than what it saw: keep that, drop this.
-        const current = this.deps.accounts().find((a) => a.id === account.id);
-        // Gone, signed out or ended meanwhile: nothing to record for it.
+        const accounts = this.deps.accounts();
+        const current = accounts.find((a) => a.id === account.id);
         if (!current || current.signedOut || current.planEnded || current.usage?.readAt !== before) return;
-        this.deps.record(account.id, {
+        if (account.provider === 'claude' && (current.provider !== 'claude' || current.configDir !== account.configDir || current.email !== account.email || !!current.yearToken !== !!account.yearToken)) return;
+        const reading: UsageReading = {
           windows: l.windows,
-          full: true,
+          // Claude may omit a model week in a cached answer.
+          full: account.provider !== 'claude',
           ...(l.blocked !== undefined ? { blocked: l.blocked } : {}),
           // When the block ends if no deciding window says (agy-usage.ts).
           ...(l.blockedUntil !== undefined ? { blockedUntil: l.blockedUntil } : {}),
@@ -243,7 +253,15 @@ export class LimitRecheck {
           ...(l.email ? { email: l.email } : {}),
           ...(l.resets ? { resets: l.resets } : {}),
           ...(l.aside ? { aside: l.aside } : {}),
-        });
+        };
+        this.deps.record(account.id, reading);
+        for (const token of tokens) {
+          if (!l.email || token.email?.toLowerCase() !== l.email.toLowerCase()) continue;
+          const twin = accounts.find((a) => a.id === token.id);
+          if (!twin?.yearToken || twin.provider !== 'claude' || twin.signedOut || twin.planEnded || twin.email !== token.email) continue;
+          if (twin.configDir !== token.configDir || twin.usage?.readAt !== token.readAt) continue;
+          this.deps.record(twin.id, reading);
+        }
         if (polled) this.deps.log.debug("read a login's plan usage", { accountId: account.id, windows: l.windows.length });
         else this.deps.log.info(before === undefined ? "read a login's limits for the first time" : 'read a login that was out of room again', { accountId: account.id, blocked: l.blocked ?? null });
       } catch (e) {

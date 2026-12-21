@@ -783,7 +783,7 @@ test('replyAsksNudge quotes the sentence, clipped, and says the reply stands', (
   assert.match(n, /Your message above is the reply: don't write it again/);
   // It names the field the ask goes in: told "as its ask, with ... options",
   // a thread sent ask and options as end_turn's own keys (19 Nov).
-  assert.match(n, /asks: \[\{ question, options: \[\{ label \}\] \}\]/);
+  assert.match(n, /asks: \[\{ question, options: \[\{ label, does \}\] \}\]/);
   assert.ok(replyAsksNudge(`Should I ${'really '.repeat(60)}do it?`).length < 800);
 });
 

@@ -323,3 +323,11 @@ Feature: Other runners' threads
     And the composer is on the runner "mac-mini"
     When I make "This Mac" the default runner
     Then the "runner" menu has a row "[x] This Mac *"
+
+  @sidebar.row.remote @remote-threads
+  Scenario: A remote thread that vanishes during Archive stays out of the sidebar
+    When I open the thread "Tidy the media drive"
+    And the remote runner will lose the open thread on the next update
+    And I archive the open thread
+    Then the error bar says "Thread not found"
+    And the sidebar doesn't list "Tidy the media drive"

@@ -154,7 +154,7 @@ const clock = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2
 const dayName = (d: Date) => d.toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short' });
 
 // The timeline: a line per event under a heading for each day.
-export function formatTimeline(events: ActivityEvent[], titles: Map<string, string> = new Map()): string {
+function formatTimeline(events: ActivityEvent[], titles: Map<string, string> = new Map()): string {
   const lines: string[] = [];
   let day = '';
   for (const e of events) {

@@ -67,14 +67,14 @@ export type ScriptReach = { files: string[]; missing: string[]; resolvedBins?: s
 // `assignsAny`: a variable whose name is worked out was set.
 // A word as it was written: literal text, and variables (with `alt`, a
 // plain `${x:-alt}` default or `${x:+alt}` word, that it may be instead).
-export type Tpl = (string | { v: string; alt?: string; sub?: true })[];
+type Tpl = (string | { v: string; alt?: string; sub?: true })[];
 // `values`: what it was set to where that was known; `forms`: the words it
 // was set to where it wasn't.
-export type Deps = { direct: boolean; names: string[]; values?: string[]; forms?: Tpl[] };
+type Deps = { direct: boolean; names: string[]; values?: string[]; forms?: Tpl[] };
 // `into`: a copy's target, which may be a folder it writes into.
 // `srcs`: the names of what's copied there, when known: into a folder,
 // that's what's written.
-export type Pending = { where: string; direct: boolean; names: string[]; tpl: Tpl; dirs: string[]; flag?: boolean; into?: boolean; srcs?: string[] };
+type Pending = { where: string; direct: boolean; names: string[]; tpl: Tpl; dirs: string[]; flag?: boolean; into?: boolean; srcs?: string[] };
 // `exported`: variables a shell it starts still has; `cleared`: ones some
 // `env -u` takes away.
 // `programDirs`: for a check followed all the way (FollowOptions.strict),
@@ -85,6 +85,64 @@ export type Writes = { written: [string, string][]; somewhere?: string; reached:
 // The most of one file patch trust reads (a patch, a helper, a script, a
 // config file); it reads one bigger than this not at all, and fails closed.
 export const MAX_READ_BYTES = 32 * 1024 * 1024;
+
+// A file's bytes, or 'big' past `max`: read from one open file, never more
+// than `max` and a byte, whatever its size says (a file growing between a
+// stat and a read, or one of /proc's, which say 0: Daybreak 254 reviews).
+// Throws as a read would when it can't be opened. Opened without waiting,
+// and anything but a file (a pipe that would never answer, a device, a
+// socket a link points at) is 'big' too: not read, fails closed.
+export function readUpTo(file: string, max: number): Buffer | 'big' {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, read '${file}'`), { code: 'EISDIR' });
+    if (!st.isFile() || st.size > max) return 'big';
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const buf = Buffer.alloc(Math.min(64 * 1024, max + 1 - total));
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      chunks.push(n === buf.length ? buf : Buffer.from(buf.buffer, buf.byteOffset, n));
+      total += n;
+      if (total > max) return 'big';
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// JSON with comments (a tsconfig) without its comments, in one pass: a
+// regex for them took minutes over a file of unclosed `/*`s before trust
+// (Daybreak 254 review). Undefined when a comment or string isn't closed.
+export function withoutComments(text: string): string | undefined {
+  let out = '';
+  let from = 0;
+  for (let i = 0; i < text.length; ) {
+    const c = text[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      if (j >= text.length) return undefined;
+      i = j + 1;
+    } else if (c === '/' && text[i + 1] === '/') {
+      // To the end of the line, as TypeScript and Bun end one: \n, \r,
+      // U+2028 or U+2029 (Daybreak 254 review).
+      out += text.slice(from, i);
+      let end = i + 2;
+      while (end < text.length && !'\n\r\u2028\u2029'.includes(text[end]!)) end++;
+      i = from = end;
+    } else if (c === '/' && text[i + 1] === '*') {
+      out += text.slice(from, i);
+      const end = text.indexOf('*/', i + 2);
+      if (end === -1) return undefined;
+      i = from = end + 2;
+    } else i++;
+  }
+  return out + text.slice(from);
+}
 
 // One look at the files a hash is made from: each read once, the bytes
 // kept, so what was scanned for what it runs is what's hashed (and, for a
@@ -119,6 +177,24 @@ export class Reads {
     }
     this.links.set(p, r ?? '');
     return r;
+  }
+
+  // A file read as JSON, parsed once per look: each bare import looked
+  // up a package.json again, and up to 32 MB of it was parsed each time
+  // (Daybreak 254 review). Throws as JSON.parse does for one that isn't.
+  json(real: string): unknown {
+    const key = `json\u0000${real}`;
+    let hit = this.parsed.get(key) as { ok: boolean; value?: unknown } | undefined;
+    if (!hit) {
+      try {
+        hit = { ok: true, value: JSON.parse(this.text(real) ?? '') };
+      } catch {
+        hit = { ok: false };
+      }
+      this.parsed.set(key, hit);
+    }
+    if (!hit.ok) throw new SyntaxError(`${real} isn't JSON`);
+    return hit.value;
   }
 
   // A file's bytes as text, decoded once: each of a patch's commands is
@@ -164,22 +240,56 @@ export class Reads {
   read(real: string): Buffer | undefined {
     const hit = this.bytes.get(real);
     if (hit) return hit;
-    let print: string;
+    let print: string | undefined;
     let b: Buffer;
     try {
       print = fingerprint(real);
-      if (fs.statSync(real).size > MAX_READ_BYTES) {
+      const got = readUpTo(real, MAX_READ_BYTES);
+      if (got === 'big') {
         this.tooBig.add(real);
+        this.prints.set(real, print);
         return undefined;
       }
-      b = fs.readFileSync(real);
+      b = got;
     } catch {
+      // Noted even unread (too big, or not readable now), so a cached hash
+      // looks again once it changes (Daybreak 254 review).
+      if (print !== undefined) this.prints.set(real, print);
       return undefined;
     }
     this.prints.set(real, print);
     if (IS_WINDOWS) this.sums.set(real, sha256(b));
     this.bytes.set(real, b);
     return b;
+  }
+
+  // A small file read as data (the package.json that says whether a
+  // script's .js is a module), or 'big' when it's over `max` bytes, not
+  // read: its stat is noted either way, so a cached hash looks again once
+  // it changes (Daybreak 254: a huge one stalled the runner before trust).
+  small(real: string, max: number): string | 'big' | undefined {
+    const hit = this.texts.get(real);
+    if (hit !== undefined) return Buffer.byteLength(hit) > max ? 'big' : hit;
+    let print: string | undefined;
+    let b: Buffer | 'big';
+    try {
+      print = fingerprint(real);
+      b = readUpTo(real, max);
+    } catch {
+      if (print !== undefined) this.prints.set(real, print);
+      return undefined;
+    }
+    this.prints.set(real, print);
+    if (b === 'big') {
+      // A hash that needed it can't be made (patchHash, claudeCommands).
+      this.tooBig.add(real);
+      return 'big';
+    }
+    if (IS_WINDOWS) this.sums.set(real, sha256(b));
+    this.bytes.set(real, b);
+    const t = b.toString('utf8');
+    this.texts.set(real, t);
+    return t;
   }
 
   // Whether everything looked at is as it was: no file changed, no link
@@ -216,7 +326,7 @@ export class Reads {
 // (PATHEXT, and its defaults whatever it says), sorted; undefined when it
 // can't be read.
 const DEFAULT_PATHEXT = ['.com', '.exe', '.bat', '.cmd', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.msc', '.cpl', '.ps1'];
-export function runnableNames(dir: string): string[] | undefined {
+function runnableNames(dir: string): string[] | undefined {
   const exts = new Set([...DEFAULT_PATHEXT, ...(process.env.PATHEXT ?? '').split(';').map((e) => e.trim().toLowerCase()).filter((e) => e.startsWith('.'))]);
   try {
     return fs
@@ -248,7 +358,10 @@ export type FollowOptions = {
   // (tracked-packages.ts).
   // `launches`: where it starts programs itself, which makes it a script
   // this can't follow (Reach.launches).
-  scanJs: (src: string, file: string) => { specifiers: string[]; packages?: string[]; strings: string[]; launches?: string; problem?: string };
+  // `reads`: the follow's own, which the package.json a scan reads to tell
+  // whether the file is a module goes through (bounded, and watched);
+  // `moduleFrom` is that package.json, hashed with the file.
+  scanJs: (src: string, file: string, reads?: Reads) => { specifiers: string[]; packages?: string[]; strings: string[]; launches?: string; problem?: string; moduleFrom?: string };
   resolveImport: (dir: string, spec: string) => string;
   namedPaths: (src: string) => string[];
   // WRITES_READ_BUDGET, smaller in tests.
@@ -429,7 +542,7 @@ export function dirKey(d: string): string {
 // one its links lead to, and for a `bin` or `sbin` the folder above
 // (/opt/homebrew, whose Cellar holds what /opt/homebrew/bin/jq links to;
 // /usr/local), but never your home folder or `/`.
-export function programHomes(home: string, top: string, runnerPath: string = process.env.PATH ?? '', memo?: ProgramMemo): string[] {
+function programHomes(home: string, top: string, runnerPath: string = process.env.PATH ?? '', memo?: ProgramMemo): string[] {
   return remembered(memo?.homes, `${home}\0${top}\0${runnerPath}`, () => findProgramHomes(home, top, runnerPath, memo));
 }
 function findProgramHomes(home: string, top: string, runnerPath: string, memo?: ProgramMemo): string[] {
@@ -457,7 +570,7 @@ export const DIRECT_SHELL_BUILTINS = new Set([
 
 // Shell startup variables stripped before running trust-bound automatic
 // commands so a plain shell never reads startup files that mutate PATH.
-export const SHELL_STARTUP_VARS = ['ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH', 'FPATH', 'fpath', 'SHELLOPTS', 'BASHOPTS'] as const;
+const SHELL_STARTUP_VARS = ['ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH', 'FPATH', 'fpath', 'SHELLOPTS', 'BASHOPTS'] as const;
 
 // Who the runner runs as, read before any patch could change process.getuid.
 const MY_UID = process.getuid?.();
@@ -528,7 +641,7 @@ export function isCompiledExecutable(file: string): boolean {
 // ELF on Linux, PE on Windows. Any other file a shell is asked to run, even
 // one isCompiledExecutable takes (an `MZ...` script, an ELF on a Mac), is
 // run as a shell script when the exec fails (Codex's review, 5 Dec 2026).
-export function isNativeProgram(file: string, platform: NodeJS.Platform = process.platform): boolean {
+function isNativeProgram(file: string, platform: NodeJS.Platform = process.platform): boolean {
   if (!isCompiledExecutable(file)) return false;
   let fd: number | undefined;
   try {
@@ -738,7 +851,7 @@ export function inspectPathEntry(
 // non-writable system executable (such as /bin/cat or /usr/bin/grep). Any
 // other executable (e.g. ~/.local/bin/tool or /opt/homebrew/bin/jq) is
 // user-owned and must be included in trust hashes and Ask/Auto edit coverage.
-export function isSystemOwnedExecutable(file: string, realFile: string): boolean {
+function isSystemOwnedExecutable(file: string, realFile: string): boolean {
   if (IS_WINDOWS) {
     const env = startupEnv();
     const normalizeWin = (p: string) => {
@@ -905,7 +1018,7 @@ const RISKY_ENV_UPPER = new Set([...RISKY_ENV, ...SHELL_STARTUP_VARS].map((k) =>
 // bash's exported functions (BASH_FUNC_*), in any case (Windows reads
 // names without it). Not git's or npm's settings (GIT_SSH_COMMAND): what
 // starts from the runner's own environment (startup-env.ts) keeps yours.
-export function isLoaderEnv(name: string): boolean {
+function isLoaderEnv(name: string): boolean {
   const n = name.toUpperCase();
   return RISKY_ENV_UPPER.has(n) || LOADER_ENV.has(n) || /^(LD_|DYLD_|BUN_CONFIG_|LUA_INIT_|BASH_FUNC_)/.test(n);
 }
@@ -988,7 +1101,7 @@ function listDir(d: string): string[] {
 // this can't follow (which fails closed when one runs).
 // A PowerShell script and the two kinds of batch file are code on Windows
 // only: elsewhere a file called x.bat is data until it has a #! or a mode.
-export const RUNNABLE_EXT = [...SHELL_EXT, ...JS_EXT, '.py', '.rb', '.pl', ...(IS_WINDOWS ? ['.ps1', '.bat', '.cmd'] : [])];
+const RUNNABLE_EXT = [...SHELL_EXT, ...JS_EXT, '.py', '.rb', '.pl', ...(IS_WINDOWS ? ['.ps1', '.bat', '.cmd'] : [])];
 
 // Whether a file a patch or script only names (a string, an argument) is
 // code, and so goes in the hash: a runnable extension, the executable bit
@@ -1724,6 +1837,12 @@ class Reach {
     return real === undefined ? undefined : this.reads.text(real);
   }
 
+  private json(file: string): unknown {
+    const real = this.reads.real(file);
+    if (real === undefined) throw new SyntaxError(`${file} isn't there`);
+    return this.reads.json(real);
+  }
+
   private rel(file: string): string {
     const r = path.relative(this.o.top, file);
     return r && !r.startsWith('..') ? r : file;
@@ -2026,7 +2145,7 @@ class Reach {
       const real = this.reads.real(path.join(d, 'package.json'));
       if (real !== undefined && isFile(real)) {
         try {
-          const pkg = JSON.parse(this.reads.text(real) ?? '') as { name?: unknown; exports?: unknown };
+          const pkg = this.reads.json(real) as { name?: unknown; exports?: unknown };
           return pkg?.name === name && pkg.exports !== undefined && pkg.exports !== null ? this.rel(real) : undefined;
         } catch {
           return undefined;
@@ -2045,7 +2164,7 @@ class Reach {
     if (real === undefined || !isFile(real)) return undefined;
     let pkg: Record<string, unknown>;
     try {
-      pkg = JSON.parse(this.reads.text(real) ?? '') as Record<string, unknown>;
+      pkg = this.reads.json(real) as Record<string, unknown>;
     } catch {
       return this.rel(real);
     }
@@ -2098,7 +2217,7 @@ class Reach {
     for (const f of bare.files) {
       if (path.basename(f) !== 'package.json') continue;
       try {
-        this.runScripts(path.dirname(f), JSON.parse(this.text(f) ?? '') as Record<string, any>, LIFECYCLE, ctx);
+        this.runScripts(path.dirname(f), this.json(f) as Record<string, any>, LIFECYCLE, ctx);
       } catch {
         this.fail(ctx, line, `installs ${this.rel(f)}, which can't be read, so patch trust can't tell what it runs.`);
       }
@@ -2123,9 +2242,11 @@ class Reach {
   }
 
   private js(file: string, text: string, dirs: Set<string>, depth: number): void {
-    const scan = this.o.scanJs(text, file);
+    const scan = this.o.scanJs(text, file, this.reads);
     const label = this.rel(file);
     if (scan.problem) return this.fail(undefined, undefined, `${label}: ${scan.problem}`);
+    // What it is as a module turned on that package.json, so it's hashed too.
+    if (scan.moduleFrom && this.inRepo(scan.moduleFrom)) this.files.add(scan.moduleFrom);
     // Commands it runs itself aren't followed from JavaScript, which a
     // Claude Code hook (FollowOptions.strict) can't leave out.
     // The parsed strings too, which a `\u0070` in a name has been decoded in.
@@ -2215,7 +2336,9 @@ class Reach {
       if (text === undefined) return true;
       let j: { compilerOptions?: Record<string, unknown>; extends?: unknown };
       try {
-        j = JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (_m: string, str: string | undefined) => str ?? '').replace(/,(\s*[}\]])/g, '$1'));
+        const bare = withoutComments(text);
+        if (bare === undefined) return true;
+        j = JSON.parse(bare.replace(/,(\s*[}\]])/g, '$1'));
       } catch {
         return true;
       }
@@ -2264,9 +2387,12 @@ class Reach {
       const f = path.join(d, n);
       if (!isFile(f)) return false;
       // Read for names only, never kept or hashed: a .env holds secrets.
+      // One too big to read counts as one that loads code.
       let text: string;
       try {
-        text = fs.readFileSync(f, 'utf8');
+        const got = readUpTo(f, MAX_CONFIG_BYTES);
+        if (got === 'big') return true;
+        text = got.toString('utf8');
       } catch {
         return true;
       }
@@ -4306,7 +4432,7 @@ class Reach {
         if (isFile(f)) {
           this.follow(f, 'load', ctx);
           try {
-            out.push({ dir: d, pkg: JSON.parse(this.text(f) ?? '') as Record<string, any> });
+            out.push({ dir: d, pkg: this.json(f) as Record<string, any> });
           } catch {
             this.fail(ctx, line, `runs a package script, and ${this.rel(f)} can't be read, so patch trust can't tell what it runs.`);
             return undefined;
@@ -4420,7 +4546,7 @@ class Reach {
         if (!isFile(f) || !this.inRepo(f)) continue;
         this.follow(f, 'load', ctx);
         try {
-          this.runScripts(sub, JSON.parse(this.text(f) ?? '') as Record<string, any>, LIFECYCLE, ctx);
+          this.runScripts(sub, this.json(f) as Record<string, any>, LIFECYCLE, ctx);
         } catch {
           this.fail(ctx, line, `installs ${this.rel(f)}, which can't be read, so patch trust can't tell what it runs.`);
         }
@@ -4832,7 +4958,7 @@ function withoutMakeComment(line: string): string {
 
 // The recipe after a rule's `;` (`all: deps ; cmd`), or undefined when the
 // line isn't a rule with one. Not an assignment (`x := a; b`).
-export function inlineRecipe(raw: string): string | undefined {
+function inlineRecipe(raw: string): string | undefined {
   const line = withoutMakeComment(raw);
   const colon = line.indexOf(':');
   if (colon < 0 || line[colon + 1] === '=' || line.slice(0, colon).includes('=')) return undefined;
@@ -4903,7 +5029,7 @@ const INPUT_PATH = /^\/(dev\/(stdin|tty|fd\/\d+)|proc\/(self|thread-self|\d+)\/f
 // A Windows path as Git Bash names it: forward slashes, and the drive
 // dropped, as Windows reads /dev/stdin as C:\dev\stdin and path.normalize
 // makes it \dev\stdin. (A real C:\dev\stdin is refused too: fails closed.)
-export function asBashPath(p: string): string {
+function asBashPath(p: string): string {
   return path.posix.normalize(p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/)/, ''));
 }
 
@@ -5325,7 +5451,7 @@ function definiteWrite(written: [string, string][], reachedList: string[], top: 
 // Whether an awk program prints to a file (`print > "run.sh"`): a `>` after
 // a print in the same statement, outside strings. Linear: strings out
 // first, then each statement looked at once.
-export function awkWritesFile(prog: string): boolean {
+function awkWritesFile(prog: string): boolean {
   // One pass: strings, regex literals and comments skipped (a `"` in
   // `/"/` or `# "` hid what came after: Gemini's review), a backslash-
   // newline joining lines, and a statement ending at ; { } or a newline.

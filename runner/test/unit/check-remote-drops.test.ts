@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { GiB, SCRIPT, macDf, setup, shortHome, test } from '../helpers/check-remote-harness.ts';
 
 // THREADBEAR_NODE: find-node.sh finds the Node nvm installed in its home.
-function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: string; env?: Record<string, string>; body?: string; dfFile?: string } = {}) {
+function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: string; env?: Record<string, string>; body?: string; dfFile?: string; cargo?: { system: string; version: string; custom?: boolean } } = {}) {
   const home = shortHome();
   const base = path.join(home, '.cache', 'threadbear-check');
   const copy = path.join(base, 'runs', '1-1-0');
@@ -20,17 +20,44 @@ function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: s
   const nodeBin = path.join(home, '.nvm', 'versions', 'node', 'v24.0.0', 'bin');
   fs.mkdirSync(nodeBin, { recursive: true });
   fs.symlinkSync(process.execPath, path.join(nodeBin, 'node'));
+  if (opts.cargo) {
+    fs.mkdirSync(path.join(copy, 'desktop'));
+    fs.writeFileSync(path.join(copy, 'rust-toolchain.toml'), '[toolchain]\n  channel = "1.99.1"\n');
+    fs.writeFileSync(path.join(nodeBin, 'uname'), `#!/bin/bash\necho ${opts.cargo.system}\n`, { mode: 0o755 });
+    const internal = path.join(home, '.cargo/bin'), external = path.join(base, 'gpui/cargo/bin');
+    for (const dir of [internal, external]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(internal, 'cargo'), `#!/bin/bash
+[[ "$PWD" == */src/desktop && "$RUSTUP_AUTO_INSTALL" = 0 && "$*" = --version ]] || exit 8
+echo 'cargo ${opts.cargo.version} (fixture)'
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(external, 'cargo'), '#!/bin/bash\ntouch "$HOME/probed-gpui"\nexit 7\n', { mode: 0o755 });
+  }
   // dfFile: the KiB free is read from it each time, so a run can change it.
   const dfBody = opts.dfFile ? `${macDf('$(cat ' + JSON.stringify(opts.dfFile) + ')')}` : df;
   fs.writeFileSync(path.join(nodeBin, 'df'), `#!/bin/bash\n[ "$*" = "-Pk ." ] || exit 9\ncat <<${opts.dfFile ? 'END' : "'END'"}\n${dfBody}END\n`, { mode: 0o755 });
   const empty = path.join(home, 'empty-bin');
   fs.mkdirSync(empty, { recursive: true });
   const env: Record<string, string | undefined> = { ...process.env, HOME: home, PATH: empty, ...opts.env };
+  if (opts.cargo) env.RUSTUP_HOME = opts.cargo.custom ? path.join(home, '.local/share/rustup') : undefined;
   delete env.THREADBEAR_NODE;
   delete env.NVM_DIR;
   const r = spawnSync('/bin/bash', [path.join(copy, 'scripts', 'check-remote.sh'), '--on-host', '1-1-0'], { encoding: 'utf8', env });
   return { r, base, kept: path.join(base, 'kept-1-1-0', 'free-kb') };
 }
+
+test('--on-host prefers a matching Cargo in the Mac home to the removable GPUI cache', () => {
+  for (const [system, version, internal, custom] of [['Darwin', '1.99.1', true, false], ['Darwin', '1.99.1', true, true], ['Darwin', '1.99.10', false, false], ['Linux', '1.99.1', false, false]] as const) {
+    const { r } = onHost(0, macDf(100 * GiB), {
+      cargo: { system, version, custom },
+      body: `expected="$HOME/${internal ? '.' : '.cache/threadbear-check/gpui/'}"
+[[ "$(command -v cargo)" == "\${expected}cargo/bin/cargo" ]] || exit 20
+[[ "$CARGO_HOME" == "\${expected}cargo" && "$RUSTUP_HOME" == "\${expected}${custom ? 'local/share/' : ''}rustup" ]] || exit 21
+[[ ! -e "$HOME/probed-gpui" ]] || exit 22
+`,
+    });
+    assert.equal(r.status, 0, `${system} ${version}: ${r.stdout}${r.stderr}`);
+  }
+});
 
 test('--on-host records the free space of a failed run for this Mac, before clearing up', () => {
   const { r, base, kept } = onHost(3, macDf(GiB));
@@ -147,7 +174,7 @@ test('a connection lost during the check goes to the next host, and with none to
 
 test('--on-host stops a run past its own limit, so a host this Mac gave up on frees its lock', () => {
   const started = Date.now();
-  const { r } = onHost(0, macDf(100 * GiB), { hang: true, env: { THREADBEAR_CHECK_HOST_MAX_SECS: '2' } });
+  const { r } = onHost(0, macDf(100 * GiB), { hang: true, env: { THREADBEAR_CHECK_HOST_MAX_SECS: '2', THREADBEAR_LIMIT_STEP_SAMPLE: 'off' } });
   // Not 124, which this Mac takes for a host that dropped out.
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.ok(Date.now() - started < 40_000);
@@ -169,6 +196,44 @@ test("a host whose probe fails as ssh's own 255 but takes a fresh connection is 
   const r = s.run('h1', 3600);
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stderr, /but h1 still answers, so it doesn't run on this Mac instead/);
+});
+
+// 15 Dec: as this Mac woke from sleep, a group's check found its connection
+// to the cloud box broken and Tinker Desk's probe failing, and both answered
+// fresh logins seconds later; the check gave up, and four landings with it.
+test("a host whose probe failed as 255 but answers a fresh login is tried again, before another host it can't use ends it", () => {
+  // h2 is Linux and this check needs a Mac: a reason of its own to stop.
+  const s = setup({ h2: { state: 'free', os: 'Linux' }, h1: { state: 'free' } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'probe-255'), '1');
+  const r = s.run('h2,h1', 3600, '', {}, ['--all']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stderr, /Couldn't reach h1 over ssh\./);
+  assert.match(r.stderr, /h1 answers again .*; choosing again\./);
+  assert.match(r.stdout, /ran on h1 now/);
+});
+
+test('a check whose connection broke while the host still answers runs there again, on connections of its own', () => {
+  const s = setup({ h1: { state: 'free', drop: true } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop'), '1');
+  fs.writeFileSync(path.join(s.fake, 'h1', 'probe-255'), 'mux');
+  // The first probe goes through the shared connection, so it fails too
+  // until the run moves to its own.
+  const r = s.run('h1', 3600);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stderr, /h1 answers again/);
+  assert.match(r.stdout, /ran on h1 now/);
+});
+
+// The 15 Dec case whole: the connection found dead as the Mac wakes, hours
+// past the run's limit by the clock, and the sleep must still not count.
+test('a check whose connection died while this Mac slept past its limit runs again, rather than stopping as past its time', () => {
+  const s = setup({ h1: { state: 'free', drop: true } });
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop'), '1');
+  fs.writeFileSync(path.join(s.fake, 'h1', 'drop-sleeps'), '');
+  const r = s.run('h1', 3600);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.doesNotMatch(r.stderr, /has been going for/);
+  assert.match(r.stdout, /ran on h1 now/);
 });
 
 test('a login whose shell exits 124 still counts as answering, not as a timeout', () => {

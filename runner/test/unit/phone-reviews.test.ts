@@ -7,6 +7,7 @@ import path from 'node:path';
 import { draftFromPhone, mergePhoneMarks, phoneReview, reviewImageSource, reviewStills } from '../../src/phone-reviews.ts';
 import type { DesignReview } from '../../src/protocol.ts';
 import { readShareMedia, PAGE_TYPE } from '../../src/share-images.ts';
+import { mp4, soundTrak, videoTrak } from '../helpers/mp4.ts';
 import { makePng } from '../helpers/png.ts';
 
 const review: DesignReview = {
@@ -189,15 +190,6 @@ test("the phone's marks come in with their cut-outs, by index into the command's
   assert.throws(() => draftFromPhone({ notes: [], marks: 'x' }));
 });
 
-// A minimal MP4's start: its size, then ftyp and a brand.
-function mp4(brand = 'isom', size = 64): Buffer {
-  const b = Buffer.alloc(size);
-  b.writeUInt32BE(32, 0);
-  b.write('ftyp', 4);
-  b.write(brand, 8);
-  return b;
-}
-
 test("a shot's video, sound or single HTML file goes up with the stills, up to 10 MB", async () => {
   const media = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-reviews-'));
   try {
@@ -206,14 +198,21 @@ test("a shot's video, sound or single HTML file goes up with the stills, up to 1
     const still = path.join(dir, 's.png');
     fs.writeFileSync(still, makePng(20, 20));
     const clip = path.join(dir, 'clip.mp4');
-    fs.writeFileSync(clip, mp4());
+    fs.writeFileSync(clip, mp4([videoTrak(1280, 720)]));
     const sound = path.join(dir, 'bed.wav');
     const wav = Buffer.alloc(64);
     wav.write('RIFF', 0);
     wav.write('WAVE', 8);
     fs.writeFileSync(sound, wav);
     const big = path.join(dir, 'big.mp4');
-    fs.writeFileSync(big, Buffer.concat([mp4(), Buffer.alloc(10 * 1024 * 1024)]));
+    fs.writeFileSync(big, Buffer.concat([mp4([videoTrak(1280, 720)]), Buffer.alloc(10 * 1024 * 1024)]));
+    // A clip that says it's 30000 pixels square: the phone would decode it to make a poster.
+    const huge = path.join(dir, 'huge.mp4');
+    fs.writeFileSync(huge, mp4([videoTrak(30000, 30000)]));
+    // Named as a sound, with a sound's brand, it's still read for its pictures.
+    const write = (file: string, bytes: Buffer) => (fs.writeFileSync(file, bytes), file);
+    assert.ok('skip' in readShareMedia(write(path.join(dir, 'huge.m4a'), mp4([soundTrak(), videoTrak(30000, 30000)], { brand: 'M4A ' })), media));
+    assert.ok(!('skip' in readShareMedia(write(path.join(dir, 'tune.m4a'), mp4([soundTrak()], { brand: 'M4A ' })), media)));
     const page = path.join(dir, 'page.html');
     fs.writeFileSync(page, '<!doctype html><title>x</title>');
     const fake = path.join(dir, 'fake.mp4');
@@ -225,6 +224,7 @@ test("a shot's video, sound or single HTML file goes up with the stills, up to 1
       { image: img, media: { path: big, mediaType: 'video/mp4' } },
       { image: img, media: { path: page, mediaType: 'text/html' } },
       { image: img, media: { path: fake, mediaType: 'video/mp4' } },
+      { image: img, media: { path: huge, mediaType: 'video/mp4' } },
     ] }] };
     const { stills, noPreview, media: playable } = await reviewStills(r, media);
     const src = (p: string) => reviewImageSource(r.id, p);
@@ -237,7 +237,7 @@ test("a shot's video, sound or single HTML file goes up with the stills, up to 1
     assert.deepEqual([...playable], [src(clip), src(sound), src(page)]);
     const dto = phoneReview(r, noPreview, playable);
     assert.deepEqual(dto.options[0].shots.map((s) => [s.kind, s.media]), [
-      ['video', src(clip)], ['audio', src(sound)], ['video', undefined], ['page', src(page)], ['video', undefined],
+      ['video', src(clip)], ['audio', src(sound)], ['video', undefined], ['page', src(page)], ['video', undefined], ['video', undefined],
     ]);
     assert.ok(!JSON.stringify(dto).includes(dir));
     // Without the set (an older backend), no shot names its media.

@@ -58,3 +58,45 @@ Feature: Working on a file in the side pane
     Then the pane shows a "text" page with the words "Could not resolve image"
     When "logs/docs-build.txt" in the thread's folder is rewritten as "Build passed in 9.8s."
     Then the pane shows a "text" page with the words "Build passed in 9.8s."
+
+  @file.patch
+  Scenario: A patch opens as changes, can be searched and can still be edited as raw text
+    When I open the thread "Rebuild the three landing pages"
+    And I write "review.patch" in the thread's folder with these lines
+      """
+      diff --git a/one.ts b/one.ts
+      --- a/one.ts
+      +++ b/one.ts
+      @@ -8,2 +8,2 @@
+       const kept = 1;
+      -const previous = 2;
+      +const updated = 3;
+      --- a/two.md
+      +++ b/two.md
+      @@ -2 +2 @@
+      -previous line
+      +updated line
+      """
+    And I open "review.patch" in the thread's folder in the pane
+    Then the pane shows a "patch" page with the words "updated line"
+    When I fold "two.md" in the patch
+    Then the patch hides "updated line"
+    When I look for "previous" in the pane's file
+    Then the find bar says "previous: 1 of 2"
+    When I find the next match
+    Then the find bar says "previous: 2 of 2"
+    And the pane shows a "patch" page with the words "updated line"
+    When I look for "kept" in the pane's file
+    Then the find bar says "kept: 1 of 1"
+    When I close the find bar
+    And I start editing the pane's file
+    Then the pane shows a "code" page with the words "@@ -8,2 +8,2 @@"
+    When I'm done editing the pane's file
+    Then the pane shows a "patch" page with the words "updated line"
+
+  @file.patch
+  Scenario: An unrecognised patch stays readable
+    When I open the thread "Rebuild the three landing pages"
+    And "notes.diff" in the thread's folder is rewritten as "not a diff"
+    And I open "notes.diff" in the thread's folder in the pane
+    Then the pane shows a "code" page with the words "not a diff"

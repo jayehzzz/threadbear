@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; accentCustom?: string | null; accentWarning?: boolean; backgroundDark?: string | null; backgroundLight?: string | null; backgroundWarning?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; accentCustom?: string | null; accentWarning?: boolean; backgroundDark?: string | null; backgroundLight?: string | null; backgroundWarning?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; prAutoFix?: boolean | null; prAutoFixAlso?: string[] | null; prAutoFixNever?: string[] | null; outsideHold?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -63,6 +63,32 @@ Then('Settings says Quiet inbox is off', async function (this: ThreadbearWorld) 
 
 Then('Settings says Quiet inbox is on', async function (this: ThreadbearWorld) {
   await this.until('Quiet inbox on', (d) => shown(d)?.quietInbox === true);
+});
+
+Then('Settings says pull requests a thread opens are fixed', async function (this: ThreadbearWorld) {
+  await this.until('PR auto-fix on', (d) => shown(d)?.prAutoFix === true);
+});
+
+Then("Settings says pull requests a thread opens aren't fixed", async function (this: ThreadbearWorld) {
+  await this.until('PR auto-fix off', (d) => shown(d)?.prAutoFix === false);
+});
+
+// The two repo boxes under the switch: typed and Return pressed.
+When('I type {string} as the repos pull requests are {word} fixed in', async function (this: ThreadbearWorld, text: string, which: string) {
+  await this.until('the repo boxes', (d) => Array.isArray(shown(d)?.prAutoFixAlso));
+  await this.app.do({ cmd: 'settings', [which === 'never' ? 'prAutoFixNever' : 'prAutoFixAlso']: text });
+});
+
+Then('Settings says pull requests are {word} fixed in {string}', async function (this: ThreadbearWorld, which: string, repos: string) {
+  await this.until(`pull requests ${which} fixed in "${repos}"`, (d) => (which === 'never' ? shown(d)?.prAutoFixNever : shown(d)?.prAutoFixAlso)?.join(' | ') === repos);
+});
+
+Then('Settings says a thread is held after an email', async function (this: ThreadbearWorld) {
+  await this.until('email hold on', (d) => shown(d)?.outsideHold === true);
+});
+
+Then("Settings says a thread isn't held after an email", async function (this: ThreadbearWorld) {
+  await this.until('email hold off', (d) => shown(d)?.outsideHold === false);
 });
 
 Then('Settings lists the private folder {string}', async function (this: ThreadbearWorld, folder: string) {

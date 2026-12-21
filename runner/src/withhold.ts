@@ -24,6 +24,8 @@ const SECRET_FILE = new RegExp(
     String.raw`(?:^|[/\\])(?:credentials?|secrets?|service[-_]?account[\w.-]*|client_secret[\w.-]*)(?:\.(?:json|ya?ml|toml|txt|ini|csv))?$`,
     // Any file in a folder that's for secrets.
     String.raw`(?:^|[/\\])(?:secrets|\.ssh|\.aws|\.gnupg|\.kube|\.azure|\.docker|keychains)[/\\]`,
+    // ask_secret's answers, beside the data folder (config.ts paths.answers).
+    String.raw`(?:^|[/\\])\.asked-[^/\\]+(?:[/\\]|$)`,
     String.raw`(?:^|[/\\])\.config[/\\](?:gh|gcloud|op|sops|doctl)(?:[/\\]|$)`,
   ].join('|'),
   'i',

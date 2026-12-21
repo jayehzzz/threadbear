@@ -149,6 +149,64 @@ test('text: deltas, one assistant.text, our turn answered, usage and context', (
   assert.ok(of(outs, 'limits').some((l) => l.plan === 'Pro Lite' && l.windows.length === 0));
 });
 
+// A refused end_turn can leave a draft before the follow-up that supplies
+// its approval card. The apps fold words before the last tool result.
+test('a Codex draft stays after unfinished tools and partial progress at turn end', () => {
+  for (const stop of [false, true]) {
+    const n = new CodexNormalizer(env().ctx);
+    const outs = [
+      ...n.handle('turn/started', { turn: { id: 'u1' } }),
+      ...n.handle('item/agentMessage/delta', { itemId: 'progress', delta: 'Checking' }),
+      ...n.handle('item/started', { item: { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' } }),
+      ...n.handle('item/started', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer' } }),
+      ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: 'Draft' }),
+      ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft for approval' } }),
+      ...n.handle('item/started', { item: { type: 'reasoning', id: 'empty' } }),
+      ...(stop ? n.closeOpen('Stopped') : n.handle('turn/completed', { turn: { id: 'u1', status: 'completed' } })),
+    ];
+    assert.deepEqual(events(outs).map(e => [e.type, e.itemId]), [
+      ['tool.call', 'lookup'], ['assistant.text', 'progress'], ['tool.result', 'lookup'], ['assistant.text', 'draft'],
+    ]);
+    assert.equal(deltas(outs).some(d => d.itemId === 'draft'), false, 'a streamed row would be stuck before the last result');
+    assert.equal(events(outs).at(-1)?.text, 'Draft for approval');
+    assert.deepEqual(events(n.closeOpen('Stopped')), []);
+  }
+});
+
+test('commentary still streams while a Codex tool is open', () => {
+  const n = new CodexNormalizer(env().ctx);
+  n.handle('item/started', { item: { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' } });
+  n.handle('item/started', { item: { type: 'agentMessage', id: 'status', phase: 'commentary' } });
+  const outs = n.handle('item/agentMessage/delta', { itemId: 'status', delta: 'Checking' });
+  assert.deepEqual(deltas(outs).map(d => d.text), ['Checking']);
+});
+
+test('a tool finishing during a held answer never streams just its tail', () => {
+  const n = new CodexNormalizer(env().ctx);
+  const tool = { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' };
+  const outs = [
+    ...n.handle('item/started', { item: tool }),
+    ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: 'Draft' }),
+    ...n.handle('item/completed', { item: { ...tool, success: true, contentItems: [] } }),
+    ...n.handle('item/agentMessage/delta', { itemId: 'draft', delta: ' for approval' }),
+    ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft for approval' } }),
+  ];
+  assert.deepEqual(deltas(outs), []);
+  assert.equal(events(outs).at(-1)?.text, 'Draft for approval');
+});
+
+test('a real tool completion after a Codex answer keeps its place', () => {
+  const n = new CodexNormalizer(env().ctx);
+  const tool = { type: 'dynamicToolCall', id: 'lookup', namespace: 'directory', tool: 'find' };
+  const outs = [
+    ...n.handle('item/started', { item: tool }),
+    ...n.handle('item/completed', { item: { type: 'agentMessage', id: 'draft', phase: 'final_answer', text: 'Draft' } }),
+    ...n.handle('item/completed', { item: { ...tool, success: true, contentItems: [] } }),
+    ...n.handle('turn/completed', { turn: { id: 'u1', status: 'completed' } }),
+  ];
+  assert.deepEqual(events(outs).map(e => e.type), ['tool.call', 'assistant.text', 'tool.result']);
+});
+
 test('command-and-add: the shell row, the add as a write with its diff, both results', () => {
   const { outs, e } = run('command-and-add');
   const evs = events(outs);

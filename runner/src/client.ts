@@ -3,7 +3,7 @@ import { WebSocket } from 'ws';
 import { awakeTimeout } from './awake-timer.ts';
 import { answerChallenge, loopbackPort, RunnerNotProvedError, type AuthServer } from './rpc-auth.ts';
 
-type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
+type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; first?: (result: unknown) => void };
 
 export class RpcClientError extends Error {
   code: number;
@@ -118,7 +118,15 @@ export class RunnerClient {
         const p = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
         if (msg.error) p.reject(new RpcClientError(msg.error.code, msg.error.message));
-        else p.resolve(msg.result);
+        else {
+          try {
+            p.first?.(msg.result);
+          } catch (e) {
+            p.reject(e as Error);
+            return;
+          }
+          p.resolve(msg.result);
+        }
       } else if (msg.method) {
         for (const h of this.handlers) h(msg.method, msg.params);
       }
@@ -151,7 +159,14 @@ export class RunnerClient {
     return () => this.handlers.delete(fn);
   }
 
-  call<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  // `first` is handed the result as the reply is read, before anything the
+  // runner sent after it is handled. What awaits the promise only runs once
+  // everything that came in the same read has been, so a notification right
+  // behind a reply would otherwise meet a caller that hasn't seen the reply
+  // yet (handover.ts's first list of a draining runner's threads). It isn't
+  // waited for: what it throws there and then fails the call, a promise it
+  // returns is nobody's.
+  call<T = any>(method: string, params: Record<string, unknown> = {}, first?: (result: T) => void): Promise<T> {
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       // A call on a closed socket would otherwise wait forever.
@@ -159,7 +174,7 @@ export class RunnerClient {
         reject(new Error(`connection not open (${this.closeInfo ? `closed ${this.closeInfo.code}` : 'state ' + this.ws.readyState})`));
         return;
       }
-      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, ...(first ? { first: first as (v: unknown) => void } : {}) });
       this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
     });
   }

@@ -65,7 +65,6 @@ pub struct Threadbear {
     /// Agent Archive in the sidebar's search, and a session open in the
     /// thread's place (archive_search.rs).
     pub(crate) archive: crate::archive_search::ArchiveSearch,
-    pub(crate) coordinators: crate::coordinators::CoordinatorsState,
     /// Browser sign-in approval modal opened by `threadbear://sign-in` (sign_in_modal.rs).
     pub(crate) sign_in_modal: Option<crate::sign_in_modal::SignInModalState>,
     /// Each project's tasks and open questions (project_tasks.rs).
@@ -170,11 +169,18 @@ pub struct Threadbear {
     /// The share popover's keyboard focus, and what had it before it opened.
     pub(crate) share_focus: FocusHandle,
     pub(crate) share_before: Option<FocusHandle>,
+    /// This press began on the share button with its popover up: the
+    /// popover leaves the closing to the button's click (header.rs).
+    pub(crate) share_press_on_button: bool,
     /// ⌘K's box while it's up (open_anything.rs), what it calls Recent,
     /// and the patch panels showing last time the layout changed.
     pub(crate) anything: Option<crate::open_anything::OpenAnything>,
     pub(crate) anything_recent: Vec<String>,
     pub(crate) anything_panels_shown: std::collections::HashSet<String>,
+    /// The runner said it can't be asked for a thread (`ask.threads`' `off`,
+    /// or it doesn't know the method): the box shows nothing of the
+    /// librarian's until the next hello.
+    pub(crate) anything_ask_off: bool,
     pub(crate) share_busy: HashSet<String>,
     /// Threads whose login, pool ("moving/<id>") or folder
     /// ("movingFolder/<id>") change hasn't landed: those can't be guessed,
@@ -196,8 +202,10 @@ pub struct Threadbear {
     /// The runner's website, from `runner.status` (`websiteURL`).
     pub(crate) website_url: Option<String>,
     pub(crate) schedules_supported: bool,
+    pub(crate) supports_persistent_once: bool,
     /// The Scheduled view: the list, its folded headings, what's on the way
     /// (scheduled.rs).
+    pub(crate) editing_watches: HashSet<String>,
     pub(crate) scheduled: crate::scheduled::ScheduledState,
     /// The schedule editor, while it's up (schedule_editor.rs).
     pub(crate) schedule_editor: Option<Entity<crate::schedule_editor::ScheduleEditor>>,
@@ -212,12 +220,16 @@ pub struct Threadbear {
     pub(crate) librarian: crate::librarian::LibrarianState,
     /// The Recipes view (recipes.rs).
     pub(crate) recipes: crate::recipes::RecipesState,
+    /// The Live pages list and its views (live_pages_list.rs).
+    pub(crate) live_pages: crate::live_pages_list::LivePagesState,
     /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
     pub(crate) agent_plugins_rev: u64,
     /// What the Librarian page's picture says when it's poked.
     pub(crate) librarian_pokes: crate::home_page::Pokes,
+    /// What the Tasks page's picture says when it's poked.
+    pub(crate) tasks_pokes: crate::home_page::Pokes,
     /// The Usage panel's numbers and the honey pot (usage.rs).
     pub(crate) usage: crate::usage::UsageState,
     /// The runner's settings (`settings.get`, `settings.update`, and
@@ -293,10 +305,13 @@ pub struct Threadbear {
     pub(crate) new_thread: crate::new_thread::NewThreadState,
     /// Other runners' threads and logins (remote.rs).
     pub(crate) remote: crate::remote::RemoteState,
-    /// The activity bar's Runners, Updates and Connectors panels
-    /// (runners_panel.rs, updates_panel.rs, connectors_panel.rs).
+    /// The activity bar's Updates panel, and what Settings' Runners and
+    /// Connectors draw (runners_panel.rs, updates_panel.rs,
+    /// connectors_panel.rs: the two were panels until 11 Dec 2026).
     pub(crate) runners_panel: crate::runners_panel::RunnersPanelState,
     pub(crate) updates_panel: crate::updates_panel::UpdatesPanelState,
+    /// The left bar's Edit left bar popover, while it's open (left_bar.rs).
+    pub(crate) left_bar: crate::left_bar::LeftBarState,
     pub(crate) connectors_panel: crate::connectors_panel::ConnectorsPanelState,
     /// Each thread's slash commands, for the composer's palette.
     pub(crate) slash: crate::slash_palette::SlashState,
@@ -353,6 +368,7 @@ impl Threadbear {
             .open_anything_recent
             .clone()
             .unwrap_or_default();
+        let live_pages_hide_one_offs = settings.saved.live_pages_hide_one_offs == Some(true);
         // gpui-kit starts in its light theme whatever the system says; follow
         // the system's light or dark, and keep following it when it changes,
         // in the system's own window colours (style.rs). Scroll bars show only
@@ -620,13 +636,14 @@ impl Threadbear {
             settings.saved.usage_show_model_weeks,
         );
         let folded: HashSet<&'static str> = match &settings.saved.collapsed_sections {
-            // The section keys are the Swift enum's raw values (plus coordinators).
+            // The section keys are the Swift enum's raw values.
             Some(saved) => threadbear_core::section_drag::DEFAULT_SECTION_ORDER
                 .into_iter()
                 .filter(|k| saved.iter().any(|s| s == k))
                 .collect(),
             None => HashSet::from(["hibernating", "archived"]),
         };
+        let new_thread_stats = settings.saved.new_thread_stats.clone();
         let mut this = Threadbear {
             milestone: crate::milestones::Milestones::new(window.is_window_active()),
             client,
@@ -643,7 +660,6 @@ impl Threadbear {
             search,
             shown_search_placeholder: initial_search_placeholder,
             archive: Default::default(),
-            coordinators: Default::default(),
             sign_in_modal: None,
             tasks: Default::default(),
             folded,
@@ -706,9 +722,11 @@ impl Threadbear {
             share_popover: None,
             share_focus: cx.focus_handle(),
             share_before: None,
+            share_press_on_button: false,
             anything: None,
             anything_recent,
             anything_panels_shown: Default::default(),
+            anything_ask_off: false,
             share_busy: HashSet::new(),
             chip_busy: Default::default(),
             starting_moves: Default::default(),
@@ -716,15 +734,19 @@ impl Threadbear {
             continuing_refusal: HashSet::new(),
             website_url: None,
             schedules_supported: false,
+            supports_persistent_once: false,
+            editing_watches: HashSet::new(),
             scheduled,
             schedule_editor: None,
             shows_home: false,
             restoring_place: false,
             librarian: crate::librarian::LibrarianState::new(),
             recipes: crate::recipes::RecipesState::new(),
+            live_pages: crate::live_pages_list::LivePagesState::new(live_pages_hide_one_offs),
             memory_vault: crate::memory_vault::MemoryVaultState::new(),
             agent_plugins_rev: 0,
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
+            tasks_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Tasks),
             usage,
             runner_settings_state: Default::default(),
             starred_sync: Default::default(),
@@ -752,10 +774,11 @@ impl Threadbear {
             projects_supported: false,
             all_projects: Vec::new(),
             projects: crate::projects::ProjectsState::default(),
-            new_thread: crate::new_thread::NewThreadState::new(),
+            new_thread: crate::new_thread::NewThreadState::new(new_thread_stats),
             remote: Default::default(),
             runners_panel: Default::default(),
             updates_panel: Default::default(),
+            left_bar: Default::default(),
             connectors_panel: Default::default(),
             slash: Default::default(),
             move_sheet: None,
@@ -1000,7 +1023,9 @@ impl Threadbear {
             if let Some((path, title)) =
                 item.and_then(|i| i.path.clone().map(|p| (p, i.title.clone())))
             {
-                self.open_preview_panel(&path, Some(title), None, false, None, &thread, cx);
+                // The agent's showing, not Mike's opening: not counted on the
+                // Live pages list (the runner lists what agents show itself).
+                self.show_preview_panel(&path, Some(title), None, false, None, &thread, cx);
             }
             self.tell_panel_shown(&request, &thread);
             return;
@@ -1051,7 +1076,10 @@ impl Threadbear {
             }
             RequestedPanel::Usage => shell::USAGE.to_owned(),
             RequestedPanel::Updates => shell::UPDATES.to_owned(),
-            RequestedPanel::Connectors => shell::CONNECTORS.to_owned(),
+            // A section of Settings since 11 Dec 2026, not a panel.
+            RequestedPanel::Connectors => {
+                return self.open_settings(Some(crate::settings_window::Tab::Connectors), cx)
+            }
         };
         if self.dock.read(cx).layout().contains(&id) {
             self.dock.update(cx, |m, cx| {
@@ -1104,6 +1132,7 @@ impl Threadbear {
                 let connected = matches!(status, Status::Connected { .. });
                 if let Status::Connected { hello, .. } = &status {
                     self.logins = RunnerLogins::from_hello(hello);
+                    self.supports_persistent_once = hello["supportsPersistentOnce"] == true;
                     self.remote.experiments = hello["experiments"]
                         .as_array()
                         .into_iter()
@@ -1111,7 +1140,8 @@ impl Threadbear {
                         .filter_map(|e| e.as_str().map(str::to_owned))
                         .collect();
                     self.archive_hello();
-                    crate::live_pages::set_main(self.main_window, cx);
+                    // The runner may have a model to ask now.
+                    self.anything_ask_off = false;
                     self.runner_version = hello["runnerVersion"].as_str().unwrap_or("").to_owned();
                     (self.upstream_on, self.upstream_checkout) =
                         threadbear_core::updates::upstream_following(&hello["updates"]);
@@ -1139,7 +1169,6 @@ impl Threadbear {
                         .on_disconnected("The runner disconnected before your change was saved.")
                 {
                     self.sync_default_folder(cx);
-                    self.load_coordinators(cx);
                 }
                 if !connected {
                     if let Some(rollback) = self.starred_sync.on_disconnected() {
@@ -1167,9 +1196,6 @@ impl Threadbear {
                     self.load_projects(cx);
                     self.runner_settings_state
                         .on_connected("The runner disconnected before your change was saved.");
-                    self.coordinators.generation += 1;
-                    self.coordinators.loading = false;
-                    self.load_coordinators(cx);
                     self.load_project_tasks(cx);
                     self.load_runner_settings(cx);
                     self.load_starred_models(cx);
@@ -1179,6 +1205,7 @@ impl Threadbear {
                     self.load_clis(cx);
                     self.load_connectors(cx);
                     self.load_recipes(cx);
+                    self.load_live_pages(false, cx);
                     self.load_memory_vault(cx);
                     self.load_artifact_access_requests(cx);
                     self.load_setup_devices(cx);
@@ -1334,6 +1361,7 @@ impl Threadbear {
                     ))
                 }
                 "recipes.updated" => self.load_recipes(cx),
+                "artifacts.updated" => self.live_pages_updated(&params["pages"], cx),
                 "artifacts.dataChanged" => {
                     if let Some(path) = params["path"].as_str() {
                         let path = path.to_owned();
@@ -1363,9 +1391,12 @@ impl Threadbear {
                     self.runner_settings_state
                         .on_updated(params["settings"].clone());
                     self.sync_default_folder(cx);
-                    self.load_coordinators(cx);
                     self.load_memory_vault(cx);
                     self.load_project_tasks(cx);
+                    // The Live pages list's experiment may have been switched.
+                    self.load_live_pages(false, cx);
+                    // Small jobs may have a pool now: ⌘K asks again.
+                    self.anything_ask_off = false;
                 }
                 "starredModels.updated" => {
                     self.apply_starred_snapshot(&params, cx);
@@ -1376,6 +1407,8 @@ impl Threadbear {
                 // A login appearing or going, its models once asked, its
                 // usage; and the pools after a save: both replace `hello`'s.
                 "accounts.updated" => {
+                    // A login or pool that can run small jobs: ⌘K asks again.
+                    self.anything_ask_off = false;
                     let before = std::mem::take(&mut self.logins.accounts);
                     self.logins.set_accounts(&params["accounts"]);
                     // Year-long token… done: confetti from the login's Usage
@@ -1412,11 +1445,6 @@ impl Threadbear {
                         ),
                     )
                 }
-                "coordinators.updated" => {
-                    if self.coordinators_on() {
-                        self.receive_coordinators(&params["coordinators"], cx);
-                    }
-                }
                 "tasks.updated" => self.receive_project_tasks(&params, cx),
                 "projects.updated" => {
                     self.librarian.projects_made =
@@ -1432,7 +1460,7 @@ impl Threadbear {
                 "schedules.updated" => {
                     // The whole list, in order.
                     self.schedules_supported = true;
-                    self.set_schedules(&params["schedules"]);
+                    self.set_schedules(&params["schedules"], cx);
                     self.side.update(cx, |side, cx| {
                         side.schedules_updated(&params["schedules"], cx)
                     });
@@ -1702,7 +1730,7 @@ impl Threadbear {
             this.update(cx, |this, cx| {
                 if let Ok(v) = res {
                     this.schedules_supported = true;
-                    this.set_schedules(&v["schedules"]);
+                    this.set_schedules(&v["schedules"], cx);
                     cx.notify();
                 }
             })
@@ -1743,7 +1771,6 @@ impl Threadbear {
                 };
                 if applied {
                     this.sync_default_folder(cx);
-                    this.load_coordinators(cx);
                     this.load_project_tasks(cx);
                     cx.notify();
                 }
@@ -2022,9 +2049,6 @@ impl Threadbear {
     pub(crate) fn update_runner_settings(&mut self, change: Value, cx: &mut Context<Self>) {
         let next = self.runner_settings_state.queue_update(change);
         self.sync_default_folder(cx);
-        if !self.coordinators_on() {
-            self.load_coordinators(cx);
-        }
         cx.notify();
         if let Some((seq, change)) = next {
             self.send_runner_settings_update(seq, change, cx);
@@ -2071,7 +2095,6 @@ impl Threadbear {
                         this.load_runner_settings(cx);
                     }
                     this.sync_default_folder(cx);
-                    this.load_coordinators(cx);
                     cx.notify();
                 }
             })
@@ -2241,13 +2264,7 @@ impl Threadbear {
     }
 
     pub(crate) fn open(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let project = self.coordinator_project_for_thread(&id);
         self.open_with(id, None, window, cx);
-        if let Some(project) = project {
-            self.projects.open = Some(project);
-            self.show_pane(crate::shell::HIGHLIGHTS, cx);
-            cx.notify();
-        }
     }
 
     /// `open`, with the pane of a thread brought back from a panel of its own
@@ -2289,6 +2306,10 @@ impl Threadbear {
         let Some(summary) = self.threads.get(&id).cloned() else {
             return;
         };
+        // A menu still up (the ... menu, a row's) closes, as a click outside
+        // it would: the new thread's message box takes the keyboard below, so
+        // Escape could no longer reach it (Next Inbox Thread, bug hunt 11 Dec).
+        self.sidebar.menu = None;
         // Another runner's thread: its logins fill the pickers once they've
         // come (`openClient`'s `loadRelayLogins`).
         if let Some(runner) = summary.runner_id.clone() {
@@ -2659,19 +2680,10 @@ impl Threadbear {
             sidebar["sections"] = self.projects_sidebar_dump();
         }
         sidebar["recipes"] = self.recipes_dump();
+        sidebar["livePages"] = self.live_pages_dump(cx);
         if self.archive_on() {
             sidebar["archive"] = self.archive_search_dump(cx);
         }
-        // The projects under the Coordinated heading, by title.
-        let coordinated_projects: Vec<String> = {
-            let ids = self.coordinated_projects();
-            self.projects
-                .list
-                .iter()
-                .filter(|p| ids.contains(p.id.as_str()))
-                .map(|p| p.title.clone())
-                .collect()
-        };
         let mut dump = json!({
             "connection": connection,
             "selection": self.selection_dump(),
@@ -2687,6 +2699,8 @@ impl Threadbear {
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
                 Some(SidebarMode::Projects) => json!({ "title": "Projects" }),
+                Some(SidebarMode::Tasks) => json!({"title":"Tasks"}),
+                Some(SidebarMode::LivePages) => json!({ "title": threadbear_core::live_pages::TITLE }),
                 Some(_) => self.librarian_home_dump(),
                 None => Value::Null,
             },
@@ -2698,8 +2712,7 @@ impl Threadbear {
             "decisions": pane.and_then(|p| p.composer.read(cx).decision_lines(cx)),
             // A project's page in place of the thread, and the Projects page's
             // cards while it's showing (projects.rs, projects_page.rs).
-            "project": self.project_page_dump(),
-            "coordinator": self.coordinator_dump(cx),
+            "project": self.project_page_dump(cx),
             "projectCards": self.project_cards_dump(),
             "watchTower": self.watch_tower_dump(),
             "banner": self.banner_dump(),
@@ -2718,7 +2731,7 @@ impl Threadbear {
             "archivedNote": self.archived_note.as_ref().map(|n| n.thread.clone()),
             "inboxEndNote": self.inbox_end_note.as_ref().map(|n| if n.empty { "empty" } else { "end" }),
             "rails": self.rails_dump(cx),
-            // What the activity bar's Runners, Updates and Connectors panels say.
+            // What Settings' Runners and Connectors and the Updates panel say.
             "runners": self.runners_dump(cx),
             "updates": self.updates_dump(cx),
             "connectors": self.connectors_dump(cx),
@@ -2734,7 +2747,6 @@ impl Threadbear {
             "actions": self.side.read(cx).thread(cx).map(|t| crate::patches::actions_dump(self.side.read(cx), &t)).unwrap_or_else(|| json!([])),
             "terminal": crate::terminal::dump(self, cx),
         });
-        dump["coordinatedProjects"] = json!(coordinated_projects);
         // Whether the archived note is a hibernate's, outside the macro too.
         dump["archivedNoteHibernated"] = json!(self.archived_note.as_ref().map(|n| n.hibernated));
         // An archived session in the thread's place (archive_search.rs),
@@ -2902,9 +2914,14 @@ impl Threadbear {
                 json!(composer.input.read(cx).cursor_layout().map(|(caret, _)| {
                     let input = composer.input.read(cx);
                     let view = input.input_bounds();
-                    let top = caret.origin.y - view.origin.y + input.scroll_offset().y;
-                    top >= gpui::px(-0.5)
-                        && top + caret.size.height <= view.size.height + gpui::px(0.5)
+                    let top = caret.top() + input.scroll_offset().y;
+                    let visible = if composer.thread_id.is_none() {
+                        view.intersect(&self.new_thread.page_scroll.bounds())
+                    } else {
+                        view
+                    };
+                    top >= visible.top() - gpui::px(0.5)
+                        && top + caret.size.height <= visible.bottom() + gpui::px(0.5)
                 }));
             if let Some(card) = composer.card_lines(cx) {
                 out["card"] = json!(card);
@@ -2939,10 +2956,6 @@ impl Threadbear {
         out
     }
 
-    pub(crate) fn invalidate_coordinator_sections(&self) {
-        self.sections_cache.borrow_mut().take();
-    }
-
     /// The sections with the search applied, as they're drawn.
     /// The sidebar's sections as they stand. Worked out again only when the
     /// threads, the search, the order or the schedules changed, or a snooze
@@ -2963,9 +2976,15 @@ impl Threadbear {
         // Nested threads (nested.rs) only with the experiment on, and not
         // while searching: a search lists what it found, each on its own row.
         let nested = query.is_empty() && self.nested_threads_on();
-        let coordinators_on = self.coordinators_on();
+        // Priority first sorts by each thread's task (inbox_priority.rs):
+        // worked out again when a task or the day changes.
+        let priority = (self.sidebar.order == inbox::InboxOrder::Priority)
+            .then(|| self.thread_task_index())
+            .flatten();
+        let tasks_key = priority.as_ref().map(|i| i.key);
         if let Some(c) = self.sections_cache.borrow().as_ref() {
             if c.changes == changes
+                && c.tasks_key == tasks_key
                 && c.outbox == outbox
                 && c.query == query
                 && c.order == self.sidebar.order
@@ -2973,7 +2992,6 @@ impl Threadbear {
                 && c.section_order == self.sidebar.section_order
                 && c.wakes == wakes
                 && c.nested == nested
-                && c.coordinators == coordinators_on
                 && c.from <= now
                 && now < c.until
             {
@@ -3000,11 +3018,16 @@ impl Threadbear {
         let nesting =
             nested.then(|| Rc::new(threadbear_core::nested::Nesting::build(all(), now, &wakes)));
         let shown = all().filter(|t| query.is_empty() || inbox::matches(t, &query));
-        let sections = match &nesting {
-            Some(n) => inbox::sections_nested(shown, now, self.sidebar.order, &wakes, n),
-            None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
-        };
-        let _ = coordinators_on;
+        let no_tiers = HashMap::new();
+        let tiers = priority.as_ref().map(|i| &*i.tiers).unwrap_or(&no_tiers);
+        let sections = inbox::sections_prioritized(
+            shown,
+            now,
+            self.sidebar.order,
+            &wakes,
+            nesting.as_deref(),
+            tiers,
+        );
         let mut sections =
             threadbear_core::section_drag::reorder_sections(sections, &self.sidebar.section_order);
         // The Inbox's rows gathered into groups (not while searching: a search
@@ -3049,8 +3072,15 @@ impl Threadbear {
             .filter(|at| *at > now)
             .min()
             .unwrap_or(i64::MAX);
+        // And at midnight, when a task due tomorrow is due today.
+        let until = if priority.is_some() {
+            until.min(crate::inbox_priority::next_midnight_ms())
+        } else {
+            until
+        };
         *self.sections_cache.borrow_mut() = Some(SectionsCache {
             changes,
+            tasks_key,
             outbox,
             query,
             order: self.sidebar.order,
@@ -3059,7 +3089,6 @@ impl Threadbear {
             section_order: self.sidebar.section_order.clone(),
             wakes,
             nested,
-            coordinators: coordinators_on,
             from: now,
             until,
             sections: sections.clone(),
@@ -3255,6 +3284,7 @@ impl Render for Threadbear {
         if std::mem::take(&mut self.menus_stale) {
             self.sync_menus(cx);
         }
+        self.take_draft_refocus(window, cx);
         let search_placeholder: SharedString = self.search_placeholder().into();
         if self.shown_search_placeholder != search_placeholder {
             self.shown_search_placeholder = search_placeholder.clone();
@@ -3274,31 +3304,56 @@ impl Render for Threadbear {
         // The picture viewer and the pane's own menu as well, as videos are
         // below (a live page in the transcript drew over the viewer: Gemini's
         // review, 19 Nov).
+        let tour = self.updates_panel.tour.is_open();
+        let intro = self.tour.tour.is_on() || self.hello.at.is_some();
         let pages = {
             let side = self.side.read(cx);
             crate::web_panels::sweeper(
                 self.open_menu_at()
                     .or(side.menu.as_ref().map(|m| m.position)),
-                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open(),
+                self.share_popover.is_some()
+                    || self.anything.is_some()
+                    || side.viewer.is_open()
+                    || tour
+                    || intro,
             )
         };
         // Videos and PDFs in the system's views the same way (media_view.rs),
         // hidden under the picture viewer and the pane's own menus too.
         let media = {
             let side = self.side.read(cx);
-            let everything =
-                self.share_popover.is_some() || self.anything.is_some() || side.viewer.is_open();
+            let everything = self.share_popover.is_some()
+                || self.anything.is_some()
+                || side.viewer.is_open()
+                || intro;
             let menus = self
                 .open_menu_at()
                 .into_iter()
                 .chain(side.menu.as_ref().map(|m| m.position))
                 .collect();
-            crate::media_view::sweeper(window, crate::media_view::Cover { everything, menus })
+            crate::media_view::sweeper(
+                window,
+                crate::media_view::Cover {
+                    everything,
+                    menus,
+                    tour,
+                },
+            )
         };
+        // The picture viewer is the side pane's, but drawn here over the
+        // whole window: drawn by a section of the pane, it came up only with
+        // a thread open and the pane showing, so a thumbnail clicked in a new
+        // thread's box opened nothing you could see (Mike, 11 Dec).
+        let viewer = self
+            .side
+            .update(cx, |side, cx| side.viewer_overlay(window, cx));
         // Last: every press in the window, for the activity log (tips.rs).
+        let release_tour = self.render_release_tour(window, cx);
         let anything = self.render_open_anything();
         self.render_shell(window, cx)
+            .children(release_tour)
             .children(open_menu)
+            .children(viewer)
             .children(anything)
             .child(pages)
             .child(media)
@@ -3467,6 +3522,8 @@ impl Threadbear {
 /// What `shown_sections` last worked out, and from what.
 struct SectionsCache {
     changes: u64,
+    /// The task index it sorted by, under Priority first.
+    tasks_key: Option<crate::inbox_priority::IndexKey>,
     /// `thread::outbox_changes` when they were worked out.
     outbox: u64,
     query: String,
@@ -3482,7 +3539,6 @@ struct SectionsCache {
     sections: Rc<Vec<inbox::Section<Arc<ThreadSummary>>>>,
     /// Worked out with nested threads, and which nest under which.
     nested: bool,
-    coordinators: bool,
     nesting: Option<Rc<threadbear_core::nested::Nesting>>,
 }
 

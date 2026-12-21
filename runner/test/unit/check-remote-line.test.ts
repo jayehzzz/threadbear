@@ -27,6 +27,7 @@ test('waiting in line on a busy host, it moves to another that frees up, and its
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.waits, /^h1 waiting/m);
   assert.match(r.stdout, /h2 is free now/);
+  assert.match(r.stdout, /^Left check host queue after \d+s$/m);
   assert.match(r.stdout, /ran on h2 now/);
   // A new id after a move, never one a withdrawn waiter could take for its own.
   assert.match(r.stdout, /ran on h2 now from .*\/runs\/\d{6}1-\d+-0\/scripts/);

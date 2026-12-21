@@ -57,6 +57,9 @@ body {
   box-sizing: border-box;
 }
 .rp-media > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+.rp-media:focus { outline: none; }
+.rp-media.rp-zoomed { cursor: grab; }
+.rp-media.rp-panning { cursor: grabbing; }
 .rp-media > img.rp-top { object-fit: cover; object-position: top; }
 .rp-page { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; background: #fff; transition: opacity 0.15s ease; }
 .rp-video { position: absolute; inset: 0; width: 100%; height: 100%; background: #000; }

@@ -13,11 +13,14 @@
 // folder: once you've said yes, its patches load as they are, and the
 // versions your edits, a Full access agent's or a pull bring load too,
 // without asking again (patch-repos.ts). What keeps that safe is that
-// nothing below Full access can write a `.threadbear` folder: an agent's
-// edit tools are refused there and Claude's sandbox denies its shell the
-// same (code-writes.ts, inPatchFolder), and where that can't hold
-// (patch-exposure.ts), a folder changed while it couldn't waits for you
-// again ("changed"), as does a worktree moved in from another Mac.
+// an agent's edit tools below Full access are refused there (code-writes.ts,
+// inPatchFolder), and in Auto Claude's classifier is told not to write one.
+// Where more could (patch-exposure.ts), a folder changed while it could
+// waits for you again ("changed"), as does a worktree moved in from
+// another Mac. A Claude shell below Full on a Mac isn't one of those
+// windows: since Threadbear stopped sending Claude a sandbox (Mike, 17 Dec
+// 2026) it can write one unnoticed, part of the same-user gap SECURITY.md
+// accepts.
 //
 // A patch may import only files inside its own `.threadbear/` folder and
 // Node's built-ins (patch-imports.ts), as anything else is a file any
@@ -88,7 +91,7 @@ export type ClaudeVerdict =
 // Claude settings hashes go in the same per-folder list as patch files',
 // with this in front, so a runner from before them keeps them when it
 // saves (they're strings it never matches) and they can be told apart.
-export const CLAUDE_PREFIX = 'claude:';
+const CLAUDE_PREFIX = 'claude:';
 // A schedule's check, as approved (checkDigest), in that folder's list too:
 // the same store, the same rules for a worktree, and only the runner's own
 // file to write it in, never the backend's row.
@@ -104,7 +107,7 @@ function claudeScope(opts: ClaudeOptions): string {
 }
 
 // Hashes kept per folder: Claude settings and schedule checks.
-export const HASHES_KEPT = 200;
+const HASHES_KEPT = 200;
 
 // The per-folder list of approved hashes: Claude settings (CLAUDE_PREFIX)
 // and schedule checks (CHECK_PREFIX). Patches were kept here too, a hash
@@ -121,15 +124,15 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 
 // At most this many local files are followed from one patch file; one that
 // reaches more can't be checked.
-export const MAX_HELPERS = 100;
+const MAX_HELPERS = 100;
 
 // Why a trusted repo's `.threadbear` folder waits for you again (heldWhy),
 // as the card says it (PatchChanges.note).
-export const EXPOSED = 'Changed while a thread without Full access could have written it';
-export const MOVED_IN = 'This worktree came from another Mac with changes to what Threadbear trusts';
-export const MIGRATED_CHANGED = 'Changed since you last trusted it';
-export const GIT_MISMATCH = "This worktree's .threadbear folder didn't match its git commit";
-export const UNVOUCHED_MAIN = 'This worktree checked out .threadbear changes from an unvouched main branch';
+const EXPOSED = 'Changed while a thread without Full access could have written it';
+const MOVED_IN = 'This worktree came from another Mac with changes to what Threadbear trusts';
+const MIGRATED_CHANGED = 'Changed since you last trusted it';
+const GIT_MISMATCH = "This worktree's .threadbear folder didn't match its git commit";
+const UNVOUCHED_MAIN = 'This worktree checked out .threadbear changes from an unvouched main branch';
 // A `.threadbear` folder made after its repo was trusted is checked for
 // writes from this long after it was made (git writes it in one go).
 const FRESH_MS = 10_000;
@@ -1595,7 +1598,7 @@ function scriptsOf(entry: PatchHash): Script[] {
 
 // The `.threadbear` folder a patch file is in, by real path, or why it
 // can't be loaded: the folder and its `patches` must be named exactly so on
-// disk (a `.Threadbear` the sandbox's deny wouldn't match), not be a link
+// disk (a `.Threadbear` the edit guard's match on the name could miss), not be a link
 // to a folder named otherwise, and the patch file must really be inside
 // it, as one file with no other name (a hard link) anywhere.
 export function patchFolderOf(file: string): { dir: string } | { problem: string } {
@@ -2144,7 +2147,7 @@ function sha256(data: Buffer | string): string {
 }
 
 // The hash of a file's bytes now, or undefined when it can't be read.
-export function fileSha(file: string): string | undefined {
+function fileSha(file: string): string | undefined {
   try {
     return sha256(fs.readFileSync(file));
   } catch {
@@ -2209,9 +2212,10 @@ function ownFolder(named: string, dir: string): boolean {
 }
 
 // Whether `p`'s last name is spelt on disk exactly so, case included: on a
-// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, but the
-// sandbox's write deny matches the name as spelt, so a folder spelt
-// another way is one an agent below Full access could have made.
+// Mac or Windows disk `.THREADBEAR` is found by `.threadbear`, and a
+// folder spelt another way is one a check on the name as spelt (a
+// sandbox's write deny, once) could have let an agent below Full access
+// make.
 function spelledOnDisk(p: string): boolean {
   try {
     return fs.readdirSync(path.dirname(p)).includes(path.basename(p));

@@ -80,9 +80,10 @@ export default defineSchema({
     .index('by_known', ['known', 'startedAt'])
     .index('by_deployment', ['deployment', 'startedAt']),
 
-  // Per deployment: until when it isn't called back after saying no, and
-  // its call-backs this UTC hour (relay.ts startCheck, endCheck). Removed a
-  // day after it was last touched (relay.ts expire).
+  // Per deployment: until when it wasn't called back after saying no, and
+  // its call-backs that UTC hour. No longer written since 12 Dec 2026
+  // (finding 251: someone sending a no for a backend's name could hold it
+  // off); kept so old rows still match until expire removes them.
   checkHolds: defineTable({
     deployment: v.string(),
     at: v.number(),
@@ -93,14 +94,23 @@ export default defineSchema({
     .index('by_deployment', ['deployment'])
     .index('by_at', ['at']),
 
-  // Call-backs /register made this UTC hour, relay-wide: one row for
-  // deployments with no install a week old here, one for established ones
-  // (relay.ts startCheck), so neither kind's writes contend with the
-  // other's. Apart from `hours`, so /register never holds up /send's writes.
-  // Removed after two days (relay.ts expire). Since 21 Nov 2026.
+  // Call-backs /register made in a UTC hour, from 21 Nov to 12 Dec 2026,
+  // when the budget went by the minute (checkMinutes). No longer written;
+  // expire removes them.
   checkHours: defineTable({
     hour: v.string(),
     known: v.boolean(),
     checks: v.number(),
   }).index('by_hour', ['hour', 'known']),
+
+  // Call-backs /register made this UTC minute ("2026-12-12T09:41"),
+  // relay-wide: one row for deployments with no install a week old here,
+  // one for established ones (relay.ts startCheck), so neither kind's
+  // writes contend with the other's. Apart from `hours`, so /register never
+  // holds up /send's writes. Removed after an hour (relay.ts expire).
+  checkMinutes: defineTable({
+    minute: v.string(),
+    known: v.boolean(),
+    checks: v.number(),
+  }).index('by_minute', ['minute', 'known']),
 });

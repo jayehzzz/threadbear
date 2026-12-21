@@ -8,8 +8,10 @@ Feature: The Usage panel and its honey pot
 
   # The numbers come at once, from what the runner has kept: the refresh the
   # panel asks for as it opens can take 20 seconds (the mock's does).
+  # The chart's menu has Today, 7, 30 and 90 days, and the third tile follows
+  # it (option C of Mike's 9 Dec review).
   @usage.spend
-  Scenario: The panel says what's been spent, by the hour today or by the day this week
+  Scenario: The panel says what's been spent, by the hour today, by the day, or by the week over 90 days
     When I click the honey pot in the activity bar
     Then the Usage panel is open
     And the Usage panel's tiles are "Today, Last hour, 7 days", each with a number
@@ -17,6 +19,12 @@ Feature: The Usage panel and its honey pot
     When I show the last 7 days on the Usage chart
     Then the Usage chart is "Tokens by day"
     And the Usage chart's key names "alex, work, alex+3, alex+4, Codex"
+    When I show the last 30 days on the Usage chart
+    Then the Usage chart is "Tokens by day"
+    And the Usage panel's tiles are "Today, Last hour, 30 days", each with a number
+    When I show the last 90 days on the Usage chart
+    Then the Usage chart is "Tokens by week"
+    And the Usage panel's tiles are "Today, Last hour, 90 days", each with a number
 
   @usage.pools
   Scenario: A card for each pool, with what each login has left
@@ -55,13 +63,22 @@ Feature: The Usage panel and its honey pot
     And in the "Not in a pool" card, "Claude and GPT models" has the "antigravity" logo and a ring at 100%
     And in the "Not in a pool" card, "Claude and GPT models" has "5-hour 100% left, Weekly 100% left"
 
+  # Option B of Mike's 11 Dec 2026 review: crisp one-line forecasts ("Runs out
+  # 3 days early", "About 100% unused, resets Wed") with exact times on hover.
+  @usage.pools
+  Scenario: Usage forecasts stay one crisp line with exact run-out times on hover
+    When I click the honey pot in the activity bar
+    And a Gemini login with its plan's usage is added
+    Then in the "Not in a pool" card, "Gemini models"'s line matches "^Runs out \d+ days? early$"
+    And in the "Not in a pool" card, "Gemini models"'s line tooltip contains "so it runs out "
+    And in the "Not in a pool" card, "Claude and GPT models"'s line matches "^About \d+% unused, resets (tomorrow|[A-Z][a-z]{2}|\d+ [A-Z][a-z]{2})$"
+
   # Option A of Mike's 27 Nov 2026 review: OpenCode has no weekly quota for
   # pay-as-you-go API keys, so its row shows today's spend badge, today/week
   # spend, and expands to a 7-day chart and Google vs OpenCode breakdown.
-  @usage.pools
+  @usage.pools @opencode-spend
   Scenario: An OpenCode login shows its API spend inline and breaks it down when opened
-    When an OpenCode login with API spend is added
-    And I click the honey pot in the activity bar
+    When I click the honey pot in the activity bar
     Then in the "Not in a pool" card, "OpenCode" shows spend badge "$37" and line "$36.52 today · $50.03 this week"
     When I click "opencode-main"'s row in the Usage panel
     Then in the "Not in a pool" card, "OpenCode" is open

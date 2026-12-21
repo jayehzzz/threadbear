@@ -346,12 +346,16 @@ test("F17: one rc file is read once for all of a patch's commands, and one too b
   const reads = new Reads();
   let parses = 0;
   const parsed = reads.parsed;
+  const keys: string[] = [];
   parsed.set = function (this: Map<string, unknown>, k: string, v: unknown) {
-    parses++;
+    // (A package.json read as JSON is kept too, once: Daybreak 254 review.)
+    if (!k.startsWith('json\u0000')) parses++;
+    keys.push(k);
     return Map.prototype.set.call(this, k, v) as Map<string, unknown>;
   };
   for (let i = 0; i < 50; i++) reachOfCommand(`npm install p${i}`, 'the command', { ...follow(folder), reads });
   assert.equal(parses, 1);
+  assert.equal(new Set(keys).size, keys.length, 'each parsed once');
   const big = realTmp();
   write(big, { 'package.json': '{}', '.npmrc': 'a=b\n'.repeat(300_000), 'run.sh': 'npm install\n' });
   assert.match(reachOf(path.join(big, 'run.sh'), follow(big)).problem ?? '', /\.npmrc is over 1024 KB/);

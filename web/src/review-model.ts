@@ -52,7 +52,7 @@ export type DesignReview = {
 export type ReviewListResult = { reviews?: { id: string; title: string }[]; review?: DesignReview; truncated?: boolean };
 
 /** The runner refuses more marks in one answer. */
-export const MAX_MARKS = 20;
+const MAX_MARKS = 20;
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -165,12 +165,12 @@ export const isPending = (review: DesignReview) => review.status === 'pending';
 
 // ------------------------------------------------------------ the draft
 
-export function markToken(n: number): string {
+function markToken(n: number): string {
   return `[Mark ${n}]`;
 }
 
 /** The first number the browser may give a mark. */
-export function firstMarkNumber(d: ReviewDraft): number {
+function firstMarkNumber(d: ReviewDraft): number {
   return Math.max(0, d.nextMark ?? 0) + 1;
 }
 
@@ -190,7 +190,7 @@ export function nextMarkNumber(d: ReviewDraft): number | undefined {
 }
 
 /** How many of the browser's marks are over the cap, after the Mac added some. */
-export function marksOver(d: ReviewDraft): number {
+function marksOver(d: ReviewDraft): number {
   return Math.max(0, (d.marks ?? []).length - markCapacity(d));
 }
 
@@ -291,7 +291,7 @@ export function sendLabel(d: ReviewDraft, review: DesignReview, sending: boolean
   return !blank(d.reply) || (d.marks ?? []).length || Object.values(d.notes).some((n) => n) ? 'Send reply' : 'Send';
 }
 
-export type MarkArgument = { n: number; kind: UserMark['kind']; optionId: string; shot: number; box: number[]; storageId?: string };
+type MarkArgument = { n: number; kind: UserMark['kind']; optionId: string; shot: number; box: number[]; storageId?: string };
 export type DraftArgument = { pickedId?: string; pickedIds?: string[]; notes: { id: string; text: string }[]; reply?: string; none?: boolean; marks?: MarkArgument[] };
 
 /** phone:respondReview's draft. Notes go as a list: an option id can be any
@@ -394,27 +394,27 @@ export const M = {
   flightMs: 650,
 } as const;
 
-export const maxX = (r: Rect) => r.x + r.w;
-export const maxY = (r: Rect) => r.y + r.h;
-export const midX = (r: Rect) => r.x + r.w / 2;
-export const midY = (r: Rect) => r.y + r.h / 2;
+const maxX = (r: Rect) => r.x + r.w;
+const maxY = (r: Rect) => r.y + r.h;
+const midX = (r: Rect) => r.x + r.w / 2;
+const midY = (r: Rect) => r.y + r.h / 2;
 
-export function union(a: Rect, b: Rect): Rect {
+function union(a: Rect, b: Rect): Rect {
   const x = Math.min(a.x, b.x);
   const y = Math.min(a.y, b.y);
   return { x, y, w: Math.max(maxX(a), maxX(b)) - x, h: Math.max(maxY(a), maxY(b)) - y };
 }
 
-export function inset(r: Rect, d: number): Rect {
+function inset(r: Rect, d: number): Rect {
   return { x: r.x + d, y: r.y + d, w: r.w - 2 * d, h: r.h - 2 * d };
 }
 
-export function contains(r: Rect, p: Point): boolean {
+function contains(r: Rect, p: Point): boolean {
   return p.x >= r.x && p.x <= maxX(r) && p.y >= r.y && p.y <= maxY(r);
 }
 
 /** A point given as fractions of a rect. */
-export function at(r: Rect, fx: number, fy: number): Point {
+function at(r: Rect, fx: number, fy: number): Point {
   return { x: r.x + fx * r.w, y: r.y + fy * r.h };
 }
 
@@ -440,24 +440,24 @@ export type Measure = {
 
 export type NotePlace = { mark: number; rect: Rect; target: Point; left: boolean };
 export type ShotLayout = { option: number; shot: number; picture: Rect; caption: Rect; notes: NotePlace[] };
-export type OptionLayout = { index: number; frame: Rect; words?: Rect; shots: ShotLayout[]; halo: Rect; title: Rect; letter: Rect };
+type OptionLayout = { index: number; frame: Rect; words?: Rect; shots: ShotLayout[]; halo: Rect; title: Rect; letter: Rect };
 export type BoardLayout = { lead?: Rect; options: OptionLayout[]; bounds: Rect };
 
-export function shotExtent(s: ShotLayout): Rect {
+function shotExtent(s: ShotLayout): Rect {
   return s.notes.reduce((r, n) => union(r, n.rect), union(s.picture, s.caption));
 }
 
-export function optionExtent(o: OptionLayout): Rect {
+function optionExtent(o: OptionLayout): Rect {
   return o.shots.reduce((r, s) => union(r, shotExtent(s)), union(o.halo, o.letter));
 }
 
 /** A note goes left of its picture when its mark is on the picture's left part. */
-export function noteGoesLeft(m: AgentMark): boolean {
+function noteGoesLeft(m: AgentMark): boolean {
   return (m.box[0]! + m.box[2]!) / 2 < 0.42;
 }
 
 /** Where a mark's pointer lands, on the side its note is. */
-export function markTarget(picture: Rect, m: AgentMark): Point {
+function markTarget(picture: Rect, m: AgentMark): Point {
   const p = part(picture, m.box);
   const left = noteGoesLeft(m);
   const edge = left ? p.x : p.x + p.w;
@@ -740,7 +740,7 @@ export function seedOf(option: number, shot: number, mark: number): number {
 }
 
 /** A loop round a box, a little more than once round, the ends crossing. */
-export function circleStroke(p: Rect, seed: number): Stroke {
+function circleStroke(p: Rect, seed: number): Stroke {
   const w = wobble(seed);
   const c = { x: p.x + p.w / 2, y: p.y + p.h / 2 };
   const rx = (p.w / 2) * 1.42 + 8;
@@ -758,7 +758,7 @@ export function circleStroke(p: Rect, seed: number): Stroke {
 }
 
 /** Two passes under a box's bottom edge, the second a touch lower. */
-export function underlineStrokes(p: Rect, seed: number): Stroke[] {
+function underlineStrokes(p: Rect, seed: number): Stroke[] {
   const w = wobble(seed);
   const bottom = p.y + p.h;
   return [0, 1].map((pass) => {
@@ -781,7 +781,7 @@ export function swipeStroke(p: Rect): Stroke {
 }
 
 /** The curled pointer from a note to its mark. */
-export function curl(from: Point, to: Point): Stroke {
+function curl(from: Point, to: Point): Stroke {
   const { x: sx, y: sy } = from;
   const { x: ex, y: ey } = to;
   const d = ex < sx ? 1 : -1;
@@ -796,7 +796,7 @@ export function curl(from: Point, to: Point): Stroke {
 }
 
 /** An open arrowhead at a stroke's end. */
-export function arrowhead(s: Stroke, size: number): Stroke {
+function arrowhead(s: Stroke, size: number): Stroke {
   const last = s.curves.at(-1);
   if (!last) return { start: { x: 0, y: 0 }, curves: [] };
   const end = last[2];

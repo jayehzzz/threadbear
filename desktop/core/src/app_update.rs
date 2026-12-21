@@ -103,6 +103,124 @@ pub fn bundle_of(exe: &Path) -> Option<PathBuf> {
     contents.parent().map(Path::to_path_buf)
 }
 
+/// The installed app's bundle, in ~/Applications.
+pub const APP_BUNDLE: &str = "Threadbear.app";
+/// What it was called until 11 Dec 2026, while the Swift app still had the
+/// plain name. An app installed under it keeps working there, and takes the
+/// plain name itself (`take_plain_name`).
+pub const OLD_APP_BUNDLE: &str = "Threadbear GPUI.app";
+
+/// A path beside the installed bundle, named after it: where its next build
+/// is staged ("next"), where the one it replaced waits to be deleted ("old")
+/// and the note of a swap under way ("swapping").
+pub fn beside_bundle(install: &Path, what: &str) -> PathBuf {
+    let name = install
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    install.with_file_name(format!(".{name}.{what}"))
+}
+
+/// Whether the bundle at `path` is the old Swift app: its own executable and
+/// its bundle id, and not the desktop app's.
+pub fn is_swift_app(path: &Path) -> bool {
+    let macos = path.join("Contents").join("MacOS");
+    macos.join("Threadbear").is_file()
+        && !macos.join("threadbear-gpui").exists()
+        && std::fs::read(path.join("Contents").join("Info.plist")).is_ok_and(|plist| {
+            let id = b"<string>com.mikerosoft.threadbear</string>";
+            plist.windows(id.len()).any(|w| w == id)
+        })
+}
+
+/// Moves the app installed under its old name (`old`, "Threadbear GPUI.app")
+/// to its plain one (`plain`, "Threadbear.app"), with what was staged or kept
+/// beside it. True if it moved; false with nothing under the old name.
+///
+/// The old Swift app had the plain name, and is still there on a Mac that
+/// used it (the repo dropped it on 2 Dec 2026): it goes to the Trash first
+/// (`trash`), unless it's running (`swift_running`). Anything else at the
+/// plain name, the desktop app installed a second time included, is left,
+/// and the app stays under its old name, where it works as before.
+///
+/// Done by the app itself as it restarts (the caller starts the next one
+/// from `plain`), since only an app that knows both names can be moved: one
+/// from before this looks for itself and its updates under the old name.
+pub fn take_plain_name(
+    old: &Path,
+    plain: &Path,
+    swift_running: impl FnOnce() -> bool,
+    trash: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<bool, String> {
+    if !old.exists() {
+        return Ok(false);
+    }
+    if plain.symlink_metadata().is_ok() {
+        if !is_swift_app(plain) {
+            return Err(format!(
+                "{} isn't the old Swift app, so it's left there and this app keeps its old name",
+                plain.display()
+            ));
+        }
+        if swift_running() {
+            return Err(format!(
+                "the old Swift app at {} is running, so this app keeps its old name for now",
+                plain.display()
+            ));
+        }
+        trash(plain).map_err(|e| {
+            format!(
+                "couldn't move the old Swift app at {} to the Trash: {e}",
+                plain.display()
+            )
+        })?;
+    }
+    // A build left half made by a script that has stopped: never moved in.
+    let _ = std::fs::remove_dir_all(beside_bundle(old, "next.making"));
+    std::fs::rename(old, plain).map_err(|e| {
+        format!(
+            "couldn't rename {} to {}: {e}",
+            old.display(),
+            plain.display()
+        )
+    })?;
+    for what in ["next", "old", "swapping"] {
+        let from = beside_bundle(old, what);
+        if from.symlink_metadata().is_err() {
+            continue;
+        }
+        let to = beside_bundle(plain, what);
+        remove(&to);
+        if std::fs::rename(&from, &to).is_err() {
+            remove(&from);
+        }
+    }
+    Ok(true)
+}
+
+/// What an app that had the old name left beside it, cleared once it's
+/// gone: a build its update script finished after the app had moved.
+pub fn drop_old_name_leftovers(old: &Path) {
+    if old.exists() {
+        return;
+    }
+    for what in ["next", "next.making", "old", "swapping"] {
+        remove(&beside_bundle(old, what));
+    }
+}
+
+fn remove(path: &Path) {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {}
+    }
+}
+
 /// runner.json's `updateBuildHosts`: the only Macs trusted to build what this
 /// one runs (desktop/scripts/stage-update.sh). Check hosts never are.
 pub fn update_build_hosts(runner_json: &Path) -> Vec<String> {
@@ -687,9 +805,82 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
+/// Longer than any dictation, so a Voice Type that died mid-word, or whose
+/// pid has gone to another process, can't hold an update for good.
+pub const DICTATION_HOLD_MAX_SECONDS: i64 = 10 * 60;
+
+/// Whether Voice Type (Mike's dictation app, mikerosoft-tools/voice-type)
+/// is hearing or pasting words, from its `native-status.json`: it records,
+/// transcribes, then pastes into the app that was in front at key-down.
+/// Holding its key isn't input the idle clock sees, so a restart went in two
+/// seconds into a dictation and the paste went to the app that had quit
+/// (16 Dec 2026). Busy as its own `isBusy` says, only while its process
+/// lives (`alive`) and the file is under `DICTATION_HOLD_MAX_SECONDS` old,
+/// and for `AUTO_RESTART_IDLE_SECONDS` after it last changed (a dictation
+/// just pasted or given up), as the idle clock didn't see him talking.
+pub fn voice_type_busy(
+    status: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    alive: impl Fn(i32) -> bool,
+) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(status) else {
+        return false;
+    };
+    let busy = matches!(v["state"].as_str(), Some("recording" | "finalising"))
+        || v["finalize_in_flight"].as_bool() == Some(true);
+    let Some(ago) = v["updated_at"]
+        .as_str()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|at| (now - at.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 1000.)
+    else {
+        return false;
+    };
+    let pid = v["pid"]
+        .as_i64()
+        .and_then(|p| i32::try_from(p).ok())
+        .filter(|p| *p > 0);
+    // A clock put back makes the file look newer than it is.
+    let holds = ago > -AUTO_RESTART_IDLE_SECONDS
+        && if busy {
+            ago < DICTATION_HOLD_MAX_SECONDS as f64
+        } else {
+            ago < AUTO_RESTART_IDLE_SECONDS
+        };
+    holds && pid.is_some_and(alive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_type_mid_dictation_holds_a_restart_only_while_it_lives() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-16T07:20:10Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let status = |state: &str, in_flight: bool, at: &str| {
+            format!(
+                r#"{{"pid":4989,"state":"{state}","finalize_in_flight":{in_flight},"updated_at":"{at}"}}"#
+            )
+        };
+        let busy = |state: &str, in_flight: bool, at: &str, alive: bool| {
+            voice_type_busy(&status(state, in_flight, at), now, |_| alive)
+        };
+        // Updated 14 s ago, and 6 s ago.
+        let (talking, done) = ("2026-12-16T07:19:56.1+00:00", "2026-12-16T07:20:04Z");
+        assert!(busy("recording", false, talking, true));
+        assert!(busy("finalising", false, talking, true));
+        assert!(busy("idle", true, talking, true));
+        // Just finished: five seconds more, as the idle clock missed him talking.
+        assert!(busy("idle", false, "2026-12-16T07:20:08Z", true));
+        assert!(!busy("idle", false, done, true));
+        // Its process gone, or the file left from long ago.
+        assert!(!busy("recording", false, talking, false));
+        assert!(!busy("recording", false, "2026-12-16T07:05:00Z", true));
+        assert!(!busy("idle", false, "2026-12-16T08:20:00Z", true));
+        assert!(!voice_type_busy("not json", now, |_| true));
+        assert!(!voice_type_busy(r#"{"state":"recording"}"#, now, |_| true));
+    }
 
     // What the panel says of a failed build is the line that says why, not
     // the last line of the log (20 Nov 2026, a missing cargo).
@@ -1462,6 +1653,144 @@ mod tests {
         );
         assert!(read.is_mikes_repo());
         assert_eq!(BuildInfo::read(&dir.join("missing.app")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A desktop bundle, as make-bundle.sh lays one out.
+    fn desktop_app(dir: &Path, name: &str, info: &BuildInfo) -> PathBuf {
+        let path = bundle(dir, name, info);
+        std::fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+        std::fs::write(path.join("Contents/MacOS/threadbear-gpui"), "app").unwrap();
+        path
+    }
+
+    /// The old Swift app's bundle.
+    fn swift_app(dir: &Path) -> PathBuf {
+        let path = dir.join(APP_BUNDLE);
+        std::fs::create_dir_all(path.join("Contents/MacOS")).unwrap();
+        std::fs::write(path.join("Contents/MacOS/Threadbear"), "swift").unwrap();
+        std::fs::write(
+            path.join("Contents/Info.plist"),
+            "<key>CFBundleIdentifier</key>\n\t<string>com.mikerosoft.threadbear</string>",
+        )
+        .unwrap();
+        path
+    }
+
+    fn never_trashed(_: &Path) -> Result<(), String> {
+        panic!("nothing should go to the Trash")
+    }
+
+    #[test]
+    fn whats_beside_the_bundle_is_named_after_it() {
+        assert_eq!(
+            beside_bundle(Path::new("/a/Applications/Threadbear.app"), "next"),
+            Path::new("/a/Applications/.Threadbear.app.next")
+        );
+        assert_eq!(
+            beside_bundle(Path::new("/a/Applications/Threadbear GPUI.app"), "old"),
+            Path::new("/a/Applications/.Threadbear GPUI.app.old")
+        );
+    }
+
+    #[test]
+    fn the_app_takes_its_plain_name_with_what_was_beside_it() {
+        let dir = temp("plain-name");
+        let old = desktop_app(&dir, OLD_APP_BUNDLE, &build("bbb", "t2"));
+        let plain = dir.join(APP_BUNDLE);
+        // The bundle a swap just replaced, the one this app still runs from.
+        bundle(&dir, ".Threadbear GPUI.app.old", &build("aaa", "t1"));
+        bundle(
+            &dir,
+            ".Threadbear GPUI.app.next.making",
+            &build("ccc", "t3"),
+        );
+        // One left under the new name by something earlier goes.
+        bundle(&dir, ".Threadbear.app.old", &build("zzz", "t0"));
+        assert_eq!(
+            take_plain_name(&old, &plain, || false, never_trashed),
+            Ok(true)
+        );
+        assert!(!old.exists());
+        assert_eq!(BuildInfo::read(&plain).unwrap().short, "bbb");
+        assert_eq!(
+            BuildInfo::read(&dir.join(".Threadbear.app.old"))
+                .unwrap()
+                .short,
+            "aaa"
+        );
+        assert!(!dir.join(".Threadbear GPUI.app.old").exists());
+        assert!(!dir.join(".Threadbear GPUI.app.next.making").exists());
+        // Nothing under the old name: nothing to do, and nothing touched.
+        assert_eq!(
+            take_plain_name(&old, &plain, || false, never_trashed),
+            Ok(false)
+        );
+        assert_eq!(BuildInfo::read(&plain).unwrap().short, "bbb");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_swift_app_goes_to_the_trash_unless_its_running() {
+        let dir = temp("plain-name-swift");
+        let old = desktop_app(&dir, OLD_APP_BUNDLE, &build("bbb", "t2"));
+        let plain = swift_app(&dir);
+        assert!(is_swift_app(&plain));
+        assert!(!is_swift_app(&old));
+        // Running: both stay where they are.
+        let held = take_plain_name(&old, &plain, || true, never_trashed);
+        assert!(held.unwrap_err().contains("is running"));
+        assert!(old.exists() && is_swift_app(&plain));
+        // A Trash that won't take it: the same.
+        let refused = take_plain_name(&old, &plain, || false, |_| Err("no".into()));
+        assert!(refused.unwrap_err().contains("to the Trash: no"));
+        assert!(old.exists() && is_swift_app(&plain));
+        // Not running: trashed, and the app has the name.
+        let trash = dir.join("trash");
+        let moved = take_plain_name(
+            &old,
+            &plain,
+            || false,
+            |app| std::fs::rename(app, &trash).map_err(|e| e.to_string()),
+        );
+        assert_eq!(moved, Ok(true));
+        assert!(is_swift_app(&trash));
+        assert!(!old.exists());
+        assert_eq!(BuildInfo::read(&plain).unwrap().short, "bbb");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anything_else_at_the_plain_name_is_left() {
+        let dir = temp("plain-name-taken");
+        let old = desktop_app(&dir, OLD_APP_BUNDLE, &build("bbb", "t2"));
+        // The desktop app, installed again under the new name.
+        let plain = desktop_app(&dir, APP_BUNDLE, &build("ccc", "t3"));
+        let left = take_plain_name(&old, &plain, || false, never_trashed);
+        assert!(left.unwrap_err().contains("isn't the old Swift app"));
+        assert_eq!(BuildInfo::read(&old).unwrap().short, "bbb");
+        assert_eq!(BuildInfo::read(&plain).unwrap().short, "ccc");
+        // A plain file, or a folder that's no app at all.
+        std::fs::remove_dir_all(&plain).unwrap();
+        std::fs::write(&plain, "not an app").unwrap();
+        assert!(take_plain_name(&old, &plain, || false, never_trashed).is_err());
+        assert!(old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_name_leftovers_go_once_the_app_has_moved() {
+        let dir = temp("plain-name-leftovers");
+        let old = desktop_app(&dir, OLD_APP_BUNDLE, &build("bbb", "t2"));
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("ccc", "t3"));
+        std::fs::write(dir.join(".Threadbear GPUI.app.swapping"), "x").unwrap();
+        // Still installed under the old name: they're its own.
+        drop_old_name_leftovers(&old);
+        assert!(next.exists());
+        std::fs::remove_dir_all(&old).unwrap();
+        drop_old_name_leftovers(&old);
+        assert!(!next.exists());
+        assert!(!dir.join(".Threadbear GPUI.app.swapping").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

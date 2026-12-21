@@ -160,6 +160,9 @@ import Testing
         #expect(AskAnswer.answers(asks: asks, picks: [0: 5]).isEmpty)
         #expect(AskAnswer.followUpMessage(["Check the nightly"]) == "Check the nightly")
         #expect(AskAnswer.followUpMessage(["Check the nightly", "Refresh the cache"], extra: " quick \n") == "- Check the nightly\n- Refresh the cache\n\nquick")
+        #expect(AskAnswer.linkWords("Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go") == "Check README images #59 with Fix [it], then go")
+        #expect(AskAnswer.linkWords("no links [here] (or) here") == "no links [here] (or) here")
+        #expect(AskAnswer.linkWords("[a b](x y) stays") == "[a b](x y) stays")
     }
 
     /// A message that answered asks is drawn as the Mac draws it (Mike, 18

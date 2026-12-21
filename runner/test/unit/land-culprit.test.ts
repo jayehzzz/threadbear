@@ -67,6 +67,12 @@ test('main runs what failed even where it would skip it with nothing changed, so
   assert.deepEqual(codes, [0, 1, 0], said(caps));
   assert.match(caps[1].err.join('\n'), /fails on thread\/c0000000 by itself too/);
   assert.doesNotMatch(said(caps), /Checking them in smaller groups/);
+  const log = fs.readFileSync(path.join(main, '.git', 'threadbear-land-times.log'), 'utf8');
+  const rows = log.trim().split('\n').map((line) => JSON.parse(line));
+  const batch = rows.find((r) => r.together?.length === 2);
+  assert.equal(batch.togetherWaitSeconds.length, 2);
+  assert.ok(batch.landingId);
+  assert.ok(rows.some((r) => r.alone && r.landingId === batch.landingId && r.attempt === batch.attempt));
   // Only main's run is asked for every step; each landing's is as it would be.
   const alone = runs(root).filter((r) => r.only);
   assert.deepEqual(alone[0], { files: 'a.txt', only: 'mock tests', all: '1' });

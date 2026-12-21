@@ -5,11 +5,13 @@ import { ErrorCode, RpcError } from './protocol.ts';
 import type { HourRow, ModelLifetime, ModelTokens, SpendRow, TokenTally } from './token-tally.ts';
 import type { HistoryRow, UsageHistory } from './usage-history.ts';
 
-export const DEFAULT_DAYS = 8;
-export const MAX_DAYS = 14;
-export const DEFAULT_REFRESH_WAIT_MS = 20_000;
+const DEFAULT_DAYS = 8;
+// The Usage panel's 90 days, from the start of the first day in the app's
+// time zone.
+const MAX_DAYS = 92;
+const DEFAULT_REFRESH_WAIT_MS = 20_000;
 
-export type UsageStats = {
+type UsageStats = {
   generatedAt: string;
   ready: boolean;
   tokens: { accountId: string; hours: HourRow[] }[];
@@ -19,7 +21,7 @@ export type UsageStats = {
   spend?: { accountId: string; hours: SpendRow[] }[];
 };
 
-export function usageStats(tally: TokenTally, history: UsageHistory, now: number, days = DEFAULT_DAYS): UsageStats {
+function usageStats(tally: TokenTally, history: UsageHistory, now: number, days = DEFAULT_DAYS): UsageStats {
   const since = now - days * 24 * 3_600_000;
   const spend = tally.spendRows(since);
   return {

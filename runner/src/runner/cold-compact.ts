@@ -59,7 +59,7 @@ function envNumber(name: string): number | undefined {
 // longer knows what was decided ("I thought we..."), and compaction is how
 // that happens inside one thread. Sent with /compact only, so it costs no
 // standing context.
-export const COLD_COMPACT_INSTRUCTIONS =
+const COLD_COMPACT_INSTRUCTIONS =
   'This thread was idle long enough for its cache to expire, so it is being compacted before the next message. ' +
   'Keep, in the user\'s own words where you can: what was decided and why; what the user asked for that is not done yet; ' +
   'anything still running or being waited on (background jobs, other threads by title and id, schedules and check-ins); ' +
@@ -115,7 +115,7 @@ export function coldWake(
   return { tokens, idleMs };
 }
 
-export function idleWords(ms: number): string {
+function idleWords(ms: number): string {
   const h = ms / 3_600_000;
   const n = h < 1.5 ? Math.round(ms / 60_000) : h < 36 ? Math.round(h) : Math.round(h / 24);
   const unit = h < 1.5 ? 'minute' : h < 36 ? 'hour' : 'day';
@@ -142,11 +142,7 @@ export const coldCompactPart = {
     const turn = rt.turn;
     if (!turn || !rt.session || turn.precompact || turn.command) return false;
     if (rec.provider !== 'claude') return false;
-    const coordinator = this.coordinators?.forThread(rec.id);
-    if (coordinator?.tasks.some((t) => t.run && ['queued', 'running'].includes(t.run.status))) return false;
-    const cold = coordinator && !msg.text.startsWith('/') && (rec.contextTokens ?? 0) >= 150_000
-      ? { tokens: rec.contextTokens!, idleMs: Math.max(0, this.clock.now() - (this.lastModelMs(st) ?? this.clock.now())) }
-      : coldWake(rec, msg, () => this.lastModelMs(st), this.clock.now());
+    const cold = coldWake(rec, msg, () => this.lastModelMs(st), this.clock.now());
     if (!cold) return false;
     // A real uuid: the SDK drops one that isn't, and with it the frames
     // that say which result is the compaction's (Grok's review).
@@ -226,7 +222,7 @@ export const coldCompactPart = {
     if (this.accountRemoved(rec.accountId)) {
       this.releaseSession(st);
       turn.precompact = pre;
-      this.failTurn(st, `Account ${rec.accountId} isn't available on this Mac.`);
+      this.failTurn(st, this.createMissingLoginError(rec));
       return;
     }
     try {

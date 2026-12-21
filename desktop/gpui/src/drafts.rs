@@ -42,6 +42,13 @@ pub(crate) fn card_picks_key(thread: &str, seq: i64) -> String {
     format!("card-picks:{thread}:{seq}")
 }
 
+/// Which ask a paged card was showing, so a restart (an update's handover
+/// most of all) doesn't put question 1 in front of words meant for the one
+/// he was on (16 Dec 2026): `card-page:<thread>:<seq>`, the page as text.
+pub(crate) fn card_page_key(thread: &str, seq: i64) -> String {
+    format!("card-page:{thread}:{seq}")
+}
+
 /// A question's picks, the same way: `question-picks:<thread>:<approval id>`.
 pub(crate) fn question_picks_key(thread: &str, approval_id: &str) -> String {
     format!("question-picks:{thread}:{approval_id}")
@@ -114,8 +121,12 @@ pub(crate) struct ThreadBoxes {
 /// `all` with a thread's boxes put in.
 pub(crate) fn merge_thread(all: &mut HashMap<String, Draft>, thread: &str, boxes: ThreadBoxes) {
     if let Some(card) = boxes.card {
-        let (boxes, picks) = (format!("card:{thread}:"), format!("card-picks:{thread}:"));
-        all.retain(|k, _| !k.starts_with(&boxes) && !k.starts_with(&picks));
+        let prefixes = [
+            format!("card:{thread}:"),
+            format!("card-picks:{thread}:"),
+            format!("card-page:{thread}:"),
+        ];
+        all.retain(|k, _| !prefixes.iter().any(|p| k.starts_with(p)));
         all.extend(card.into_iter().filter(|(_, d)| !d.is_empty()));
     }
     if let Some(open) = boxes.open_questions {
@@ -372,10 +383,12 @@ mod tests {
         all.insert(question_key("t1", "q-later"), words("not drawn yet"));
         all.insert(super::question_picks_key("t1", "q-gone"), words("{}"));
         all.insert(super::card_picks_key("t1", 4), words("{}"));
+        all.insert(super::card_page_key("t1", 4), words("2"));
         let boxes = ThreadBoxes {
             card: Some(vec![
                 (card_key("t1", 7, 0), words("not before Friday")),
                 (card_key("t1", 7, 1), words("  ")),
+                (super::card_page_key("t1", 7), words("1")),
             ]),
             questions: vec![
                 (question_key("t1", "q-done"), None),
@@ -395,6 +408,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "card-page:t1:7",
                 "card:t1:7:0",
                 "card:t2:9:1",
                 "question:t1:q-later",
@@ -417,5 +431,6 @@ mod tests {
             },
         );
         assert!(!all.contains_key("card:t1:7:0"));
+        assert!(!all.contains_key("card-page:t1:7"));
     }
 }

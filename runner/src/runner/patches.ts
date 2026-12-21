@@ -12,6 +12,7 @@ import { Projects } from '../projects.ts';
 import { threadEnv } from '../restart.ts';
 import { paths } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
+import { inProtectedOutside, offDataVolume } from '../secrets-guard.ts';
 import { checkReach, commandFiles, isPatchFile, type ClaudeVerdict } from '../patch-trust.ts';
 import type { AgentWrite } from '../adapters/types.ts';
 import { CLAUDE_PATCH_ID, claudeCommands, claudeOptions, settingsCommands, settingsNamedPaths, type ClaudeOptions } from '../claude-trust.ts';
@@ -47,7 +48,7 @@ function redact(text: string): string {
 }
 
 // What's said in the thread and Patches when a patch makes every edit ask.
-export function editsAskText(patch: string, why: UnsureWhy | undefined): string {
+function editsAskText(patch: string, why: UnsureWhy | undefined): string {
   return redact(editsAskWords(patch, why));
 }
 
@@ -472,6 +473,7 @@ export const patchesPart = {
   //
   // - The runner's own data dir: patch-trust.json is the trust itself,
   //   runner.json names the CLIs it runs.
+  // - Every added agent plugin's folder: its skills and MCP servers.
   // - Every Claude login's user settings (by their own name and what a link
   //   to them points at) and the paths their commands name, there yet or
   //   not, from the login's folder, the thread's or absolute: they run in
@@ -489,13 +491,28 @@ export const patchesPart = {
   writeRunsAsCode(this: Runner, rec: ThreadRecord, file: string): CodeWrite {
     const cwd = rec.cwd;
     const home = this.panelsRoot ?? os.homedir();
-    const real = canonicalPath(file).toLowerCase();
-    const same = (f: string) => canonicalPath(f).toLowerCase() === real;
+    // (A Mac's data volume by its other name is the same file: secrets-guard.ts, offDataVolume.)
+    const real = offDataVolume(canonicalPath(offDataVolume(path.resolve(file)))).toLowerCase();
+    const same = (f: string) => offDataVolume(canonicalPath(f)).toLowerCase() === real;
     if (runsAsCodeByName(file, home)) return true;
     try {
-      const data = canonicalPath(this.cfg.home).toLowerCase();
+      const data = offDataVolume(canonicalPath(this.cfg.home)).toLowerCase();
       const rel = path.relative(data, real);
       if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) return true;
+      // And what the runner runs or reads outside it: where a link in the
+      // data dir leads (a linked runner.json's target is the setting), and
+      // the email watcher's scripts, which run by themselves as a
+      // schedule's check does (secrets-guard.ts, protectedOutside).
+      if (inProtectedOutside(file, this.cfg.home, cwd)) return true;
+      // ask_secret's answers beside the data folder: an answer's .askpass
+      // helper is a script sudo, ssh and git run (config.ts paths.answers).
+      if (isInside(real, offDataVolume(canonicalPath(paths.answers(this.cfg.home))).toLowerCase())) return true;
+      // An added agent plugin's folder: its skills are instructions later
+      // sessions follow and its servers run, once the owner trusts the
+      // folder as it is (Daybreak 249).
+      for (const dir of this.pluginFolders?.() ?? []) {
+        if (isInside(real, offDataVolume(canonicalPath(dir)).toLowerCase())) return true;
+      }
       if (same(path.join(os.homedir(), '.claude.json'))) return true;
       const logins = new Set([path.join(os.homedir(), '.claude'), ...this.accounts.list().filter((a) => a.provider === 'claude' && a.configDir).map((a) => a.configDir!)]);
       // A settings file straight in a login's folder by its name, there yet
@@ -776,7 +793,7 @@ export const patchesPart = {
     };
   },
 
-  // Cloud deployments in the Convex panel's project, through its CLI.
+  // The Convex panel's deployments: its own, and the project's cloud ones through its CLI.
   async convexPanelDeployments(this: Runner, threadId: string, panelId: string, refresh = false): Promise<ConvexDeployments> {
     const { convex, folder } = this.convexPanelContext(threadId, panelId);
     return this.convexKeys.deployments(folder, convex, refresh);
@@ -810,7 +827,7 @@ export const patchesPart = {
     const st = this.mustGet(threadId);
     const panel = this.patchSet(st).panels.find((p) => p.id === panelId);
     if (!panel) throw new RpcError(ErrorCode.badParams, `This thread has no panel called ${panelId}`);
-    if (!panel.convex) throw new RpcError(ErrorCode.badParams, `${panelId} isn't a Convex cloud deployment's panel`);
+    if (!panel.convex) throw new RpcError(ErrorCode.badParams, `${panelId} isn't a Convex deployment's panel`);
     const { deployment } = panel.convex;
     const starts = [st.rec.cwd, ...(this.projects?.foldersFor(st.rec) ?? []).map((f) => f.folder)];
     const folder = convexFolderFor(deployment, starts, this.panelsRoot ?? os.homedir());

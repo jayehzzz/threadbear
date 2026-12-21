@@ -1,6 +1,8 @@
 // Reply text: MarkdownRenderer.swift's look in gpui-kit's TextView. The kit
 // does the blocks; this sets its sizes, spacing and colours to the Swift
 // app's, and sends links where they should go.
+pub(crate) mod pictures;
+
 use super::metrics::CODE_PAD;
 use crate::open_gate::Origin;
 use crate::style::{self, size};
@@ -201,6 +203,26 @@ pub(crate) fn pictures(text: &str, local: bool) -> std::borrow::Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// A bare Markdown destination may have escaped spaces. Keep a literal
+/// name if it exists, and leave file:// URLs to picture_path's decoder.
+/// Only check live pages here, never pictures on the render path.
+fn live_page_path(url: &str) -> Option<std::path::PathBuf> {
+    let path = picture_path(url)?;
+    if !url.contains('%')
+        || url.starts_with("file://")
+        || !threadbear_core::local_preview::is_page(url)
+    {
+        return Some(path);
+    }
+    let Some(decoded) = threadbear_core::local_preview::percent_decode(url) else {
+        return Some(path);
+    };
+    match threadbear_core::open_policy::local_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => picture_path(&decoded),
+        _ => Some(path),
+    }
+}
+
 /// `![title](/path/page.html)` in this Mac's own reply: a fenced block the live page card draws (live_pages.rs),
 /// rather than a link. On its own, with a blank line each side, as a card
 /// sits between paragraphs.
@@ -215,7 +237,7 @@ pub(crate) fn live_pages(text: &str) -> std::borrow::Cow<'_, str> {
     let mut swaps: Vec<(usize, usize, String)> = Vec::new();
     collect_images(&tree, &mut |image| {
         let Some(at) = &image.position else { return };
-        let Some(path) = picture_path(&image.url) else {
+        let Some(path) = live_page_path(&image.url) else {
             return;
         };
         let path = path.to_string_lossy().into_owned();
@@ -1043,6 +1065,25 @@ mod tests {
             live_pages("Turn it: ![Garden lights](/w/garden.html) there"),
             format!("Turn it: \n\n```{fence}\n/w/garden.html\nGarden lights\n```\n\n there")
         );
+        assert_eq!(
+            live_pages("![Preview](/Library/Application%20Support/first%20use.html)"),
+            format!(
+                "\n\n```{fence}\n/Library/Application Support/first use.html\nPreview\n```\n\n"
+            )
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let literal = dir.path().join("a%20b.html");
+        std::fs::write(&literal, b"<html></html>").unwrap();
+        assert_eq!(
+            super::live_page_path(literal.to_str().unwrap()),
+            Some(literal)
+        );
+        for url in ["/a%2520b/p.html", "file:///a%2520b/p.html"] {
+            assert_eq!(
+                super::live_page_path(url).unwrap(),
+                std::path::Path::new("/a%20b/p.html")
+            );
+        }
         assert_eq!(
             live_pages("![](file:///w/a%20b.htm)"),
             format!("\n\n```{fence}\n/w/a b.htm\n\n```\n\n")

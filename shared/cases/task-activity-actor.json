@@ -1,0 +1,17 @@
+{
+  "about": "Who made a task activity entry, as the timeline names them: You, Librarian, the agent's model when the runner recorded one, else its provider's name, else Agent (entries from before the model was recorded). Copies: desktop/core/src/task_activity.rs (actor), ios/ThreadbearKit/Sources/ThreadbearKit/TaskActivityWords.swift, web/src/task-activity.ts.",
+  "platforms": ["desktop", "ios", "web"],
+  "cases": [
+    {"name":"a Claude model","input":{"by":"agent","provider":"claude","model":"claude-opus-5-5"},"expect":"Opus 5.5"},
+    {"name":"a dated Claude model","input":{"by":"agent","provider":"claude","model":"claude-sonnet-4-5-20250929"},"expect":"Sonnet 4.5"},
+    {"name":"a Codex model","input":{"by":"agent","provider":"codex","model":"gpt-6.2-sol"},"expect":"GPT-6.2-Sol"},
+    {"name":"a model alias","input":{"by":"agent","provider":"claude","model":"opus"},"expect":"Opus"},
+    {"name":"some other model keeps its id","input":{"by":"agent","provider":"grok","model":"grok-5"},"expect":"grok-5"},
+    {"name":"a provider with no model","input":{"by":"agent","provider":"codex"},"expect":"Codex"},
+    {"name":"antigravity reads as Gemini","input":{"by":"agent","provider":"antigravity"},"expect":"Gemini"},
+    {"name":"an agent from before models were recorded","input":{"by":"agent"},"expect":"Agent"},
+    {"name":"an unknown provider","input":{"by":"agent","provider":"someone"},"expect":"Agent"},
+    {"name":"you, whatever the model","input":{"by":"you","provider":"claude","model":"opus"},"expect":"You"},
+    {"name":"the librarian","input":{"by":"librarian"},"expect":"Librarian"}
+  ]
+}

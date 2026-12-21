@@ -6,6 +6,20 @@ use std::fs;
 use std::path::PathBuf;
 
 #[test]
+fn a_saved_page_serves_only_its_own_immutable_html() {
+    let html = "<img src='other.png'>".to_owned();
+    let site = Site::from_html(html.clone()).unwrap();
+    assert_eq!(
+        site.serve(&site.page).unwrap().data.as_ref(),
+        html.as_bytes()
+    );
+    assert!(site.serve("other.png").is_none());
+    assert!(site.serve("other.html").is_none());
+    assert!(Site::from_html(String::new()).is_none());
+    assert!(Site::from_html("a".repeat(MAX_PUBLISH_BYTES as usize + 1)).is_none());
+}
+
+#[test]
 fn publishing_reads_only_the_utf8_bytes_that_were_previewed() {
     let folder = Folder::new();
     let file = folder.dir.join("publish.html");

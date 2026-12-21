@@ -1,14 +1,15 @@
 #!/bin/bash
 # Which app opens threadbear://thread/<id> links (BrowserBear's Open thread pill
-# on an agent's tab runs `open` on one) while the Swift app and the GPUI app are
-# both installed. Both claim the scheme in their Info.plist, and with no default
-# set macOS picks one by itself, which can change as either is rebuilt. So
-# install-app.sh makes the GPUI app the default, as it's the one being moved to,
-# and this gives the links back to the Swift app when you want them there.
+# on an agent's tab runs `open` on one) while the old Swift app and the desktop
+# app are both installed. Both claim the scheme in their Info.plist, and with no
+# default set macOS picks one by itself, which can change as either is rebuilt.
+# So install-app.sh makes the desktop app the default, and this gives the links
+# back to the Swift app when you want them there.
 #
 #   desktop/scripts/thread-links.sh          # which app has them now
-#   desktop/scripts/thread-links.sh gpui     # ~/Applications/Threadbear GPUI.app
-#   desktop/scripts/thread-links.sh swift    # ~/Applications/Threadbear.app
+#   desktop/scripts/thread-links.sh gpui     # the desktop app: ~/Applications/Threadbear.app,
+#                                            # or Threadbear GPUI.app while it's still called that
+#   desktop/scripts/thread-links.sh swift    # the Swift app, ~/Applications/Threadbear.app
 #
 # It only changes which app macOS starts for these links (LaunchServices'
 # default for the scheme), nothing in either app.
@@ -17,8 +18,15 @@ set -euo pipefail
 [ "$(uname -s)" = Darwin ] || { echo "Only for a Mac." >&2; exit 2; }
 case "${1:-}" in
   "") app="" ;;
-  gpui) app="$HOME/Applications/Threadbear GPUI.app" ;;
-  swift) app="$HOME/Applications/Threadbear.app" ;;
+  gpui)
+    app="$HOME/Applications/Threadbear GPUI.app"
+    [ -d "$app" ] || app="$HOME/Applications/Threadbear.app"
+    [ ! -d "$app" ] || [ -e "$app/Contents/MacOS/threadbear-gpui" ] || { echo "The desktop app isn't installed." >&2; exit 1; }
+    ;;
+  swift)
+    app="$HOME/Applications/Threadbear.app"
+    [ ! -e "$app/Contents/MacOS/threadbear-gpui" ] || { echo "$app is the desktop app now: the Swift app isn't installed." >&2; exit 1; }
+    ;;
   *) echo "usage: thread-links.sh [gpui|swift]" >&2; exit 2 ;;
 esac
 command -v swift >/dev/null || { echo "This needs swift (Xcode's command line tools) to talk to LaunchServices." >&2; exit 1; }

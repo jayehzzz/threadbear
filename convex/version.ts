@@ -619,5 +619,149 @@
 //    then keeps no `answers`. A backend before it dropped all three and that
 //    runner took the words as Mike's, so a runner refuses to send an agent's
 //    message through one.
-// 135: private snapshots explicitly shared from desktop file previews.
-export const API_VERSION = 135;
+// 135: relay:queueCommand's `create` keeps `outside`, and relay:fileRequest's
+//    request takes it (runnerRequests.outside, read back by
+//    relay:runnerRequest): the source the asking thread is held back by, 40
+//    characters. A thread a held-back one starts on another runner starts
+//    held back too. A backend before it dropped the one and refused the
+//    other, so a runner refuses to start one through it.
+// 136: relay:queueCommand's `create` takes `by: "agent"` with `starter` (the
+//    main Mac's thread that asked for it), so that runner records the new
+//    thread as started by a thread, not Mike. A backend before it dropped
+//    them and that runner took the thread as Mike's own, so a runner
+//    refuses an agent's create through one. `by: "agent"` with no `starter`
+//    is refused.
+// 137: sync:artifactsList (owner key only): every hosted HTML page's link,
+//    title, visibility, whether it has tables, size, when it last changed
+//    and the hash of its file's path, for the runner's Live pages list
+//    (artifacts.list). A backend before it has no such function, so a
+//    runner lists only the pages it has seen opened itself.
+// 138: relay `create` from the main Mac may say `passedBack: true` with an
+//    agent's starter (its replies go back to that thread, so the runner puts
+//    it away once it's finished), and a `send` may be `by: "runner"` with
+//    `wakeReason`, `ceiling` and `outside`: a note from the main Mac's own
+//    tools, which the runner takes as its own note, not Mike's words. A
+//    backend before it drops both.
+// 139: accounts and usageReadings take usage.spendLimitUntil, the time
+//    Claude can be tried again after an individual spend limit.
+// 140: sync:artifactPreview gives the owner's runner a single hosted page
+//    for the desktop viewer. Earlier backends still offer Open on web.
+// 141: Tasks workspace. A heartbeat opts in to capture from the phone and
+// browser. Tasks can have several projects, tags and an activity history.
+// API 142: phone:create accepts a retry key for queued text threads.
+// API 143: the other-runner lists can say when a personal cloud runner can be woken.
+// 144: which runners get the main Mac's memory is the owner's word, one
+//    runner at a time (runners.memoryAccess; sync:setRunnerMemoryAccess and
+//    sync:listRunnerMemoryAccess, owner only). sync:memorySince answers a
+//    runner key not switched on with no rows, `seq` 0 and `access` ("off" or
+//    "unset"; "on" with its rows otherwise), and sync:offerMemory refuses it.
+//    Never chosen counts as not on, so every runner with a key of its own
+//    stops getting memory until the main Mac switches it on. A runner from
+//    before reads the answer as nothing new and keeps what it has; a backend
+//    from before gives no `access`, which a runner takes as on.
+// 145: thread rows carry `doneTasks` ({ closes: [{ taskId, number, title,
+//    on }], offers: [{ text, number? }] }), the done card's Tasks strip with
+//    the Tasks experiment on, and phone:update takes `{ trackOffer: text }`
+//    and `{ taskClosing: { taskId, on } }` for its ticks
+//    (docs/protocol/task-workspace.md, "On the phone and the website"). An
+//    older runner sends no strip, so no app offers the ticks to it. Offers
+//    were retired on 18 Dec 2026: the strip carries closes only and a
+//    runner refuses trackOffer; the field and the change stay for old apps.
+// 146: sync:deleteProjectTasks removes tasks the user deleted for good, with
+//    their activity, and keeps the runner's task counts right. A runner from
+//    before never calls it; one from after won't call it on an older backend.
+// 147: phone:createTask takes `details` and `threadId` (the thread a Done
+//    card follow-up was saved from, which must be on that runner; it marks
+//    the created activity, not threadIds). The iPhone and the website offer
+//    Save as task on follow-up rows only from 147, so they never send the
+//    new args to a backend that would refuse them.
+// 148: the runner's heartbeat carries `taskBadge` ({ count, tone }), kept on
+//    its runners row: open tasks overdue, due today or urgent, for the Tasks
+//    button on the iPhone and the website. An older backend refuses the
+//    field, so the runner sends it only from 148.
+// 149: a note row (role "note") can carry `noteCard` ({ kind, warning?,
+//    headline, detail?, facts? }), what its pill shows on the phones and
+//    the website, worked out by the runner from the sentence as the Mac
+//    does (runner/src/note-card.ts). phone:messages and the relay's pages
+//    return it. A kind the backend doesn't know is kept as "other", and the
+//    card only on a note. A runner sends it only to a backend of 149 or
+//    later; an app given a note without one draws a plain pill.
+// 150: an open card's asks can carry `rule` ({ title, remove?, add? }), a
+//    rule card's change in parts (a rule added, or one line of the rules
+//    replaced or taken out), so a Mac reading another runner's thread draws
+//    it in a block as it does for its own runner's. The ask's `action` still
+//    says all of it, for an app that draws the words alone. An older runner
+//    sends none, and an older backend gets the asks without.
+// 151: the archive's text files (archive.ts; docs/protocol/keys.md, "Archive text"):
+//    archive:textUploadUrl, the /archive/upload route, archive:addText,
+//    dropText, textMarks, textThread, discardText and the owner's
+//    allowTextUploads, with tables of
+//    their own (archiveUploads, archiveText, archiveMarks, archiveUsage).
+//    Only a runner with the archiveSearch experiment on calls them (runner
+//    ARCHIVE_TEXT_API_VERSION); an older runner, phone or website sees no
+//    change, and a thread cleared or moved reads the empty tables once.
+// 152: the archive's limits and re-sends (archive.ts; docs/protocol/keys.md,
+//    "Archive text"): the owner sets the text limit (archive:setLimits,
+//    textLimits; table archiveSettings, by default 450 MiB, the old 700 MiB
+//    cap's place: a deployment holding more stops taking new text until
+//    the owner raises it). A mark keeps `high`, how far its stored text
+//    reached, and a drop with `keep` leaves the mark at -1 rather than
+//    deleting it (a thread made private, or an older runner, drops
+//    without); a stretch past throughSeq and up to `high` is a re-send,
+//    which may go 64 MiB past the limit (textUploadUrl `resend`, decided by
+//    the mark; its unnamed file goes in an hour, expireResend), and a
+//    ticket may say its file's size (`bytes`). archive:textUsage reads the
+//    usage alone. usage gains textTotal and limit, and `cap` is the
+//    default to a runner not allowed to upload; marks, textThread, addText
+//    and dropText answers gain `high`. An older runner sends none of the new
+//    arguments and reads `cap` as before; a runner against a 151 backend
+//    sends none of them either (sync.ts ARCHIVE_LIMITS_API_VERSION).
+// Note: since 19 Dec 2026 (stage 3, piece A2), with no bump as no client
+// calls or reads anything new yet: archive:nums, the rev and num counters,
+// `rev`, `num` and `holes` in the archive's answers (only for the caller's
+// own mark, as `high` now is), and uploads and usage of kind `index`.
+// Runners of 152 ignore the new answer fields; the runner that first calls
+// nums or reads rev bumps this (154, below) and copes with a backend
+// without them.
+// 153: the phone's New task box. phone:createTask takes `autoFields` (any of
+//    title, list, priority, projects, tags, due, kind; anything else is
+//    badArgs) and the fields picked by hand, `list`, `priority`, `due`
+//    (YYYY-MM-DD) and `kind`, all only on a capture (projectIds or tags
+//    given, or unfiled). The row keeps autoFields as `autoFill`, which
+//    sync:projectTasks gives the runner: one that knows it fills those fields
+//    in with its model once, as tasks.create does, and its next write drops
+//    it. sync:putProjectTasks takes `autoFill` too, so an older runner that
+//    sends the row back as it heard it isn't refused. A phone sends the new
+//    arguments only to a backend of 153 or later.
+// Note: since 19 Dec 2026, with no bump as nothing new is asked for: the
+// runner screens experiment (132, 133) is taken out. sync:heartbeat still
+// takes `screen` but drops it (a row's old one goes with its next
+// heartbeat); sync:runnersList and sync:otherRunnersList no longer return
+// it; relay:queueCommand refuses `screen.set` and `screen.token` calls.
+// 154: the archive's stage 3 groundwork, numbered now that a runner relies
+//    on it (docs/archive-search-plan.md; in since piece A2, the note above).
+//    A runner calls archive:nums (its index segments' thread numbers) only
+//    from 154 (sync.ts ARCHIVE_NUMS_API_VERSION): against 153 or older it
+//    builds no segment and tb status says why; the answers' new fields it
+//    reads where they are and does without where they aren't. Older runners
+//    ignore them.
+// 155: phone:updateTask, the phone's Tasks screen changing a task: any of
+//    its state, list, priority, due date (YYYY-MM-DD), projects, tags, title
+//    and details from the rev it showed, written as the runner's
+//    tasks.update writes them (null clears; dropping drops the open tasks
+//    under it), each a history entry in the runner's words
+//    (runner/src/task-changes.ts). A field set there leaves the row's
+//    `autoFill`. Answers { rev }, the same rev for no change, or null when
+//    stale; counts against setTaskState's allowance. A runner that knows it
+//    stops showing a field changed elsewhere as automatic and lets a new
+//    state settle a closing note; an older one takes the row as it takes
+//    setTaskState's. A phone calls it only on a backend of 155 or later and
+//    keeps setTaskState for older ones.
+// 156: phone:update's unarchive takes `verdict: "shouldHaveShown"`, Quiet
+//    inbox's "Should've shown me" (the button on an archive note's box on
+//    the website and the phones): the runner brings the thread back and
+//    writes the wrong hide down, as the Mac's does. relay:queueCommand
+//    passes it on an unarchive too. An app sends it only to a backend of
+//    156 or later; a runner from before brings the thread back without it.
+// 157: private snapshots explicitly shared from desktop file previews.
+export const API_VERSION = 157;

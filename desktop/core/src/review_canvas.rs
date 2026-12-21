@@ -1044,6 +1044,8 @@ mod tests {
 
     fn option(id: &str, note: Option<&str>, shots: Vec<ReviewShot>) -> ReviewOption {
         ReviewOption {
+            question: None,
+            suggested: false,
             id: id.into(),
             title: format!("Option {id}"),
             note: note.map(str::to_owned),

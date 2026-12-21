@@ -12,7 +12,7 @@ import { Resolver } from 'node:dns/promises';
 const hmac = (key: Buffer, data: Buffer) => createHmac('sha256', key).update(data).digest();
 
 // One record of at most this many bytes; a sealed notification is far smaller.
-export const RECORD_SIZE = 4096;
+const RECORD_SIZE = 4096;
 // The longest plaintext every push service and the phone's connector (Google
 // Tink, which caps the whole body at 4096 bytes) will take: RFC 8291 section
 // 4's 3993, the 4096-byte body less the 86-byte header (salt, record size,

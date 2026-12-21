@@ -33,7 +33,6 @@ helper="$helper_root/runner/scripts/deploy-git.mjs"
 . "$helper_root/runner/scripts/find-node.sh"
 node_bin=$(threadbear_find_node) || exit 1
 top=$("$node_bin" "$helper" "$PWD" rev-parse --show-toplevel)
-"$node_bin" "$helper" --verify-objects "$top" "$base" "$commit"
 # Replacement objects and grafts off, and a checkout with either refused:
 # git reads a refs/replace/ entry or info/grafts in place of the object an
 # id names, so the release's signed commit could merge as another, unsigned
@@ -46,14 +45,27 @@ export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
 unset GIT_GRAFT_FILE GIT_REPLACE_REF_BASE
 here() { "$node_bin" "$helper" "$top" "$@"; }
 common=$(here rev-parse --path-format=absolute --git-common-dir)
-if [ -n "$(here for-each-ref --count=1 --format='%(refname)' refs/replace/)" ] || [ -e "$common/info/grafts" ]; then
+# Use only rev-parse in the checkout. It needs no private config snapshot.
+# Check the exit status separately so a failed listing stops the preview.
+replacements=$(here rev-parse --glob='refs/replace/*')
+if [ -n "$replacements" ] || [ -e "$common/info/grafts" ]; then
   echo "This checkout has git replacement refs (refs/replace/) or grafts ($common/info/grafts), which could have git read other objects in place of the release's: remove them (git replace -d, or that file) first." >&2
   exit 1
 fi
 objects=$(here rev-parse --path-format=absolute --git-path objects)
 format=$(here rev-parse --show-object-format 2>/dev/null || echo sha1)
-base_id=$(here rev-parse --verify "$base^{commit}")
-commit_id=$(here rev-parse --verify "$commit^{commit}")
+base_id=$(here rev-parse --verify --end-of-options "$base^{commit}")
+commit_id=$(here rev-parse --verify --end-of-options "$commit^{commit}")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/tb-merge-preview.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+# Nothing of anyone's config: not this repo's, the user's or the system's.
+bare() { "$node_bin" "$helper" --isolated "$tmp" "$@"; }
+# No template either: init.templateDir or GIT_TEMPLATE_DIR could copy in a
+# config and info/attributes naming a driver (Codex's third look).
+bare init -q --bare --template= "--object-format=$format" "$tmp/r"
+printf '%s\n' "$objects" > "$tmp/r/objects/info/alternates"
+# Check the exact commits used below before touching any prepared files.
+"$node_bin" "$helper" --verify-preview "$tmp/r" "$base_id" "$commit_id"
 if [ -n "$prepare" ]; then
   real_top=$(cd "$top" && pwd -P)
   inside() {
@@ -76,14 +88,6 @@ if [ -n "$prepare" ]; then
   printf '%s\n' "$base_id" > "$prepare/base"
   printf '%s\n' "$commit_id" > "$prepare/commit"
 fi
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/tb-merge-preview.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT INT TERM
-# Nothing of anyone's config: not this repo's, the user's or the system's.
-bare() { "$node_bin" "$helper" --isolated "$tmp" "$@"; }
-# No template either: init.templateDir or GIT_TEMPLATE_DIR could copy in a
-# config and info/attributes naming a driver (Codex's third look).
-bare init -q --bare --template= "--object-format=$format" "$tmp/r"
-printf '%s\n' "$objects" > "$tmp/r/objects/info/alternates"
 clean() {
   bare -C "$tmp/r" -c core.attributesFile=/dev/null -c merge.default=text -c core.commitGraph=false "$@"
 }

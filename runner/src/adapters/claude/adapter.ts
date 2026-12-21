@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { readYearToken } from '../../year-token.ts';
-import { denySecrets, protectedRunnerPaths, unsafeSecretsSandbox } from '../../secrets-guard.ts';
-import { FOLLOW_CHECKOUT_REFUSED, followCheckoutDenies, inProtectedFollowTarget } from '../../main-vouch.ts';
+import { denySecrets } from '../../secrets-guard.ts';
+import { autoModeRules, type AutoModeRules } from '../../auto-mode-rules.ts';
+import { FOLLOW_CHECKOUT_REFUSED, inProtectedFollowTarget } from '../../main-vouch.ts';
 import { defaultHome } from '../../config.ts';
-import { nativeSandboxProblem } from '../../sandbox-ready.ts';
 import { denyWaitLoop } from '../../wait-loops.ts';
 import os from 'node:os';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
@@ -11,25 +11,25 @@ import type { HookInput, McpServerConfig, ModelInfo, Options, PermissionResult, 
 import type { Account, ContextUsage, EffortLevel, ModelChoice, PermissionMode, Question, QueuedAnswers, QueuedCall } from '../../protocol.ts';
 import { isEffortLevel } from '../../protocol.ts';
 import fs from 'node:fs';
-import type { AgentAdapter, AgentSession, RewindRequest, RewindResult, SessionSink, StartSessionOptions, UserInput } from '../types.ts';
+import type { AdapterOutput, AgentAdapter, AgentSession, RewindRequest, RewindResult, SessionSink, StartSessionOptions, UserInput } from '../types.ts';
 import { MODEL_LIST_TIMEOUT_MS, RewindRefusedError } from '../types.ts';
 import type { SlashCommand } from '../../slash-commands.ts';
 import { frontmatter } from '../../claude-trust.ts';
 import { cutPointBefore, sessionTranscriptPath } from '../../transcripts.ts';
 import type { Logger } from '../../log.ts';
-import { ClaudeNormalizer, fileContext } from './normalize.ts';
-import { groupSpawner, type ProcessRegistry } from '../../proc.ts';
+import { ClaudeNormalizer, fileContext, parseClaudeUsage } from './normalize.ts';
+import { cliBinaryKey, groupSpawner, type ProcessRegistry } from '../../proc.ts';
 import { prepareImageForModel } from '../../media.ts';
 import { placePictures } from '../../pictures.ts';
 import { EDIT_TOOLS, cardDecisive, cardInput, toolTitle, tooLongForCard } from '../../tools.ts';
-import { agentPath, agentPaths, codeWriteNote, codeWriteReason, inPatchFolder, PATCH_FOLDER_REFUSED, patchFolderDenies, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { agentPath, agentPaths, codeWriteNote, codeWriteReason, inPatchFolder, PATCH_FOLDER_REFUSED, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
 import { exposure, sessionExposed } from '../../patch-exposure.ts';
+import { linkedWords, shellTargetsBound, type Bound } from '../../command-targets.ts';
 import path from 'node:path';
 import { RUNNER_VERSION } from '../../config.ts';
 import { stripModelSuffix } from '../../accounts.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
 import { missingFileLinks } from '../../highlights.ts';
-import { CLAUDE_COORDINATOR_BUILTINS, HELPER_REPORT, coordinatorTool, isHelperQuestionTool } from './coordinator.ts';
 import { shareClaudeHome } from '../../claude-home-share.ts';
 
 // Variables a parent Claude Code session sets for its own children. If the
@@ -52,17 +52,23 @@ const INHERITED_SESSION_VARS = [
 ];
 
 export function cliEnv(account: Account, base: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...base };
-  for (const k of INHERITED_SESSION_VARS) delete env[k];
-  if (account.id === 'claude-main') delete env.CLAUDE_CONFIG_DIR;
-  else env.CLAUDE_CONFIG_DIR = account.configDir;
-  // A login's own year-long token (year-token.ts), or none: never one from
-  // the runner's environment, which would run this login as another.
-  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  const env = signInEnv(account, base, platform);
   if (account.provider === 'claude') {
     const token = readYearToken(account.configDir);
     if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token.token;
   }
+  return env;
+}
+
+// For plan usage the CLI needs the folder's regular sign-in. A setup
+// token only runs models, even when the same folder has both.
+function signInEnv(account: Account, base = process.env, platform = process.platform): NodeJS.ProcessEnv {
+  const env: Record<string, string | undefined> = { ...base };
+  for (const k of INHERITED_SESSION_VARS) delete env[k];
+  if (account.id === 'claude-main') delete env.CLAUDE_CONFIG_DIR;
+  else env.CLAUDE_CONFIG_DIR = account.configDir;
+  // Never inherit another login's token from the runner.
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
   env.CLAUDE_AGENT_SDK_CLIENT_APP = `threadbear-runner/${RUNNER_VERSION}`;
   // On Windows, Claude Code gives the model a PowerShell tool beside Bash.
   // The runner's guards (the secrets guard, approvals, what a limited
@@ -111,13 +117,13 @@ const PENDING_CAP = 1000;
 // Streaming input for query(): the runner pushes one user message per turn
 // and ends it to let the CLI exit.
 class InputQueue implements AsyncIterable<SDKUserMessage> {
-  private items: SDKUserMessage[] = [];
+  private items: { message: SDKUserMessage; beforeSend?: () => Promise<boolean> }[] = [];
   private wake: (() => void) | null = null;
   private ended = false;
 
-  push(m: SDKUserMessage): void {
+  push(message: SDKUserMessage, beforeSend?: () => Promise<boolean>): void {
     if (this.ended) throw new Error('input already ended');
-    this.items.push(m);
+    this.items.push({ message, beforeSend });
     this.wake?.();
   }
 
@@ -132,7 +138,10 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 
   async *[Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
     for (;;) {
-      while (this.items.length) yield this.items.shift()!;
+      while (this.items.length) {
+        const { message, beforeSend } = this.items.shift()!;
+        if (!beforeSend || await beforeSend()) yield message;
+      }
       if (this.ended) return;
       await new Promise<void>((r) => (this.wake = r));
       this.wake = null;
@@ -146,17 +155,18 @@ export type ClaudeAdapterDeps = {
   log: Logger;
   queryFn?: typeof sdkQuery;
   // In-process MCP servers for a thread's session (the threadbear tools).
-  mcpServersFor?: (threadId: string, opts?: { coordinator?: boolean }) => Record<string, McpServerConfig>;
+  replaceGateway?: (configDir: string, cwd: string) => boolean;
+  mcpServersFor?: (threadId: string) => Record<string, McpServerConfig>;
   // Tools that ask Mike even in a thread with full access.
   alwaysAsk?: Set<string>;
   // Tools that never ask, whatever the mode (NEVER_ASK_TOOLS).
   neverAsk?: Set<string>;
   // One reply (needs.ts), read when a session starts, as its end_turn is.
   oneReply?: () => boolean;
-  // Tests: the platform whose native sandbox rules apply, and why that
-  // sandbox can't run here (sandbox-ready.ts), undefined when it can.
+  // Tests: the platform whose exposure windows apply (sessionExposed), and
+  // how often auto mode's rules are compared and a send may hang (refreshRules).
   platform?: NodeJS.Platform;
-  sandboxProblem?: () => string | undefined;
+  rulesTiming?: { everyMs: number; timeoutMs: number };
   // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
   // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
   claudeMainDir?: string;
@@ -181,33 +191,61 @@ export class ClaudeAdapter implements AgentAdapter {
     return s;
   }
 
+  binaryKey(): string {
+    return cliBinaryKey(this.deps.claudePath);
+  }
+
   // Asks the account's CLI what its model picker offers. Starting the CLI
   // with no prompt is enough: it answers initialize without a turn (under
   // a second, no tokens), and is closed straight after.
   async models(account: Account, signal = AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS)): Promise<ModelChoice[]> {
+    return this.readWithoutTurn(account, 'models', signal, async (q) => modelChoices((await q.initializationResult()).models ?? []));
+  }
+
+  readonly limitsPollMs = 10 * 60_000;
+
+  async readLimits(account: Account, signal = AbortSignal.timeout(30_000)): Promise<Extract<AdapterOutput, { kind: 'limits' }> | null> {
+    if (account.yearToken && !account.email) return null;
+    try {
+      return await this.readWithoutTurn(account, 'limits', signal, async (q) => {
+        const email = (await q.accountInfo()).email?.trim();
+        // A year token takes precedence for turns. Its folder can still
+        // have a regular sign-in belonging to someone else.
+        if (account.yearToken && (!email || email.toLowerCase() !== account.email?.toLowerCase())) return null;
+        const usage = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+        return parseClaudeUsage(usage, email);
+      });
+    } catch {
+      // Older CLIs lack this control. A failed probe says nothing about
+      // whether the login can still run turns (especially a year token).
+      this.deps.log.debug('Claude plan usage unavailable', { accountId: account.id });
+      return null;
+    }
+  }
+
+  private async readWithoutTurn<T>(account: Account, purpose: 'models' | 'limits', signal: AbortSignal, read: (q: Query) => Promise<T>): Promise<T> {
     signal.throwIfAborted();
     const { deps } = this;
-    const never = { async *[Symbol.asyncIterator]() { await new Promise<never>(() => {}); } } as AsyncIterable<SDKUserMessage>;
+    const prompt = new InputQueue();
     const abort = new AbortController();
     const options: Options = {
-      cwd: os.homedir(),
+      ...(purpose === 'limits'
+        ? { cwd: os.tmpdir(), env: signInEnv(account), settingSources: [], strictMcpConfig: true, persistSession: false }
+        : { cwd: os.homedir(), env: cliEnv(account), settingSources: ['user', 'project', 'local'] }),
       pathToClaudeCodeExecutable: deps.claudePath,
-      env: cliEnv(account),
-      settingSources: ['user', 'project', 'local'],
       tools: [],
       abortController: abort,
-      spawnClaudeCodeProcess: groupSpawner(deps.registry, deps.log, () => {}, `models:${account.id}`),
+      spawnClaudeCodeProcess: groupSpawner(deps.registry, deps.log, () => {}, `${purpose}:${account.id}`),
     };
-    const queryFn = deps.queryFn ?? sdkQuery;
-    const q = queryFn({ prompt: never, options });
+    const q = (deps.queryFn ?? sdkQuery)({ prompt, options });
     const cancelled = Promise.withResolvers<never>();
     const onAbort = () => cancelled.reject(signal.reason);
     signal.addEventListener('abort', onAbort, { once: true });
     try {
-      const init = await Promise.race([q.initializationResult(), cancelled.promise]);
-      return modelChoices(init.models ?? []);
+      return await Promise.race([read(q), cancelled.promise]);
     } finally {
       signal.removeEventListener('abort', onAbort);
+      prompt.end();
       try {
         q.close();
       } catch {
@@ -359,6 +397,7 @@ export function modelChoices(rows: ModelInfo[]): ModelChoice[] {
       const levels = row.supportedEffortLevels.filter(isEffortLevel);
       if (levels.length) choice.effortLevels = levels;
     }
+    if (row.supportsFastMode === true) choice.supportsFastMode = true;
     out.push(choice);
   }
   return out;
@@ -366,7 +405,7 @@ export function modelChoices(rows: ModelInfo[]): ModelChoice[] {
 
 // What an agent is told when its permission request closes without an
 // answer from anyone. In its result, so it reads it at the call it made.
-export function cardClosedMessage(why: string | undefined): string {
+function cardClosedMessage(why: string | undefined): string {
   return `Threadbear closed this permission request before anyone answered it${why ? ` (${why.replace(/\.$/, '')})` : ''}. The user did not decline it, so don't tell them they did. The tool didn't run.`;
 }
 
@@ -426,7 +465,13 @@ export function planFileWrite(configDir: string, name: string, input: Record<str
   }
 }
 const shellWords = (text: string) => text.replace(/\\\r?\n/g, '').replace(/["'\\]/g, '').replace(/\s+/g, ' ').trim();
-export function planRuleCovers(rule: string, name: string, input: Record<string, unknown>): boolean {
+// `atWord`: a shell rule's first piece only counts where a word could start
+// (the start, or after a space, an operator or a `/`), as the CLI only
+// matches a rule from the start of a command or of one chained to it. Still
+// wider than the CLI, never narrower; for the check on what a rule's
+// command names (onRuleTargets), where `rm` in `npm run format` would only
+// cost a card.
+export function planRuleCovers(rule: string, name: string, input: Record<string, unknown>, atWord = false): boolean {
   const m = /^([^(]+?)(?:\(([\s\S]*)\))?$/.exec(rule.trim());
   if (!m) return false;
   const tool = m[1]!.trim();
@@ -451,12 +496,53 @@ export function planRuleCovers(rule: string, name: string, input: Record<string,
     return true;
   }
   let at = 0;
-  for (const piece of pieces) {
-    const i = text.indexOf(piece, at);
+  for (const [n, piece] of pieces.entries()) {
+    let i = text.indexOf(piece, at);
+    if (atWord && n === 0 && !(content ?? '').trimStart().startsWith('*')) while (i > 0 && !/[\s;&|()<>`=/{}!]/.test(text[i - 1]!)) i = text.indexOf(piece, i + 1);
     if (i < 0) return false;
     at = i + piece.length;
   }
   return true;
+}
+
+export const RULE_TARGETS_REASON = 'An Always allow rule would cover this command, but a file or folder it names is now a link (or a file with a second name), so it asks again.';
+export const LINKED_WHILE_WAITING = 'A file or folder this command names became a link while it waited for approval, so it did not run. Run it again to get a new card.';
+export const RULE_UNKNOWN_REASON = 'An Always allow rule would cover this command, but what it does can\'t all be read from its words (or it runs in another folder than the rule was allowed in), so it asks again.';
+
+// Which folder each of the thread's shell rules was allowed in, kept with
+// its rules as `threadbear:cwd:{"rule","cwd"}` (never handed to the CLI):
+// a rule is only words, and the same words in another folder name other
+// files. A rule from before this has none, and asks once more.
+const RULE_CWD_TAG = 'threadbear:cwd:';
+export function ruleCwdEntry(rule: string, cwd: string): string {
+  return RULE_CWD_TAG + JSON.stringify({ rule, cwd });
+}
+function parseRuleCwd(entry: string): { rule: string; cwd: string } | undefined {
+  if (!entry.startsWith(RULE_CWD_TAG)) return undefined;
+  try {
+    const v = JSON.parse(entry.slice(RULE_CWD_TAG.length)) as { rule?: unknown; cwd?: unknown };
+    return typeof v.rule === 'string' && typeof v.cwd === 'string' ? { rule: v.rule, cwd: v.cwd } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Whether a shell command a saved rule covers names only what it reads as
+// (command-targets.ts), run from `cwd`, which must be, as the disk has it,
+// the thread's folder or inside it.
+function ruleTargetsBound(command: string, cwd: string, folder: string): Bound {
+  let real: string;
+  let root: string;
+  try {
+    real = fs.realpathSync.native(cwd);
+    root = fs.realpathSync.native(folder);
+  } catch {
+    return 'unknown';
+  }
+  const inside = (p: string, r: string) => p === r || p.startsWith(r.endsWith(path.sep) ? r : r + path.sep);
+  // A folder inside the thread's that's really somewhere else is a link.
+  if (!inside(real, root)) return inside(path.resolve(cwd), path.resolve(folder)) || inside(path.resolve(cwd), root) ? 'link' : 'unknown';
+  return shellTargetsBound(command, real);
 }
 
 export const OUTSIDE_SEND_REASON = 'This thread read something from outside (an email), so sending or posting anything needs your OK until you write here.';
@@ -497,7 +583,7 @@ export function sendsOut(toolName: string): boolean {
 const OUTSIDE_FREE_TB = new Set(['end_turn', 'list_threads', 'read_thread', 'list_accounts', 'list_schedules', 'list_projects', 'read_project', 'list_tasks', 'unpin', 'ask_secret', 'add_button', 'remember', 'propose_rule'].map((n) => `mcp__threadbear__${n}`));
 export const OUTSIDE_TB_REASON = 'This thread read something from outside (an email), so anything it says to other threads, or changes for them, needs your OK until you write here.';
 // What asks the user while a thread is held back by outside content.
-export function outsideAsks(toolName: string): boolean {
+function outsideAsks(toolName: string): boolean {
   if (toolName.startsWith('mcp__threadbear__')) return !OUTSIDE_FREE_TB.has(toolName);
   return sendsOut(toolName);
 }
@@ -505,9 +591,14 @@ export function outsideAsks(toolName: string): boolean {
 // every session: one on Full can be lowered mid-session, and the matcher is
 // fixed when it starts. The hook returns at once on Full.
 // The tools that run a shell command: PowerShell (Claude can offer it
-// wherever pwsh is) and Monitor take the same sandbox and secrets checks as
+// wherever pwsh is) and Monitor take the same secrets checks as
 // Bash (onSecretsCall). Bash is in the matcher already, through ASKS_IN_ASK.
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+// How often a session below Full access builds auto mode's rules afresh to
+// compare, and how long a send of them may go unanswered before another may
+// start (refreshRules).
+const RULES_EVERY_MS = 10_000;
+const RULES_SEND_TIMEOUT_MS = 30_000;
 const SECRETS_ONLY_TOOLS = ['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'PowerShell', 'Monitor'];
 // The tools the main PreToolUse hook is for, as the CLI matches them.
 const MAIN_HOOK = new RegExp(`^(?:${[QUEUE_HOOK_MATCHER, ...SECRETS_ONLY_TOOLS].join('|')})$`);
@@ -533,13 +624,14 @@ type WaitingCard = { toolUseId: string; queued: QueuedCall[]; grants: Map<string
 // CLI words a hook's refusal as "PreToolUse:Write hook error: ...", and an
 // agent told only "denied" passed it on as a permission hook having
 // blocked it (8 Nov 2026), so this says whose decision it was.
-export const QUEUED_DENIED = 'The user said no to this call on its permission card. It is their decision, not an error or a hook failing, so don\'t retry it: ask them how to proceed.';
+const QUEUED_DENIED = 'The user said no to this call on its permission card. It is their decision, not an error or a hook failing, so don\'t retry it: ask them how to proceed.';
 
 class ClaudeSession implements AgentSession {
   private opts: StartSessionOptions;
   private sink: SessionSink;
   private deps: ClaudeAdapterDeps;
   private input = new InputQueue();
+  private speed: 'ordinary' | 'enabling' | 'fast' | 'clearing' = 'ordinary';
   private q!: Query;
   private abort = new AbortController();
   private normalizer: ClaudeNormalizer;
@@ -593,6 +685,13 @@ class ClaudeSession implements AgentSession {
   // The thread's saved Always allow rules this session has (planRuleCovers),
   // and the tools Plan first's second hook is for, fixed at the start.
   private savedRules = new Set<string>();
+  // Shell calls a saved rule would have answered but onRuleTargets held
+  // for a link (a card for Mike alone).
+  private ruleHeld = new Set<string>();
+  // The folder each shell rule was allowed in (RULE_CWD_TAG), and the
+  // folder each shell call below Full ran in, for the rule its card makes.
+  private ruleCwds = new Map<string, Set<string>>();
+  private shellCwds = new Map<string, string>();
   private planOther = '';
   private planOtherRe = /^$/;
   // Plan files this session wrote (planFileWrite).
@@ -643,6 +742,7 @@ class ClaudeSession implements AgentSession {
     this.opts = opts;
     this.sink = sink;
     this.deps = deps;
+    this.platform = deps.platform ?? process.platform;
     this.mode = opts.permissionMode;
     this.outside = opts.outside === true;
     this.normalizer = new ClaudeNormalizer(fileContext(opts.cwd, opts.mediaDir, opts.blobsDir, undefined, opts.account.configDir));
@@ -659,20 +759,18 @@ class ClaudeSession implements AgentSession {
     const env = cliEnv(opts.account);
     this.oneReply = deps.oneReply?.() === true;
     const untrusted = opts.untrustedProjectSettings;
-    // Claude's native sandbox confines Ask/Auto shells on macOS and Linux.
-    // On Windows it isn't available yet, and Mike chose (1 Dec 2026) to keep
-    // Ask/Auto shells there behind the text guard alone until it is, rather
-    // than refuse them (Daybreak finding 195; docs/protocol/tools.md).
-    this.platform = deps.platform ?? process.platform;
-    this.syncSessionWindow();
-    this.nativeSandbox = this.platform !== 'win32';
-    this.secretsSandbox = this.nativeSandbox && opts.permissionMode !== 'full';
-    // Where it should apply but can't run (a Linux box without working
-    // bubblewrap), sessions still start; restricted shells are refused with
-    // why, as failIfUnavailable would refuse the whole CLI instead.
-    this.sandboxProblem = this.nativeSandbox ? (deps.sandboxProblem ?? (() => nativeSandboxProblem(deps.platform ?? process.platform)))() : undefined;
-    if (this.sandboxProblem) this.secretsSandbox = false;
-    this.planOther = planOtherMatcher((opts.allowRules ?? []).filter((r) => !isTbPrefixRule(r)));
+    // Threadbear sends Claude no sandbox settings on any platform (Mike, 17
+    // Dec 2026): a user's own, in their Claude settings, apply as they are.
+    // Auto mode's classifier is told Threadbear's rules instead, in every
+    // mode, as a session on Full can be switched to Auto (autoModeRules).
+    const rules = this.rulesNow();
+    this.rulesSent = JSON.stringify(rules);
+    const cliRules = (opts.allowRules ?? []).filter((r) => !isTbPrefixRule(r) && !r.startsWith(RULE_CWD_TAG));
+    for (const r of opts.allowRules ?? []) {
+      const bound = parseRuleCwd(r);
+      if (bound) this.ruleCwds.set(bound.rule, new Set([...(this.ruleCwds.get(bound.rule) ?? []), bound.cwd]));
+    }
+    this.planOther = planOtherMatcher(cliRules);
     this.planOtherRe = new RegExp(`^(?:${this.planOther})$`);
     const options: Options = {
       cwd: opts.cwd,
@@ -685,7 +783,8 @@ class ClaudeSession implements AgentSession {
         ...(untrusted || isHome(opts.cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}),
       },
       ...(untrusted ? untrustedSettings(opts.cwd, untrusted) : trustedSettings(opts.cwd)),
-      ...(this.secretsSandbox ? { sandbox: this.sandboxSettings() } : {}),
+      // Flag settings: Claude reads autoMode from these, not from a repo's.
+      settings: { ...(untrusted ?? {}), autoMode: rules } as Options['settings'],
       systemPrompt: { type: 'preset', preset: 'claude_code', ...(opts.instructions ? { append: opts.instructions } : {}) },
       includePartialMessages: true,
       thinking: { type: 'adaptive', display: 'summarized' },
@@ -710,7 +809,6 @@ class ClaudeSession implements AgentSession {
         // mode it ran on is recorded, and where one that writes code is
         // made to ask outside Full access (onEditCall).
         PreToolUse: [
-          ...(opts.coordinator ? [{ hooks: [async (input: HookInput) => this.onCoordinatorTool(input)] }] : []),
           // The same hook refuses a queued call Mike denied on a card
           // (onQueuedCall), before any allow rule or Auto's classifier could
           // let it through: only tools that can queue, so the rest don't
@@ -735,12 +833,10 @@ class ClaudeSession implements AgentSession {
       abortController: this.abort,
       spawnClaudeCodeProcess: groupSpawner(deps.registry, deps.log, (line) => this.stderr(line), opts.threadId),
     };
-    // Native Claude Code defaults to Bash for search. Name Grep and Glob
-    // as available tools without pre-approving them via allowedTools.
-    if (opts.coordinator?.role === 'coordinator') options.tools = [...CLAUDE_COORDINATOR_BUILTINS];
-    const servers = deps.mcpServersFor?.(opts.threadId, { coordinator: opts.coordinator?.role === 'coordinator' });
+    const servers = deps.mcpServersFor?.(opts.threadId);
     if (servers && Object.keys(servers).length) options.mcpServers = servers;
-    this.hasEndTurn = opts.coordinator?.role === 'helper' ? false : Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
+    if (servers?.threadbear_shared && deps.replaceGateway?.(opts.account.configDir, opts.cwd)) options.disallowedTools = ['mcp__connectors'];
+    this.hasEndTurn = Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
     if (opts.model) options.model = opts.model;
     const effort = claudeEffort(opts.effort);
     if (effort) options.effort = effort;
@@ -748,8 +844,8 @@ class ClaudeSession implements AgentSession {
     // through before its own checks (Auto's classifier included) rather
     // than relying on canUseTool being reached. They're not the thread's
     // rules, so they're never saved with them.
-    for (const r of opts.allowRules ?? []) if (!isTbPrefixRule(r)) this.savedRules.add(r);
-    const allowed = [...(opts.allowRules ?? []).filter((r) => !isTbPrefixRule(r)), ...[...(deps.neverAsk ?? [])].filter((n) => !deps.alwaysAsk?.has(n))];
+    for (const r of cliRules) this.savedRules.add(r);
+    const allowed = [...cliRules, ...[...(deps.neverAsk ?? [])].filter((n) => !deps.alwaysAsk?.has(n))];
     if (allowed.length) options.allowedTools = [...new Set(allowed)];
     if (opts.resume) {
       options.resume = opts.sessionId;
@@ -757,34 +853,12 @@ class ClaudeSession implements AgentSession {
     } else options.sessionId = opts.sessionId;
     const queryFn = deps.queryFn ?? sdkQuery;
     this.q = queryFn({ prompt: this.input, options });
+    // Its window opens once the CLI is started and pump is there to close
+    // it (syncSessionWindow): one opened earlier would be left open if
+    // anything above threw (Gemini's review, 17 Dec 2026).
+    this.started = true;
+    this.syncSessionWindow();
     void this.pump();
-  }
-
-  private onCoordinatorTool(input: HookInput): { hookSpecificOutput?: { hookEventName: 'PreToolUse'; permissionDecision?: 'deny'; permissionDecisionReason?: string; updatedInput?: Record<string, unknown> } } {
-    if (input.hook_event_name !== 'PreToolUse' || !this.opts.coordinator) return {};
-    const args = input.tool_input && typeof input.tool_input === 'object' && !Array.isArray(input.tool_input) ? input.tool_input as Record<string, unknown> : {};
-    const gate = this.coordinatorCheck(input.tool_name, args, input.agent_id, input.tool_use_id);
-    if (gate.reason) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: gate.reason } };
-    return gate.updatedInput ? { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: gate.updatedInput } } : {};
-  }
-
-  private coordinatorCheck(name: string, input: Record<string, unknown>, agentId?: string, toolUseId?: string): { reason?: string; updatedInput?: Record<string, unknown> } {
-    const host = this.opts.coordinator;
-    if (!host) return {};
-    const isHelper = host.role === 'helper' || Boolean(agentId);
-    const gate = coordinatorTool(name, input, isHelper);
-    const helperId = host.role === 'helper' ? this.opts.threadId : agentId;
-    try {
-      const reason = host.checkTool({ name, input: gate.updatedInput ?? input, agentId: helperId, toolUseId });
-      if (reason) return { reason };
-      if (isHelper && helperId && isHelperQuestionTool(name)) {
-        const qs = normaliseQuestions(input.questions);
-        if (qs.length) host.helperQuestion?.(helperId, qs);
-      }
-      return gate;
-    } catch {
-      return { reason: 'The runner could not verify this coordinator operation. Stop and report the problem; the operation was not allowed.' };
-    }
   }
 
   private async onStop(input: HookInput): Promise<{ decision?: 'block'; reason?: string }> {
@@ -839,7 +913,7 @@ class ClaudeSession implements AgentSession {
   // after a compaction, and what it adds is the first thing the agent reads.
   private onCompact(input: HookInput): { hookSpecificOutput?: { hookEventName: 'SessionStart'; additionalContext: string } } {
     if ((input as { source?: string }).source !== 'compact') return {};
-    const additionalContext = [this.opts.coordinator?.context?.(), this.oneReply && this.owedReply ? owedReplyAfterCompact(this.owedReply) : undefined].filter(Boolean).join('\n\n');
+    const additionalContext = this.oneReply && this.owedReply ? owedReplyAfterCompact(this.owedReply) : undefined;
     return additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {};
   }
 
@@ -898,8 +972,7 @@ class ClaudeSession implements AgentSession {
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: codeWriteReason(kind) } };
   }
 
-  // Below Full access, another server's MCP tool runs outside the sandbox
-  // and may write files: one whose input names a `.threadbear` folder is
+  // Below Full access, another server's MCP tool may write files: one whose input names a `.threadbear` folder is
   // refused, and the rest are each a window patch trust watches, from here
   // to the result (patch-exposure.ts). Threadbear's own tools write no
   // patch files.
@@ -910,7 +983,49 @@ class ClaudeSession implements AgentSession {
   // goes on to onPlanRule.
   private onEditOrPlanCall(input: HookInput): ReturnType<ClaudeSession['onEditCall']> {
     const edit = this.onEditCall(input);
-    return edit.hookSpecificOutput ? edit : (this.onPlanRule(input) ?? edit);
+    return edit.hookSpecificOutput ? edit : (this.onPlanRule(input) ?? this.onRuleTargets(input) ?? edit);
+  }
+
+  // Below Full access, a shell command one of the thread's saved rules
+  // could answer goes ahead on it only while every word of it names what it
+  // reads as, from a folder inside the thread's (ruleTargetsBound): a pull
+  // that puts a link where a file or folder was makes it ask again, as a
+  // hook's ask comes before allow rules (Daybreak 252).
+  private onRuleTargets(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'ask'; permissionDecisionReason: string } } | undefined {
+    if (this.mode === 'full' || input.hook_event_name !== 'PreToolUse') return undefined;
+    const call = input as { tool_name?: string; tool_use_id?: unknown; tool_input?: unknown; cwd?: unknown };
+    if (typeof call.tool_name !== 'string' || !SHELL_TOOLS.has(call.tool_name)) return undefined;
+    const cwd = typeof call.cwd === 'string' && call.cwd ? call.cwd : this.opts.cwd;
+    const id = typeof call.tool_use_id === 'string' ? call.tool_use_id : undefined;
+    if (id) {
+      this.shellCwds.set(id, cwd);
+      while (this.shellCwds.size > 500) this.shellCwds.delete(this.shellCwds.keys().next().value!);
+    }
+    if (!this.savedRules.size) return undefined;
+    const args = call.tool_input && typeof call.tool_input === 'object' ? (call.tool_input as Record<string, unknown>) : {};
+    const name = call.tool_name;
+    const covering = [...this.savedRules].filter((r) => planRuleCovers(r, name, args, true));
+    if (!covering.length) return undefined;
+    let real: string | undefined;
+    try {
+      real = fs.realpathSync.native(cwd);
+    } catch {
+      real = undefined;
+    }
+    // In the folder the rules that could cover it were allowed in.
+    // Each, as the CLI may take any of them for a part of the command.
+    const here = real !== undefined && covering.every((r) => this.ruleCwds.get(r)?.has(real));
+    // PowerShell's words aren't a POSIX shell's: never vouched for.
+    const bound: Bound = name === 'PowerShell' || typeof args.command !== 'string' ? 'unknown' : ruleTargetsBound(args.command, cwd, this.opts.cwd);
+    if (bound === 'bound' && here) return undefined;
+    // A link: its card is Mike's alone (no Auto reviewer, which sees only
+    // the same words, no answer from an earlier card's queue, no Always
+    // allow).
+    if (bound === 'link' && id) {
+      this.ruleHeld.add(id);
+      while (this.ruleHeld.size > 500) this.ruleHeld.delete(this.ruleHeld.values().next().value!);
+    }
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: bound === 'link' ? RULE_TARGETS_REASON : RULE_UNKNOWN_REASON } };
   }
   // Whether a rule for this tool could be held to Plan first by a hook of
   // this session, or only lets a tool that reads through.
@@ -962,29 +1077,77 @@ class ClaudeSession implements AgentSession {
     return undefined;
   }
 
-  private secretsSandbox = false;
-  private nativeSandbox = true;
-  private platform: NodeJS.Platform = process.platform;
-  private sandboxProblem: string | undefined;
-
-  private sandboxSettings(): NonNullable<Options['sandbox']> {
-    const protectedPaths = protectedRunnerPaths(this.opts.env?.THREADBEAR_HOME ?? defaultHome());
-    return {
-      enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false,
-      allowUnsandboxedCommands: false, excludedCommands: [],
-      enableWeakerNestedSandbox: false, allowNestedUserNamespaces: false, allowAppleEvents: false,
-      filesystem: { allowWrite: [...new Set([path.parse(this.opts.cwd).root, path.parse(os.homedir()).root, path.parse(os.tmpdir()).root])], denyRead: protectedPaths.secrets, denyWrite: [...protectedPaths.secrets, ...protectedPaths.tools, ...protectedPaths.home, ...this.patchDenies(), ...this.followDenies()], disabled: false },
-      network: { allowedDomains: ['*'], allowAllUnixSockets: true, allowLocalBinding: true },
-    };
+  private home(): string {
+    return this.opts.env?.THREADBEAR_HOME ?? defaultHome();
   }
 
-
-  private patchDenies(): string[] {
-    return patchFolderDenies(this.platform, this.opts.cwd);
+  // Auto mode's rules (auto-mode-rules.ts) from what's protected now, and
+  // as the CLI was last told them. They go out with the session's start; a
+  // refresh only matters when the protected list changes while this CLI
+  // runs (an account added, the owner changing the email watcher's command).
+  private rulesSent: string | undefined;
+  private rulesNow(): AutoModeRules {
+    return autoModeRules(this.home(), { followCheckout: this.opts.followCheckout });
   }
-
-  private followDenies(): string[] {
-    return followCheckoutDenies(this.platform, this.opts.cwd, this.opts.followCheckout);
+  // Best effort, and nothing waits for it: not a tool call, not a mode
+  // switch, so it's unordered against either. Kicked by a call below Full
+  // access, at most once every RULES_EVERY_MS (building them reads the
+  // disk), and by a switch to Auto. One send at a time; if the rules
+  // changed again meanwhile, they go once it settles. A send the CLI never
+  // answers stops counting after RULES_SEND_TIMEOUT_MS, so it can't hold
+  // up later ones, and as it may still have reached the CLI the next kick
+  // sends again. A failure is logged, and the next kick tries again.
+  // Nothing goes once the session is ending.
+  private rulesCheckedAt = -Infinity;
+  private rulesSending: { at: number; text: string } | undefined;
+  private rulesAgain = false;
+  private refreshRules(now = false): void {
+    if (this.exited || this.input.isEnded || this.abort.signal.aborted) return;
+    const t = Date.now();
+    const timing = this.deps.rulesTiming ?? { everyMs: RULES_EVERY_MS, timeoutMs: RULES_SEND_TIMEOUT_MS };
+    if (!now && t - this.rulesCheckedAt < timing.everyMs) return;
+    this.rulesCheckedAt = t;
+    let rules: AutoModeRules;
+    try {
+      rules = this.rulesNow();
+    } catch (e) {
+      this.deps.log.warn("couldn't work out Claude's auto mode rules", { threadId: this.opts.threadId, error: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    const text = JSON.stringify(rules);
+    const out = this.rulesSending;
+    if (out && t - out.at < timing.timeoutMs) {
+      // Whatever goes out now has to wait for that one: again once it
+      // settles, unless these are what it's sending.
+      this.rulesAgain = text !== out.text;
+      return;
+    }
+    // A send that timed out may still have reached the CLI, so the last
+    // rules it took aren't known: send these whatever they are.
+    if (!out && text === this.rulesSent) return;
+    const attempt = { at: t, text };
+    this.rulesSending = attempt;
+    this.rulesAgain = false;
+    this.rulesSent = undefined;
+    let sent: Promise<void>;
+    try {
+      sent = this.q.applyFlagSettings({ autoMode: rules } as Parameters<Query['applyFlagSettings']>[0]);
+    } catch (e) {
+      sent = Promise.reject(e);
+    }
+    sent.then(
+      () => {
+        if (this.rulesSending === attempt) this.rulesSent = text;
+      },
+      (e: unknown) => this.deps.log.warn("couldn't update Claude's auto mode rules; the next call tries again", { threadId: this.opts.threadId, error: e instanceof Error ? e.message : String(e) }),
+    ).finally(() => {
+      if (this.rulesSending !== attempt) return;
+      this.rulesSending = undefined;
+      if (this.rulesAgain) {
+        this.rulesAgain = false;
+        this.refreshRules(true);
+      }
+    }).catch(() => {});
   }
 
   // Edit calls below Full access whose result hasn't come: each a window
@@ -1011,12 +1174,14 @@ class ClaudeSession implements AgentSession {
     for (const [id, at] of this.editWindowStarts) if (at < old) this.closeEditWindow(id);
   }
 
-  // Where the sandbox can't keep every patch folder out of reach (Linux's
-  // exact paths, Windows' none), the whole time the session is below Full
-  // access is a window patch trust watches (patch-exposure.ts).
+  // On Linux and Windows the whole time the session is below Full access is
+  // a window patch trust watches; on a Mac only its edit calls are
+  // (patch-exposure.ts, sessionExposed).
+  private platform: NodeJS.Platform = process.platform;
+  private started = false;
   private sessionWindow: (() => void) | undefined;
   private syncSessionWindow(): void {
-    const open = !this.exited && this.mode !== 'full' && sessionExposed(this.platform);
+    const open = this.started && !this.exited && this.mode !== 'full' && sessionExposed(this.platform);
     if (open && !this.sessionWindow) this.sessionWindow = exposure().begin();
     else if (!open && this.sessionWindow) {
       this.sessionWindow();
@@ -1024,32 +1189,17 @@ class ClaudeSession implements AgentSession {
     }
   }
 
+  // Below Full access: Threadbear's own refusals of a tool call naming its
+  // keys or data files (secrets-guard.ts, denySecrets), on every platform.
+  // Not a sandbox: a shell can spell a path in ways no pattern sees. Each
+  // call also kicks a check of auto mode's rules, which it doesn't wait for
+  // (refreshRules).
   private async onSecretsCall(input: HookInput): Promise<{ hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined> {
     if (this.mode === 'full') return undefined;
     const call = input as { tool_name?: string; tool_input?: unknown; cwd?: string };
-    const home = this.opts.env?.THREADBEAR_HOME ?? defaultHome();
     if (typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
-    if (this.nativeSandbox && SHELL_TOOLS.has(call.tool_name)) {
-      if (this.sandboxProblem) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Shell commands without Full access need Claude's sandbox, which can't run on this machine: ${this.sandboxProblem}. Use Full access for shell commands here, or set up the sandbox (bubblewrap and socat).` } };
-      if (!this.secretsSandbox) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'The native sandbox policy is still changing. Retry once the permission switch has finished.' } };
-      if ((call.tool_input as Record<string, unknown>).dangerouslyDisableSandbox === true) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'A thread without Full access cannot bypass its secrets sandbox.' } };
-      let why: string | undefined;
-      try {
-        // getSettings is present on the shipped SDK runtime and wraps the
-        // CLI's get_settings control message; older versions fail closed.
-        const q = this.q as Query & { getSettings?: () => Promise<{ effective?: unknown }> };
-        if (!q.getSettings) throw new Error('No effective settings API');
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          const settings = await Promise.race([q.getSettings(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Settings lookup timed out')), 2000); })]);
-          why = unsafeSecretsSandbox(settings.effective, home, [...this.patchDenies(), ...this.followDenies()]);
-        } finally { if (timer) clearTimeout(timer); }
-      } catch {
-        why = "This Claude version could not confirm its effective sandbox settings. Restricted shell tools are blocked; update Claude or use Full access.";
-      }
-      if (why) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
-    }
-    const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, home, typeof call.cwd === 'string' ? call.cwd : undefined);
+    this.refreshRules();
+    const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, this.home(), typeof call.cwd === 'string' ? call.cwd : undefined);
     return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
   }
 
@@ -1185,6 +1335,21 @@ class ClaudeSession implements AgentSession {
         // has coming, and that sent a turn which had called end_turn back
         // to call it (1 Nov 2026, thread cdfccbc3).
         if ((msg as { type?: string }).type === 'result') {
+          // Clear before publishing the result: the runner can synchronously
+          // send the next queued message from its result handler.
+          if (this.speed === 'fast') {
+            this.speed = 'clearing';
+            try {
+              await this.q.applyFlagSettings({ fastMode: null });
+            } catch (error) {
+              this.kill();
+              throw error;
+            }
+            this.speed = 'ordinary';
+            const state = (msg as { fast_mode_state?: string }).fast_mode_state;
+            if (state === 'off' || state === 'cooldown') this.sink.output({ kind: 'event', event: { type: 'system.note', text: 'Claude reported that Fast was unavailable for this reply.' } });
+          }
+
           this.forgetEndTurn();
           this.wake.reset();
           this.owedReply = undefined;
@@ -1316,12 +1481,11 @@ class ClaudeSession implements AgentSession {
     return [...this.notStarted.keys()];
   }
 
-  // Full only once the CLI acked it with its sandbox off (setPermissionMode
-  // turns it off first), so a raise it refused, one a lower overtook, or a
-  // plan approved at Full while the sandbox couldn't be opened never reads
-  // as Full here (Session.fullNow).
+  // Full only once the CLI acked it (setPermissionMode sets it after), so a
+  // raise it refused, or one a lower overtook, never reads as Full here
+  // (Session.fullNow).
   fullNow(): boolean {
-    return !this.exited && this.mode === 'full' && !this.secretsSandbox;
+    return !this.exited && this.mode === 'full';
   }
 
   // Whether a message was sent that the agent can't have read: the call
@@ -1368,11 +1532,6 @@ class ClaudeSession implements AgentSession {
     input: Record<string, unknown>,
     o: { signal: AbortSignal; suggestions?: PermissionUpdate[]; toolUseID: string; title?: string; suppressAlwaysAllowRule?: boolean; agentID?: string; decisionReason?: string; decisionReasonType?: string },
   ): Promise<PermissionResult> {
-    if (this.opts.coordinator) {
-      const gate = this.coordinatorCheck(name, input, o.agentID, o.toolUseID);
-      if (gate.reason) return { behavior: 'deny', message: gate.reason, toolUseID: o.toolUseID };
-      if (gate.updatedInput) input = gate.updatedInput;
-    }
     // A subagent's tool calls stay inside its Agent call (the normaliser
     // drops them), so there's no tool.call to wait for or point at.
     const sub = Boolean(o.agentID);
@@ -1387,8 +1546,13 @@ class ClaudeSession implements AgentSession {
       return { behavior: 'deny', message: ans.message || 'The user dismissed the question without answering.', toolUseID: o.toolUseID };
     }
     // Answered on an earlier card, with the call it was queued behind.
+    const ruleHeld = this.ruleHeld.delete(o.toolUseID);
     const answered = sub ? undefined : this.queuedAnswers.get(o.toolUseID);
-    if (answered) {
+    const shell = (name === 'Bash' || name === 'Monitor') && typeof input.command === 'string' ? { command: input.command, cwd: this.shellCwds.get(o.toolUseID) ?? this.opts.cwd } : undefined;
+    // A queued shell command naming a link now (an earlier call in the reply
+    // may have made it) gets a card of its own.
+    if (answered && (ruleHeld || (shell && this.mode !== 'full' && this.shellLinks(shell).size))) this.queuedAnswers.delete(o.toolUseID);
+    else if (answered) {
       this.queuedAnswers.delete(o.toolUseID);
       if (answered.decision === 'deny') return { behavior: 'deny', message: QUEUED_DENIED, toolUseID: o.toolUseID, decisionClassification: 'user_reject' };
       // Allowed only as it was shown (Codex review): a hook that changed
@@ -1408,7 +1572,6 @@ class ClaudeSession implements AgentSession {
     const outsideSend = this.outsideSends.delete(o.toolUseID) || (this.outside && outsideAsks(name));
     if (!outsideSend && this.deps.neverAsk?.has(name) && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
     if (!outsideSend && this.mode === 'full' && !this.deps.alwaysAsk?.has(name)) return { behavior: 'allow', updatedInput: input, toolUseID: o.toolUseID };
-    if (this.opts.coordinator && (sub || this.opts.coordinator.role === 'helper')) return { behavior: 'deny', message: HELPER_REPORT, toolUseID: o.toolUseID };
     // "Plan first": the plan goes to Mike as a plan card, and this call
     // waits on it like any approval. Approving it answers with the mode to
     // leave plan mode for (setMode below), as the CLI's own prompt does.
@@ -1429,7 +1592,7 @@ class ClaudeSession implements AgentSession {
     if (!sub) for (const out of this.normalizer.beforeApproval(o.toolUseID, name, input)) this.sink.output(out);
     const title = toolTitle(name, input, this.opts.cwd);
     // A code write's title already says why it asks.
-    const reason = outsideSend ? (name.startsWith('mcp__threadbear__') ? OUTSIDE_TB_REASON : OUTSIDE_SEND_REASON) : code ? undefined : askReason(o.decisionReason, o.decisionReasonType);
+    const reason = outsideSend ? (name.startsWith('mcp__threadbear__') ? OUTSIDE_TB_REASON : OUTSIDE_SEND_REASON) : code ? undefined : ruleHeld ? RULE_TARGETS_REASON : askReason(o.decisionReason, o.decisionReasonType);
     // The rest of the reply's calls that will ask, on the same card.
     let waiting: WaitingCard | undefined;
     if (!sub && !plan) {
@@ -1440,7 +1603,11 @@ class ClaudeSession implements AgentSession {
     // "Always allow" would defeat a tool that's meant to ask every time.
     // Nor kept in Plan first, nor for a tool no hook could hold to Plan
     // first later (planOtherMatcher is fixed when the session starts).
-    const offerAlways = !plan && !code && !outsideSend && !o.suppressAlwaysAllowRule && !this.deps.alwaysAsk?.has(name) && this.mode !== 'plan' && this.holdable(name);
+    const offerAlways = !plan && !code && !outsideSend && !ruleHeld && !o.suppressAlwaysAllowRule && !this.deps.alwaysAsk?.has(name) && this.mode !== 'plan' && this.holdable(name);
+    // A shell command whose words weren't links when the card went up and
+    // are by the answer was approved as something else (Codex's and ACP's
+    // cards do the same).
+    const linkedBefore = shell ? this.shellLinks(shell) : undefined;
     let ans: Awaited<ReturnType<SessionSink['requestApproval']>>;
     try {
       ans = await this.sink.requestApproval({
@@ -1451,7 +1618,10 @@ class ClaudeSession implements AgentSession {
         input: card.input,
         wholeInput: input,
         canAlwaysAllow: offerAlways,
-        ...(outsideSend ? { noReview: true as const } : {}),
+        // Full access (with no hold) lets everything through but a plan and
+        // the tools that always ask, so picking it answers the rest.
+        ...(name !== 'ExitPlanMode' && !this.deps.alwaysAsk?.has(name) ? { fullAllows: true } : {}),
+        ...(outsideSend ? { noReview: true as const, outsideHold: true as const } : ruleHeld ? { noReview: true as const } : {}),
         signal: o.signal,
         ...(waiting?.queued.length ? { queued: waiting.queued } : {}),
       });
@@ -1463,10 +1633,14 @@ class ClaudeSession implements AgentSession {
     // one saved in Plan first (Daybreak 232), or wherever the card didn't
     // offer one (Gemini's sixth review).
     const decision = (code || this.mode === 'plan' || !offerAlways) && ans.decision === 'allowAlways' ? 'allow' : ans.decision;
+    if ((decision === 'allow' || decision === 'allowAlways') && shell && linkedBefore && this.mode !== 'full' && [...this.shellLinks(shell)].some((w) => !linkedBefore.has(w))) {
+      return { behavior: 'deny', message: LINKED_WHILE_WAITING, toolUseID: o.toolUseID };
+    }
     switch (decision) {
       case 'allow':
         if (plan && ans.mode) {
           this.mode = ans.mode;
+          if (ans.mode === 'auto') this.refreshRules(true);
           return {
             behavior: 'allow',
             updatedInput: input,
@@ -1481,7 +1655,17 @@ class ClaudeSession implements AgentSession {
         // suggestions can name other tools).
         const { updates, rules } = alwaysAllow(name, o.suggestions, input, (tool) => this.holdable(tool));
         for (const r of rules) this.savedRules.add(r);
-        if (rules.length) this.sink.output({ kind: 'allowRules', rules });
+        // A shell rule keeps the folder it was allowed in (RULE_CWD_TAG).
+        const ran = this.shellCwds.get(o.toolUseID) ?? this.opts.cwd;
+        let where: string | undefined;
+        try {
+          where = fs.realpathSync.native(ran);
+        } catch {
+          where = undefined;
+        }
+        const tagged = where ? rules.filter((r) => /^(?:Bash|Monitor|PowerShell)(?:\(|$)/.test(r)).map((r) => ruleCwdEntry(r, where)) : [];
+        for (const r of rules) if (where && /^(?:Bash|Monitor|PowerShell)(?:\(|$)/.test(r)) this.ruleCwds.set(r, new Set([...(this.ruleCwds.get(r) ?? []), where]));
+        if (rules.length) this.sink.output({ kind: 'allowRules', rules: [...rules, ...tagged] });
         return {
           behavior: 'allow',
           updatedInput: input,
@@ -1504,6 +1688,18 @@ class ClaudeSession implements AgentSession {
           toolUseID: o.toolUseID,
           decisionClassification: 'user_reject',
         };
+    }
+  }
+
+  // The words of a shell call that go through a link, from where it runs in
+  // the thread's folder (none from outside it, which a rule never covers).
+  private shellLinks(shell: { command: string; cwd: string }): Set<string> {
+    if (this.mode === 'full') return new Set();
+    if (ruleTargetsBound('true', shell.cwd, this.opts.cwd) === 'link') return new Set(['.']);
+    try {
+      return linkedWords(shell.command, fs.realpathSync.native(shell.cwd));
+    } catch {
+      return new Set();
     }
   }
 
@@ -1535,6 +1731,7 @@ class ClaudeSession implements AgentSession {
     // Far more than a turn is sent, so a restricted one still waiting isn't
     // pushed out of unstarted() by those after it (Codex's third review).
     while (this.notStarted.size > PENDING_CAP) this.handedOver(this.notStarted.keys().next().value!);
+    if (input.fastOnce) this.speed = 'enabling';
     this.input.push({
       type: 'user',
       message: { role: 'user', content: content.length === 1 && content[0].type === 'text' ? input.text : (content as never) },
@@ -1545,7 +1742,21 @@ class ClaudeSession implements AgentSession {
       // With a uuid the CLI reports command_lifecycle frames for the
       // message, which is how its own turns are told apart from this one.
       uuid,
-    } as SDKUserMessage);
+    } as SDKUserMessage, input.fastOnce ? () => this.enableFastOnce() : undefined);
+  }
+
+  // Await the overlay before handing off the prompt. It affects only
+  // this CLI. Never let a refused or interrupted change reach another send.
+  private async enableFastOnce(): Promise<boolean> {
+    if (this.exited || this.input.isEnded || this.abort.signal.aborted) return false;
+    try {
+      await this.q.applyFlagSettings({ fastMode: true });
+      this.speed = 'fast';
+      return !this.exited && !this.abort.signal.aborted;
+    } catch {
+      this.kill();
+      return false;
+    }
   }
 
   // Stop means stop: a message pushed in while the turn ran and still
@@ -1554,6 +1765,7 @@ class ClaudeSession implements AgentSession {
   // the option yet; the CLI advertises it as interrupt_cancel_queued_v1.)
   async interrupt(): Promise<void> {
     if (this.exited) return;
+    if (this.speed === 'enabling') return this.kill();
     await (this.q.interrupt as (opts?: { cancelQueued?: boolean }) => Promise<unknown>)({ cancelQueued: true });
   }
 
@@ -1596,31 +1808,14 @@ class ClaudeSession implements AgentSession {
     this.outside = on;
   }
 
-  private modeChanges: Promise<void> = Promise.resolve();
-
   async setPermissionMode(mode: PermissionMode): Promise<void> {
     if (this.exited) return;
     const n = ++this.modeSwitch;
-    if (!this.nativeSandbox || this.sandboxProblem) {
-      if (mode !== 'full') this.mode = mode;
-      await this.q.setPermissionMode(sdkPermissionMode(mode));
-      if (n === this.modeSwitch) this.mode = mode;
-      return;
-    }
-    if (mode !== 'full') { this.mode = mode; this.secretsSandbox = false; }
-    // Flag settings are the SDK's supported live settings layer. Serialize
-    // sandbox changes with mode changes: a late Full ack cannot undo a
-    // subsequent restriction. Hooks fail closed until the CLI acknowledges.
-    const change = this.modeChanges.then(async () => {
-      if (n !== this.modeSwitch) return;
-      await this.q.applyFlagSettings({ sandbox: mode === 'full' ? { enabled: false } : this.sandboxSettings() });
-      if (n !== this.modeSwitch) return;
-      this.secretsSandbox = mode !== 'full';
-      await this.q.setPermissionMode(sdkPermissionMode(mode));
-      if (n === this.modeSwitch) this.mode = mode;
-    });
-    this.modeChanges = change.catch(() => undefined);
-    await change;
+    if (mode !== 'full') this.mode = mode;
+    // Auto's rules as they are now, best effort (refreshRules).
+    if (mode === 'auto') this.refreshRules(true);
+    await this.q.setPermissionMode(sdkPermissionMode(mode));
+    if (n === this.modeSwitch) this.mode = mode;
   }
 
   async end(opts: { hard?: boolean } = {}): Promise<void> {
@@ -1714,7 +1909,7 @@ export function commandScope(description: string | undefined): { text?: string; 
 // to Mike, a rule or a hook that asks. Not the mode itself, which every card
 // in Ask before edits would say. David, 8 Nov 2026: a deploy's card gave no
 // reason, and he couldn't tell what the check had balked at.
-export function askReason(reason: string | undefined, type: string | undefined): string | undefined {
+function askReason(reason: string | undefined, type: string | undefined): string | undefined {
   const text = typeof reason === 'string' ? reason.trim().slice(0, 1000) : '';
   if (!text || type === 'mode') return undefined;
   return type === 'classifier' ? `Auto mode's safety check couldn't clear this: ${text}` : text;
@@ -1723,7 +1918,7 @@ export function askReason(reason: string | undefined, type: string | undefined):
 // A skill or command whose frontmatter says `disable-model-invocation:
 // true`: the agent can't run it, so it works only at the start of a
 // message, not named partway through one (claude -p, 9 Nov 2026).
-export function userOnlyFile(file: string): boolean {
+function userOnlyFile(file: string): boolean {
   try {
     const yaml = frontmatter(fs.readFileSync(file, 'utf8'));
     return yaml !== undefined && /^disable-model-invocation[ \t]*:[ \t]*["']?true["']?[ \t]*(#.*)?$/m.test(yaml);
@@ -1734,7 +1929,7 @@ export function userOnlyFile(file: string): boolean {
 
 // A user or project command's file: its skill, else its command (a ":"
 // in the name is a folder, as the CLI reads them).
-export function commandFile(name: string, base: string): string | undefined {
+function commandFile(name: string, base: string): string | undefined {
   const tries = [path.join(base, 'skills', name, 'SKILL.md'), path.join(base, 'commands', ...name.split(':')) + '.md'];
   return tries.find((f) => fs.existsSync(f));
 }
@@ -1820,9 +2015,9 @@ function normaliseQuestions(raw: unknown): Question[] {
   });
 }
 
-// Codex's 'ultra' has no Claude equivalent. The runner drops it from Claude
-// threads with a note before it gets here; this keeps the SDK from seeing it
-// if one slips through.
-function claudeEffort(effort: EffortLevel | undefined): Exclude<EffortLevel, 'ultra'> | undefined {
-  return effort === 'ultra' ? undefined : effort;
+// Codex's 'ultra' and 'persistent' have no Claude equivalent. The runner
+// drops them from Claude threads with a note before they get here; this keeps
+// the SDK from seeing one if it slips through.
+function claudeEffort(effort: EffortLevel | undefined): Exclude<EffortLevel, 'ultra' | 'persistent'> | undefined {
+  return effort === 'ultra' || effort === 'persistent' ? undefined : effort;
 }

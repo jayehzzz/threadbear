@@ -50,4 +50,23 @@ import Testing
         #expect(FoldedMessage.openingSeq(messages, atStart: false) == nil)
         #expect(FoldedMessage.openingSeq(messages, atStart: true) == 2)
     }
+
+    /// The cases every app runs (shared/cases/folded-gist.json): the desktop
+    /// app and here. A case whose `differs` names ios is a known
+    /// difference, skipped. A case with no origin is from the Mac.
+    @Test func theSharedCases() throws {
+        struct Input: Decodable { var origin: String?; var text: String }
+        struct Case: Decodable { var name: String; var input: Input; var expect: String; var differs: [String: String]? }
+        struct File: Decodable { var cases: [Case] }
+        // ios/ThreadbearKit/Tests/ThreadbearKitTests/ -> the repo.
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let url = repo.appendingPathComponent("shared/cases/folded-gist.json")
+        let cases = try JSONDecoder().decode(File.self, from: Data(contentsOf: url)).cases
+        #expect(cases.count >= 5)
+        for c in cases where c.differs?["ios"] == nil {
+            let message = PhoneMessage(seq: 2, role: .user, text: c.input.text, origin: c.input.origin, at: .now)
+            #expect(message.gist == c.expect, "\(c.name)")
+        }
+    }
 }

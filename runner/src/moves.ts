@@ -21,7 +21,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { withoutCredentials } from './move-git.ts';
 import { isPermissionMode, type PermissionMode } from './protocol.ts';
 
-export type MoveState = 'asking' | 'ready' | 'packing' | 'unpacking' | 'claimed' | 'done' | 'failed' | 'cancelled';
+type MoveState = 'asking' | 'ready' | 'packing' | 'unpacking' | 'claimed' | 'done' | 'failed' | 'cancelled';
 
 // What S says about the thread, for T to plan from (moves:moveInfo).
 export type MoveInfo = {
@@ -85,7 +85,7 @@ export function moveInfoFrom(raw: unknown): MoveInfo | undefined {
 // encoded one, or a backslash, so it can only name a folder under the
 // repo it's joined to. Undefined if it isn't (Daybreak 136, 16 Nov 2026:
 // `../../elsewhere` put the moved thread outside its repo).
-export function cleanSubdir(subdir: string): string | undefined {
+function cleanSubdir(subdir: string): string | undefined {
   if (subdir === '') return '';
   if (subdir.length > 1024 || subdir.startsWith('/') || /[\\\u0000-\u001f\u007f]/.test(subdir)) return undefined;
   const parts = subdir.split('/');
@@ -455,6 +455,10 @@ export class Moves {
       (rows) => this.update(rows),
       (e) => this.d.log.warn('watching moves failed', { error: String(e) }),
     );
+  }
+
+  busyForSleep(): boolean {
+    return !!(this.working.size || this.lookingUp.size || this.retries.size) || [...this.rows.values()].some((m) => !ENDED.includes(m.state));
   }
 
   close(): void {

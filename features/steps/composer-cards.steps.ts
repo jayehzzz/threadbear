@@ -71,6 +71,10 @@ When('I send my picks', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'decide', send: true });
 });
 
+Then('the decision shows {string} with {string}', async function (this: ThreadbearWorld, label: string, note: string) {
+  await this.until(`the description under "${label}"`, (d) => decisions(d).some((line) => line.includes(`${label} (${note})`)));
+});
+
 Then('ask {int} on the card is answered {string}', async function (this: ThreadbearWorld, ask: number, answer: string) {
   await this.until(`ask ${ask} answered "${answer}"`, (d) => decisions(d).some((l) => l.includes(`${ask}. `) && l.endsWith(`-> ${answer}`)));
 });
@@ -109,16 +113,18 @@ const samplePicture = fileURLToPath(new URL('../support/sample.png', import.meta
 
 // What another lab's review left on the turn that answered it (docs/protocol/needs-you.md,
 // "Review by another lab"), through the mock's streamed turn.
-When('the agent there finishes a turn another lab reviewed', async function (this: ThreadbearWorld) {
+When(/^the agent there finishes a turn (another lab reviewed|without a review verdict)$/, async function (this: ThreadbearWorld, kind: string) {
+  const missing = kind === 'without a review verdict';
   const d = await this.app.dump();
   const review = {
     reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: d.selection?.id ?? '', passed: false,
-    findings: [
+    unstructured: missing,
+    findings: missing ? [] : [
       { id: 1, round: 1, severity: 'high', claim: 'Drops the session on refresh.', where: 'auth.ts:40', outcome: 'fixed', note: 'Kept it across the refresh' },
       { id: 2, round: 1, severity: 'medium', claim: 'Keeps the old token after sign-out.', outcome: 'left' },
     ],
   };
-  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: 'Fixed the refresh, and left the sign-out one for you.', hz: 60, completed: { needs: 'nothing', review } } });
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: missing ? 'The reviewer gave no verdict.' : 'Fixed the refresh, and left the sign-out one for you.', hz: 60, completed: { needs: 'nothing', review } } });
   await this.until('the reviewed turn finished', (d) => d.selection?.status === 'idle' && d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream'), 20_000);
 });
 
@@ -151,11 +157,13 @@ When('the agent there finishes a long reply that asks for a decision', async fun
       completed: { needs: 'you', asks },
     },
   });
+  // The new turn's card, not the done card the thread opened with: that one is
+  // on screen and idle before the stream starts (11 Dec, red on Windows).
   await this.until(
     'the long decision turn finished',
     (now) =>
       now.selection?.status === 'idle' &&
-      now.transcript.rows.some((r) => r.kind === 'asks' && r.onScreen && (r.height ?? 0) > 40),
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
     20_000,
   );
 });
@@ -210,7 +218,7 @@ When('the agent there finishes a long reply that is done with follow-ups', async
     'the long done turn finished',
     (now) =>
       now.selection?.status === 'idle' &&
-      now.transcript.rows.some((r) => r.kind === 'asks' && r.onScreen && (r.height ?? 0) > 40),
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.turn === 'turn_stream' && r.onScreen && (r.height ?? 0) > 40),
     20_000,
   );
 });
@@ -281,7 +289,7 @@ Then('the transcript shows my message {string} with the chip {string}', async fu
   await this.until(`my message "${words}" with the chip "${chip}"`, (d) => d.transcript.rows.some((r) => r.kind === 'user' && r.text.startsWith(words) && (r.chips ?? []).includes(chip)));
 });
 
-// The answer's button on the card, as a click on it (both apps' `ask`).
+// The answer's row on the card, as a click on it (both apps' `ask`).
 When('I press answer {int} of ask {int} on the card', async function (this: ThreadbearWorld, choice: number, ask: number) {
   await this.app.do({ cmd: 'ask', row: await openCardRow(this), action: `pick:${ask - 1}:${choice - 1}` });
 });
@@ -325,17 +333,51 @@ When('the runner finds nothing left open on {string}', async function (this: Thr
   await looseEnds(this, title, []);
 });
 
+// A done turn whose follow-ups link a PR and another thread, as an agent
+// writes them (end_turn's `next`).
+When('the agent there finishes done with follow-ups linking the PR {string} and the thread {string} as {string}', async function (this: ThreadbearWorld, url: string, title: string, words: string) {
+  const d = await this.app.dump();
+  const other = this.thread(d, title)?.id;
+  assert.ok(other, `no thread called "${title}"`);
+  const next = [`Check [uploads](${url}) for reviewer comments`, `Then pick up [${words}](thread:${other})`];
+  await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId: d.selection?.id, text: 'Done.', hz: 120, completed: { needs: 'nothing', next } } });
+  await this.until('the done card with its follow-ups', (now) => now.selection?.status === 'idle' && cardLines(now).some((l) => l.includes('Check uploads')));
+});
+
+// An open PR the runner found, as its check sends it with the chip's fields.
+When('the runner finds the PR {string} unmerged on {string}', async function (this: ThreadbearWorld, url: string, title: string) {
+  const number = url.split('/').pop();
+  await this.app.do({ cmd: 'mock', method: 'looseEnds', params: { title, ends: [
+    { kind: 'unmerged', text: `PR #${number} in app isn't merged`, url, label: `app #${number}`, after: "isn't merged" },
+  ] } });
+});
+
+Then('the done card shows {string} still open', async function (this: ThreadbearWorld, words: string) {
+  await this.until(`"${words}" still open on the done card`, (d) => cardLines(d).includes(`still open: ${words}`));
+});
+
+// Through the window's hit testing, as a real click goes, by the chip's words.
+When('I click the chip {string} on the done card', async function (this: ThreadbearWorld, label: string) {
+  await this.app.do({ cmd: 'click', title: label });
+});
+
+Then('no follow-up on the card is ticked', async function (this: ThreadbearWorld) {
+  await new Promise((done) => setTimeout(done, 300));
+  const lines = cardLines(await this.app.dump());
+  assert.ok(lines.some((l) => l.startsWith('[ ] ')), lines.join('\n'));
+  assert.ok(!lines.some((l) => l.startsWith('[x] ')), lines.join('\n'));
+});
+
 // Both apps' dump gives the done card's row as RowDebug has it: "open,
-// nothing needed, loose ends: <each>; <next>", which is what the card draws
-// under "Still open".
+// nothing needed, Still open: <each>; <next>", under the label the card draws.
 const doneRow = (d: Dump) => d.transcript.rows.find((r) => r.kind === 'asks' && r.text.includes('nothing needed'))?.text ?? '';
 
 Then('the done card lists {string} as still open', async function (this: ThreadbearWorld, text: string) {
-  await this.until(`"${text}" still open on the done card`, (d) => doneRow(d).includes(`loose ends: ${text}`));
+  await this.until(`"${text}" still open on the done card`, (d) => /Still open: .*/.exec(doneRow(d))?.[0].includes(text) ?? false);
 });
 
 Then('the done card lists nothing as still open', async function (this: ThreadbearWorld) {
-  await this.until('nothing still open on the done card', (d) => doneRow(d).includes('loose ends: none'));
+  await this.until('nothing still open on the done card', (d) => doneRow(d).includes('Still open: none'));
 });
 
 // What the runner got with the archive: the verdict, or "" for none.
@@ -366,4 +408,47 @@ Then("the done card's button is {string}", async function (this: ThreadbearWorld
     await new Promise((r) => setTimeout(r, 100));
   }
   assert.fail(`the done card's button wasn't "${label}": ${seen.filter((l) => l.endsWith('this thread')).join(', ')}`);
+});
+
+When('the next turn asks about the beta group again before a new question', async function (this: ThreadbearWorld) {
+  const { selection } = await this.app.dump();
+  const asks = [
+    { action: 'Check who gets the beta', why: 'My picks are in brackets:\n- Just the internal testers first? (yes)\n- Send the external group a day later? (yes)' },
+    { action: 'When should the beta go out?' },
+  ];
+  await this.app.do({ cmd: 'mock', method: 'stream', params: {
+    threadId: selection?.id, text: 'The agreement is sorted.', hz: 60, completed: { needs: 'you', asks },
+  } });
+});
+
+// As the runner sends a rule card (rule-cards.ts): the whole change as one
+// sentence in `action`, for an app that can't draw the parts, and the parts.
+When('the next turn asks to replace one of my rules', async function (this: ThreadbearWorld) {
+  const { selection } = await this.app.dump();
+  const out = '- For a Slack link, run slack-read.';
+  const add = '- For a Slack link, try the connector first, then slack-read.';
+  const asks = [
+    {
+      action: `Replace this rule in your global rules: "${out}" with: "${add}"`,
+      options: ['Replace', 'Skip'],
+      rule: { title: 'Replace this rule in your global rules?', remove: [out], add: [add] },
+    },
+  ];
+  await this.app.do({ cmd: 'mock', method: 'stream', params: {
+    threadId: selection?.id, text: 'That rule is out of date.', hz: 60, completed: { needs: 'you', asks },
+  } });
+});
+
+const ruleLine = (kind: 'rule' | 'out' | 'in', words: string) => (d: Dump) => decisions(d).some((l) => l.trim() === `${kind}: ${words}`);
+
+Then('the rule card asks {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the rule card asking "${title}"`, ruleLine('rule', title));
+});
+
+Then('the rule card takes out {string}', async function (this: ThreadbearWorld, line: string) {
+  await this.until(`the rule card taking out "${line}"`, ruleLine('out', line));
+});
+
+Then('the rule card puts in {string}', async function (this: ThreadbearWorld, line: string) {
+  await this.until(`the rule card putting in "${line}"`, ruleLine('in', line));
 });

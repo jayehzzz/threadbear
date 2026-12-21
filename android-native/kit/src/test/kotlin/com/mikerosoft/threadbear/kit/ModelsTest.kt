@@ -149,6 +149,12 @@ class ModelsTest {
         assertEquals("- Check the nightly\n- Refresh the cache\n\nquick", AskAnswer.followUpMessage(listOf("Check the nightly", "Refresh the cache"), " quick \n"))
     }
 
+    @Test fun followUpRowsShowLinkWordsNotMarkdown() {
+        assertEquals("Check README images #59 with Fix [it], then go", AskAnswer.linkWords("Check [README images #59](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then go"))
+        assertEquals("no links [here] (or) here", AskAnswer.linkWords("no links [here] (or) here"))
+        assertEquals("[a b](x y) stays", AskAnswer.linkWords("[a b](x y) stays"))
+    }
+
     @Test fun questionAnswersAreBuiltLikeTheMac() {
         val qs = listOf(
             Question("Which?", "Pick", options = listOf(QuestionOption("A"), QuestionOption("B"))),

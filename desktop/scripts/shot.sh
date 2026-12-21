@@ -3,8 +3,8 @@
 # (Xvfb), the debug build, and the mock runner (or a runner's data dir), so
 # an agent on a server can see what it built.
 #
-#   scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --type TEXT | --key KEY]...
-#                   [--wait S] [--record S]
+#   scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --right-click X,Y | --type TEXT | --key KEY]...
+#                   [--wait S] [--record S] [--settings JSON]
 #
 # Without --home it starts the mock runner (mock-runner/) in a temp
 # dir. Each step (--click at window coordinates, --type some text, --key
@@ -12,7 +12,9 @@
 # (OUT_DIR/1.png, 2.png ...; 0.png is before any). --wait is how long to
 # wait for the window (30 s). --record S also films the window from just
 # after 0.png, through the steps, for S seconds in all, to OUT_DIR/clip.mp4
-# (needs ffmpeg), for motion when no Mac's screen is free. Build first:
+# (needs ffmpeg), for motion when no Mac's screen is free. --settings JSON
+# starts the app with that desktop-settings.json, mock runner only, e.g.
+# '{"tourSeen":true,"appearance":"dark"}' to skip the tour in dark mode. Build first:
 # `cargo build -p threadbear-gpui`; the binary is looked for in cargo's
 # target folder ($CARGO_TARGET_DIR under remote.sh), or set
 # THREADBEAR_DESKTOP_BIN. Needs Xvfb, xdotool, imagemagick, Mesa's software
@@ -20,15 +22,17 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 out="$1"; shift
-home=""; steps=(); wait=30; record=""
+home=""; steps=(); wait=30; record=""; settings=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --home) home="$2"; shift 2 ;;
     --click) steps+=("click:$2"); shift 2 ;;
+    --right-click) steps+=("rclick:$2"); shift 2 ;;
     --type) steps+=("type:$2"); shift 2 ;;
     --key) steps+=("key:$2"); shift 2 ;;
     --wait) wait="$2"; shift 2 ;;
     --record) record="$2"; shift 2 ;;
+    --settings) settings="$2"; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -56,6 +60,9 @@ if [ -z "$home" ]; then
   pids+=($!)
   for _ in $(seq 100); do [ -f "$tmp/ready" ] && break; sleep 0.1; done
   [ -f "$tmp/ready" ] || { echo "the mock runner didn't start:" >&2; cat "$tmp/mock.log" >&2; exit 1; }
+  [ -z "$settings" ] || printf '%s' "$settings" > "$home/desktop-settings.json"
+elif [ -n "$settings" ]; then
+  echo "--settings is for the mock runner's temp home, not --home" >&2; exit 2
 fi
 
 display=":$((90 + RANDOM % 100))"
@@ -96,6 +103,7 @@ for step in "${steps[@]}"; do
   arg="${step#*:}"
   case "$step" in
     click:*) DISPLAY="$display" xdotool mousemove --window "$wid" "${arg%,*}" "${arg#*,}" click 1 ;;
+    rclick:*) DISPLAY="$display" xdotool mousemove --window "$wid" "${arg%,*}" "${arg#*,}" click 3 ;;
     type:*) DISPLAY="$display" xdotool type --delay 20 -- "$arg" ;;
     key:*) DISPLAY="$display" xdotool key "$arg" ;;
   esac

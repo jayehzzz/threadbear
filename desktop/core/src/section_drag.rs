@@ -1,5 +1,5 @@
 // Reordering the Threads sidebar's sections by dragging their headings:
-// the default order (Starred above Coordinators), normalising a saved order,
+// the default order (Starred at the top), normalising a saved order,
 // moving one section among the visible ones while keeping hidden ones in
 // place, and tracking which compact slot the pointer targets during a drag
 // without a jump when tall sections above fold shut on pickup.
@@ -34,17 +34,20 @@ pub fn section_key_by_name(name: &str) -> Option<&'static str> {
 /// order, ignores unknown keys, and appends any missing defaults at the end
 /// in their default order.
 pub fn normalize_section_order(saved: Option<&[String]>) -> Vec<&'static str> {
-    let mut out = Vec::with_capacity(DEFAULT_SECTION_ORDER.len());
-    if let Some(saved) = saved {
-        for raw in saved {
-            if let Some(key) = section_key(raw) {
-                if !out.contains(&key) {
-                    out.push(key);
-                }
+    normalize_order(saved, &DEFAULT_SECTION_ORDER)
+}
+
+/// `normalize_section_order` for any list of known keys.
+pub fn normalize_order(saved: Option<&[String]>, defaults: &[&'static str]) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(defaults.len());
+    for raw in saved.unwrap_or_default() {
+        if let Some(&key) = defaults.iter().find(|k| **k == raw.as_str()) {
+            if !out.contains(&key) {
+                out.push(key);
             }
         }
     }
-    for key in DEFAULT_SECTION_ORDER {
+    for &key in defaults {
         if !out.contains(&key) {
             out.push(key);
         }
@@ -218,6 +221,16 @@ mod tests {
         assert_eq!(
             normalize_section_order(Some(&saved)),
             vec!["running", "inbox", "starred", "hibernating", "archived"]
+        );
+    }
+
+    #[test]
+    fn any_order_keeps_a_saved_order_and_adds_new_ones() {
+        let known = ["projects", "tags"];
+        assert_eq!(normalize_order(None, &known), ["projects", "tags"]);
+        assert_eq!(
+            normalize_order(Some(&s(&["tags", "inbox", "tags"])), &known),
+            ["tags", "projects"]
         );
     }
 

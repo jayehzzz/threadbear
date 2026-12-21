@@ -4,7 +4,7 @@
 // desktop/ in the checkout it was built from, and when that differs from what's
 // running it waits for main to be quiet (runner.json's updateQuietMinutes, two
 // by default) before building the latest main into
-// ~/Applications/.Threadbear GPUI.app.next
+// ~/Applications/.Threadbear.app.next
 // (desktop/scripts/stage-update.sh, from the bundle). The Rust release build
 // takes every core for minutes, so the script builds on a Mac among
 // runner.json's updateBuildHosts and only the binaries come back. Check hosts
@@ -117,14 +117,10 @@ fn install_dir() -> PathBuf {
     installed::install_dir()
 }
 
-fn beside(name: &str) -> PathBuf {
-    install_dir()
-        .parent()
-        .map_or_else(|| PathBuf::from(name), |dir| dir.join(name))
-}
-
+/// Where the next build is staged: beside the installed bundle and named
+/// after it, ~/Applications/.Threadbear.app.next.
 fn next_dir() -> PathBuf {
-    beside(".Threadbear GPUI.app.next")
+    rules::beside_bundle(&install_dir(), "next")
 }
 
 /// The staged build, once one whose builder isn't trusted has gone
@@ -162,12 +158,12 @@ fn drop_untrusted_staged() -> bool {
 }
 
 fn old_dir() -> PathBuf {
-    beside(".Threadbear GPUI.app.old")
+    rules::beside_bundle(&install_dir(), "old")
 }
 
 /// The note a swap keeps while it happens (core's `swap`).
 fn swapping_note() -> PathBuf {
-    beside(".Threadbear GPUI.app.swapping")
+    rules::beside_bundle(&install_dir(), "swapping")
 }
 
 /// The update build's output, for Show the Log.
@@ -206,11 +202,101 @@ fn phase_file() -> PathBuf {
 
 fn script() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let script = threadbear_core::app_update::bundle_of(&exe)?
-        .join("Contents")
-        .join("Resources")
-        .join("stage-update.sh");
-    script.exists().then_some(script)
+    let own = threadbear_core::app_update::bundle_of(&exe)?;
+    // The installed bundle's, once this run's own has moved to its plain
+    // name (`take_plain_name`) and the path it started from has gone.
+    [own, install_dir()]
+        .into_iter()
+        .map(|bundle| {
+            bundle
+                .join("Contents")
+                .join("Resources")
+                .join("stage-update.sh")
+        })
+        .find(|script| script.exists())
+}
+
+/// The app installed under its old name, Threadbear GPUI.app, takes the plain
+/// one as it restarts (core's `take_plain_name` has the rules): true once
+/// it has, and `install_dir()` is then the new place, for whoever starts
+/// the next app. Only the installed app on a Mac, at its usual place: never
+/// a throwaway copy's (THREADBEAR_GPUI_APP_DIR). One that can't yet (the old
+/// Swift app is running where it would go) says why in the log and stays as
+/// it is, for the next restart to try.
+fn take_plain_name() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let installed::Names::Ours { plain, old } = installed::install_names() else {
+            return false;
+        };
+        if !installed::launch().installed || install_dir() != old {
+            return false;
+        }
+        // A second copy on other data (`open -n`, as a demo on the mock
+        // runner is started) runs from the same bundle, and would be left
+        // without it: its pictures' drawing process starts from that path.
+        if another_copy_running() {
+            note("another copy of the app is running, so it keeps its old name for now");
+            return false;
+        }
+        match rules::take_plain_name(&old, &plain, swift_app_running, move_to_trash) {
+            Ok(true) => {
+                installed::took_plain_name();
+                note(&format!(
+                    "renamed the app from {} to {}",
+                    old.display(),
+                    plain.display()
+                ));
+                true
+            }
+            Ok(false) => false,
+            Err(why) => {
+                note(&why);
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Whether this app is running a second time, beside this process.
+#[cfg(target_os = "macos")]
+fn another_copy_running() -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &NSString::from_str("com.mikerosoft.threadbear.desktop"),
+    );
+    let own = std::process::id() as i32;
+    (0..running.count()).any(|i| running.objectAtIndex(i).processIdentifier() != own)
+}
+
+/// Whether the old Swift app is running, wherever it's installed.
+#[cfg(target_os = "macos")]
+fn swift_app_running() -> bool {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        "com.mikerosoft.threadbear",
+    ))
+    .count()
+        > 0
+}
+
+/// To the Trash through the system, which names it apart from one already
+/// there and lets it be put back.
+#[cfg(target_os = "macos")]
+fn move_to_trash(path: &Path) -> Result<(), String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, None)
+        .map_err(|e| e.localizedDescription().to_string())?;
+    if path.symlink_metadata().is_ok() {
+        return Err("macOS said it had, but it's still there".into());
+    }
+    Ok(())
 }
 
 /// Why the swap at launch failed, if it did: the app doesn't follow main for
@@ -238,10 +324,23 @@ pub(crate) fn apply_staged_at_launch() -> bool {
     ) {
         Ok(Some(staged)) => {
             note(&format!("swapped in {} at launch", staged.short));
+            take_plain_name();
             relaunch_after_exit(&install_dir(), false);
             true
         }
-        Ok(None) => false,
+        // Still under its old name: renamed, and started again from the new.
+        Ok(None) if take_plain_name() => {
+            relaunch_after_exit(&install_dir(), false);
+            true
+        }
+        Ok(None) => {
+            if let installed::Names::Ours { plain, old } = installed::install_names() {
+                if install_dir() == plain {
+                    rules::drop_old_name_leftovers(&old);
+                }
+            }
+            false
+        }
         Err(e) => {
             note(&e);
             let _ = LAUNCH_SWAP_FAILED.set(e);
@@ -521,6 +620,36 @@ fn app_active() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn app_active() -> bool {
     crate::thread::is_looking()
+}
+
+/// Voice Type hearing or pasting words (`rules::voice_type_busy`): its key
+/// held isn't input `idle_seconds` sees, and its paste goes to the copy of
+/// the app that was in front when the key went down. Its status file is in
+/// its data folder (`VOICE_TYPE_DATA_DIR`, else Application Support); with
+/// no Voice Type there's no file and nothing held.
+#[cfg(target_os = "macos")]
+fn voice_type_busy() -> bool {
+    let dir = std::env::var_os("VOICE_TYPE_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::installed::home_dir()
+                .join("Library")
+                .join("Application Support")
+                .join("Voice Type")
+        });
+    let Ok(status) = std::fs::read_to_string(dir.join("native-status.json")) else {
+        return false;
+    };
+    rules::voice_type_busy(&status, threadbear_core::chrono::Utc::now(), |pid| {
+        // SAFETY: signal 0 only asks whether the pid exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn voice_type_busy() -> bool {
+    false
 }
 
 /// Seconds since the last key, click, pointer move or scroll anywhere on the
@@ -1075,6 +1204,7 @@ impl Threadbear {
             || self.share_popover.is_some()
             || self.anything.is_some()
             || self.move_sheet.is_some()
+            || voice_type_busy()
     }
 
     /// What holds a restart, as the end of "It switches in once ...", for
@@ -1137,6 +1267,9 @@ impl Threadbear {
             || self.sidebar.section_drag.under_way()
         {
             return s("the drag or swipe ends");
+        }
+        if voice_type_busy() {
+            return s("Voice Type has pasted what you're saying");
         }
         if windows.other_window_input {
             return s("you've finished typing in the other window");
@@ -1260,6 +1393,9 @@ impl Threadbear {
                     .update(cx, |_, window, _| crate::handover::outgoing_spot(window))
                     .ok()
                     .flatten();
+                // Under its old name still: the copy that takes over
+                // starts from the plain one.
+                take_plain_name();
                 match spot {
                     // The same bundle as a second copy, which takes over.
                     Some(spot) => t.hand_over(
@@ -1322,6 +1458,9 @@ impl Threadbear {
                     Ok(Some(staged)) => {
                         note(&format!("swapped in {} to hand over to", staged.short));
                         self.updater.staged = None;
+                        // Under its old name still: renamed now, so the
+                        // new build starts from the plain one.
+                        take_plain_name();
                         self.hand_over(
                             install_dir(),
                             spot,
@@ -1436,12 +1575,15 @@ impl Threadbear {
     /// Puts the list and the thread back. Only what differs is changed, so a
     /// handover's "go" that matches what's showing does nothing.
     pub(crate) fn restore_place(&mut self, mode: &str, selection: &str, cx: &mut Context<Self>) {
-        let mode = match mode {
-            "scheduled" => crate::shell::SidebarMode::Scheduled,
-            "projects" => crate::shell::SidebarMode::Projects,
-            "librarian" => crate::shell::SidebarMode::Librarian,
-            "recipes" => crate::shell::SidebarMode::Recipes,
-            _ => crate::shell::SidebarMode::Inbox,
+        let mode = match crate::shell::SidebarMode::from_name(mode) {
+            // Its list comes after the app's connected: the Inbox until then.
+            crate::shell::SidebarMode::Tasks if !self.task_workspace_on() => {
+                crate::shell::SidebarMode::Inbox
+            }
+            crate::shell::SidebarMode::LivePages if !self.live_pages.on => {
+                crate::shell::SidebarMode::Inbox
+            }
+            mode => mode,
         };
         if self.mode != mode {
             self.set_mode(mode, cx);

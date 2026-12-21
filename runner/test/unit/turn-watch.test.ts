@@ -46,7 +46,9 @@ const STATES: Record<string, { state: Watch; facts: WatchFacts }> = {
   wakeShell: { state: { kind: 'silent', turn: 'unsolicited', wait: W.shell, ms: T.silence, quiet: 0 }, facts: facts(W.shell) },
   lookingShell: { state: { kind: 'looking', turn: 'prompted', wait: W.shell, ms: T.silence, quiet: T.silence, lookMs: T.look }, facts: facts(W.shell) },
   checkingNothing: { state: { kind: 'checking', turn: 'prompted', why: { kind: 'nothing', ms: T.silence }, ms: T.netCheck }, facts: facts(W.nothing) },
-  settling: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000 }, facts: facts(W.nothing) },
+  settling: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000, quiet: 0 }, facts: facts(W.nothing) },
+  settlingBusy: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000, quiet: 0 }, facts: facts(W.nothing, { busy: true }) },
+  settlingBusyLong: { state: { kind: 'settling', turn: 'unsolicited', ms: 60_000, quiet: ACP_TURN_SILENCE_MS - 60_000 }, facts: facts(W.nothing, { busy: true }) },
   quota: { state: { kind: 'quota', turn: 'prompted', deadline: 'idle', ms: T.quotaIdle }, facts: facts(W.nothing, { quota: { deadline: 'idle' } }) },
   quotaAsking: { state: { kind: 'quota', turn: 'prompted' }, facts: facts(W.you, { quota: {} }) },
   diagnosing: { state: { kind: 'diagnosing', turn: 'prompted', ms: T.diagnosis }, facts: facts(W.nothing) },
@@ -88,6 +90,8 @@ const TABLE: Record<string, Record<string, string>> = {
   lookingShell: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: '=', timer: 'silent', running: 'silent', none: 'idle+fail:shell', unsure: 'silent', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
   checkingNothing: { prepare: '!', wake: '!', dispatch: 'silent', progress: 'silent', aside: 'silent', changed: '=', clockJump: '=', timer: 'idle+fail:nothing', running: '!', none: '!', unsure: '!', netUp: 'idle+fail:nothing', netDown: 'idle+fail:nothing', diagnose: 'diagnosing', stop: 'stopping', end: 'idle' },
   settling: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', clockJump: 'settling', timer: 'idle+settle', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  settlingBusy: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', clockJump: 'settling', timer: 'settling', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
+  settlingBusyLong: { prepare: '!', wake: '!', dispatch: '!', progress: 'settling', aside: '=', changed: 'settling', clockJump: '=', timer: 'checking+checkNet', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle', end: 'idle' },
   quota: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: 'idle+fail:quota', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
   quotaAsking: { prepare: '!', wake: '!', dispatch: 'quota', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: '!', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: 'diagnosing', stop: 'idle+kill', end: 'idle' },
   diagnosing: { prepare: '!', wake: '!', dispatch: '!', progress: '=', aside: '=', changed: '=', clockJump: '=', timer: 'idle+fail:diagnosis', running: '!', none: '!', unsure: '!', netUp: '!', netDown: '!', diagnose: '=', stop: '=', end: 'idle' },
@@ -191,6 +195,67 @@ test('e4828320 (3 Dec, a9a5cfb12): a wake running a 600 s foreground shell is ne
   assert.deepEqual(moveWatch(moved.state, EVENTS.timer!, facts(W.nothing), T).out, { do: 'settle' });
   // And a settle timer that finds a shell open starts again on it.
   assert.equal(moveWatch(moved.state, EVENTS.timer!, facts(W.shell), T).state.kind, 'silent');
+});
+
+test('21cbe433 (11 Dec): a wake OpenCode still says is busy after its tool result is not settled under a model still thinking', () => {
+  // The background clippy ends; OpenCode wakes, runs one quick read, then
+  // its model thinks for over a minute with nothing to stream.
+  const r = walk([[EVENTS.wake!, facts(W.shell)], [EVENTS.progress!, facts(W.nothing)]]);
+  assert.equal(r.state.kind, 'settling');
+  // The settle window passes with opencode.db saying the loop runs: wait on.
+  const again = moveWatch(r.state, EVENTS.timer!, facts(W.nothing, { busy: true }), T);
+  assert.equal(again.out, undefined, 'not settled while OpenCode is busy');
+  assert.equal(again.state.kind, 'settling');
+  assert.notEqual(again.state, r.state, 'a fresh window');
+  // Its words come: the window starts again, and once OpenCode says idle it settles.
+  const spoke = moveWatch(again.state, EVENTS.progress!, facts(W.nothing), T);
+  assert.deepEqual(moveWatch(spoke.state, EVENTS.timer!, facts(W.nothing, { busy: false }), T).out, { do: 'settle' });
+  // Can't tell (no row): settles as before.
+  assert.deepEqual(moveWatch(r.state, EVENTS.timer!, facts(W.nothing), T).out, { do: 'settle' });
+  // Busy with nothing at all for a prompted turn's 20 minutes: checked, then failed as a stall.
+  let s: Watch = r.state;
+  let out: WatchOut | undefined;
+  for (let i = 0; i < 100 && !out; i++) ({ state: s, out } = moveWatch(s, EVENTS.timer!, facts(W.nothing, { busy: true }), T));
+  assert.deepEqual(out, { do: 'checkNet' });
+  assert.deepEqual(s, { kind: 'checking', turn: 'unsolicited', why: { kind: 'nothing', ms: ACP_TURN_SILENCE_MS }, ms: T.netCheck });
+  assert.deepEqual(moveWatch(s, EVENTS.netUp!, facts(W.nothing, { busy: true }), T).out, { do: 'fail', why: { kind: 'nothing', ms: ACP_TURN_SILENCE_MS } });
+  // OpenCode went idle during the check with no frame: settled, not failed.
+  assert.deepEqual(moveWatch(s, EVENTS.netUp!, facts(W.nothing, { busy: false }), T).out, { do: 'settle' });
+  // A sleep keeps the quiet so far, and a long one leaves only the post-sleep grace.
+  const mid: Watch = { kind: 'settling', turn: 'unsolicited', ms: 60_000, quiet: 5 * 60_000 };
+  assert.equal(moveWatch(mid, { kind: 'clockJump', gapMs: 1000 }, facts(W.nothing), T).state, mid, 'a short jump keeps the window running');
+  const slept = moveWatch(mid, EVENTS.clockJump!, facts(W.nothing), T).state;
+  assert.deepEqual(slept, { ...mid, quiet: ACP_TURN_SILENCE_MS - ACP_SLEEP_GRACE_MS });
+  assert.equal(moveWatch(slept, EVENTS.clockJump!, facts(W.nothing), T).state, slept, 'another sleep restarts nothing');
+  // A check whose answer never comes also re-reads the row before failing.
+  assert.deepEqual(moveWatch(s, EVENTS.timer!, facts(W.nothing, { busy: false }), T).out, { do: 'settle' });
+});
+
+test('TurnWatch asks whether the agent is busy only when a settle timer fires', async () => {
+  let asked = 0;
+  let busy: boolean | undefined = true;
+  const acts: WatchOut[] = [];
+  const w = new TurnWatch({
+    read: () => facts(W.nothing, { settleMs: 5 }),
+    act: (o) => acts.push(o),
+    look: async () => undefined,
+    timings: () => T,
+    busy: () => (asked++, busy),
+  });
+  w.send({ kind: 'wake' });
+  w.send({ kind: 'progress' });
+  assert.equal(asked, 0);
+  const until = async (cond: () => boolean) => {
+    for (const end = Date.now() + 4000; !cond(); await new Promise((r) => setImmediate(r))) assert.ok(Date.now() < end, 'timed out');
+  };
+  // Two settle windows pass with it busy: still settling, nothing done.
+  await until(() => asked >= 2);
+  assert.equal(w.state.kind, 'settling');
+  assert.deepEqual(acts, []);
+  busy = false;
+  await until(() => acts.length > 0);
+  assert.deepEqual(acts, [{ do: 'settle' }]);
+  assert.equal(w.state.kind, 'idle');
 });
 
 test('06566c70 (4 Dec, 4732f3a27): a shell with nothing running behind it stops after 20 minutes and a look', () => {

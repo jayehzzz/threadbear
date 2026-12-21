@@ -266,7 +266,7 @@ reviews, pools, limits, ceilings and withholding (`underCeiling`), quiet
 wakes for schedules (`quietWake`), late-check counting (`lateChecks`,
 LATE_CHECKS_MAX), the librarian's `wakeChecked` dedupe and its async
 `shown` check, moves and handovers (`draining`, `refusing`, `adopted`),
-`release` sleeps, `waitingForRoom`, coordinators, and the resume of a turn
+`release` sleeps, `waitingForRoom`, and the resume of a turn
 cut by a restart (restart.ts; the model treats `stopped` as showing).
 `convex/wakes.ts` is a display row for scheduled runs on the website and
 decides no wakes.

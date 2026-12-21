@@ -199,7 +199,9 @@ CHILD=""
 # after every session, they piled up in $TMPDIR with nothing saying so.
 forget_home() {
   if [ "$MADE_HOME" = 1 ] && [ "$KEEP" = 0 ]; then
-    rm -rf "$DATA_HOME"
+    # ask_secret's answers are beside the data dir (config.ts paths.answers).
+    ANSWERS_DIR="$(dirname "$DATA_HOME")/.asked-$(basename "$DATA_HOME" | sed 's/^\.*//')"
+    rm -rf "$DATA_HOME" "$ANSWERS_DIR"
     echo "Deleted its data dir, $DATA_HOME."
   else
     echo "Its data (threads, runner.log) is in $DATA_HOME; rm -rf it when you're done."

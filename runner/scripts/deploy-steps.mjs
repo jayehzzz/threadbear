@@ -253,8 +253,28 @@ function readOr(file) {
 }
 
 // node --test's summary names each failure as "test at <file>:<line>:<col>".
+// Tests registered via a helper (like testSkippedOnWindows in
+// test/helpers/platform.ts) name the helper there and the real .test.ts file
+// in their stack trace instead. If any failure block cannot be mapped to a
+// .test.ts file, return [] so unitTests() reruns the whole suite rather than
+// silently dropping a failure.
 export function failedTestFiles(output) {
-  return [...new Set([...output.matchAll(/^test at (\S+?\.test\.ts):\d+:\d+$/gm)].map((m) => m[1]))];
+  const blocks = [...output.matchAll(/^test at (\S+):\d+:\d+$/gm)];
+  if (!blocks.length) return [];
+  const files = new Set();
+  for (let i = 0; i < blocks.length; i++) {
+    const loc = blocks[i][1].replace(/\\/g, '/');
+    if (loc.endsWith('.test.ts')) {
+      files.add(loc);
+      continue;
+    }
+    const start = blocks[i].index + blocks[i][0].length;
+    const end = i + 1 < blocks.length ? blocks[i + 1].index : output.length;
+    const frame = /(?:^|[\s(/\\])(test[/\\][^\s:)]+?\.test\.ts):\d+:\d+/.exec(output.slice(start, end));
+    if (!frame) return [];
+    files.add(frame[1].replace(/\\/g, '/'));
+  }
+  return [...files];
 }
 
 // Whether the smoke test gives up on a release that hasn't said it's

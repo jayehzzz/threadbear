@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { CODEX_PINS } from './codex-pins.ts';
 import type { Exec } from './exec.ts';
-import { ARCHIVES, codexPackageDir } from './codex-integrity.ts';
+import { ARCHIVES, archiveAlgorithm, codexPackageDir } from './codex-integrity.ts';
 
 export function pinnedCodexVersion(version: string, platform = `${process.platform}-${process.arch}`): boolean {
   return Object.hasOwn(CODEX_PINS, version) && Boolean(CODEX_PINS[version]?.launcher && CODEX_PINS[version]?.[platform]);
@@ -31,7 +31,7 @@ export async function installCodexArtifacts(folder: string, version: string, exe
       const url = `https://github.com/openai/codex/releases/download/rust-v${version}/${name}`;
       const response = await (options.fetch ?? fetch)(url, { signal: AbortSignal.timeout(5 * 60_000) });
       if (!response.ok || !response.body) throw new Error(`Codex archive download failed: HTTP ${response.status}`);
-      const hash = crypto.createHash('sha256');
+      const hash = crypto.createHash(archiveAlgorithm(pins[target]));
       const chunks: Uint8Array[] = [];
       let size = 0;
       for await (const chunk of response.body) {

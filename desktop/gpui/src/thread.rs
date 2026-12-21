@@ -1256,7 +1256,12 @@ impl ThreadPane {
             let card_summary_changed = self.summary.is_archived() != t.is_archived()
                 || self.summary.waiting_on_work() != t.waiting_on_work()
                 || self.summary.waiting_on != t.waiting_on
-                || self.summary.is_coordinator() != t.is_coordinator();
+                || self.summary.hides_done_archive() != t.hides_done_archive();
+            let watch_changed = self.summary.event_watch.as_ref().map(|w| &w.id)
+                != t.event_watch.as_ref().map(|w| &w.id);
+            if watch_changed {
+                self.rows.watch = Default::default();
+            }
             self.summary = t.clone();
             if self.load.is_shown() {
                 self.mark_seen();
@@ -1266,6 +1271,21 @@ impl ThreadPane {
                 // finishing) or none (a turn starting): AppModel+Connection.
                 let change = self.feed.set_loose_ends(self.summary.loose_ends_check());
                 self.apply(change, cx);
+                if watch_changed {
+                    // A note may arrive before the summary that replaces it.
+                    // Restore the history when the rich watch goes away.
+                    let rows = self.feed.model().rows();
+                    let first = rows
+                        .iter()
+                        .rposition(|r| {
+                            matches!(&r.content, RowContent::User(_) | RowContent::Assistant(_))
+                        })
+                        .map_or(0, |i| i + 1);
+                    if first < rows.len() {
+                        self.scroller
+                            .update(cx, |s, cx| s.remeasure_items(first..rows.len(), cx));
+                    }
+                }
                 if card_summary_changed {
                     self.remeasure_open_asks_row(cx);
                     self.sync_asks_card_offscreen(cx);
@@ -1433,9 +1453,12 @@ impl ThreadPane {
 
     pub(crate) fn send(&mut self, text: String, answers: Option<Value>, cx: &mut Context<Self>) {
         self.send_message(
-            text,
-            Vec::new(),
-            answers.unwrap_or(Value::Null),
+            crate::composer::OutgoingMessage {
+                text,
+                images: Vec::new(),
+                answers: answers.unwrap_or(Value::Null),
+                send_once: None,
+            },
             None,
             WeakEntity::new_invalid(),
             cx,
@@ -1490,13 +1513,17 @@ impl ThreadPane {
     /// restarting. Sends when it's back."). `draft` is what to give back.
     pub(crate) fn send_message(
         &mut self,
-        text: String,
-        images: Vec<ImageRef>,
-        answers: Value,
+        message: crate::composer::OutgoingMessage,
         draft: Option<crate::composer::RestoreDraft>,
         composer: WeakEntity<Composer>,
         cx: &mut Context<Self>,
     ) {
+        let crate::composer::OutgoingMessage {
+            text,
+            images,
+            answers,
+            send_once,
+        } = message;
         // Sending moves on from whatever went wrong before; a send that
         // fails says so again.
         self.error = None;
@@ -1565,6 +1592,9 @@ impl ThreadPane {
         // runner refuses it rather than passing it to any other (Daybreak 113).
         let mut params =
             json!({ "threadId": thread_id, "text": text, "runnerId": self.summary.runner_id });
+        if let Some(choice) = send_once {
+            choice.apply_to(&mut params);
+        }
         if !images.is_empty() {
             params["images"] = json!(images
                 .iter()
@@ -2381,29 +2411,6 @@ impl ThreadPane {
         self.light_row(row_id.to_owned(), cx);
     }
 
-    /// Scrolls to and highlights the transcript row at or just before `target_seq`
-    /// (used by coordinator open-loop Jump links). Falls back to focusing the composer.
-    pub(crate) fn reveal_seq(
-        &mut self,
-        target_seq: i64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let row_id = self
-            .feed
-            .model()
-            .rows()
-            .iter()
-            .rev()
-            .find(|r| r.seq <= target_seq)
-            .map(|r| r.id.clone());
-        if let Some(id) = row_id {
-            self.reveal_row(&id, window, cx);
-        } else {
-            self.focus_composer(window, cx);
-        }
-    }
-
     /// Lights a row up for a moment so the eye lands on the step (`light`).
     fn light_row(&mut self, row_id: String, cx: &mut Context<Self>) {
         self.rows.lit_row = Some(row_id.clone());
@@ -2445,6 +2452,26 @@ impl ThreadPane {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             this.update(cx, |this, cx| {
                 this.rows.tick_scheduled = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Redraws once a minute while a reply's footer is on screen, so its
+    /// "5 min ago" keeps up without the row changing.
+    pub(crate) fn ensure_age_ticking(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active || self.rows.age_tick_scheduled {
+            return;
+        }
+        self.rows.age_tick_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+            this.update(cx, |this, cx| {
+                this.rows.age_tick_scheduled = false;
                 cx.notify();
             })
             .ok();
@@ -2520,6 +2547,16 @@ impl ThreadPane {
                 if matches!(row.content, RowContent::Group(_) | RowContent::Tool(_) | RowContent::Reasoning(_)) || row.kind() == threadbear_core::reducer::RowKind::Diff {
                     out["expanded"] = json!(self.row_open(row));
                 }
+                // A system note's pill and, opened, its box (rows/note.rs).
+                if let RowContent::Note(note) = &row.content {
+                    if !row.in_group {
+                        let view = threadbear_core::reducer::note_view(note);
+                        out["note"] = json!({ "kind": format!("{:?}", view.kind), "warning": view.tone == threadbear_core::reducer::NoteTone::Warning, "pill": view.pill_text(), "facts": view.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        if view.opens() {
+                            out["expanded"] = json!(self.row_open(row));
+                        }
+                    }
+                }
                 // A review folds only with findings to tuck away.
                 if let RowContent::LabReview(review) = &row.content {
                     if review.folds() {
@@ -2532,6 +2569,11 @@ impl ThreadPane {
                     if message.folds() && self.feed.model().opening_message() != Some(row.id.as_str()) {
                         out["expanded"] = json!(self.row_open(row));
                         out["gist"] = json!(message.gist());
+                        // A schedule's is a pill (rows/note.rs, schedule_message_row).
+                        if let Some(h) = message.scheduled_header() {
+                            let v = threadbear_core::reducer::schedule_view(&h.title, &h.when_text, message.check_found().as_deref());
+                            out["note"] = json!({ "kind": "Message", "warning": false, "pill": v.pill_text(), "facts": v.facts.iter().map(|f| json!([f.label, f.value])).collect::<Vec<_>>() });
+                        }
                     }
                 }
                 // My message's changed drafts, drawn as chips under its words
@@ -2769,6 +2811,7 @@ impl ThreadPane {
 
 impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_task_receipts(window, cx);
         // The first frame drawn with its rows, for the read's timings: once
         // this frame is on screen.
         // Its read done, not only rows showing: a reload under rows already
@@ -2802,6 +2845,7 @@ impl Render for ThreadPane {
         // file's being dragged, because selectable text under the pointer takes
         // the hover for itself, and a drop on a reply then went nowhere.
         let dragging_file = cx.has_active_drag();
+        let task_drop = composer.clone();
         let thread_drop = composer.clone();
         let file_drop = composer.clone();
         let drop_layer = dragging_file.then(|| {
@@ -2818,6 +2862,14 @@ impl Render for ThreadPane {
                     s.bg(crate::style::accent(cx).opacity(0.06))
                         .border_2()
                         .border_color(crate::style::accent(cx))
+                })
+                .on_drop(move |task: &crate::task_pills::Pill, window, cx| {
+                    let at = window.mouse_position();
+                    task_drop.update(cx, |c, cx| {
+                        if c.box_under(at, cx).as_ref() == Some(&c.input) {
+                            c.take_task_drop(task, at, window, cx);
+                        }
+                    });
                 })
                 // A thread from the sidebar goes into the message as its chip.
                 .on_drop(
@@ -2929,6 +2981,12 @@ impl Render for ThreadPane {
                     }
                 }
             })
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.rows.watch.dismiss_popup() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(crate::selection_bar::watch(cx.weak_entity()))
             // Whether the left button's down, so asking which link is under
             // the pointer never lands in a click (reply_links.rs).
@@ -2973,6 +3031,9 @@ impl Render for ThreadPane {
                     entering,
                 )),
             })
+            .children(self.render_task_suggestion(cx))
+            .children(self.render_watch_fallback(cx))
+            .children(self.render_watch_popup(cx))
             // A sub-agent can't be written to: it takes its brief from the
             // agent that started it.
             // Dropping from the new-thread page, when it was started there.

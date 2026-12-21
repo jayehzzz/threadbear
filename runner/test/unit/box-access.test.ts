@@ -86,7 +86,7 @@ test("a box hears and takes its own thread's commands, never another thread's or
 
 test('every function a box key has no business with is refused, owner-only ones and all', async () => {
   const s = await setup();
-  const modules = [sync, relay, moves, boxes];
+  const modules = [sync, relay, moves, boxes, load('archive')];
   const refused: string[] = [];
   for (const fn of Object.keys(ACCESS).filter((f) => !BOX_CALLS.has(f))) {
     const mod = modules.find((m) => m[fn]);
@@ -101,7 +101,30 @@ test('every function a box key has no business with is refused, owner-only ones 
     assert.match(err.data.message, /a box's key runs its one thread/, fn);
     refused.push(fn);
   }
-  for (const fn of ['issueToken', 'addRunnerKey', 'runnersList', 'queueCommand', 'startMove', 'saveSchedule', 'setProjects', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'setPresence', 'prune', 'setCloudToken', 'mintBootToken', 'archiveBox', 'startThread', 'setRunnerService', 'runnerServices']) assert.ok(refused.includes(fn), fn);
+  for (const fn of ['issueToken', 'addRunnerKey', 'runnersList', 'queueCommand', 'startMove', 'saveSchedule', 'setProjects', 'setAccounts', 'sharedUsage', 'pools', 'memorySince', 'setPresence', 'prune', 'setCloudToken', 'mintBootToken', 'archiveBox', 'startThread', 'setRunnerService', 'runnerServices', 'textUploadUrl', 'addText', 'dropText', 'textMarks', 'allowTextUploads']) assert.ok(refused.includes(fn), fn);
+});
+
+// Which runners get the main Mac's memory (convex/sync.ts setRunnerMemoryAccess): never a box.
+test("a box's key reads and offers no memory, and a box has no memory switch", async () => {
+  const s = await setup();
+  await call(s.ctx, sync.putMemory, { key: OWNER, files: [{ path: 'global/CLAUDE.md', hash: 'a'.repeat(64), text: 'global' }] });
+  const asBox: [string, Record<string, unknown>][] = [
+    ['memorySince', { after: 0 }],
+    ['offerMemory', { runnerId: BOX_RUNNER, files: [{ path: 'memory/~/a.md', hash: 'b'.repeat(64), text: 'x' }] }],
+    ['setRunnerMemoryAccess', { runnerId: BOX_RUNNER, access: 'on' }],
+    ['setRunnerMemoryAccess', { runnerId: MINI, access: 'on' }],
+    ['listRunnerMemoryAccess', {}],
+  ];
+  for (const [fn, args] of asBox) assert.equal(await outcome(call(s.ctx, sync[fn], { key: s.boxKey, ...args })), 'forbidden', fn);
+  assert.equal(s.rows('memoryOffers').length, 0);
+
+  // The main Mac can't switch one on either: with the box key it has, and even with a runner key made for its id.
+  const setOn = () => call(s.ctx, sync.setRunnerMemoryAccess, { key: OWNER, runnerId: BOX_RUNNER, access: 'on' }).then(() => 'set', (e: { data?: { message?: string } }) => String(e.data?.message));
+  assert.match(await setOn(), /no key of its own/);
+  await s.ctx.db.insert('runnerKeys', { runnerId: BOX_RUNNER, keyHash: await sha256('tbr_for-the-box'), name: 'box', createdAt: 2 });
+  assert.match(await setOn(), /A virtual runner's box takes no shared memory/);
+  assert.deepEqual((await call(s.ctx, sync.listRunnerMemoryAccess, { key: OWNER })).map((r: { runnerId: string }) => r.runnerId), [MINI], 'nor is it listed');
+  assert.equal((s.rows('runners').find((r) => (r as unknown as { runnerId: string }).runnerId === BOX_RUNNER) as unknown as { memoryAccess?: string }).memoryAccess, undefined);
 });
 
 test("a box's moves are its own thread's only", async () => {

@@ -292,7 +292,7 @@ type Token = { kind: 'link'; url: string; label: string } | { kind: 'mention'; t
 
 // A <...> token: a link to a web page or a mail address, or a mention.
 // Anything else between angle brackets is left as written.
-export function token(inside: string): Token | undefined {
+function token(inside: string): Token | undefined {
   const bar = inside.indexOf('|');
   const target = bar < 0 ? inside : inside.slice(0, bar);
   const label = bar < 0 ? undefined : inside.slice(bar + 1);

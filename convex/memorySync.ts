@@ -8,6 +8,12 @@
 // the main Mac's agents. What a runner key's own agents save comes back as an
 // offer (sync:offerMemory) that only the owner reads, as data for the nightly
 // retro to fold in or drop, never as memory.
+//
+// Which runners read them is the owner's word too, one runner at a time (API
+// 144, `memoryAccess` on its runners row): a runner key never chosen, or
+// switched off, reads no file and offers nothing. Before, any live runner key
+// read them all, and a runner Mike had left shared memory off on held his
+// whole vault (16 Dec 2026).
 import type { MutationCtx, QueryCtx } from './_generated/server';
 
 // Plain checks with no Convex imports, so the runner's tests can hold its
@@ -22,27 +28,27 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 //   vault/<scope>/<file>.md          unified Threadbear Memory Vault files
 //                                    (API 117, memoryVault experiment).
 export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|NOTES|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
-export const MAX_MEMORY_PATH = 240;
+const MAX_MEMORY_PATH = 240;
 // Each file, as UTF-8. The biggest on the M5 was 21 KB (misc's MEMORY.md).
-export const MAX_MEMORY_FILE = 128 * 1024;
+const MAX_MEMORY_FILE = 128 * 1024;
 export const MAX_MEMORY_BATCH = 50;
 // Text in one call, so a batch's reads and writes stay well inside a
 // mutation's limits (the runner sends up to 1 MB, MEMORY_BATCH_BYTES).
 export const MAX_BATCH_BYTES = 2 * 1024 * 1024;
 // Files one answer of memorySince carries, so a first read of a few MB comes
 // in pages well under a query's limits.
-export const MEMORY_PAGE = 60;
+const MEMORY_PAGE = 60;
 // Offers a runner key may have waiting at once, and how many the owner reads
 // in one go.
 export const MAX_OFFERS_PER_RUNNER = 200;
 export const OFFER_PAGE = 20;
 const HASH = /^[0-9a-f]{64}$/;
 
-export function memoryPathOk(p: string): boolean {
+function memoryPathOk(p: string): boolean {
   return typeof p === 'string' && p.length <= MAX_MEMORY_PATH && MEMORY_PATH.test(p) && !p.includes('..');
 }
 
-export function memoryHashOk(h: string): boolean {
+function memoryHashOk(h: string): boolean {
   return typeof h === 'string' && HASH.test(h);
 }
 
@@ -118,4 +124,21 @@ export async function memoryAfter(ctx: { db: QueryCtx['db'] }, after: number): P
   const rows = page.slice(0, MEMORY_PAGE).map((r) => ({ path: r.path, hash: r.hash, text: r.text, ...(r.gone ? { gone: true as const } : {}), seq: r.seq }));
   const top = await ctx.db.query('memoryFiles').withIndex('by_seq').order('desc').first();
   return { rows, more, seq: top?.seq ?? 0 };
+}
+
+// What the main Mac has said about a runner: `on` (it gets the files), `off`
+// (it doesn't, and removes the copy it has) or `unset` (never chosen: it gets
+// nothing, and what it has stays as it is).
+export type MemoryAccess = 'on' | 'off' | 'unset';
+
+export async function findMemoryAccess(ctx: { db: QueryCtx['db'] }, runnerId: string): Promise<MemoryAccess> {
+  const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  return row?.memoryAccess ?? 'unset';
+}
+
+// Back to never chosen: a new key for a runner id may be another machine
+// under it, so it starts with nothing, as its shared logins do.
+export async function clearMemoryAccess(ctx: Db, runnerId: string): Promise<void> {
+  const row = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
+  if (row?.memoryAccess !== undefined) await ctx.db.patch('runners', row._id, { memoryAccess: undefined });
 }

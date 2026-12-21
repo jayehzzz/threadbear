@@ -147,7 +147,7 @@ export async function removeTempFilesAsync(...dirs: string[]): Promise<number> {
   return removed;
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   // 0 or less would ask about a process group, which is always there.
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -160,8 +160,8 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-// The runner's own folders (main.ts sets them at start). A sandboxed agent
-// may not read secrets/ but can read what the runner copies for it, and a
+// The runner's own folders (main.ts sets them at start). An agent below
+// Full access may not read secrets/ but can read what the runner copies for it, and a
 // path it names can be swapped for a link after any check on the name: so a
 // copy is refused when the file opened is one of the secrets, however it was
 // reached (R15, Gemini's review).
@@ -191,7 +191,15 @@ export function isRunnerSecret(st: fs.Stats): boolean {
     }
     return false;
   };
-  return guarded.secrets.some((d) => walk(d, 2));
+  return guarded.secrets.some((d) => {
+    // A legacy login token is a single file, not a secrets folder.
+    try {
+      const entry = fs.lstatSync(d, { throwIfNoEntry: false });
+      return entry?.isFile() ? entry.dev === st.dev && entry.ino === st.ino : !!entry && walk(d, 2);
+    } catch {
+      return false;
+    }
+  });
 }
 
 // Whether file (or the nearest folder of it that's there) is in the runner's

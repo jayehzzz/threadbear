@@ -287,29 +287,6 @@ pub fn tick_drawn(elapsed: Duration) -> f32 {
 
 // MARK: Picking an answer
 
-/// An answer picked on a card: its button fills with the accent from the
-/// left, the tick with it, then hops (Mike picked this from clips on 18 Nov:
-/// it's the button he presses most, and it only changed colour). The fill
-/// is over before the hop peaks, and both before a paged card moves on to
-/// its next ask (300 ms after the click). Not under Reduce Motion.
-pub const PICK_FILL: Duration = Duration::from_millis(160);
-pub const PICK_HOP_DELAY: Duration = Duration::from_millis(110);
-pub const PICK: Duration = Duration::from_millis(270);
-
-/// How much of the button is filled, 0 to 1, from its left edge.
-pub fn pick_fill(elapsed: Duration) -> f32 {
-    cubic_bezier(0.3, 0., 0.2, 1., progress(elapsed, PICK_FILL))
-}
-
-/// The button's offset (negative is up): up 3 points and back.
-pub fn pick_hop(elapsed: Duration) -> f32 {
-    Track {
-        start: 0.,
-        keys: &[(0.06, -3.), (0.09, 0.)],
-    }
-    .at(elapsed.saturating_sub(PICK_HOP_DELAY).as_secs_f32())
-}
-
 /// A row's circle ticked (an answer in a list of rows, a follow-up on the
 /// done card): its ring pops, a little over its size and back, as the tick
 /// draws itself in.
@@ -825,14 +802,8 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_answer_fills_then_hops_before_the_card_moves_on() {
-        assert_eq!(pick_fill(Duration::ZERO), 0.);
-        assert_eq!(pick_fill(PICK_FILL), 1.);
-        assert_eq!(pick_hop(PICK_HOP_DELAY), 0.);
-        assert!((pick_hop(PICK_HOP_DELAY + Duration::from_millis(60)) + 3.).abs() < 1e-3);
-        assert_eq!(pick_hop(PICK), 0.);
-        // The card pages on 300 ms after the click.
-        assert!(PICK < Duration::from_millis(300));
+    fn a_picked_answer_ticks_before_the_card_moves_on() {
+        assert!(TICK_POP < Duration::from_millis(300));
         let (scale, drawn) = tick_pop(Duration::ZERO);
         assert!(scale < 0.6 && drawn == 0.);
         assert!((0..24).any(|i| tick_pop(Duration::from_millis(i * 10)).0 > 1.1));

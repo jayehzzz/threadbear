@@ -12,7 +12,7 @@ import { APP_STAGED_REASON } from '../../src/reinstall.ts';
 import { LAND_TIMES_FILE } from '../../src/land-queue.ts';
 import { currentLink, readState, statePath, type ReleaseJson } from '../../src/release.ts';
 import { Restarter, restartPath } from '../../src/restart.ts';
-import { noFileWatches, patiently } from '../helpers/patience.ts';
+import { noFileWatches, PATIENCE_MS, patiently } from '../helpers/patience.ts';
 
 const running = { id: 'r1', tree: 'a+b+c+d' };
 const none = { pendingRestart: false, crashedTrees: new Set<string>() };
@@ -649,18 +649,29 @@ test('watchMainRef hears a commit on main, from a worktree too', async (t) => {
   const { repo, commit } = makeRepo();
   let heard = 0;
   const stop = watchMainRef(repo, () => heard++);
+  // A Mac's FSEvents stream can start a moment after fs.watch returns, and
+  // on a loaded CI runner a change made in that moment went unheard for the
+  // whole minute (macos-26, 15 Dec). So the change is made again every few
+  // seconds until one is heard: a watch that never works still fails.
+  const untilHeard = async (change: (n: number) => void) => {
+    const end = Date.now() + PATIENCE_MS;
+    for (let n = 0; heard === 0 && Date.now() < end; n++) {
+      change(n);
+      await patiently(() => heard > 0, 20, 3000);
+    }
+  };
   try {
-    commit('second', 'notes.md', 'hello');
-    await patiently(() => heard > 0);
+    await untilHeard((n) => commit(`second ${n}`, 'notes.md', `hello ${n}`));
     assert.ok(heard > 0, 'a commit in the checkout');
     const wt = path.join(tmpDir('tb-update-wt-'), 'wt');
     const added = spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', wt], { encoding: 'utf8' });
     assert.equal(added.status, 0, `${added.stdout}${added.stderr}${added.error ?? ''}`);
     heard = 0;
     const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' };
-    spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', 'from a worktree'], { env });
-    spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
-    await patiently(() => heard > 0);
+    await untilHeard((n) => {
+      spawnSync('git', ['-C', wt, 'commit', '-q', '--allow-empty', '-m', `from a worktree ${n}`], { env });
+      spawnSync('git', ['-C', wt, 'update-ref', 'refs/heads/main', 'HEAD'], { env });
+    });
     assert.ok(heard > 0, 'main moved from a worktree');
   } finally {
     stop();
@@ -763,6 +774,35 @@ test('the backend is deployed at main before the runner is built, once per commi
   // The same commit again: the backend isn't asked a second time.
   await h.u.check();
   assert.deepEqual(h.backendDeploys, ['c2']);
+});
+
+test('a failed migration status read holds the runner and retries the same commit on the next check', async () => {
+  const h = harness({}, { deployBackend: undefined });
+  const script = path.join(updateDir(h.home), 'src', 'runner', 'scripts', 'deploy-backend.mjs');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, 'console.error("migration status timed out"); process.exitCode = 74;');
+  h.u.start();
+  await h.u.check();
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 0);
+  assert.match(h.u.status().reason ?? '', /Retrying at the next check/);
+  fs.writeFileSync(script, 'process.exitCode = 0;');
+  await h.u.check();
+  assert.equal(h.deploys, 1);
+});
+
+test('repeated migration status failures eventually report the problem once', async () => {
+  let attempts = 0;
+  const h = harness({}, { deployBackend: async () => {
+    attempts++;
+    return { ok: false, error: 'migration status timed out', retryable: true };
+  } });
+  h.u.start();
+  for (let i = 0; i < 4; i++) await h.u.check();
+  assert.equal(attempts, 3);
+  assert.equal(h.deploys, 0);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0], /migration status timed out/);
 });
 
 test('a failed backend deploy holds the runner back until main changes', async () => {

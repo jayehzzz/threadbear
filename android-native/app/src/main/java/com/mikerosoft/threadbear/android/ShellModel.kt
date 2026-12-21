@@ -1,6 +1,11 @@
 package com.mikerosoft.threadbear.android
 
 import android.content.Context
+import com.mikerosoft.threadbear.kit.StartDelivery
+import com.mikerosoft.threadbear.kit.TransportError
+import java.util.UUID
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.CommandStatus
@@ -193,6 +198,101 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     /** Each start's screen as it was, by its command id, for trying again. */
     private val drafts = HashMap<String, NewThreadDraft>()
 
+    private val store = StartStore(context)
+    val cachedTargets = MutableStateFlow<List<PhoneRunner>>(emptyList())
+    var hasStartStore = false
+        private set
+
+    fun restoreStarts(url: String, token: String) {
+        try {
+            val (targets, rows) = store.load(url, token)
+            hasStartStore = true
+            cachedTargets.value = targets
+            starting.value = rows
+            for (row in rows.asReversed()) {
+                val settings = row.settings
+                drafts[row.id] = NewThreadDraft(row.message, emptyList(), row.runnerId,
+                    settings.model, settings.effort, settings.poolId, settings.accountId, settings.provider)
+                when (val delivery = row.delivery) {
+                    is StartDelivery.Accepted -> watchStarting(row.id, delivery.commandId)
+                    is StartDelivery.Failed -> Unit
+                    else -> submitStart(row.id)
+                }
+            }
+        } catch (e: Exception) { app.report(e) }
+    }
+
+    fun rememberTargets(runners: List<PhoneRunner>) {
+        if (!hasStartStore || app.apiVersion == 0) return
+        val targets = if (app.apiVersion < 142) emptyList() else runners.map {
+            PhoneRunner(it.runnerId, it.name, lastSeenAt = Instant.EPOCH, main = it.main)
+        }
+        if (targets != cachedTargets.value) {
+            cachedTargets.value = targets
+            persistStarts()
+        }
+    }
+
+    private fun persistStarts() {
+        if (!hasStartStore) return
+        try { store.save(cachedTargets.value, starting.value) } catch (e: Exception) { app.report(e) }
+    }
+
+    fun queueText(message: String, draft: NewThreadDraft) {
+        check(hasStartStore) { "Can't save this chat on the phone." }
+        val id = UUID.randomUUID().toString()
+        val row = StartingThread(id, message, draft.runnerId, startedAt = Instant.now(),
+            delivery = StartDelivery.Local, settings = draft.settings)
+        val rows = listOf(row) + starting.value
+        store.save(cachedTargets.value, rows)
+        drafts[id] = draft
+        latestStart = id
+        starting.value = rows
+        submitStart(id)
+    }
+
+    private fun submitStart(id: String) {
+        startingJobs[id] = scope.launch {
+            app.backend.collectLatest { b ->
+                if (b == null) return@collectLatest
+                var delayMs = 1000L
+                while (true) {
+                    b.connected.first { it }
+                    val row = starting.value.firstOrNull { it.id == id } ?: return@collectLatest
+                    val attempt = row.delivery.beginSubmission(id, Instant.now()) ?: return@collectLatest
+                    try {
+                        if (row.delivery != attempt) {
+                            val rows = starting.value.map { if (it.id == id) it.copy(delivery = attempt) else it }
+                            store.save(cachedTargets.value, rows)
+                            starting.value = rows
+                        }
+                        val command = b.create(row.message, row.runnerId, null, emptyList(), row.settings, startKey = attempt.key)
+                        coroutineContext.ensureActive()
+                        if (b !== app.backend.value || !drafts.containsKey(id)) return@collectLatest
+                        starting.update { rows -> rows.map { if (it.id == id) it.copy(delivery = StartDelivery.Accepted(command)) else it } }
+                        persistStarts()
+                        watchStarting(id, command)
+                        return@collectLatest
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: TransportError.Network) {
+                        delay(delayMs)
+                        delayMs = (delayMs * 2).coerceAtMost(30_000L)
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        if (b !== app.backend.value || !drafts.containsKey(id)) return@collectLatest
+                        val note = e.message ?: "Could not queue this chat."
+                        starting.update { rows -> rows.map { if (it.id == id) it.copy(failed = note, delivery = StartDelivery.Failed(note)) else it } }
+                        persistStarts()
+                        app.report(e)
+                        startingJobs.remove(id)?.cancel()
+                        return@collectLatest
+                    }
+                }
+            }
+        }
+    }
+
     /** Call once phone:create has answered with its command id; New thread can close then. */
     fun started(commandId: String, message: String, runnerId: String? = null, photos: Int = 0, draft: NewThreadDraft? = null) {
         draft?.let { drafts[commandId] = it }
@@ -207,6 +307,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         val removed = drafts.remove(id)
         if (!keepFiles) removed?.photos?.forEach { it.deleteLocalFile() }
         starting.update { list -> list.filter { it.id != id } }
+        persistStarts()
     }
 
     /** A failed one back in New thread as it was. */
@@ -217,7 +318,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         retryDraft.value = draft
     }
 
-    private fun watchStarting(id: String) {
+    private fun watchStarting(id: String, command: String = id) {
         startingJobs[id]?.cancel()
         startingJobs[id] = scope.launch {
             try {
@@ -225,7 +326,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
                     if (b == null) return@collectLatest
                     while (true) {
                         try {
-                            b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
+                            b.command(command).collect { status -> if (startingChanged(id, status)) throw Done() }
                             // The subscription ended: the command's gone.
                             startingChanged(id, null)
                             throw Done()
@@ -252,6 +353,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         return when (val o = StartingThread.outcome(status)) {
             is StartingThread.Outcome.Started -> {
                 starting.update { list -> list.filter { it.id != id } }
+                persistStarts()
                 startingJobs.remove(id)
                 drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) {
@@ -261,7 +363,8 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
                 true
             }
             is StartingThread.Outcome.Failed -> {
-                starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note) else it } }
+                starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note, delivery = StartDelivery.Failed(o.note)) else it } }
+                persistStarts()
                 startingJobs.remove(id)
                 // The backend deleted its copies with the failed command: a retry uploads them again.
                 drafts[id]?.photos?.forEach { if (it.isVideo) it.attachVideo(null) else it.attach(null) }
@@ -269,6 +372,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
             }
             StartingThread.Outcome.Gone -> {
                 starting.update { list -> list.filter { it.id != id } }
+                persistStarts()
                 startingJobs.remove(id)
                 drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 true
@@ -343,6 +447,11 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
 
     /** Unpaired: nothing of the last server's is kept. */
     fun clear() {
+        store.clear()
+        hasStartStore = false
+        cachedTargets.value = emptyList()
+        latestStart = null
+        justStarted.value = null
         startingJobs.values.forEach { it.cancel() }
         startingJobs.clear()
         starting.value = emptyList()

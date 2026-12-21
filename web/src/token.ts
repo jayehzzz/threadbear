@@ -112,7 +112,7 @@ export async function answerPendingSignIn(swap: boolean): Promise<void> {
 }
 
 /** Trades the code for this browser's token (tokens:claim), and keeps it. */
-export async function claimSignIn(claim: (code: string) => Promise<{ token: string }>, code: string, refused: (e: unknown) => boolean, opts?: SignInOptions): Promise<void> {
+async function claimSignIn(claim: (code: string) => Promise<{ token: string }>, code: string, refused: (e: unknown) => boolean, opts?: SignInOptions): Promise<void> {
   claiming = true;
   listeners.forEach((l) => l());
   let redirectTo: string | undefined;

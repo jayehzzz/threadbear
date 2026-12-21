@@ -150,3 +150,70 @@ model:
 npm run eval:recipes -- show-a-few-options
 npm run eval:recipes -- show-a-few-options --provider claude --model sonnet
 ```
+
+### Does the recipe change anything?
+
+For a paired comparison, run these from `runner/`. The first command only
+lists coverage. The others use your signed-in Codex CLI.
+
+```sh
+bash evals/recipes/clean.sh --list
+bash evals/recipes/clean.sh --runs 3 preview-before-coding dictation small-calls
+bash evals/recipes/clean.sh --runs 3
+```
+
+Each round uses two fresh calls per recipe on the same invented situations.
+One gets the task alone and one also gets the Habit or Each run text.
+Email watcher uses the mail sorter's actual prompt and parser, compared with
+a short routing task. The three draft habits live only in the eval. Built-ins
+are read from source, without local overrides. Add a case where the recipe
+helps and a control where it should stay quiet in `evals/recipes/cases.ts`
+for each new recipe. Keep expected answers out of the task.
+
+A win means only the run with the instructions got the decision right.
+Check losses and cases both missed before interpreting totals. A tie can
+mean that the model already knows what to do. Cases share a call within
+each recipe, so repeated decisions aren't independent samples. These are
+simulated decisions. They don't test setup, scheduling, actual tool use,
+draft quality or whether a person found the result useful.
+
+The default model is `gpt-6-luna`. Use `--model` to choose another.
+The command prints the path to a JSONL file with inputs, answers and scores
+for each complete pair. Pass `--out /absolute/new/file.jsonl` to keep it
+elsewhere. Incomplete pairs make the command fail. Retry a missing pair
+with its original order using e.g. `--from 2 daily-brief` for round two.
+On macOS the script hides
+personal Codex instructions from both calls. Elsewhere use a login without
+global AGENTS files. The model calls never run as part of a landing.
+
+### Scheduled comparisons
+
+To watch the built-in recipes and three drafts, use a Threadbear schedule
+check from the main checkout. The example uses the Mac's Codex login and
+a private directory outside the checkout. Give the check 300 seconds and
+run it every five minutes. It prints a message only for a score drop or
+a problem running the comparison.
+
+```sh
+cd runner && taskpolicy -b node evals/recipes/check.ts "$HOME/Library/Caches/Threadbear/recipe-eval"
+```
+
+The first check records the models available on codex-main. The reference
+model (gpt-6-luna) runs on first use, each calendar month and after changes
+to a recipe's effective instructions or test cases. A newly listed Codex
+model that supports low effort runs the same pairs once. Each tick runs
+at most one pair, saving progress between ticks. Three complete pairs make
+one score. A full pass over 13 recipes uses 78 Codex calls before retries.
+
+The folder holds the raw answers, history.md and state.json. A lower score
+with the recipe, or fewer correct controls, triggers an alert. For edits
+we compare the reference model with its previous score on the same test.
+For a new model we compare with the reference and the last tested model
+on identical instructions and questions. We rerun the previous model when
+an edit has made its last result incomparable and the model is still available. Changing a question or the grader
+starts a fresh baseline. An incomplete pair retries separately and never
+scores as a miss. After three failures the check reports the problem, skips that comparison
+for a new model and retries a failed reference pair the next day. A missing reference model pauses comparisons.
+
+This schedule is opt-in. It uses the paired decision cases above. The
+separate open-ended evals.json prompts remain available on demand.

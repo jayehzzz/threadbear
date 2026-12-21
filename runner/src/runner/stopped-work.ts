@@ -34,7 +34,7 @@ export const stoppedWorkPart = {
   tellOneStoppedWork(this: Runner, st: ThreadState): void {
     const { rec } = st;
     const stopped = rec.stoppedWork;
-    if (!stopped || this.coordinators?.dispatchRefusal(rec.id)) return;
+    if (!stopped) return;
     delete rec.stoppedWork;
     this.markDirty(st);
     // Put away since: its next message would bring it back, and the note
@@ -78,7 +78,7 @@ export const stoppedWorkPart = {
       if (threadId && st.rec.id !== threadId) continue;
       const { rec, rt } = st;
       const stopped = rec.stoppedMidTurn;
-      if (!stopped || this.coordinators?.dispatchRefusal(rec.id)) continue;
+      if (!stopped) continue;
       if (typeof stopped !== 'object' || typeof stopped.at !== 'string') {
         delete rec.stoppedMidTurn;
         this.markDirty(st);

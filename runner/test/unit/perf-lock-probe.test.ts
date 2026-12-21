@@ -21,7 +21,7 @@ const STRAY_PROBE_CHILD = `if (!-e "$ENV{HOME}/stray-probe-child") { my $s = for
 // cleanup knows of nothing still running; after that it answers for lsof
 // itself, listing only cleanup's own descriptor, so a slow lsof on a busy
 // machine can't add failures of its own.
-type ProbeFailure = 'stderr' | 'timeout' | 'closed-pipes' | 'empty';
+type ProbeFailure = 'stderr' | 'timeout' | 'closed-pipes' | 'empty' | 'slow';
 function probedLock(home: string, failure: ProbeFailure, { stray = false } = {}) {
   const scripts = path.join(home, 'helpers');
   fs.mkdirSync(scripts);
@@ -50,7 +50,7 @@ function probedLock(home: string, failure: ProbeFailure, { stray = false } = {})
     if (-e "$ENV{HOME}/blocked-probe" && ${TEST_ALIVE}) {
       if (open(my $n, '>>', "$ENV{HOME}/probe-failures")) { print {$n} "x\\n"; close $n; }
       ${stray ? STRAY_PROBE_CHILD : ''}
-      ${failure === 'stderr' ? 'print STDERR "unavailable\\n"; exit 2;' : failure === 'empty' ? 'exit 0;' : `${failure === 'closed-pipes' ? 'close STDOUT; close STDERR;' : ''} sleep 1 while ${TEST_ALIVE};`}
+      ${failure === 'stderr' ? 'print STDERR "unavailable\\n"; exit 2;' : failure === 'empty' ? 'exit 0;' : failure === 'slow' ? 'select(undef, undef, undef, 2.5); my ($state) = glob("$ENV{HOME}/.cache/threadbear-check/perf-children-*.reaping/state"); my @st = stat($state // ""); if (@st) { printf "p%d\\nf197\\nD0x%x\\ni%d\\n", getppid(), $st[0], $st[1]; exit 0; } exit 1;' : `${failure === 'closed-pipes' ? 'close STDOUT; close STDERR;' : ''} sleep 1 while ${TEST_ALIVE};`}
     }
     exec '/usr/sbin/lsof', @ARGV;
   `, { mode: 0o755 });
@@ -179,4 +179,15 @@ test('a brief probe failure past the give-up limit still finishes cleanly', { sk
   const state = spawnSync('/bin/ps', ['-p', child, '-o', 'stat='], { encoding: 'utf8' }).stdout.trim();
   assert.ok(!state || state.startsWith('Z'), 'the child outlived cleanup');
   assert.ok(!fs.existsSync(path.join(h.home, 'fail-few')), 'the probe never failed three times');
+});
+
+test('a slow descriptor probe doubles its timeout on the next try instead of timing out for 30 s', { skip: process.platform !== 'darwin' }, async (t) => {
+  const h = host(t);
+  const program = probedLock(h.home, 'slow');
+  fs.writeFileSync(path.join(h.home, 'blocked-probe'), '');
+  const first = h.run(['true'], {}, undefined, false, program);
+  assert.equal(await within(first.done, 'cleanup with a slow probe never finished'), 0, first.output);
+  const calls = fs.readFileSync(path.join(h.home, 'probe-failures'), 'utf8').trim().split('\n').length;
+  // Pass 0 hits the 2 s limit (1), then two quiet scans finish under the doubled limit.
+  assert.ok(calls >= 3 && calls <= 6, `expected adaptive probe timeout to finish in a few tries, got ${calls}`);
 });

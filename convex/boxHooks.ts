@@ -24,7 +24,7 @@ const ARCHIVED: readonly string[] = ['gone', 'shelved', 'archiving'];
 
 // Long enough for the box's runner to finish the command that archived its
 // thread before its key stops working.
-export const ARCHIVE_GRACE_MS = 60_000;
+const ARCHIVE_GRACE_MS = 60_000;
 
 /**
  * A command was queued for `runnerId` (machines.ts queued, both insert
@@ -92,7 +92,7 @@ function endsWait(kind: string, args: unknown): boolean {
   return kind === 'update' && (args as { archive?: unknown } | null)?.archive === true;
 }
 
-export function wakesArchived(kind: string, args: unknown): boolean {
+function wakesArchived(kind: string, args: unknown): boolean {
   if (kind === 'update') return (args as { unarchive?: unknown } | null)?.unarchive === true;
   return ['send', 'respond', 'press', 'move'].includes(kind);
 }

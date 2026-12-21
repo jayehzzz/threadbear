@@ -12,7 +12,7 @@ import { untrustedGit } from './safe-git.ts';
 import { checkMoveGitBundle, checkMoveGitTree } from './move-git-budget.ts';
 
 // A full SHA-1 or SHA-256 commit id.
-export function isObjectId(v: unknown): v is string {
+function isObjectId(v: unknown): v is string {
   return typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 }
 
@@ -138,7 +138,8 @@ export function cloneableUrl(url: string): boolean {
 /** Clones `url` to `to` (a folder that isn't there yet), as untrustedGit does. */
 export async function cloneRepo(url: string, to: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!cloneableUrl(url)) return { ok: false, reason: `Threadbear only clones a moving thread's repo from an https or ssh address, not ${JSON.stringify(url.slice(0, 200))}.` };
-  const r = await untrustedGit(path.dirname(to), ['clone', '--quiet', '--no-recurse-submodules', '--', url, to], { network: 'remote' });
+  // untrustedGit supplies --no-recurse-submodules itself on every clone.
+  const r = await untrustedGit(path.dirname(to), ['clone', '--quiet', '--', url, to], { network: 'remote' });
   return r.ok ? { ok: true } : { ok: false, reason: `Couldn't clone ${url} to ${to}: ${why(r)}` };
 }
 

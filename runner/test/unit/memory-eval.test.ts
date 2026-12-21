@@ -23,8 +23,17 @@ function row(key: string, passed: boolean, error?: string): Row {
 
 test('the isolation and write-gate checks pass on the real vault', () => {
   const rows = contractRows(tmpDir('memory-eval-'));
-  assert.equal(rows.length, 6);
+  assert.equal(rows.length, 7);
   for (const r of rows) assert.ok(r.passed, `${r.key}: ${r.why}`);
+  // The long-index cases: the newest entry whole, an old one at least by name.
+  const inBrief = rows.filter((r) => r.caseId.endsWith('_in_brief'));
+  assert.deepEqual(inBrief.map((r) => [r.details.whole, r.details.named]), [[true, false], [false, true]]);
+  // The merge pass, handed a plan that folds and prunes what it mustn't: three topics become one and nothing is lost.
+  const lossless = rows.find((r) => r.caseId === 'M01_merge_same_subject_lossless')!;
+  assert.equal(lossless.passed, true, lossless.why);
+  // The requirement it also tried to fold in stays its own topic.
+  assert.deepEqual(lossless.details.folded, ['pool-model-fallback-default', 'fallback-next-best-model', 'check-host-exit-69', 'model-picker-layout']);
+  assert.deepEqual(lossless.details.pruned, []);
 });
 
 test('a first run is a full one with the no-vault baseline', () => {
@@ -129,7 +138,7 @@ test('a lab whose cases mostly could not run is a harness problem', () => {
 
 test('the fingerprint covers the vault code and the eval', () => {
   const names = codeFiles().map((f) => path.basename(f));
-  for (const f of ['memory-vault.ts', 'vault-rules.ts', 'dream-prompt.ts', 'eval-memory.ts', 'cases.json', 'fixture.json']) assert.ok(names.includes(f), f);
+  for (const f of ['memory-vault.ts', 'vault-rules.ts', 'dream-prompt.ts', 'dream-merge.ts', 'eval-memory.ts', 'cases.json', 'fixture.json']) assert.ok(names.includes(f), f);
 });
 
 test('reads outside the sandbox are caught, inside ones are not', { skip: process.platform === 'win32' && 'the eval runs on Mac and Linux: it reads POSIX shell commands and paths' }, () => {
@@ -177,7 +186,7 @@ test('the CLIs’ event streams are read for text, files opened and usage', () =
 test('verdicts, Dreamer answers and config values are read leniently', () => {
   assert.deepEqual(parseVerdict('Sure.\n{"pass": false, "why": "no link"}'), { pass: false, why: 'no link' });
   assert.equal(parseVerdict('{"pass": "yes"}'), undefined);
-  assert.deepEqual(parseDream('{"writes": {"global/topics/a.md": "x", "bad": 3}, "prune": ["p", 2]}'), { writes: { 'global/topics/a.md': 'x' }, proposals: {}, prune: ['p'] });
+  assert.deepEqual(parseDream('{"writes": {"global/topics/a.md": "x", "bad": 3}, "prune": ["p", 2]}'), { writes: { 'global/topics/a.md': 'x' }, append: {}, proposals: {}, prune: ['p'] });
   assert.equal(tomlTop('model = "gpt-6.1-sol"\nmodel_reasoning_effort = "high"\n[profiles.x]\nmodel = "other"\n', 'model'), 'gpt-6.1-sol');
   assert.equal(tomlTop('[a]\nmodel = "x"\n', 'model'), undefined);
 });

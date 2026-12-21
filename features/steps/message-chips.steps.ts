@@ -81,3 +81,7 @@ Then('my message {string} shows the link {string}', async function (this: Thread
     assert.fail(`${(error as Error).message.split('\n')[0]}; its links were ${JSON.stringify(seen)}`);
   }
 });
+
+Then('my message {string} wraps over several lines', async function (this: ThreadbearWorld, words: string) {
+  await this.until('a message taller than a chip and a single text line', (d) => (mine(d, words)?.height ?? 0) > 130);
+});

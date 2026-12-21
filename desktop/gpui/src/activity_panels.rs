@@ -1,5 +1,6 @@
-// What the activity bar's own panels share (runners_panel.rs, updates_panel.rs,
-// connectors_panel.rs): the view each sits in, which draws only when the app
+// What the activity bar's own panels share (updates_panel.rs, setup_panel.rs,
+// and the cards Settings draws from runners_panel.rs and connectors_panel.rs):
+// the view each sits in, which draws only when the app
 // changes, as the Threads panel's does, and hears when its panel comes on show
 // or goes, for the panels that ask the runner while they're open (the Swift
 // views' `.task` and `.onAppear`); and the small controls they're made of, the
@@ -8,7 +9,6 @@ use crate::app::Threadbear;
 use crate::highlights::tipped;
 use crate::spinner::Spinner;
 use crate::{icons, shell, style};
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -92,10 +92,8 @@ impl Threadbear {
         }
         let (app, dock) = (cx.entity(), self.dock.clone());
         let slot = match panel {
-            shell::RUNNERS => &mut self.runners_panel.view,
-            shell::UPDATES => &mut self.updates_panel.view,
             shell::SETUP => &mut self.setup.view,
-            _ => &mut self.connectors_panel.view,
+            _ => &mut self.updates_panel.view,
         };
         let view = slot
             .get_or_insert_with(|| cx.new(|cx| PanelView::new(&app, &dock, panel, cx)))
@@ -112,10 +110,8 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match panel {
-            shell::RUNNERS => self.render_runners_panel(window, cx),
-            shell::UPDATES => self.render_updates_panel(window, cx),
             shell::SETUP => self.render_setup_panel(cx),
-            _ => self.render_connectors_panel(window, cx),
+            _ => self.render_updates_panel(window, cx),
         }
     }
 
@@ -126,11 +122,8 @@ impl Threadbear {
         showing: bool,
         cx: &mut Context<Self>,
     ) {
-        match panel {
-            shell::RUNNERS => self.runners_panel_shown(showing, cx),
-            shell::CONNECTORS if showing => self.refresh_connectors(false, cx),
-            shell::SETUP if showing => self.load_setup_devices(cx),
-            _ => {}
+        if panel == shell::SETUP && showing {
+            self.load_setup_devices(cx);
         }
     }
 
@@ -442,100 +435,6 @@ pub(crate) fn text_button(
         })
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| on_click(this, window, cx)))
         .into_any_element()
-}
-
-/// The ⓘ: says what the panel shows in a popover under it, a paragraph a
-/// line, 280 points wide (`RunnersAbout`, `ConnectorsAbout`). Words in
-/// backticks are drawn as code, as SwiftUI's Markdown draws them.
-pub(crate) fn about_button(
-    id: &'static str,
-    paragraphs: Vec<String>,
-    footnote: Option<String>,
-    cx: &App,
-) -> AnyElement {
-    let secondary = style::secondary_text(cx);
-    let fg = style::label_text(cx);
-    Popover::new(ElementId::Name(id.into()))
-        .anchor(Anchor::TopRight)
-        .trigger(AboutTrigger {
-            id,
-            color: secondary,
-        })
-        .content(move |_, _, cx| {
-            let mono = cx.theme().mono_font_family.clone();
-            v_flex()
-                .w(px(280.))
-                .p(px(2.))
-                .gap(px(8.))
-                .text_size(px(12.))
-                .line_height(px(style::natural_line(12.)))
-                .text_color(fg)
-                .children(paragraphs.iter().map(|p| code_runs(p, mono.clone())))
-                .children(
-                    footnote
-                        .clone()
-                        .map(|f| div().text_color(secondary).child(f)),
-                )
-        })
-        .into_any_element()
-}
-
-/// A paragraph with its `code` drawn in the monospaced font.
-fn code_runs(text: &str, mono: SharedString) -> AnyElement {
-    if !text.contains('`') {
-        return div().child(text.to_owned()).into_any_element();
-    }
-    let mut row = div().flex().flex_wrap();
-    for (i, piece) in text.split('`').enumerate() {
-        if piece.is_empty() {
-            continue;
-        }
-        // Each word its own piece, so the paragraph still wraps between words.
-        for word in piece.split_inclusive(' ') {
-            let el = div().whitespace_nowrap().child(word.replace(' ', "\u{a0}"));
-            row = row.child(if i % 2 == 1 {
-                el.font_family(mono.clone())
-            } else {
-                el
-            });
-        }
-    }
-    row.into_any_element()
-}
-
-#[derive(IntoElement)]
-struct AboutTrigger {
-    id: &'static str,
-    color: Hsla,
-}
-
-impl gpui_kit::component::Selectable for AboutTrigger {
-    fn selected(self, _: bool) -> Self {
-        self
-    }
-    fn is_selected(&self) -> bool {
-        false
-    }
-}
-
-impl RenderOnce for AboutTrigger {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let fg = style::label_text(cx);
-        tipped(
-            div()
-                .id(SharedString::from(format!("{}-button", self.id)))
-                .flex_none()
-                .size(px(14.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(self.color)
-                .hover(move |s| s.text_color(fg)),
-            "What this panel shows",
-        )
-        .child(icons::symbol("info.circle").with_size(px(11.)))
-    }
 }
 
 /// A small dot in a line's leading gutter (a runner's state, a service's).

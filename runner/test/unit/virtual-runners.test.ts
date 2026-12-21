@@ -12,8 +12,10 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Account } from '../../src/protocol.ts';
 import type { Logger } from '../../src/log.ts';
-import { TOKEN_FILE, onYearToken } from '../../src/year-token.ts';
+import { TOKEN_FILE, onYearToken, useYearTokenHome } from '../../src/year-token.ts';
 import { boxOrigin, repoOf, runTokenHelper, VirtualRunners, type VirtualRunnerDeps } from '../../src/virtual-runners.ts';
+
+useYearTokenHome({ home: tmp('tb-virtual-home-') });
 
 const TOKEN = `sk-ant-oat01-${'Ab1_-'.repeat(19)}xyz`;
 

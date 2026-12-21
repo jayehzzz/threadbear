@@ -58,7 +58,7 @@ export const TOOL_GUIDANCE =
   // Before, not after: Codex's final answer ends its turn (needs.ts).
   'End every turn by calling end_turn as your last tool call, just before your final answer, with a short summary of what you did (the user reads it first) and anything they have to do.';
 // With one reply (needs.ts), the final answer after end_turn is the reply.
-export const ONE_REPLY_TOOL_GUIDANCE =
+const ONE_REPLY_TOOL_GUIDANCE =
   GUIDANCE_HEAD +
   'End every turn by calling end_turn as your last tool call, then writing your reply as your final answer: it is the only text the user sees from the turn.';
 

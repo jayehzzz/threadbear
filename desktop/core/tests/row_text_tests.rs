@@ -1861,6 +1861,12 @@ fn testSchedulesAndOtherThreadsFoldToTheirGist() {
     let inline =
         scheduled("[Scheduled: \"T\", Every hour]\nBrief.\n\nIts check found this: the news");
     assert_eq!(inline.gist(), "the news", "a check's words on its own line");
+    // 18 Dec 2026: a PR watch printed its fields tab-separated, and the
+    // folded line drew them as wide gaps ending in a commit's whole hash.
+    let fields = scheduled(
+        "[Scheduled: \"Watch docs PR\", Every 30 minutes]\nLook again.\n\nIts check found this:\n\n```\nPR #65178 changed: OPEN\t2\t2\t893d05f92c81ec8bd996c5aa\n```",
+    );
+    assert_eq!(fields.gist(), "PR #65178 changed: OPEN");
     let plain =
         scheduled("[Scheduled: \"T\", Every hour]\n**Check** the `doorbell` is live. Then report.");
     assert_eq!(plain.gist(), "Check the doorbell is live.");
@@ -1893,4 +1899,35 @@ fn testSchedulesAndOtherThreadsFoldToTheirGist() {
     };
     assert!(!runner.folds());
     assert!(!UserMessage::new("Mike's own words").folds());
+}
+
+/// The folded line's words against the cases the phones and the website run
+/// too (shared/cases/folded-gist.json).
+#[test]
+fn folded_gists_match_the_shared_cases() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../shared/cases/folded-gist.json"
+    );
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cases = file["cases"].as_array().unwrap();
+    assert!(cases.len() >= 5);
+    for case in cases
+        .iter()
+        .filter(|c| c["differs"].get("desktop").is_none())
+    {
+        let input = &case["input"];
+        let message = UserMessage {
+            origin: input["origin"].as_str().map(str::to_owned),
+            ..UserMessage::new(input["text"].as_str().unwrap())
+        };
+        assert!(message.folds(), "{}", case["name"]);
+        assert_eq!(
+            message.gist(),
+            case["expect"].as_str().unwrap(),
+            "{}",
+            case["name"]
+        );
+    }
 }

@@ -12,6 +12,34 @@ import { recording } from '../tools/real-screen.ts';
 
 const sample = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../support/sample.png');
 
+const logo = path.join(path.dirname(sample), 'logo.svg');
+
+When('I drop the SVG logo into the composer', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'drop', path: logo, x: 650, y: 300 });
+});
+
+Then('my message includes the SVG path and its picture', async function (this: ThreadbearWorld) {
+  await this.until('the source and picture together', (d) => d.transcript.rows.some((r) =>
+    r.kind === 'user' && r.text.includes(logo) && r.chips?.includes('picture: Picture 1')));
+});
+
+Then('the composer contains only the SVG path', async function (this: ThreadbearWorld) {
+  await this.until('the SVG path alone', (d) => d.composer.text.trim() === '`' + logo + '`' && d.composer.images === 0);
+});
+
+const unreadable = path.join(path.dirname(sample), 'missing-logo.svg');
+
+When('I drop an unreadable SVG into the composer', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'drop', path: unreadable, x: 650, y: 300 });
+});
+
+Then('I can send the SVG path without a preview', async function (this: ThreadbearWorld) {
+  await this.until('the preview error', (d) => Boolean(d.transcript.error?.includes('SVG preview')));
+  await this.app.do({ cmd: 'return' });
+  await this.until('only the SVG path', (d) => d.transcript.rows.some((r) =>
+    r.kind === 'user' && r.text.trim() === '`' + unreadable + '`' && !r.chips?.some((c) => c.startsWith('picture:'))));
+});
+
 When('I open Attach images or Markdown from the composer', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'click', tip: 'Attach images or Markdown, change the folder or schedule the message' });
   await this.app.do({ cmd: 'click', tip: 'Attach images or Markdown…' });
@@ -39,8 +67,18 @@ async function drop(world: ThreadbearWorld, kind: string, picture: string, vanis
   await world.app.do({ cmd: 'picture-drop', phase: 2, ...(vanish ? { vanish: picture } : {}) });
 }
 
+When('I drop a temporary SVG and its source disappears', async function (this: ThreadbearWorld) {
+  const folder = fs.mkdtempSync(path.join(this.app.getAppTempDir(), 'threadbear-logo-'));
+  const temp = path.join(folder, 'logo.svg');
+  fs.copyFileSync(logo, temp);
+  try {
+    await drop(this, 'file', temp, true);
+    await this.until('temporary source removed', () => !fs.existsSync(temp));
+  } finally { fs.rmSync(folder, { recursive: true, force: true }); }
+});
+
 When('I drop a temporary screenshot and its source disappears', async function (this: ThreadbearWorld) {
-  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-screenshot-'));
+  const folder = fs.mkdtempSync(path.join(this.app.getAppTempDir(), 'threadbear-screenshot-'));
   const screenshot = path.join(folder, 'Screenshot.png');
   fs.copyFileSync(sample, screenshot);
   try {

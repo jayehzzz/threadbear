@@ -1,11 +1,12 @@
 // A project's inline brief in a normal thread's Highlights: its heading (icon,
-// title, folded summary, Coordinator jump and ⓘ membership popover), its live
-// state, open questions and tasks (coordinator tasks/decisions plus other open
-// threads' Needs you asks), other open threads and compact inline links.
+// title, folded summary and ⓘ membership popover), its live state, open
+// questions and tasks (the project's own tasks plus other open threads' Needs
+// you asks), other open threads and compact inline links.
 use crate::highlights::{
     icon, tipped, tipped_as, MenuAction, MenuItem, Palette, SidePane, LEADING, TRAILING,
 };
 use crate::project_tasks::TaskUndo;
+use crate::projects::ProjectSubView;
 use crate::{call, style};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -68,10 +69,13 @@ pub(crate) fn project_icon(project: &ProjectInfo, cx: &App) -> AnyElement {
         .and_then(Value::as_str)
         .map(PathBuf::from);
     if let Some(path) = picture {
-        return img(crate::fit_picture::icon_source(&path.to_string_lossy()))
-            .size(px(16.))
-            .rounded(px(4.))
-            .into_any_element();
+        return img(crate::fit_picture::icon_source(
+            &path.to_string_lossy(),
+            Some(16.),
+        ))
+        .size(px(16.))
+        .rounded(px(4.))
+        .into_any_element();
     }
     if let Some(name) = project
         .icon
@@ -181,8 +185,8 @@ fn dot(color: Hsla) -> Div {
 }
 
 impl SidePane {
-    /// Builds the live `ProjectBrief` from the app's loaded project,
-    /// coordinator and thread summaries (no extra RPCs).
+    /// Builds the live `ProjectBrief` from the app's loaded project and
+    /// thread summaries (no extra RPCs).
     fn project_brief_for(
         &self,
         project_id: &str,
@@ -195,10 +199,8 @@ impl SidePane {
         };
         let app = app.read(cx);
         let project = app.project(project_id);
-        let coordinator = app.coordinator_for_project(project_id);
         let mut brief = ProjectBrief::build(
             project,
-            coordinator,
             &thread.id,
             app.threads.values().map(|t| &**t),
             clock,
@@ -263,17 +265,9 @@ impl SidePane {
         let summary = brief.collapsed_summary(row.project.links.len());
 
         let mut list = v_flex();
-        list = list.child(self.render_project_heading(
-            row,
-            &key,
-            primary,
-            folded,
-            foldable,
-            brief.has_coordinator,
-            summary,
-            p,
-            cx,
-        ));
+        list = list.child(
+            self.render_project_heading(row, &key, primary, folded, foldable, summary, p, cx),
+        );
 
         if !folded && foldable {
             list = list.child(self.render_project_brief_card(row, &brief, p, window, cx));
@@ -292,7 +286,6 @@ impl SidePane {
         primary: bool,
         folded: bool,
         foldable: bool,
-        has_coordinator: bool,
         summary: Option<String>,
         p: Palette,
         cx: &mut Context<Self>,
@@ -385,43 +378,6 @@ impl SidePane {
             );
         } else {
             head = head.child(label);
-        }
-
-        if !folded && has_coordinator {
-            let open_id = row.project.id.clone();
-            let (fg, hover) = (p.fg, p.hover);
-            head = head.child(
-                div().pt(px(top_pad)).pb(px(bottom_pad)).child(
-                    tipped(
-                        div()
-                            .id(SharedString::from(format!(
-                                "hl-proj-coord-{}",
-                                row.project.id
-                            )))
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(style::primary_opacity(cx, 0.045))
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .text_color(p.secondary)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover).text_color(fg))
-                            .child("Coordinator →"),
-                        format!("Open {}'s coordinator", row.project.title),
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            if let Some(app) = this.app.upgrade() {
-                                app.update(cx, |app, cx| {
-                                    app.open_project_coordinator_home(&open_id, cx)
-                                });
-                            }
-                        },
-                    )),
-                ),
-            );
         }
 
         head.child(
@@ -619,42 +575,7 @@ impl SidePane {
                     .child("Questions & tasks"),
             );
 
-        if brief.has_task_board {
-            let all_label = if brief.coordinator_open_tasks > 0 {
-                format!("All {} →", brief.coordinator_open_tasks)
-            } else {
-                "All →".to_owned()
-            };
-            let open_id = project_id.clone();
-            let (fg, hover) = (p.fg, p.hover);
-            header = header.child(
-                tipped(
-                    div()
-                        .id(SharedString::from(format!(
-                            "hl-proj-all-tasks-{project_id}"
-                        )))
-                        .flex_none()
-                        .px(px(5.))
-                        .py(px(1.5))
-                        .rounded(px(4.))
-                        .text_size(px(11.))
-                        .text_color(p.faint)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover).text_color(fg))
-                        .child(all_label),
-                    format!("Open all tasks in {}'s coordinator", row.project.title),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(app) = this.app.upgrade() {
-                        app.update(cx, |app, cx| {
-                            app.open_project_coordinator_tasks(&open_id, None, cx)
-                        });
-                    }
-                })),
-            );
-        }
-
-        if let (false, Some(open)) = (brief.has_task_board, brief.project_tasks_open) {
+        if let Some(open) = brief.project_tasks_open {
             let open_id = project_id.clone();
             let (fg, hover) = (p.fg, p.hover);
             header = header.child(
@@ -680,7 +601,9 @@ impl SidePane {
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(app) = this.app.upgrade() {
-                        app.update(cx, |app, cx| app.open_project_page(&open_id, cx));
+                        app.update(cx, |app, cx| {
+                            app.open_project_subview(&open_id, ProjectSubView::Tasks(None), cx)
+                        });
                     }
                 })),
             );
@@ -693,7 +616,6 @@ impl SidePane {
             let show_top_rule = idx > 0 && !urgent && !prev_urgent;
             rows = rows.child(self.render_brief_item_row(
                 &project_id,
-                &row.project.title,
                 item,
                 show_top_rule,
                 p,
@@ -811,14 +733,9 @@ impl SidePane {
             .into_any_element()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "row renderer takes project identity, item, rule flag, palette and window directly"
-    )]
     fn render_brief_item_row(
         &mut self,
         project_id: &str,
-        project_title: &str,
         item: &BriefItem,
         top_rule: bool,
         p: Palette,
@@ -829,7 +746,6 @@ impl SidePane {
         let (dot_color, tag_color) = match item.urgency {
             BriefUrgency::NeedsYou => (style::needs_you_text(cx), style::needs_you_text(cx)),
             BriefUrgency::Working => (style::status_progress(cx), style::status_progress(cx)),
-            BriefUrgency::Ready => (style::added_text(cx), style::added_text(cx)),
             BriefUrgency::Waiting => (p.faint, p.faint),
         };
         let standalone_task: Option<ProjectTask> = match &item.target {
@@ -849,10 +765,6 @@ impl SidePane {
             .is_some_and(|t| self.project_briefs.expanded_task.as_deref() == Some(t.id.as_str()));
 
         let open = match &item.target {
-            BriefTarget::CoordinatorTask { .. } => "Click to open it in Tasks".to_owned(),
-            BriefTarget::CoordinatorHome { .. } => {
-                format!("Click to open {project_title}'s coordinator")
-            }
             BriefTarget::Thread { .. } => "Click to open its thread".to_owned(),
             BriefTarget::ProjectTask {
                 live_needs_you: true,
@@ -1018,19 +930,6 @@ impl SidePane {
             return;
         };
         match target {
-            BriefTarget::CoordinatorTask {
-                project_id,
-                task_id,
-            } => {
-                app.update(cx, |app, cx| {
-                    app.open_project_coordinator_tasks(project_id, Some(task_id), cx)
-                });
-            }
-            BriefTarget::CoordinatorHome { project_id } => {
-                app.update(cx, |app, cx| {
-                    app.open_project_coordinator_home(project_id, cx)
-                });
-            }
             BriefTarget::Thread { thread_id }
             | BriefTarget::ProjectTask {
                 thread_id: Some(thread_id),
@@ -1589,6 +1488,13 @@ impl SidePane {
                     id: thread_id.to_owned(),
                 },
             ),
+            MenuItem::action(
+                "Open in New Tab",
+                "plus.square.on.square",
+                MenuAction::OpenThreadInTab {
+                    id: thread_id.to_owned(),
+                },
+            ),
         ];
         self.open_menu(items, position, window, cx);
     }
@@ -1634,8 +1540,6 @@ impl SidePane {
                 .iter()
                 .map(|item| {
                     let kind = match &item.target {
-                        BriefTarget::CoordinatorTask { .. } => "task",
-                        BriefTarget::CoordinatorHome { .. } => "coordinator",
                         BriefTarget::Thread { .. } => "thread",
                         BriefTarget::ProjectTask { .. } => "project-task",
                     };
@@ -1672,8 +1576,6 @@ impl SidePane {
             "count": row.project.links.len(),
             "folded": folded,
             "rows": rows,
-            "hasCoordinator": brief.has_coordinator,
-            "coordinatorOpenTasks": brief.coordinator_open_tasks,
             "projectTasksOpen": brief.project_tasks_open,
             "state": if folded { None } else { brief.state.clone() },
             "stateUpdated": if folded { None } else { brief.state_updated.clone() },

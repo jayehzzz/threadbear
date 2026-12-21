@@ -8,7 +8,7 @@ import type { Account, Pool, Provider, UsageWindow } from './protocol.ts';
 import { PROVIDERS } from './protocol.ts';
 import { providerName } from './providers.ts';
 import { ACP_AGENTS, ACP_PROVIDERS } from './adapters/acp/agents.ts';
-import { accountRoom, MIN_ROOM_PERCENT, resetTime } from './usage.ts';
+import { accountRoom, MIN_ROOM_PERCENT, resetTime, spendLimited } from './usage.ts';
 
 // How long a wait lasts when no login in the pool says when it's back, and
 // how long a login that hit its limit counts as blocked with no reset time.
@@ -162,7 +162,7 @@ function expand(p: string, home: string): string {
 
 // A login no turn can start on whatever its room: at its limit, signed
 // out (a turn on it would only fail: sign-in-state.ts), or its plan ended.
-export function loginOut(account: Account): boolean {
+function loginOut(account: Account): boolean {
   return !!account.usage?.blocked || !!account.signedOut || !!account.planEnded;
 }
 
@@ -395,6 +395,91 @@ export function parseResetIn(message: string): number | undefined {
   return undefined;
 }
 
+const MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+// Claude's absolute reset wording: "resets Dec 17 at 9am (America/Los_Angeles)"
+// or "resets 5:30pm (America/Los_Angeles)". Returns UTC epoch ms within
+// (now, now + MAX_RESET_IN_MS] so malformed or far-off dates cannot pin a login out.
+const RESET_AT_RE = /\bresets?\s+(?:([a-z]{3})\s+(\d{1,2})(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([^()]+)\)/i;
+
+export function parseResetAt(message: string, now: number): number | undefined {
+  const m = RESET_AT_RE.exec(message);
+  if (!m) return undefined;
+  const monStr = m[1]?.toLowerCase();
+  const mo = monStr ? MONTHS[monStr] : undefined;
+  if (monStr && !mo) return undefined;
+  const day = m[2] ? Number(m[2]) : undefined;
+  const rawHour = Number(m[3]);
+  const minute = m[4] ? Number(m[4]) : 0;
+  const ampm = m[5]!.toLowerCase();
+  const zone = m[6]!.trim();
+  if (rawHour < 1 || rawHour > 12 || minute > 59 || (day !== undefined && (day < 1 || day > 31))) return undefined;
+  const hour = (rawHour % 12) + (ampm === 'pm' ? 12 : 0);
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric',
+    });
+  } catch {
+    return undefined;
+  }
+  const partsOf = (ms: number) => {
+    const out: Record<string, number> = {};
+    for (const p of fmt.formatToParts(new Date(ms))) if (p.type !== 'literal') out[p.type] = Number(p.value);
+    return out;
+  };
+  const wallToUtc = (y: number, month: number, d: number) => {
+    const guess = Date.UTC(y, month - 1, d, hour, minute);
+    const p1 = partsOf(guess);
+    const off1 = Date.UTC(p1.year, p1.month - 1, p1.day, p1.hour, p1.minute) - guess;
+    let t = guess - off1;
+    const p2 = partsOf(t);
+    const off2 = Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute) - t;
+    t = guess - off2;
+    const check = partsOf(t);
+    if (check.month !== month || check.day !== d) return undefined;
+    return t;
+  };
+  const cur = partsOf(now);
+  let target: number | undefined;
+  if (mo !== undefined && day !== undefined) {
+    const y = mo < cur.month - 6 ? cur.year + 1 : cur.year;
+    target = wallToUtc(y, mo, day);
+    if (target !== undefined && target <= now && mo < cur.month) target = wallToUtc(cur.year + 1, mo, day);
+  } else {
+    target = wallToUtc(cur.year, cur.month, cur.day);
+    if (target !== undefined && target <= now) {
+      const tomorrow = partsOf(now + 24 * 3600_000);
+      target = wallToUtc(tomorrow.year, tomorrow.month, tomorrow.day);
+    }
+  }
+  if (target === undefined || !Number.isFinite(target) || target <= now) return undefined;
+  if (target - now > MAX_RESET_IN_MS) return undefined;
+  return target;
+}
+
+export function isClaudeSpendLimit(account: Account, message: string): boolean {
+  return account.provider === 'claude' && /\bindividual spend limit\b/i.test(message);
+}
+
+// How long a login refused for its spend limit, with no reset named, waits
+// before its next try: UNKNOWN_WAIT_MS, doubling each time the try straight
+// after a wait is refused again, up to SPEND_LIMIT_MAX_WAIT_MS. The cap can
+// last days, and a thread pinned to the login would otherwise send a turn
+// (and a note) every half hour for all of them. `last` is the wait before:
+// one still running stands (several threads on the login hear the same
+// refusal), and one that ended over UNKNOWN_WAIT_MS ago is forgotten.
+export const SPEND_LIMIT_MAX_WAIT_MS = 6 * 60 * 60_000;
+export type SpendLimitWait = { wait: number; until: number };
+export function nextSpendLimitWait(last: SpendLimitWait | undefined, now: number): SpendLimitWait {
+  if (last && last.until > now) return last;
+  const wait = last && now - last.until <= UNKNOWN_WAIT_MS ? Math.min(last.wait * 2, SPEND_LIMIT_MAX_WAIT_MS) : UNKNOWN_WAIT_MS;
+  return { wait, until: now + wait };
+}
+
 // When a login that just hit its limit counts as blocked until: an exhausted
 // main window resetting, else a relative reset duration named in the error
 // message (clamped to [1m, 7d]), else the tightest window resetting, else
@@ -406,6 +491,7 @@ export function blockedUntil(a: Account, now: number, message = ''): number {
   if (out.length && t > now) return t;
   const resetIn = message ? parseResetIn(message) : undefined;
   if (resetIn !== undefined) return now + resetIn;
+  if (isClaudeSpendLimit(a, message)) return now + UNKNOWN_WAIT_MS;
   return t > now ? t : now + UNKNOWN_WAIT_MS;
 }
 
@@ -428,7 +514,8 @@ export function roomWord(a: Account, now: number): string {
   if (a.planEnded) return 'plan ended';
   if (a.signedOut) return 'signed out';
   if (!loginOk(a)) {
-    const at = backAt(a, now);
+    // Under a spend limit a window with room left doesn't say when it's back.
+    const at = spendLimited(a.usage) && !mainWindows(a).some((w) => w.remainingPercent < MIN_ROOM_PERCENT) ? undefined : backAt(a, now);
     const room = accountRoom(a);
     const head = a.usage?.blocked || room === undefined ? 'out' : `${Math.round(room)}%, resting`;
     return at ? `${head} until ${resetTime(new Date(at).toISOString(), now)}` : head;

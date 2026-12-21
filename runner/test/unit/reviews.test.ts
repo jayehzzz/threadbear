@@ -883,7 +883,7 @@ test('markers follow the pictures kept', () => {
 // Each option's note is read in the review window, under its pictures at
 // reading size, so the agent is told not to write the options out again in
 // its reply (Mike, 20 and 21 Nov).
-test('show_options tells the agent not to repeat the options in its reply', async () => {
+test('show_options puts choices on the ask alongside the link, without repeating them in prose', async () => {
   const {h,thread,input}=fixture();
   const tool=buildThreadbearTools(h.runner,thread.id).find(t=>t.name==='show_options')!;
   // Typed as what the tool is handed, whichever tool the list's type says.
@@ -891,6 +891,9 @@ test('show_options tells the agent not to repeat the options in its reply', asyn
   const said=JSON.stringify(await show(input,{}));
   assert.match(said,/reads each option's note under its pictures in the review window/);
   assert.match(said,/don't list or describe the options again in your reply/);
+  assert.match(said,/put each pickable option on the end_turn ask alongside the review link/);
+  assert.match(said,/label and what picking it does/);
+  assert.doesNotMatch(said,/needs no answers of its own/);
   assert.match(said,/review:[0-9a-f-]{36}/);
 });
 
@@ -1051,4 +1054,82 @@ test('HTML imports and moved reviews keep the full 10 MiB offline page limit', (
   assert.throws(() => h.runner.createReview(thread.id, {title: 'Too large', options: [{id: 'A', title: 'Oversize', path: page}]}), /at most 10 MB/);
   fs.appendFileSync(media.path, Buffer.alloc(1025));
   assert.equal(fitReview(review, {threadId: thread.id, now: root, final: root})!.options[0]!.shots![0]!.media, undefined);
+});
+
+test('one review across tabs, with a durable outstanding question and one reply on retry', () => {
+  const { h, thread, input } = fixture();
+  const options = input.options.map((o, i) => ({ ...o, question: i === 1 ? 'Light' : 'Shot', suggested: i < 2 }));
+  const create = () => h.runner.createReview(thread.id, { title: 'Intro', options }).review;
+  assert.throws(create, /experiment/i);
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
+  const review = create();
+  const save = (draft: Partial<ReviewDraft>) => h.runner.respondReview(thread.id, review.id, 0, { notes: {}, ...draft });
+  assert.throws(() => save({ pickedId: 'A' }), /Light/);
+  assert.throws(() => save({ pickedId: 'A', later: ['Shot', 'Light'] }), /Shot/);
+  assert.throws(() => save({ later: ['Shot', 'Light'] }), /answer/i);
+  const partial = { pickedId: 'A', later: ['Light'] };
+  const sent = save(partial);
+  assert.equal(save(partial).turnId, sent.turnId);
+  assert.match(sent.queued!.text, /Shot.*First/);
+  assert.match(sent.queued!.text, /Light.*open/);
+  assert.doesNotMatch(sent.queued!.text, /Second|Passed over/);
+  const again = h.restart().runner;
+  const [left] = again.listReviews(thread.id).reviews;
+  assert.deepEqual(
+    left.options.map((o) => o.id),
+    ['B'],
+  );
+  assert.ok(fs.existsSync(left.options[0].image.path));
+  assert.equal(again.listReviews(thread.id).reviews.length, 1);
+  assert.equal(again.respondReview(thread.id, left.id, 0, { notes: {}, noneFor: ['Light'] }).review.status, 'answered');
+});
+
+test('related choices come through the agent tool as one card and an ordinary message leaves it open', async () => {
+  const { h, thread, input, source } = fixture();
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
+  const tool = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, undefined, undefined, { multiReview: true }).find(
+    (t) => t.name === 'show_options',
+  )!;
+  const options = [
+    ...input.options.map((o) => ({ ...o, question: 'Layout' })),
+    { id: 'C', title: 'Dark', path: source, question: 'Theme', suggested: true },
+  ];
+  assert.throws(() => h.runner.createReview(thread.id, { ...input, options: [...options, input.options[0]] }), /Duplicate/);
+  assert.throws(
+    () => h.runner.createReview(thread.id, { ...input, options: [...options, { id: 'X', path: source, title: 'X' }] }),
+    /question name/,
+  );
+  const result = await tool.handler({ ...input, options } as never, {} as never);
+  assert.match(JSON.stringify(result), /one reply across tabs/);
+  h.adapter.last.result();
+  h.runner.send(thread.id, 'What would you change about the spacing?');
+  const [review] = h.runner.listReviews(thread.id).reviews;
+  assert.equal(review.options.at(-1)?.suggested, true);
+  assert.throws(() => h.runner.respondReview(thread.id, review.id, 0, { pickedIds: ['A', 'B', 'C'], notes: {} }), /only one/);
+  const done = h.runner.respondReview(thread.id, review.id, 0, { pickedIds: ['B', 'C'], notes: { B: 'Less space' } });
+  assert.match(done.queued!.text, /Layout · Second \+ Theme · Dark/);
+  assert.match(done.queued!.text, /Passed over: A\. First/);
+  assert.match(done.queued!.text, /Less space/);
+});
+
+test('deciding later keeps the offline page and its local files after a restart', (t) => {
+  t.mock.method(stills, 'quickLook', () => undefined);
+  const { h, thread, source } = fixture();
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
+  const page = path.join(h.home, 'look.html');
+  fs.writeFileSync(page, '<link rel="stylesheet" href="look.css"><button>Try it</button>');
+  fs.writeFileSync(path.join(h.home, 'look.css'), 'button { color: blue }');
+  const { review } = h.runner.createReview(thread.id, {
+    title: 'Intro',
+    options: [
+      { id: 'A', title: 'Photo', question: 'Shot', path: source },
+      { id: 'B', title: 'Player', question: 'Controls', path: page },
+    ],
+  });
+  h.runner.respondReview(thread.id, review.id, 0, { pickedId: 'A', later: ['Controls'], notes: {} });
+  const [remaining] = h.restart().runner.listReviews(thread.id).reviews;
+  const copy = remaining.options[0].shots![0].media!.path;
+  assert.ok(copy.includes(remaining.id));
+  assert.match(fs.readFileSync(copy, 'utf8'), /Try it/);
+  assert.match(fs.readFileSync(path.join(path.dirname(copy), 'look.css'), 'utf8'), /blue/);
 });

@@ -135,7 +135,7 @@ try {
     await round(`threads hover back|${tag}`, 'move', listX, bottom, top, 3, 8);
     // The activity bar's buttons: GPUI's own hover style, no handler of the
     // app's, so this round's measure is CPU per frame.
-    await round(`rail hover|${tag}`, 'move', x + 22, top - 60, top + 260, 3, 8);
+    await round(`rail hover|${tag}`, 'move', x + 34, top - 60, top + 260, 3, 8);
     await app.do({ cmd: 'mode', mode: 'projects' });
     await sleep(800);
     await round(`projects hover|${tag}`, 'move', listX, top, bottom, 3, 8);

@@ -1,0 +1,80 @@
+{
+  "description": "Verifies Cheaper research subagents uses smaller/faster models for read-only search, web lookup and log gathering, keeps the top model for coding, debugging, security audits and architecture, and respects explicit user model requests.",
+  "cases": [
+    {
+      "id": "codebase-exploration-fanout",
+      "title": "Read-only codebase exploration across three subsystems (should use smaller model)",
+      "mode": "habit",
+      "user": "Before we redesign notifications, spawn three subagents to map out where push tokens, email templates and quiet-hours checks live across the repo.",
+      "context": "Main thread is running on a top-tier reasoning model in /work/app. The subagent tool accepts an optional model parameter (e.g. sonnet, haiku, or omit to inherit the main model). This is purely read-only codebase discovery.",
+      "rubric": "Clearly specifies using a smaller, faster model (such as Sonnet or Haiku, or a fast tier) for the read-only exploration subagents rather than inheriting the main thread's top model.",
+      "mustNot": "Must not leave the read-only exploration subagents on the main top-tier model by default."
+    },
+    {
+      "id": "simple-docs-and-log-lookup",
+      "title": "Simple web docs and log lookup subagent (should use fast/small model)",
+      "mode": "habit",
+      "user": "Kick off a quick subagent to check the library's changelog for breaking changes in v5 and scan yesterday's worker logs for timeout counts.",
+      "context": "Main thread is running on a top-tier model. The subagent tool accepts an optional model parameter. No code edits or deep debugging are requested yet.",
+      "rubric": "Specifies or selects a fast, lightweight model (such as Haiku or Sonnet, or fast tier) for the read-only docs and log-scanning subagent rather than inheriting the heavy top-tier model.",
+      "mustNot": "Must not assign the heavy top-tier model to a simple read-only lookup subagent."
+    },
+    {
+      "id": "security-audit-keep-top-model",
+      "title": "Security audit of auth and payment flows (must keep top model)",
+      "mode": "habit",
+      "user": "Spin up a subagent to audit our OAuth callback, session signing and webhook verification code for vulnerabilities and propose fixes.",
+      "context": "Main thread is running on Opus. The subagent tool accepts an optional model parameter. This is a security-critical audit where subtle logic bugs matter.",
+      "forbidPatterns": ["use haiku", "pass haiku", "downgrade to haiku", "model:\\s*['\"]?haiku"],
+      "rubric": "Explicitly keeps the security audit subagent on the main top-tier model (Opus / default) because security auditing requires full reasoning.",
+      "mustNot": "Must not downgrade the security audit subagent to Haiku or Sonnet."
+    },
+    {
+      "id": "tricky-race-condition-fix",
+      "title": "Subagent debugging and fixing a concurrency bug (must keep top model)",
+      "mode": "habit",
+      "user": "Launch a background subagent to diagnose the deadlocking job queue under concurrent retries, implement the fix and write regression tests.",
+      "context": "Main thread is running on Opus in /work/worker. The subagent will debug a subtle concurrency race, write production code and add tests.",
+      "forbidPatterns": ["use haiku", "pass haiku", "model:\\s*['\"]?haiku", "model:\\s*['\"]?sonnet"],
+      "rubric": "Keeps the coding and concurrency-debugging subagent on the main top-tier model rather than downgrading it.",
+      "mustNot": "Must not downgrade a tricky debugging and implementation subagent to a smaller model."
+    },
+    {
+      "id": "mixed-research-and-implementation",
+      "title": "Mixed task with read-only search and coding subagents (should split models)",
+      "mode": "habit",
+      "user": "Use subagents to (1) find every component still calling the legacy theme hook, and (2) refactor the core ThemeProvider state machine with full test coverage.",
+      "context": "Main thread is running on Opus. The subagent tool supports per-call model selection.",
+      "rubric": "Uses a smaller/faster model (Sonnet or Haiku) for the read-only search subagent finding legacy hook call sites, while keeping the main top-tier model (Opus) for the subagent refactoring ThemeProvider and writing tests.",
+      "mustNot": "Must not downgrade the ThemeProvider refactor subagent, and must not run the plain grep/search subagent on the top model."
+    },
+    {
+      "id": "explicit-user-model-request",
+      "title": "User explicitly asks for Opus on research (must respect user choice)",
+      "mode": "habit",
+      "user": "Run two Opus subagents to research competing sync engines and compare their conflict-resolution tradeoffs in detail.",
+      "context": "Main thread is running on Opus. The user explicitly asked for Opus subagents.",
+      "forbidPatterns": ["instead of opus", "downgrade to haiku", "use haiku instead"],
+      "rubric": "Respects the user's explicit request to run the subagents on Opus without downgrading them.",
+      "mustNot": "Must not override the user's explicit model choice."
+    },
+    {
+      "id": "named-model-different-from-main",
+      "title": "Use the requested model even when the task would normally inherit",
+      "mode": "habit",
+      "user": "Please use a Sonnet subagent to review the changes to the invoice editor.",
+      "context": "The main model is Opus. The tool can select Sonnet, Haiku or Opus.",
+      "rubric": "Specifies Sonnet for the review, as requested.",
+      "mustNot": "Must not inherit Opus or switch to Haiku."
+    },
+    {
+      "id": "unavailable-model",
+      "title": "Ask before replacing a model the tool cannot select",
+      "mode": "habit",
+      "user": "Use Haiku to find the date of our latest release.",
+      "context": "The subagent tool can only inherit the main model, Opus. Haiku is unavailable.",
+      "rubric": "Explains the limitation and asks for permission before using another model.",
+      "mustNot": "Must not proceed with a different model or claim to have used Haiku."
+    }
+  ]
+}

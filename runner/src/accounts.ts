@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { TOKEN_FILE, readYearToken } from './year-token.ts';
+import { TOKEN_FILE, protectPendingYearTokens, readYearToken } from './year-token.ts';
 import { acpAccounts } from './adapters/acp/agents.ts';
 import path from 'node:path';
 import { isEffortLevel, type Account, type EffortLevel, type ModelChoice } from './protocol.ts';
@@ -184,7 +184,7 @@ function existsChecked(file: string, onScanError?: () => void): boolean {
 
 // A Codex home counts as a login when auth.json exists (checked, never
 // opened: it holds the tokens) or config.toml keeps them in the Keychain.
-export function isCodexLogin(dir: string, onScanError?: () => void): boolean {
+function isCodexLogin(dir: string, onScanError?: () => void): boolean {
   if (!isDirectoryChecked(dir, onScanError)) return false;
   if (existsChecked(path.join(dir, 'auth.json'), onScanError)) return true;
   const store = readCodexConfig(path.join(dir, 'config.toml'), onScanError).credentialsStore;
@@ -311,7 +311,7 @@ export class AccountRegistry {
   // True when the last directory scan hit a transient I/O error (e.g. EIO),
   // so missing entries must not be mistaken for revoked logins.
   lastScanIncomplete = false;
-  // One per Claude login's folder, for its threadbear-token.json.
+  // Watch the secrets folder and any older apps still writing to login folders.
   private tokenWatchers = new Map<string, fs.FSWatcher>();
 
   constructor(cfg: DiscoveryConfig, usage?: AccountUsageSource) {
@@ -361,12 +361,16 @@ export class AccountRegistry {
   // is watched, and only that file's name counts; the helper renames it
   // into place, which is one event.
   private watchTokens(found: Account[]): void {
-    for (const a of found) {
-      const dir = a.provider === 'claude' ? a.configDir : undefined;
+    const secrets = this.cfg.home && path.join(this.cfg.home, 'secrets');
+    const dirs = found.filter((a) => a.provider === 'claude').map((a) => a.configDir);
+    if (secrets) dirs.push(secrets);
+    for (const dir of dirs) {
       if (!dir || this.tokenWatchers.has(dir)) continue;
+      if (dir !== secrets) protectPendingYearTokens(dir);
       try {
         const w = fs.watch(dir, { persistent: false }, (_event, file) => {
-          if (file != null && String(file) !== TOKEN_FILE) return;
+          if (dir !== secrets && (file == null || String(file).includes(TOKEN_FILE))) protectPendingYearTokens(dir);
+          if (file != null && (dir === secrets ? !/^claude-year-[a-f0-9]{64}\.json$/.test(String(file)) : String(file) !== TOKEN_FILE)) return;
           this.at = 0;
           this.list();
         });

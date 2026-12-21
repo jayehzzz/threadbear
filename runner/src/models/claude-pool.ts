@@ -40,8 +40,9 @@ export type AskCli = (req: CliRequest) => Promise<CliResponse>;
 // is long and all about being a coding agent.
 const DEFAULT_SYSTEM = 'Answer the message. Plain text, no preamble.';
 
-export function cliArgs(req: Pick<CliRequest, 'model' | 'system' | 'jsonSchema'>): string[] {
-  const args = [
+// What every pool call starts claude with, whatever shape its answer comes in.
+function lockedArgs(req: Pick<CliRequest, 'model' | 'system'>, format: string[]): string[] {
+  return [
     '-p',
     '--model',
     req.model,
@@ -59,13 +60,23 @@ export function cliArgs(req: Pick<CliRequest, 'model' | 'system' | 'jsonSchema'>
     // Haiku thinks less at low effort: a title is 15 output tokens, not 135.
     '--effort',
     'low',
-    '--output-format',
-    'json',
+    ...format,
     '--system-prompt',
     req.system?.trim() || DEFAULT_SYSTEM,
   ];
+}
+
+export function cliArgs(req: Pick<CliRequest, 'model' | 'system' | 'jsonSchema'>): string[] {
+  const args = lockedArgs(req, ['--output-format', 'json']);
   if (req.jsonSchema) args.push('--json-schema', JSON.stringify(req.jsonSchema));
   return args;
+}
+
+// A CLI started ahead of its question (warmCli): the same lock-down, with
+// the question arriving later as a line on stdin and the answer as lines.
+// The system prompt is fixed here, so whatever varies goes in the question.
+export function warmCliArgs(req: Pick<CliRequest, 'model' | 'system'>): string[] {
+  return lockedArgs(req, ['--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose']);
 }
 
 export const askCli: AskCli = (req) =>
@@ -173,4 +184,152 @@ type CliJson = {
   api_error_status?: number;
   total_cost_usd?: number;
   usage?: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number; output_tokens?: number };
+};
+
+// ---- A CLI started ahead of its question ----
+//
+// For a call someone is waiting on (the Open Anything box's ask.threads,
+// docs/protocol/threads.md, "Asking for a thread"). A print-mode call spends
+// about half a second starting the CLI before its request goes out (10 Dec
+// 2026 on CLI 2.1.345 with Haiku: 2.9 to 4.0 s cold, 1.5 to 2.2 s to one
+// already started). Started with stdin left open, the CLI waits; the
+// question goes in as one stream-json line and the answer is the line with
+// `"type":"result"`, which has the fields print mode's one object has. The
+// thinking that makes up half of what's left has no switch on Haiku
+// (MAX_THINKING_TOKENS=0, alwaysThinkingEnabled and
+// CLAUDE_CODE_DISABLE_THINKING=1 made no difference), so only --effort low.
+
+type WarmCliRequest = Pick<CliRequest, 'claudePath' | 'account' | 'model' | 'system' | 'cwd' | 'registry'>;
+
+export type WarmCli = {
+  pid: number | undefined;
+  // Still there to be asked: running, and neither asked nor stopped yet.
+  ready(): boolean;
+  // Its one question. However it ends (an answer, an error, the time limit,
+  // the CLI gone), the process has been stopped by the time this resolves.
+  // Never throws.
+  ask(user: string, timeoutMs: number): Promise<CliResponse>;
+  // Ends it and anything it started. Safe to call again.
+  stop(): void;
+};
+
+export type StartWarmCli = (req: WarmCliRequest) => WarmCli;
+
+export const warmCli: StartWarmCli = (req) => {
+  try {
+    fs.mkdirSync(req.cwd, { recursive: true });
+  } catch {
+    // spawn says so below
+  }
+  let startError: string | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    child = spawn(req.claudePath, warmCliArgs(req), {
+      cwd: req.cwd,
+      env: cliEnv(req.account) as NodeJS.ProcessEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      // Its own process group, as askCli's.
+      detached: true,
+    });
+  } catch (e) {
+    startError = (e as Error).message;
+  }
+  const pid = child?.pid;
+  if (pid) req.registry?.add(pid, req.claudePath);
+  let err = '';
+  let buf = '';
+  let code: number | null = null;
+  let gone = !child;
+  let asked = false;
+  let stopped = false;
+  // Set while a question waits for its answer.
+  let onResult: ((line: string) => void) | undefined;
+  let onGone: (() => void) | undefined;
+
+  const isResult = (line: string): boolean => {
+    if (!line.startsWith('{') || !line.includes('"result"')) return false;
+    try {
+      return (JSON.parse(line) as { type?: unknown }).type === 'result';
+    } catch {
+      return false;
+    }
+  };
+  const read = (line: string) => {
+    const l = line.trim();
+    if (onResult && isResult(l)) onResult(l);
+  };
+  const left = () => {
+    if (gone) return;
+    gone = true;
+    if (pid) req.registry?.remove(pid);
+    // A last line with no newline after it.
+    if (buf) read(buf);
+    buf = '';
+    onGone?.();
+  };
+  child?.stdout?.setEncoding('utf8');
+  child?.stdout?.on('data', (d: string) => {
+    buf += d;
+    for (let nl = buf.indexOf('\n'); nl >= 0; nl = buf.indexOf('\n')) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      read(line);
+    }
+  });
+  child?.stderr?.setEncoding('utf8');
+  child?.stderr?.on('data', (d: string) => (err = (err + d).slice(-2000)));
+  child?.stdin?.on('error', () => {});
+  child?.on('error', (e) => {
+    startError = e.message;
+    left();
+  });
+  child?.on('close', (c) => {
+    code = c;
+    left();
+  });
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    child?.stdin?.end();
+    if (!child || !pid || gone) return;
+    killGroup(pid, 'SIGTERM');
+    const c = child;
+    setTimeout(() => {
+      if (followUpKillDue(pid, hasExited(c))) killGroup(pid, 'SIGKILL');
+    }, 3000).unref();
+  };
+  const noAnswer = (): CliResponse => (startError ? { ok: false, timedOut: false, limit: false, message: `Couldn't start claude: ${startError}` } : readReply('', err, code));
+
+  return {
+    pid,
+    ready: () => !gone && !asked && !stopped,
+    stop,
+    ask: (user, timeoutMs) =>
+      new Promise((resolve) => {
+        if (asked || stopped || gone) {
+          const r: CliResponse = gone ? noAnswer() : { ok: false, timedOut: false, limit: false, message: 'claude was already asked or stopped' };
+          // Asked twice, the first question still has it.
+          if (!asked) stop();
+          resolve(r);
+          return;
+        }
+        asked = true;
+        let done = false;
+        const finish = (r: CliResponse) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          onResult = onGone = undefined;
+          stop();
+          resolve(r);
+        };
+        const timer = setTimeout(() => finish({ ok: false, timedOut: true, limit: false, message: `Timed out after ${Math.round(timeoutMs / 1000)} s` }), timeoutMs);
+        timer.unref?.();
+        onResult = (line) => finish(readReply(line, err, null));
+        onGone = () => finish(noAnswer());
+        // On stdin, as askCli's prompt is: out of `ps`, and any length.
+        child?.stdin?.write(JSON.stringify({ type: 'user', message: { role: 'user', content: user } }) + '\n');
+      }),
+  };
 };

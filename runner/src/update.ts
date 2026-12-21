@@ -70,13 +70,16 @@ export const MACHINE_WAIT_MS = 6 * 60 * 60_000;
 // the host's trouble, so tried again like a sleep, with the same limit
 // (deploy-steps.mjs, ChecksUnavailable).
 const UNAVAILABLE_EXIT = 69;
+// deploy-backend.mjs could not read migrations:done before deploying.
+const BACKFILL_STATUS_EXIT = 74;
+type BackendResult = { ok: boolean; error?: string; retryable?: boolean };
 // A followOrigin machine (follow-origin.ts): how long GitHub can be out of
 // reach before it's worth saying (a laptop asleep, a phone off the wifi), and
 // how long something that runs can have been on GitHub's main and not here. A
 // restart waits for busy threads, so an hour or two is normal; bruce's three
 // days wasn't.
-export const FETCH_WARN_MS = 60 * 60_000;
-export const BEHIND_WARN_MS = 6 * 60 * 60_000;
+const FETCH_WARN_MS = 60 * 60_000;
+const BEHIND_WARN_MS = 6 * 60 * 60_000;
 
 export type UpdateState = 'off' | 'idle' | 'checking' | 'building' | 'waiting' | 'failed';
 
@@ -155,7 +158,7 @@ export type UpdateDeps = {
   landChecked?: (checkout: string, prefix: string, commit: string) => Promise<string | undefined>;
   // Deploys the Convex backend and website at main before the runner is
   // built (scripts/deploy-backend.mjs): a no-op when they haven't changed.
-  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<{ ok: boolean; error?: string }>;
+  deployBackend?: (repoDir: string, runnerDir: string, home: string, commit: string, logFile: string) => Promise<BackendResult>;
   watch?: (checkout: string, onChange: () => void) => () => void;
   // What's wrong with this machine, if anything (machine-trouble.ts).
   machineTrouble?: () => string | undefined;
@@ -254,7 +257,7 @@ export function updateFilePath(home: string): string {
   return path.join(home, 'runner', 'update.json');
 }
 
-export function updateLogPath(home: string): string {
+function updateLogPath(home: string): string {
   return path.join(home, 'runner', 'update.log');
 }
 
@@ -342,7 +345,7 @@ function joinTreeHashes(lsTree: string): string | undefined {
 // line endings on checkout (core.autocrlf) and stops at 260-character paths
 // (core.longpaths), and a build must see main's files as they are committed.
 // Nowhere else changes anything.
-export function cloneArgs(checkout: string, dir: string): string[] {
+function cloneArgs(checkout: string, dir: string): string[] {
   return IS_WINDOWS ? ['clone', '-q', '--no-checkout', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', checkout, dir] : ['clone', '-q', '--no-checkout', checkout, dir];
 }
 
@@ -592,7 +595,7 @@ export async function onMikesMain(checkout: string, commit: string, opts: { file
 // it as the new release's checkout, so the release after this one still
 // follows Mike's checkout rather than this clone (which would only ever
 // fetch itself and report "up to date" for good).
-export function backendLogPath(home: string): string {
+function backendLogPath(home: string): string {
   return path.join(updateDir(home), 'backend.log');
 }
 
@@ -600,7 +603,7 @@ export function backendLogPath(home: string): string {
 // backend it writes to (docs/setup-and-updates.md section 2.3). The script
 // compares what changed itself, so running it for every new commit of main
 // is cheap when convex/ and web/ are as they were.
-export function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<{ ok: boolean; error?: string }> {
+function runBackendDeploy(repoDir: string, runnerDir: string, home: string, commit: string, logFile: string): Promise<BackendResult> {
   return new Promise((resolve) => {
     const script = path.join(runnerDir, 'scripts', 'deploy-backend.mjs');
     // A main from before the script existed has nothing to deploy this way.
@@ -633,7 +636,7 @@ export function runBackendDeploy(repoDir: string, runnerDir: string, home: strin
         // nothing written
       }
       const last = text.trim().split('\n').filter(Boolean).at(-1) ?? (signal ? `stopped by ${signal}` : `exit ${code}`);
-      resolve({ ok: false, error: last.slice(0, 300) });
+      resolve({ ok: false, error: last.slice(0, 300), retryable: code === BACKFILL_STATUS_EXIT });
     });
   });
 }
@@ -685,6 +688,7 @@ export class RunnerUpdater {
   // tried once per commit, and why it failed.
   private backendTried?: string;
   private backendFailed?: string;
+  private backfillReads?: { commit: string; tries: number };
   private deps: UpdateDeps;
   private timer?: TimerHandle;
   private state: UpdateState = 'off';
@@ -932,6 +936,15 @@ export class RunnerUpdater {
         this.backendTried = main.commit;
         const b = await (this.deps.deployBackend ?? runBackendDeploy)(dir, path.join(dir, release.prefix), home, main.commit, backendLogPath(home));
         if (this.stopped) return undefined;
+        const tries = b.retryable ? (this.backfillReads?.commit === main.commit ? this.backfillReads.tries : 0) + 1 : 0;
+        this.backfillReads = tries ? { commit: main.commit, tries } : undefined;
+        if (tries && tries < 3) {
+          log.warn('could not check backfills, trying again at the next update', { commit: main.short, error: b.error, tries });
+          this.backendTried = undefined;
+          this.state = 'failed';
+          this.reason = `${b.error ?? 'Could not check backfills.'} Retrying at the next check.`;
+          return { action: 'nothing', why: 'retrying the backfill check later' };
+        }
         this.backendFailed = b.ok ? undefined : (b.error ?? 'unknown error');
         if (!b.ok) {
           // A stepping-stone deploy left live (deploy-backend.mjs: its backfill
@@ -1288,7 +1301,7 @@ export function launchAgentBehind(
 // The launcher app this runner runs under, from the process tree: the
 // runner's parent is launch.mjs and launch.mjs's parent is the app's
 // executable. Undefined when it's anything else (node, a test, a shell).
-export function launcherAppAbove(): string | undefined {
+function launcherAppAbove(): string | undefined {
   const ps = (field: string, pid: number) => spawnSync('ps', ['-o', `${field}=`, '-p', String(pid)], { encoding: 'utf8' }).stdout?.trim() ?? '';
   const grandparent = Number(ps('ppid', process.ppid));
   if (!grandparent || grandparent <= 1) return undefined;

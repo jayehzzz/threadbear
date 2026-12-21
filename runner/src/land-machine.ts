@@ -105,7 +105,7 @@ export const STALE_ENTRY_LOCK_MS = 10 * 60_000;
 // A gap larger than this between 5-second clock samples means the machine slept
 // (e.g. closing the laptop lid while traveling).
 export const SLEEP_TICK_MS = 5_000;
-export const SLEEP_GAP_MS = 30_000;
+const SLEEP_GAP_MS = 30_000;
 
 // Sleep-aware active clock: tracks awake elapsed time by clamping single-tick
 // wall-clock jumps larger than `sleepGapMs` to `tickMs`, while also reporting
@@ -140,7 +140,7 @@ export function createActiveClock(startAt = Date.now(), tickMs = SLEEP_TICK_MS, 
 
 // ---- 1. Queue entry lifecycle ----
 
-export type DropReason =
+type DropReason =
   | 'owner_gone'
   | 'carry_expired'
   | 'carry_failed_limit'
@@ -274,7 +274,7 @@ export function moveLandEntry(entry: QueueEntry, event: LandEntryEvent, facts: E
 
 // ---- 2. Lock holder's check/retry lifecycle ----
 
-export type LandRunFailReason =
+type LandRunFailReason =
   | 'check_failed'
   | 'check_timed_out'
   | 'hosts_unavailable'

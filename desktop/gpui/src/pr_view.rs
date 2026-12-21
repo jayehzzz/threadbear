@@ -120,7 +120,13 @@ impl PrPanes {
             // The words the tab draws, for the specs.
             Some(PrLoad::Ready(pr)) => {
                 let (checks, failed) = rules::checks_summary(&pr.checks);
-                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": pr.activity.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url) })
+                let (syntax_lines, word_diff_lines) =
+                    (0..pr.files.len()).fold((0usize, 0usize), |(syn, word), i| {
+                        let s =
+                            crate::rows::diff::diff_highlight_stats(&format!("pr-diff-{url}-{i}"));
+                        (syn + s.syntax_lines, word + s.word_diff_lines)
+                    });
+                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": pr.activity.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url), "diffHighlights": { "syntaxLines": syntax_lines, "wordDiffLines": word_diff_lines } })
             }
             Some(PrLoad::Failed(e)) => json!({ "error": e }),
             _ => json!("loading"),
@@ -507,6 +513,35 @@ impl SidePane {
         }
     }
 
+    /// The auto-fix wand of the PR's own tab: the thread beside it, and the
+    /// wand as its Highlights row shows it (on, still switching). None when
+    /// that thread's Highlights has no row for the PR (a tab kept open across
+    /// threads, a project's list), so there's one place a wand is turned off,
+    /// and none for another machine's thread or a PR that's merged or closed.
+    pub(crate) fn pr_tab_watch(
+        &self,
+        url: &str,
+        thread: Option<ThreadSummary>,
+    ) -> Option<(String, bool, bool)> {
+        let open = matches!(self.prs.loads.get(url), Some(PrLoad::Ready(pr)) if matches!(pr.state, PrState::Open | PrState::Draft));
+        if !open {
+            return None;
+        }
+        let url = pr_url(url)?;
+        let thread = thread.filter(|t| !t.is_remote())?;
+        let row = self
+            .highlights
+            .get(&thread.id)?
+            .highlights
+            .iter()
+            .find(|h| {
+                h.kind == threadbear_core::highlights::HighlightKind::Pr
+                    && h.url.as_deref().and_then(pr_url).as_deref() == Some(url.as_str())
+            })?;
+        let (on, pending) = self.pr_watch_shown(&url, row.watched);
+        Some((thread.id, on, pending))
+    }
+
     /// The wand pressed: the runner watches the PR for this thread, or stops
     /// (`prWatch.set`), then Highlights is read again for every wand.
     pub(crate) fn press_pr_watch(
@@ -780,7 +815,11 @@ impl SidePane {
                 })),
             );
         }
-        let mut right = h_flex().gap(px(6.)).items_center();
+        // Wrapping, so a narrow pane puts Merge under the others, not off its edge.
+        let mut right = h_flex().flex_wrap().gap(px(6.)).items_center();
+        if let Some((_, on, pending)) = self.pr_tab_watch(url, self.thread(cx)) {
+            right = right.child(self.auto_fix_button(url, on, pending, p, cx));
+        }
         if pr.can_merge {
             let review_url = url.to_owned();
             right = right.child(self.menu_button(
@@ -864,6 +903,161 @@ impl SidePane {
                         )),
                 )
             })
+    }
+
+    /// Auto-fix, the wand of the PR's row in Highlights, saying which way it
+    /// is: green and "on", or plain and "off" (Mike took a plain "Auto-fix"
+    /// for on, 11 Dec 2026). It opens a menu, as Merge does: on or off for
+    /// this PR, and the default for PRs a thread opens. Faint, and taking no
+    /// clicks, while the runner answers.
+    fn auto_fix_button(
+        &self,
+        url: &str,
+        on: bool,
+        pending: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (fill, text) = if on {
+            (
+                Hsla {
+                    a: 0.16,
+                    ..style::tick_green(cx)
+                },
+                style::added_text(cx),
+            )
+        } else {
+            (style::button_fill(cx), p.fg)
+        };
+        let mut b = div()
+            .id("pr-auto-fix")
+            .h(px(24.))
+            .px(px(10.))
+            .gap(px(5.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(fill)
+            .text_size(px(style::size::LABEL))
+            .text_color(text)
+            .font_medium()
+            .child(icon("wand.and.stars", 12., text))
+            .child(if on { "Auto-fix on" } else { "Auto-fix off" })
+            .child(icon("chevron.down", 9., text));
+        if pending {
+            b = b.opacity(0.6);
+        } else {
+            b = b.cursor_pointer();
+        }
+        let url = url.to_owned();
+        tipped(b, auto_fix_tip(on, pending).to_owned()).on_click(cx.listener(
+            move |this, e: &ClickEvent, window, cx| {
+                if pending {
+                    return;
+                }
+                let at = e.position();
+                let items = this.auto_fix_menu(&url, cx);
+                this.open_pr_menu(&url, items, point(at.x, at.y + px(14.)), window, cx);
+            },
+        ))
+    }
+
+    /// The Auto-fix button's menu: on or off for this PR, with a tick on
+    /// which it is, then the default for PRs a thread opens, set from the
+    /// same menu (AGENTS.md's rule for menus with a default; the runner's
+    /// `prAutoFix`, left out for a runner that doesn't say).
+    pub(crate) fn auto_fix_menu(&self, url: &str, cx: &App) -> Vec<crate::highlights::MenuItem> {
+        use crate::highlights::{MenuAction, MenuItem};
+        let Some((thread_id, on, _)) = self.pr_tab_watch(url, self.thread(cx)) else {
+            return vec![];
+        };
+        let pick = |title: &str, to: bool| MenuItem {
+            title: title.to_owned(),
+            symbol: Some("wand.and.stars"),
+            action: Some(MenuAction::PrAutoFix {
+                url: url.to_owned(),
+                thread_id: thread_id.clone(),
+                on: to,
+            }),
+            checked: on == to,
+            children: vec![],
+            chrome_window: None,
+        };
+        let mut items = vec![
+            pick(AUTO_FIX_ON, true),
+            pick("Off for this pull request", false),
+        ];
+        let default = self.app.upgrade().and_then(|app| {
+            app.read(cx)
+                .runner_settings_state
+                .displayed()
+                .and_then(|s| s["prAutoFix"].as_bool())
+        });
+        if let Some(default) = default {
+            let choice = |title: &str, to: bool| MenuItem {
+                title: title.to_owned(),
+                symbol: Some("star"),
+                action: Some(MenuAction::PrAutoFixDefault { on: to }),
+                checked: default == to,
+                children: vec![],
+                chrome_window: None,
+            };
+            items.push(MenuItem::separator());
+            items.push(MenuItem::submenu(
+                "Default",
+                "star",
+                vec![
+                    choice("On for pull requests a thread opens", true),
+                    choice("Off unless I turn it on", false),
+                    MenuItem::separator(),
+                    // Which repos that's in: your own, and the ones named
+                    // in Settings > Code review > Pull requests.
+                    MenuItem::action("Choose repos…", "gearshape", MenuAction::PrAutoFixRepos),
+                ],
+            ));
+        }
+        items
+    }
+
+    /// The specs' way into the Auto-fix menu of the PR on show: what it
+    /// offers (a tick before what's picked), or with `click` one of its
+    /// items chosen, the Default's among them.
+    #[cfg(feature = "automation")]
+    pub(crate) fn auto_fix_command(
+        &mut self,
+        click: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let url = self.prs.shown.clone().ok_or("no PR is showing")?;
+        let offers: Vec<crate::highlights::MenuItem> = self
+            .auto_fix_menu(&url, cx)
+            .into_iter()
+            .flat_map(|item| {
+                if item.children.is_empty() {
+                    vec![item]
+                } else {
+                    item.children
+                }
+            })
+            .filter(|item| item.action.is_some())
+            .collect();
+        let Some(click) = click else {
+            let lines: Vec<String> = offers
+                .iter()
+                .map(|i| format!("{}{}", if i.checked { "✓ " } else { "" }, i.title))
+                .collect();
+            return Ok(format!("ok {}", lines.join(" | ")));
+        };
+        let action = offers
+            .into_iter()
+            .find(|i| i.title == click)
+            .and_then(|i| i.action)
+            .ok_or_else(|| format!("the Auto-fix menu has no {click:?}"))?;
+        let thread = self.thread(cx).ok_or("no thread is open")?;
+        self.menu = None;
+        self.run_menu_action(action, &thread, window, cx);
+        Ok("ok".into())
     }
 
     /// Ready for review on a draft, in Merge's fill as it's what moves the
@@ -1014,6 +1208,7 @@ impl SidePane {
                 }),
                 checked: Some(*m) == starred,
                 children: vec![],
+                chrome_window: None,
             })
             .collect();
         items.push(crate::highlights::MenuItem::submenu(
@@ -1483,6 +1678,7 @@ impl SidePane {
                     let _ = side.update(cx, |this, cx| this.follow_link(&url, cx));
                 },
             )
+            .image_source(pr_picture)
     }
 
     fn pr_diff(
@@ -1593,7 +1789,7 @@ impl SidePane {
                         .py(px(4.))
                         .overflow_hidden()
                         .child(crate::rows::diff::diff_with_note(
-                            SharedString::from(format!("pr-diff-{i}")),
+                            SharedString::from(format!("pr-diff-{url}-{i}")),
                             std::slice::from_ref(&diff),
                             usize::MAX,
                             8.,
@@ -1890,6 +2086,7 @@ impl Threadbear {
                     "floating": dock.layout().is_floating(id),
                     "perThread": self.thread_panels.thread_tabs.contains_key(id),
                     "pr": side.prs.describe(url),
+                    "autoFix": side.pr_tab_watch(url, self.pane_thread()).map(|(_, on, pending)| json!({ "on": on, "pending": pending, "default": self.runner_settings_state.displayed().and_then(|s| s["prAutoFix"].as_bool()) })),
                 }))
             })
             .collect();
@@ -1910,6 +2107,20 @@ fn field(name: &'static str, value: AnyElement, p: Palette) -> impl IntoElement 
                 .child(name),
         )
         .child(div().flex_1().min_w_0().text_color(p.fg).child(value))
+}
+
+/// The Auto-fix menu's first item, which turns it on for the PR.
+const AUTO_FIX_ON: &str = "On for this pull request";
+
+/// What the PR tab's Auto-fix button says on hover, and the name the specs
+/// press it by.
+fn auto_fix_tip(on: bool, pending: bool) -> &'static str {
+    match (pending, on) {
+        (true, true) => "Auto-fix: switching on…",
+        (true, false) => "Auto-fix: switching off…",
+        (false, true) => "Auto-fix is on for this pull request: a conflict, failing CI or new review comments are sent to this thread to fix. Click to turn it off or change the default.",
+        (false, false) => "Auto-fix is off for this pull request. Click to have this thread fix its conflicts, failing CI and review comments as they come, or to change the default.",
+    }
 }
 
 /// A PR's colour by state: green while open, grey as a draft, purple
@@ -1977,6 +2188,16 @@ fn pr_checks(pr: &PrView, p: Palette, cx: &mut App) -> AnyElement {
         }
     }
     col.into_any_element()
+}
+
+/// A picture in a PR's words: fetched when it's one of GitHub's own, as
+/// github.com would show it, and otherwise nothing, as in a reply
+/// (pr_pictures.rs says why).
+fn pr_picture(uri: &gpui_kit::SharedUri) -> gpui_kit::ImageSource {
+    match threadbear_core::pr_pictures::picture_url(uri.as_ref()) {
+        Some(url) => crate::fit_picture::web_source(url),
+        None => crate::rows::markdown::picture_source(uri, false),
+    }
 }
 
 /// The markdown plugin that draws `[\u{2060}](tbpr:<url>)` before a PR link

@@ -150,6 +150,20 @@ fn testTheRunnersTurnJoinsTheTurnBeforeIt() {
     );
 }
 
+/// A footer says how long ago its reply was sent, so it keeps the time its
+/// turn ended, the summed one too (Mike, 19 Dec 2026).
+#[test]
+fn testTheFooterKeepsWhenItsTurnEnded() {
+    let mut events = restart_check();
+    let last = events.pop().expect("the last turn's end");
+    events.push(at(last, "09:15:00"));
+    let model = from_events(events);
+    assert_eq!(
+        model.row("f:t2").and_then(|r| r.at.as_deref()),
+        Some("2026-11-03T09:15:00Z")
+    );
+}
+
 /// A background job ended after the agent had replied, and the CLI woke it
 /// on its own: no message from anyone, so nothing replaced the reply.
 #[test]
@@ -602,6 +616,34 @@ fn testARelayedRunnerWakeSaysWhatWokeItToo() {
     assert_eq!(
         gap_label(&model, "gap:t2"),
         "14 h 14 min later · Codex answered"
+    );
+}
+
+/// Mike's own message started it, though the relay's turn start came
+/// first: no "Moments later" before his bubble (nightly parity run, 19 Dec,
+/// "Send it" after the email's turn).
+#[test]
+fn testARelayedTurnMikesMessageStartedHasNoDivider() {
+    let model = from_events(vec![
+        mike(1, "Land it", "t1"),
+        at(
+            event_turn(2, "turn.started", json!({}), Some("t1")),
+            "08:57:36",
+        ),
+        final_text(3, "m1", "Drafted it.", "t1"),
+        at(done_turn(4, "t1"), "08:58:08"),
+        at(
+            event_turn(5, "turn.started", json!({}), Some("t2")),
+            "08:58:09",
+        ),
+        at(mike(6, "Send it", "t2"), "08:58:09"),
+        final_text(7, "m2", "Sent.", "t2"),
+        at(done_turn(8, "t2"), "08:58:20"),
+    ]);
+    assert!(
+        !model.rows().iter().any(|r| r.kind() == RowKind::Gap),
+        "{:?}",
+        ids(&model)
     );
 }
 

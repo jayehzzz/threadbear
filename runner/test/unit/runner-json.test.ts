@@ -201,3 +201,31 @@ test('a read-only load (tb logs) reads a broken runner.json as {} and writes not
   assert.equal(loadConfig({ THREADBEAR_HOME: home }, { readOnly: true }).home, home);
   assert.equal(fs.readFileSync(file, 'utf8'), BROKEN);
 });
+
+test('Windows editors can save runner.json with one UTF-8 byte order mark', async () => {
+  const { home, file } = brokenHome('\uFEFF{"defaults":{"cwd":"café"},"port":4321}');
+  const launcher = await import(pathToFileURL(path.join(RUNNER, 'launch.mjs')).href);
+  // Older releases still see an invalid file and could overwrite it.
+  assert.equal(launcher.runnerJsonBroken(home), true, 'hold rollback until saved without a BOM');
+  assert.equal(loadConfig({ THREADBEAR_HOME: home }).port, 4321);
+  fs.writeFileSync(file, BROKEN);
+  assert.equal(peekRunnerJson(home).defaults?.cwd, 'café');
+  for (const invalid of ['\uFEFF', '\uFEFF\uFEFF{}', '\uFEFF' + BROKEN]) {
+    fs.writeFileSync(file, invalid);
+    assert.equal(launcher.runnerJsonBroken(home), true);
+    assert.throws(() => recordListening(home, 4321, '/tmp'), RunnerJsonError);
+    assert.equal(fs.readFileSync(file, 'utf8'), invalid);
+  }
+});
+
+test('invalid UTF-8 blocks writes and rollback with or without a byte order mark', async () => {
+  const launcher = await import(pathToFileURL(path.join(RUNNER, 'launch.mjs')).href);
+  for (const prefix of ['', '\uFEFF']) {
+    const { home, file } = brokenHome();
+    const bytes = Buffer.concat([Buffer.from(prefix + '{"name":"'), Buffer.from([0xe9]), Buffer.from('"}')]);
+    fs.writeFileSync(file, bytes);
+    assert.equal(launcher.runnerJsonBroken(home), true);
+    assert.throws(() => recordListening(home, 4321, '/tmp'), RunnerJsonError);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
+});

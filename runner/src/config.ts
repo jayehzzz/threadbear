@@ -23,7 +23,7 @@ export const RUNNER_VERSION = RELEASE.version;
 // goes in their runner.json's defaults.cwd.
 export const DEFAULT_CWD = '~';
 export const DEFAULT_PORT = 8797;
-export const DEFAULT_MAX_LIVE = 6;
+const DEFAULT_MAX_LIVE = 6;
 
 // Notes shown with an account in the app's account menu (runner.json
 // accountNotes, e.g. { "claude-2": "Work only" }). None by
@@ -36,7 +36,7 @@ export const DEFAULT_ACCOUNT_NOTES: Record<string, string> = {};
 // person's folders would otherwise apply to anyone's second login. A runner.json `pools` list carries its own folders.
 export const DEFAULT_POOL_FOLDERS: Record<string, string[]> = {};
 
-export type CliUpdatesConfig = {
+type CliUpdatesConfig = {
   claude: CliPolicy;
   codex: CliPolicy;
   // The ACP agents: absent is off, as they have no version feed to notify from.
@@ -49,7 +49,7 @@ export type CliUpdatesConfig = {
   // Other CLIs' update commands, run daily (updates/extra.ts). None by default.
   extra?: ExtraUpdate[];
 };
-export const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] };
+const DEFAULT_CLI_UPDATES: CliUpdatesConfig = { claude: 'auto', codex: 'auto', checkMinutes: 60, keepCodexVersions: 2, extra: [] };
 
 // Everything that differs between the real install and a test lives here, so
 // tests can point THREADBEAR_HOME and THREADBEAR_PORT somewhere harmless and
@@ -185,10 +185,10 @@ export type Config = {
   // The silent on-device secret check (src/secret-check.ts): off unless asked.
   secretCheck?: boolean;
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
-  // Connectors panel. Unset means there's none to watch.
+  // Settings > Connectors. Unset means there's none to watch.
   connectorsUrl?: string;
   // Why a configured gateway URL isn't used (plain http off this Mac,
-  // secure-url.ts): the Connectors panel's off state and the log say it.
+  // secure-url.ts): Settings > Connectors' off state and the log say it.
   connectorsRefused?: string;
 };
 
@@ -232,6 +232,10 @@ export type RunnerJson = {
   // Main checkouts whose main tb land pushes to origin after landing,
   // folding GitHub's in first when it has moved (follow-origin.ts).
   pushAfterLanding?: string[];
+  // Schedules (by id) whose check hears the user's own voice: the words it
+  // says he said count as his for update_tasks' asked (owner-said.ts). His
+  // alone to list: read from the file each time, set by no tool or request.
+  ownerVoiceSchedules?: string[];
   // The ssh host that ./check.sh sends the repo's checks to, so suites and
   // the app's test windows stay off this Mac (scripts/check-remote.sh), or
   // checkHosts, several tried in order, which wins (a check.sh from before
@@ -263,6 +267,18 @@ export type RunnerJson = {
   // threads when you didn't need to read the reply (runner/inbox-guess.ts).
   // Off unless true.
   quietInbox?: boolean;
+  // outsideHold: false lets a thread an email reaches with nobody watching
+  // keep its own access: no Auto cap, no cards for sends (runner/outside.ts).
+  // On unless false. Mike's alone to change (rpc-gate.ts).
+  outsideHold?: boolean;
+  // prAutoFix: false stops the runner watching a pull request a thread opens
+  // as if its auto-fix wand had been clicked (runner/pr-watch.ts). On when
+  // absent.
+  prAutoFix?: boolean;
+  // Where that happens by itself beyond the gh login's own repos, and where
+  // it never does: owners ("acme"), repos ("acme/api") or "*".
+  prAutoFixAlso?: string[];
+  prAutoFixNever?: string[];
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).
@@ -283,12 +299,6 @@ export type RunnerJson = {
   archivedMediaDays?: number;
   // Features still being tried out, each off unless it says (experiments.ts).
   experiments?: Record<string, boolean>;
-  // Runner screens (experiment runnerScreens, runner-screens.ts): a web
-  // address for a runner's screen, by its name or id, for the Runners panel.
-  screens?: Record<string, string>;
-  // This Mac's own screen (experiment runnerScreens, screen.ts): the Runners
-  // panel's Screen switch, and the port it's served on (6901 if left out).
-  screen?: { on?: boolean; port?: number };
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
   connectors?: { url?: string; enabled?: boolean };
@@ -305,17 +315,21 @@ export type RunnerJson = {
   // Recipes (recipes.ts): where the user's own recipes
   // and set-up recipes' working files go. Default ~/ThreadbearThreads/recipes.
   recipes?: { folder?: string };
+  // Tasks (task-autofill.ts): alwaysDue: true gives every personal (unfiled)
+  // task saved with its due date on automatic a date, the words' or the
+  // coming weekend, except ideas. Off unless true; Mike's runners set it.
+  tasks?: { alwaysDue?: boolean };
 };
 
 // What defaults.permissionMode may be. Not Plan first: that waits for Mike
 // to approve a plan, so a thread nobody's watching (a schedule, one from
 // the phone) would only sit there.
-export type DefaultMode = Exclude<PermissionMode, 'plan'>;
+type DefaultMode = Exclude<PermissionMode, 'plan'>;
 // See Config.labPanelLines.
-export const LAB_PANEL_LINES = 150;
+const LAB_PANEL_LINES = 150;
 
 
-export function defaultModeOf(v: unknown): DefaultMode | undefined {
+function defaultModeOf(v: unknown): DefaultMode | undefined {
   return v === 'full' || v === 'ask' || v === 'auto' ? v : undefined;
 }
 
@@ -365,7 +379,7 @@ export class RunnerJsonError extends Error {
 // "...secret..." is not valid JSON"), and this goes to the log, an RPC
 // error and, through a logged warning, Sentry. Only its generic part and a
 // line and column worked out here.
-export function jsonProblem(text: string, error: unknown): string {
+function jsonProblem(text: string, error: unknown): string {
   if (!text.trim()) return 'it is empty';
   const message = error instanceof Error ? error.message : '';
   const at = /^(.*?) in JSON at position (\d+)/.exec(message);
@@ -386,13 +400,45 @@ export function jsonProblem(text: string, error: unknown): string {
 // structuredClone of a deeply nested file overflowed the stack).
 const lastGoodRunnerJson = new Map<string, string>();
 
+// A runner.json that's a link (to a dotfiles folder, say) is read through
+// it, so the file it leads to is the settings, and nothing kept a thread
+// below Full access from writing that file: only the data folder is denied
+// (Codex's review of the email hold, 11 Dec 2026). The runner's own
+// process (main.ts calls ownRunnerJson) therefore puts a plain copy of
+// what it read in the link's place, as any write of runner.json already
+// did (the rename in writeRunnerJson replaces the link), and from then on
+// the settings are the file in the data folder. Only for the data folder
+// it owns, once it holds that folder's lock (a second runner that finds it
+// taken changes nothing); `tb` and tests leave a link alone. `told`: called
+// for each link replaced.
+const ownedHomes = new Map<string, () => void>();
+export function ownRunnerJson(home: string, told: () => void = () => {}): void {
+  ownedHomes.set(home, told);
+}
+export function disownRunnerJson(home: string): void {
+  ownedHomes.delete(home);
+}
+
+function replaceLink(home: string, file: string, text: string): void {
+  const told = ownedHomes.get(home);
+  if (!told) return;
+  try {
+    if (!fs.lstatSync(file).isSymbolicLink()) return;
+    atomicWriteFileSync(file, text);
+  } catch {
+    return; // can't be written here: it stays a link, read as before
+  }
+  told();
+}
+
 // runner.json, or {} when there's none yet. Throws RunnerJsonError when it's
 // there but broken, so a caller that writes it back can't wipe it.
 export function readRunnerJson(home: string): RunnerJson {
   const file = path.join(home, 'runner.json');
   let text: string;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    // TextDecoder skips the UTF-8 BOM some Windows editors write.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === 'ENOENT') {
@@ -408,6 +454,7 @@ export function readRunnerJson(home: string): RunnerJson {
       if (link) throw new RunnerJsonError(file, "it's a link to a file that isn't there");
       return {};
     }
+    if (code === 'ERR_ENCODING_INVALID_ENCODED_DATA') throw new RunnerJsonError(file, 'the file contains invalid UTF-8');
     throw new RunnerJsonError(file, `it can't be read (${code ?? 'error'})`);
   }
   let json: unknown;
@@ -418,6 +465,7 @@ export function readRunnerJson(home: string): RunnerJson {
   }
   if (!json || typeof json !== 'object' || Array.isArray(json)) throw new RunnerJsonError(file, 'it holds JSON, but not an object in { }');
   lastGoodRunnerJson.set(home, text);
+  replaceLink(home, file, text);
   return json as RunnerJson;
 }
 
@@ -652,7 +700,7 @@ function cliUpdatesConfig(raw: Partial<CliUpdatesConfig> | undefined, envValue: 
   };
 }
 
-export const DEFAULT_SMALL_MODEL_POOL = 'claude';
+const DEFAULT_SMALL_MODEL_POOL = 'claude';
 
 // Small-job providers in Mike's chosen order (runner.json `models.providers`).
 // Lenient on disk: unknown or non-smallJobs entries are skipped, duplicates
@@ -677,7 +725,7 @@ export function smallJobProviderProblem(raw: unknown): string | undefined {
   return undefined;
 }
 
-export function modelSettingsFrom(json: RunnerJson): Config['models'] {
+function modelSettingsFrom(json: RunnerJson): Config['models'] {
   const folders = json.models?.privateFolders;
   const pool = json.models?.pool;
   const providers = parseSmallJobProviders(json.models?.providers);
@@ -700,6 +748,27 @@ export function runnerUrl(cfg: Config, env: NodeJS.ProcessEnv = process.env): st
 
 export const paths = {
   secrets: (home: string) => path.join(home, 'secrets'),
+  // ask_secret's answers: a folder beside the data folder, not in it, so a
+  // thread below Full access can use the one it was given. Inside, its path
+  // would name the data folder, which the secrets guard refuses alongside
+  // any wildcard (a `?` in a URL, a `[` test) for what it could reach; a
+  // lexical exception for the answers was broken twice in review (17 Dec
+  // 2026). `.asked-Threadbear`: no spelling of the data folder is part of it,
+  // nor its path a prefix (`.threadbear-asked` beside `.threadbear` was:
+  // Opus's review, 18 Dec 2026).
+  // Beside the real folder, where the data folder is a link (one on another
+  // volume keeps its answers there too), and without the name's own leading
+  // dots (/data/.threadbear's is /data/.asked-threadbear). SecretStore falls
+  // back to secrets/asked where this can't be its own folder.
+  answers: (home: string) => {
+    let real = path.resolve(home);
+    try {
+      real = process.platform === 'win32' ? fs.realpathSync.native(real) : fs.realpathSync(real);
+    } catch {
+      // not there yet: as written
+    }
+    return path.join(path.dirname(real), `.asked-${path.basename(real).replace(/^\.+/, '') || 'threadbear'}`);
+  },
   token: (home: string) => path.join(home, 'secrets', 'runner-token'),
   threads: (home: string) => path.join(home, 'threads'),
   thread: (home: string, id: string) => path.join(home, 'threads', id),

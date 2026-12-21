@@ -90,6 +90,15 @@ test("finding an icon: the app icon over favicons and logos, never another thing
   assert.equal(await findIcon([other]), undefined);
   assert.equal(await findIcon([folder(root, 'nothing', { 'src/a.ts': '' })]), undefined);
 
+  // A demo or template app's icon is the template's placeholder, not the project's.
+  const demos = folder(root, 'convex', {
+    'npm-packages/demos/react-native/app.json': JSON.stringify({ expo: { icon: './assets/icon.png' } }),
+    'npm-packages/demos/react-native/assets/icon.png': png(1024, 1024),
+    'samples/app/icon.png': png(1024, 1024),
+    'templates/web/public/apple-touch-icon.png': png(180, 180),
+  });
+  assert.equal(await findIcon([demos]), undefined);
+
   assert.deepEqual(await imageSize(path.join(other, 'public/inventory/icon.svg'), '.svg'), { width: 512, height: 512 });
   assert.ok(SYMBOLS.includes('film') && new Set(SYMBOLS).size === SYMBOLS.length);
 });
@@ -172,7 +181,7 @@ test('a project with no picture gets a symbol from the list; a made-up one is ig
   s.librarian.stop();
 });
 
-test("Alex's and agents' choices stay until set back to automatic", async () => {
+test("Alex's and agents' choices stay until set back to automatic, following their file when it changes", skipOnWindows(NO_RESIZE), async () => {
   const s = setup(() => ({ ok: true, value: 'hammer', model: 'haiku' }));
   const app = folder(s.root, 'tandem', { 'icons/tandem.png': png(300, 300) });
   const mine = path.join(s.root, 'mine.png');
@@ -184,6 +193,22 @@ test("Alex's and agents' choices stay until set back to automatic", async () => 
   assert.deepEqual([chosen.project.icon.by, chosen.project.icon.from, chosen.project.icon.image.width], ['mike', mine, 64]);
   await s.settle(ICON_SWEEP_MS);
   assert.equal(s.projects.list()[0].icon!.from, mine);
+
+  // The chosen file changes (an app's new icon): the next sweep copies it
+  // again, still Mike's, and the old copy goes.
+  const before = s.projects.list()[0].icon!.image!.path;
+  fs.writeFileSync(mine, png(96, 96, [20, 160, 60]));
+  await s.settle(ICON_SWEEP_MS);
+  const followed = s.projects.list()[0].icon!;
+  assert.deepEqual([followed.by, followed.from, followed.image!.width], ['mike', mine, 96]);
+  assert.notEqual(followed.image!.path, before);
+  assert.deepEqual(fs.readdirSync(s.projects.iconDir), [path.basename(followed.image!.path)]);
+
+  // Its file gone: the last copy stays, and nothing of the repo's takes over.
+  fs.rmSync(mine);
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([s.projects.list()[0].icon!.by, s.projects.list()[0].icon!.image!.path], ['mike', followed.image!.path]);
+  fs.writeFileSync(mine, png(64, 64));
 
   await assert.rejects(Promise.resolve().then(() => m['projects.setIcon']({ projectId: p.id, symbol: 'Not A Symbol!' })), /Not an SF Symbol/);
   await assert.rejects(Promise.resolve().then(() => m['projects.setIcon']({ projectId: p.id, path: '/nope.png' })), /Picture not found/);
@@ -202,6 +227,41 @@ test("Alex's and agents' choices stay until set back to automatic", async () => 
   assert.equal(s.projects.list()[0].icon, undefined);
   await s.settle();
   assert.deepEqual([s.projects.list()[0].icon?.by, s.projects.list()[0].icon?.from], ['librarian', path.join(app, 'icons/tandem.png')]);
+  s.librarian.stop();
+});
+
+test("a repo's new icon takes over from an agent's choice, never from Mike's", skipOnWindows(NO_RESIZE), async () => {
+  const s = setup(() => ({ ok: true, value: 'hammer', model: 'haiku' }));
+  const pool = folder(s.root, 'pool', { 'README.md': 'plans' });
+  const shed = folder(s.root, 'shed', { 'README.md': 'plans' });
+  const made = path.join(s.root, 'made.png');
+  fs.writeFileSync(made, png(64, 64));
+  const a = s.projects.create({ title: 'Pool', folders: [pool], by: 'mike' });
+  const b = s.projects.create({ title: 'Shed', folders: [shed], by: 'mike' });
+  await s.projects.chooseIcon(a.id, { path: made }, 'agent');
+  await s.projects.chooseIcon(b.id, { path: made }, 'mike');
+  const icon = (id: string) => s.projects.list().find((p) => p.id === id)!.icon;
+  await s.settle(ICON_SWEEP_MS);
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['agent', made]);
+  assert.ok(!('repoBest' in icon(a.id)!), 'what the repo had stays in the runner');
+
+  // Both repos get an app icon: the agent's gives way, Mike's stays.
+  fs.writeFileSync(path.join(pool, 'icon-512.png'), png(512, 512));
+  fs.writeFileSync(path.join(shed, 'icon-512.png'), png(512, 512));
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['librarian', path.join(pool, 'icon-512.png')]);
+  assert.deepEqual([icon(b.id)?.by, icon(b.id)?.from], ['mike', made]);
+
+  // An agent's choice made over a picture the repo already has stays.
+  await s.projects.chooseIcon(a.id, { path: made }, 'agent');
+  await s.settle(ICON_SWEEP_MS);
+  await s.settle(ICON_SWEEP_MS);
+  assert.deepEqual([icon(a.id)?.by, icon(a.id)?.from], ['agent', made]);
+  // Until the repo's picture changes.
+  fs.writeFileSync(path.join(pool, 'icon-512.png'), png(512, 512, [10, 120, 200]));
+  await s.settle(ICON_SWEEP_MS);
+  assert.equal(icon(a.id)?.by, 'librarian');
   s.librarian.stop();
 });
 

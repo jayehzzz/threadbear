@@ -90,6 +90,11 @@ Then('the row\'s menu offers {string}', function (this: ThreadbearWorld, list: s
   for (const expected of wanted(list)) assert.ok(shown.includes(expected), `${expected} not in: ${shown.join(' | ')}`);
 });
 
+Then('the row\'s menu doesn\'t offer {string}', function (this: ThreadbearWorld, list: string) {
+  const shown = (this.menuTitles ?? []).map((t) => t.replace(/ >$/, ''));
+  for (const unwanted of wanted(list)) assert.ok(!shown.includes(unwanted), `${unwanted} is in: ${shown.join(' | ')}`);
+});
+
 Given('a runner restart is waiting', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'restartPending', params: {} });
   // The notice has to reach the app; a menu built before it wouldn't know.

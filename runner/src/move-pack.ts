@@ -12,7 +12,7 @@ import os from 'node:os';
 
 const MAGIC = Buffer.from('TBMOVE1\n', 'utf8');
 // A runner key's upload is at most 10 MB; a chunk leaves room.
-export const CHUNK_BYTES = 9 * 1024 * 1024;
+const CHUNK_BYTES = 9 * 1024 * 1024;
 // What a move may carry, sealed (convex/moves.ts MAX_MOVE_CHUNKS of them).
 export const MAX_SEALED_BYTES = 100 * 1024 * 1024;
 // Unpacked, at most this: a gzip that grows past it is refused.
@@ -344,7 +344,7 @@ export function writeTree(entries: PackEntry[], prefix: string, dir: string): nu
 }
 
 /** Write staging without blocking every other thread for the entire move. */
-export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: string): Promise<number> {
+export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: string, onCreated?: (file: string, kind: 'file' | 'dir') => void): Promise<number> {
   const budget = checkEntries(entries);
   const root = path.resolve(dir);
   await fs.promises.mkdir(root, { recursive: true, mode: 0o700 });
@@ -362,8 +362,10 @@ export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: 
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
         throw error;
       });
-      if (!st) await fs.promises.mkdir(at, { mode: 0o700 });
-      else if (!st.isDirectory()) throw new Error('A moved folder is not a folder.');
+      if (!st) {
+        await fs.promises.mkdir(at, { mode: 0o700 });
+        onCreated?.(at, 'dir');
+      } else if (!st.isDirectory()) throw new Error('A moved folder is not a folder.');
     }
     const dest = path.join(root, ...rel.split('/'));
     const before = await fs.promises.lstat(dest).catch((error: unknown) => {
@@ -371,8 +373,12 @@ export async function writeTreeAsync(entries: PackEntry[], prefix: string, dir: 
       throw error;
     });
     if (before && !before.isFile()) throw new Error('A moved file is not a plain file.');
-    const handle = await fs.promises.open(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW ?? 0), (e.mode ?? 0o600) & 0o777);
+    // Shared destinations must never replace an existing file. Record only
+    // what we created, so cancellation leaves other sessions alone.
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (onCreated ? fs.constants.O_EXCL : fs.constants.O_TRUNC) | (fs.constants.O_NOFOLLOW ?? 0);
+    const handle = await fs.promises.open(dest, flags, (e.mode ?? 0o600) & 0o777);
     try {
+      onCreated?.(dest, 'file');
       if (!(await handle.stat()).isFile()) throw new Error('A moved file is not a file.');
       await handle.writeFile(e.data);
     } finally { await handle.close(); }

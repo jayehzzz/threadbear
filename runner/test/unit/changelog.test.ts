@@ -1,4 +1,9 @@
 // The What's new page's cards for a fork's Updates panel (src/changelog.ts).
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { findTour, selectHighlights } from '../../src/whats-new-tour.ts';
+import { releaseTreeAtAsync } from '../../src/update.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CHANGELOG_SITES, changelogFor, fetchFeed, readFeed } from '../../src/changelog.ts';
@@ -194,4 +199,63 @@ test('finding 227: a small feed reads as before, and a stalled one still times o
   } finally {
     clearTimeout(alive);
   }
+});
+
+const release = '2026-12-14';
+const tag = 'release/' + release;
+const picture = 'a.webp';
+const highlight = { kind: 'added', title: 'Video', text: 'Play a clip.', audience: 'public', media: { type: 'clip', poster: picture, src: 'a.mp4' } };
+const tourFeed = (highlights: unknown[]) => ({ releases: [{ release, highlights }] });
+
+test('tour requires a public card even on a machine with all experiments on', () => {
+  for (const changes of [
+    { audience: undefined }, { audience: 'experimental' }, { experiment: 'sendFastOnce' },
+    { experimental: true }, { flag: 'anything' }, { featureFlag: 'setting' }, { text: 'Enable this experiment.' },
+    { media: { type: 'image', src: '../no.webp' } },
+  ]) assert.deepEqual(selectHighlights(tourFeed([{ ...highlight, ...changes }]), tag), []);
+  const many = Array.from({ length: 8 }, (_, i) => ({ ...highlight, media: { type: 'image', src: 'image-' + i + '.webp' } }));
+  assert.equal(selectHighlights(tourFeed(many), tag).length, 6);
+  const cards = selectHighlights(tourFeed([highlight]), tag);
+  assert.deepEqual(cards, [{ kind: 'added', title: 'Video', text: 'Play a clip.', picture: SITE + '/media/changelog/' + release + '/a.webp', video: SITE + '/media/changelog/' + release + '/a.mp4' }]);
+  assert.deepEqual(selectHighlights(tourFeed([highlight]), tag, []), []);
+  assert.deepEqual(selectHighlights(tourFeed([highlight]), tag, ['b.webp']), []);
+  assert.equal(selectHighlights(tourFeed([{ ...highlight, media: { ...highlight.media, src: 'https://example.com/b.mp4' } }]), tag)[0].video, undefined);
+});
+
+test('a verified release alone cannot invite a fork. Its retained cards wait for both running builds', async () => {
+  const w = world();
+  for (const dir of ['runner/src', 'desktop']) fs.mkdirSync(path.join(w.mike, dir), { recursive: true });
+  commit(w.mike, 'runner/src/a', 'New runner');
+  const released = commit(w.mike, 'desktop/a', 'New desktop');
+  signedTag(w.mike, tag, w.mikeKey.priv);
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  const fork = upstreamFor(w.theirs, w.home);
+  assert.equal((await fork.check()).release?.commit, released);
+  const old = git(w.theirs, 'rev-parse', 'HEAD');
+  git(w.theirs, 'merge', '--no-ff', '-q', '--no-edit', released);
+  const landed = git(w.theirs, 'rev-parse', 'HEAD');
+  git(w.theirs, 'remote', 'set-url', 'upstream', 'https://github.com/mikecann/threadbear.git');
+  const desktop = { commit: landed, short: landed.slice(0, 7), tree: git(w.theirs, 'rev-parse', 'HEAD:desktop') };
+  const runner = { commit: landed, checkout: w.theirs, dirty: false, tree: await releaseTreeAtAsync(w.theirs, 'runner/', landed) };
+  const get = async () => tourFeed([highlight, { ...highlight, media: { type: 'image', src: 'b.webp' } }]);
+  const options = { runner, desktop, upstream: fork, publisher: false, get };
+  assert.equal(await findTour(options), undefined);
+  const threadId = '99531f70-0731-47a8-835c-335c4ed18cd9';
+  execFileSync(process.execPath, [path.resolve(import.meta.dirname, '../../../scripts/record-tour.mjs'), release, landed, picture], { cwd: w.theirs, env: { ...process.env, THREADBEAR_THREAD_ID: threadId } });
+  assert.equal(await findTour({ ...options, runner: { ...runner, dirty: true } }), undefined);
+  assert.equal(await findTour({ ...options, desktop: { ...desktop, commit: old, tree: 'old' } }), undefined);
+  assert.equal(await findTour({ ...options, runner: { ...runner, commit: old, tree: 'old' } }), undefined);
+  assert.equal(await findTour({ ...options, get: async () => tourFeed([]) }), undefined);
+  const offer = await findTour({ ...options, desktop: { ...desktop, commit: old }, runner: { ...runner, commit: old } });
+  assert.deepEqual(offer, { tag, link: SITE + '/changelog#' + release, offer: true, threadId, highlights: selectHighlights(tourFeed([highlight]), tag) });
+  git(w.theirs, 'update-ref', 'refs/threadbear/upstream/' + release, released);
+  assert.equal(await findTour(options), undefined);
+
+  // The publisher can replay the last illustrated, signed release while the next one waits for its cards.
+  git(w.mike, 'remote', 'set-url', 'origin', 'https://github.com/mikecann/threadbear.git');
+  fs.mkdirSync(path.join(w.mike, 'site/changelog'), { recursive: true });
+  commit(w.mike, 'site/changelog/' + release + '.json', JSON.stringify(tourFeed([highlight]).releases[0]));
+  signedTag(w.mike, 'release/2026-12-15', w.mikeKey.priv);
+  const replay = await findTour({ ...options, publisher: true, runner: { ...runner, checkout: w.mike, commit: released }, upstream: upstreamFor(w.mike, w.home), desktop: { ...desktop, commit: released } });
+  assert.deepEqual(replay, { tag, link: SITE + '/changelog#' + release, offer: false, highlights: selectHighlights(tourFeed([highlight]), tag) });
 });

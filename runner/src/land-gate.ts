@@ -34,7 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { repoKey } from './upstream.ts';
 
-export const HOLD_MARK = /^\s*#\s*tb land:\s*hold while red\s*$/m;
+const HOLD_MARK = /^\s*#\s*tb land:\s*hold while red\s*$/m;
 
 export type HeldWorkflow = {
   file: string; // its file name, as gh's --workflow takes it
@@ -171,7 +171,7 @@ type Job = { databaseId?: number; name: string; conclusion: string; startedAt?: 
 // How many of a workflow's latest runs on main are looked through for one
 // that finished: a newer push takes the place of a run still waiting, so a
 // busy day has runs of cancelled ones.
-export const RUNS_LOOKED_AT = 100;
+const RUNS_LOOKED_AT = 100;
 
 // A run that says nothing about main. Most cancelled ones don't either
 // (stopped for a newer push, or by hand), but some do: timedOutJobs.
@@ -189,7 +189,7 @@ export type Verdict =
 // annotation tells them apart. From 22 Nov runner.yml's Mac jobs ran into
 // their 30 minutes on every push of main and nobody noticed, as every
 // cancelled run was passed over.
-export const TIMED_OUT = /exceeded the maximum execution time of ([\w.]+)/;
+const TIMED_OUT = /exceeded the maximum execution time of ([\w.]+)/;
 // Cancelled runs not seen before that one look reads the jobs of: one call
 // each, and one more for each cancelled job that ran.
 export const CANCELLED_LOOKED_AT = 10;

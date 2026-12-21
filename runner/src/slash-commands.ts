@@ -14,7 +14,7 @@ import type { Provider } from './protocol.ts';
 
 export const CODEX_CLEARED_NOTE = 'Cleared the conversation. The agent starts fresh from your next message; the transcript above stays here for you.';
 
-export type SlashCommandSource = 'cli' | 'skill' | 'threadbear';
+type SlashCommandSource = 'cli' | 'skill' | 'threadbear';
 
 // What the composer's picker lists.
 export type SlashCommand = {
@@ -94,7 +94,7 @@ const CODEX_COMMANDS: SlashCommand[] = [
 ];
 
 // Threadbear's own, on both providers: settings the app also changes.
-export const THREADBEAR_COMMANDS: SlashCommand[] = [
+const THREADBEAR_COMMANDS: SlashCommand[] = [
   { name: 'model', description: 'Switch this thread\'s model', argumentHint: '[model]', source: 'threadbear' },
   { name: 'effort', description: 'Set this thread\'s effort level', argumentHint: '[low|medium|high|xhigh|max]', source: 'threadbear' },
 ];
@@ -111,16 +111,22 @@ export type CommandPlan =
   | { kind: 'effort'; args: string }
   | { kind: 'clear' }
   | { kind: 'status' }
+  // A council on a design question (runner/council.ts), while its
+  // experiment is on.
+  | { kind: 'council'; args: string }
   // Answered with this note, and nothing sent.
   | { kind: 'note'; text: string };
 
 // What to do with a message that starts with a slash command. skills: the
 // Codex thread's skill names when known, which win over a terminal-only
 // command of the same name (its adapter adds the skill to the message).
-export function planCommand(provider: Provider, cmd: ParsedCommand, skills: ReadonlySet<string> = new Set()): CommandPlan {
+// council: whether /council is Threadbear's (its experiment is on). Off, it
+// goes where it always did: to the CLI, as a skill of that name or words.
+export function planCommand(provider: Provider, cmd: ParsedCommand, skills: ReadonlySet<string> = new Set(), own: { council?: boolean } = {}): CommandPlan {
   const name = cmd.name.toLowerCase();
   if (name === 'model') return { kind: 'model', args: cmd.args };
   if (name === 'effort') return { kind: 'effort', args: cmd.args };
+  if (name === 'council' && own.council) return { kind: 'council', args: cmd.args };
   if (provider === 'claude') {
     // Claude's CLI runs the rest itself, and answers any others it can't
     // ("/x isn't available in this environment").
@@ -139,9 +145,13 @@ export function planCommand(provider: Provider, cmd: ParsedCommand, skills: Read
   return { kind: 'cli' };
 }
 
+const COUNCIL_COMMAND: SlashCommand = { name: 'council', description: 'Put a design question to models from three labs, each working alone, and get one answer', argumentHint: '<question> | finish | stop', source: 'threadbear' };
+
 // The picker's list for a thread: Threadbear's own first, then the CLI's.
-export function commandList(provider: Provider, cli: SlashCommand[]): SlashCommand[] {
-  const own = provider === 'codex' ? [...THREADBEAR_COMMANDS, ...CODEX_COMMANDS] : THREADBEAR_COMMANDS;
+// `council`: with /council, while its experiment is on.
+export function commandList(provider: Provider, cli: SlashCommand[], opts: { council?: boolean } = {}): SlashCommand[] {
+  const ours = opts.council ? [...THREADBEAR_COMMANDS, COUNCIL_COMMAND] : THREADBEAR_COMMANDS;
+  const own = provider === 'codex' ? [...ours, ...CODEX_COMMANDS] : ours;
   const seen = new Set(own.map((c) => c.name));
   const rest = cli.filter((c) => {
     if (seen.has(c.name) || (provider === 'claude' && CLAUDE_HIDDEN.has(c.name))) return false;

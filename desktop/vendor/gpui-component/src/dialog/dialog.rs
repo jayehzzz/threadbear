@@ -199,6 +199,7 @@ impl RenderOnce for DialogButton {
 }
 
 type ContentBuilderFn = Rc<dyn Fn(DialogContent, &mut Window, &mut App) -> DialogContent + 'static>;
+type ModifiersHandler = Rc<dyn Fn(&gpui::ModifiersChangedEvent, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub(crate) struct DialogProps {
@@ -212,6 +213,7 @@ pub(crate) struct DialogProps {
     overlay_closable: bool,
     pub(crate) overlay_visible: bool,
     keyboard: bool,
+    on_modifiers_changed: Option<ModifiersHandler>,
     entrance: DialogEntrance,
 }
 
@@ -224,6 +226,7 @@ impl Default for DialogProps {
             max_width: None,
             overlay: true,
             keyboard: true,
+            on_modifiers_changed: None,
             overlay_visible: false,
             close_button: true,
             overlay_closable: true,
@@ -360,6 +363,16 @@ fn dialog_shadow(delta: f32) -> Vec<BoxShadow> {
 }
 
 impl Dialog {
+    /// Use this priority for deferred children of the dialog just opened.
+    /// Base paints the host at 10 + its layer (the dialog id), in insertion order.
+    pub fn active_priority(window: &Window, cx: &App) -> Option<usize> {
+        WindowState::read(window, cx)
+            .active_dialogs
+            .iter()
+            .rfind(|dialog| !dialog.closing)
+            .map(|dialog| 10 + dialog.id)
+    }
+
     /// Create a new dialog.
     pub fn new(cx: &mut App) -> Self {
         Self {
@@ -538,6 +551,15 @@ impl Dialog {
     /// Set whether to support keyboard esc to close the dialog, defaults to `true`.
     pub fn keyboard(mut self, keyboard: bool) -> Self {
         self.props.keyboard = keyboard;
+        self
+    }
+
+    /// Listen on the whole dialog, including its own focus handle and close button.
+    pub fn on_modifiers_changed(
+        mut self,
+        handler: impl Fn(&gpui::ModifiersChangedEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.props.on_modifiers_changed = Some(Rc::new(handler));
         self
     }
 
@@ -720,6 +742,9 @@ impl RenderOnce for Dialog {
                 div()
                     .id("dialog")
                     .test_support()
+                    .when_some(self.props.on_modifiers_changed.take(), |this, handler| {
+                        this.on_modifiers_changed(move |event, w, cx| handler(event, w, cx))
+                    })
                     // A closing dialog is leaving: it must not swallow input
                     // aimed at what is already usable again beneath it.
                     .when(!closing, |this| this.occlude())

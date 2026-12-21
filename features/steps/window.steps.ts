@@ -45,6 +45,23 @@ Then('a click on the title starts renaming the thread', function () {
   return 'pending';
 });
 
+// By hand, on a desktop nobody's using: see the feature file.
+When('I double-click an empty part of the bar along the top of the window', function () {
+  return 'pending';
+});
+
+Then('the window fills the screen', function () {
+  return 'pending';
+});
+
+When('I double-click there again', function () {
+  return 'pending';
+});
+
+Then('the window is back where it was', function () {
+  return 'pending';
+});
+
 When('the app is quit and opened again', async function (this: ThreadbearWorld) {
   await this.app.relaunch();
   await this.until('the app connected again, with its threads', (d) => d.connection === 'connected' && d.sidebar.sections.some((s) => s.threads.length > 0), 30_000);

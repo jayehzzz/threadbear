@@ -18,6 +18,9 @@ export const TASK_LINK_TITLE_MAX = 120;
 export const TASK_LINK_URL_MAX = 500;
 export const TASK_PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const;
 export const TASK_KINDS = ['feature', 'bug', 'chore'] as const;
+// The fields the New task box can leave for the runner's model to fill in
+// (tasks.create's and phone:createTask's autoFields, task-autofill.ts).
+export const TASK_AUTO_FIELDS = ['title', 'list', 'priority', 'projects', 'tags', 'due', 'kind'] as const;
 // A project's or a thread's id, or a person owner's name.
 export const TASK_REF_MAX = 200;
 // createdAt, updatedAt, closedAt and due: ISO times.
@@ -33,6 +36,8 @@ type Task = {
   id: string;
   title: string;
   projectId?: string;
+  projectIds?: string[];
+  tags?: string[];
   owner?: { kind: string; name?: string };
   details?: string;
   answer?: string;
@@ -43,6 +48,7 @@ type Task = {
   kind?: string;
   links?: { title?: string; url: string }[];
   threadIds: string[];
+  unlinkedThreadIds?: string[];
   parentId?: string;
   number: number;
   order?: number;
@@ -62,6 +68,8 @@ export function badProjectTask(t: Task): string | undefined {
   if (!TASK_ID.test(t.id)) return 'bad id';
   if (!t.title.trim() || t.title.length > TASK_TITLE_MAX) return `the title must be 1 to ${TASK_TITLE_MAX} characters`;
   if (t.projectId !== undefined && (!t.projectId || t.projectId.length > TASK_REF_MAX)) return `the project id must be 1 to ${TASK_REF_MAX} characters`;
+  if (t.projectIds && (t.projectIds.length > 12 || t.projectIds.some((id) => !id.trim() || id === 'unfiled' || id.length > TASK_REF_MAX) || new Set(t.projectIds).size !== t.projectIds.length)) return 'at most 12 distinct projects';
+  if (t.tags && (t.tags.length > 12 || t.tags.some((tag) => !tag.trim() || tag.length > 40) || new Set(t.tags.map((tag) => tag.trim().toLowerCase())).size !== t.tags.length)) return 'at most 12 distinct tags of 1 to 40 characters';
   if ((t.details?.length ?? 0) > TASK_TEXT_MAX || (t.answer?.length ?? 0) > TASK_TEXT_MAX) return `details and answer are at most ${TASK_TEXT_MAX} characters`;
   if ((t.options?.length ?? 0) > TASK_OPTIONS_MAX || t.options?.some((o) => !o.label.trim() || o.label.length > 240 || (o.does?.length ?? 0) > 1000)) return `at most ${TASK_OPTIONS_MAX} options, each a label of up to 240 characters`;
   if (t.list !== undefined && (!t.list.trim() || t.list.length > TASK_LIST_MAX)) return `a list name must be 1 to ${TASK_LIST_MAX} characters`;
@@ -70,6 +78,7 @@ export function badProjectTask(t: Task): string | undefined {
   if ((t.links?.length ?? 0) > TASK_LINKS_MAX || t.links?.some((l) => !TASK_LINK_URL.test(l.url) || l.url.length > TASK_LINK_URL_MAX || (l.title !== undefined && l.title.length > TASK_LINK_TITLE_MAX))) {
     return `at most ${TASK_LINKS_MAX} links, each an http(s) url up to ${TASK_LINK_URL_MAX} characters`;
   }
+  if (t.unlinkedThreadIds && (t.unlinkedThreadIds.length > TASK_THREADS_MAX || t.unlinkedThreadIds.some((id) => !id || id.length > TASK_REF_MAX || t.threadIds.includes(id)))) return 'invalid unlinked threads';
   if (t.threadIds.length > TASK_THREADS_MAX) return `at most ${TASK_THREADS_MAX} threads`;
   if (t.threadIds.some((id) => !id || id.length > TASK_REF_MAX)) return `a thread id is 1 to ${TASK_REF_MAX} characters`;
   if ((t.owner?.name?.length ?? 0) > TASK_REF_MAX) return `an owner's name is at most ${TASK_REF_MAX} characters`;

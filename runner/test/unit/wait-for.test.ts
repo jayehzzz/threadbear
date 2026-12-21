@@ -2,7 +2,9 @@
 // until the threads it names finish, then wakes with their replies.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeHarness, tick } from '../helpers/fakes.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { WAIT_FOR_DEFAULT_MS } from '../../src/runner/hibernation.ts';
 import { ALREADY_ENDED } from '../../src/needs.ts';
@@ -544,4 +546,184 @@ test('waitFor: a job that ended just before a turn longer than the wake grace st
   assert.ok(h.runner.get(waiter).snoozedUntil, 'the CLI may still read the result after this turn');
   h.clock.advance(20_000);
   assert.equal(h.runner.get(waiter).snoozedUntil, undefined);
+});
+
+function createWatchTest() {
+  const home = tmpDir();
+  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { eventWatches: true }, mailWatch: { command: 'unused' } }));
+  const h = makeHarness(home);
+  const create = () => {
+    const { thread } = h.runner.create({ text: 'Watch test', accountId: 'claude-3' });
+    h.adapter.last.init();
+    return thread.id;
+  };
+  const target = create();
+  h.adapter.last.result();
+  const id = create();
+  const session = h.adapter.last;
+  const request = { title: 'Alex or tests', person: 'Alex', until: '1h', sources: [
+    { kind: 'email', label: 'Review', from: 'alex@example.org', mailThreadId: 'abc' },
+    { kind: 'thread', threadId: target, condition: 'reports tests passed' },
+  ] };
+  function finish() {
+    session.out({ kind: 'event', event: { type: 'tool.call', itemId: 'end', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+    session.text('m', 'Watching.');
+    session.result();
+  }
+  function arm() {
+    h.runner.stageEventWatch(id, request);
+    finish();
+    const watch = h.runner.get(id).eventWatch!;
+    assert.equal(watch.sources.length, 2);
+    return watch;
+  }
+  return { h, id, target, request, arm, finish };
+}
+
+test('event watch: exact sender and conversation win once, invalidating sibling and stale edits', () => {
+  const { h, id, target, arm } = createWatchTest();
+  const watch = arm();
+  assert.equal(h.runner.waitedOnFor(target).length, 1);
+  const mail = { id: 'm', from: 'Alex <alex@example.org>', threadId: 'abc' };
+  assert.equal(h.runner.matchWatchEmail({ ...mail, from: 'alex@example.org.bad' }, 'no').length, 0);
+  assert.equal(h.runner.matchWatchEmail({ ...mail, threadId: 'other' }, 'no').length, 0);
+  assert.equal(h.runner.matchWatchEmail(mail, 'Yes').length, 1);
+  assert.equal(h.runner.matchWatchEmail(mail, 'Yes').length, 0);
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.waitedOnFor(target).length, 0);
+  assert.throws(() => h.runner.editWatch(id, watch.id, 'stop'));
+});
+
+test('event watch: source edits are revisioned, undoable and cancelled by a new message', () => {
+  const { h, id, arm } = createWatchTest();
+  const watch = arm();
+  const only = h.runner.editWatch(id, watch.id, 'only', [0]).eventWatch!;
+  assert.equal(only.sources.length, 1);
+  assert.throws(() => h.runner.editWatch(id, watch.id, 'stop'));
+  const restored = h.runner.editWatch(id, only.id, 'undo').eventWatch!;
+  assert.equal(restored.sources.length, 2);
+  const stopped = h.runner.editWatch(id, restored.id, 'stop').eventWatch!;
+  assert.ok(stopped.stopped);
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  h.runner.editWatch(id, stopped.id, 'undo');
+  h.runner.send(id, 'moving on');
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+});
+
+test('event watch: other thread must have new evidence and can win before mail', () => {
+  const { h, id, target, arm } = createWatchTest();
+  arm();
+  const condition = 'reports tests passed';
+  assert.equal(h.runner.waitMet(id, target, 'old', condition), false);
+  h.runner.send(target, 'test');
+  h.adapter.last.text('m', 'They passed.');
+  h.adapter.last.result();
+  assert.equal(h.runner.waitMet(id, target, 'yes', condition), true);
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+});
+
+test('event watch: survives restart and the deadline rules out every source', () => {
+  const { h, id, target, arm } = createWatchTest();
+  const watch = arm();
+  h.runner.flush();
+  const reboot = h.restart();
+  assert.equal(reboot.runner.get(id).eventWatch?.id, watch.id);
+  assert.equal(reboot.runner.waitedOnFor(target).length, 1);
+  reboot.clock.advance(3_600_001);
+  assert.equal(reboot.runner.get(id).snoozedUntil, undefined);
+  assert.equal(reboot.runner.get(id).eventWatch, undefined);
+  assert.equal(reboot.runner.waitedOnFor(target).length, 0);
+  assert.deepEqual(reboot.runner.matchWatchEmail({ id: 'late', from: 'alex@example.org', threadId: 'abc' }, 'late'), []);
+});
+
+test('event watch: a removed source cannot wake the thread, including after restart', () => {
+  const { h, id, arm } = createWatchTest();
+  const watch = arm();
+  h.runner.editWatch(id, watch.id, 'remove', [0]);
+  h.runner.flush();
+  const reboot = h.restart();
+  assert.equal(reboot.runner.get(id).eventWatch?.person, undefined);
+  assert.deepEqual(reboot.runner.matchWatchEmail({ id: 'early', from: 'alex@example.org', threadId: 'abc' }, 'reply'), []);
+  assert.ok(reboot.runner.get(id).snoozedUntil);
+});
+
+test('event watch: rejected targets and interrupted turns never arm a watch', () => {
+  const { h, id, request } = createWatchTest();
+  assert.throws(() => h.runner.stageEventWatch(id, { ...request, sources: [{ kind: 'thread', threadId: id, condition: 'check this' }] }));
+  h.runner.stageEventWatch(id, request);
+  h.runner.interrupt(id);
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+});
+
+test('event watch: mail arriving between registration and end_turn is delivered only after sleep', () => {
+  const { h, id, request, finish } = createWatchTest();
+  h.runner.stageEventWatch(id, request);
+  const mail = { id: 'early', from: 'alex@example.org', threadId: 'abc' };
+  h.runner.matchWatchEmail(mail, 'Early answer');
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  finish();
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  assert.ok(h.events(id).some(e => e.type === 'user.message' && String(e.text).includes('Early answer')));
+});
+
+test('event watch: a late result from a removed source cannot wake a newer revision', async () => {
+  const { h, id, request, finish } = createWatchTest();
+  let report!: (value: { matched: boolean; status: string }) => void;
+  h.runner.readWatchSource = async () => new Promise(resolve => { report = resolve; });
+  h.runner.stageEventWatch(id, { ...request, sources: [
+    { kind: 'github', label: 'Check', url: 'https://github.com/example/demo/actions/runs/42' }, ...request.sources,
+  ] });
+  finish();
+  h.clock.advance(1);
+  assert.equal(typeof report, 'function');
+  const watch = h.runner.get(id).eventWatch!;
+  const next = h.runner.editWatch(id, watch.id, 'remove', [0]).eventWatch!;
+  report({ matched: true, status: 'passed' });
+  await tick();
+  assert.equal(h.runner.get(id).eventWatch?.id, next.id);
+  assert.ok(h.runner.get(id).snoozedUntil);
+});
+
+test('event watch: Slack retries when the reader is busy and only wakes once', async () => {
+  const { h, id, request, finish } = createWatchTest();
+  let calls = 0;
+  h.runner.readWatchSource = async () => ++calls === 1
+    ? { matched: false, status: 'Slack reader busy' }
+    : { matched: true, status: 'Reply received' };
+  h.runner.stageEventWatch(id, { ...request, sources: [
+    { kind: 'slack', label: 'Review', slackUserId: 'U123', url: 'https://example.slack.com/archives/C123/p1700000000123456' }, ...request.sources,
+  ] });
+  finish();
+  h.clock.advance(1);
+  await tick();
+  assert.equal(h.runner.get(id).eventWatch?.sources[0].status, 'Slack reader busy');
+  h.clock.advance(30_000);
+  await tick();
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.get(id).outside?.source, 'Slack');
+  h.clock.advance(300_001);
+  assert.equal(calls, 2);
+});
+
+test('event watch: a new Slack DM wakes the thread once without a parent message', async () => {
+  const { h, id, request, finish } = createWatchTest();
+  let checks = 0;
+  h.runner.readWatchSource = async () => {
+    checks++;
+    return { matched: true, status: 'Message received' };
+  };
+  h.runner.stageEventWatch(id, { ...request, sources: [
+    { kind: 'slack', label: 'Personal notes', slackUserId: 'U123', url: 'https://example.slack.com/archives/D123' },
+  ] });
+  finish();
+  assert.equal(h.runner.get(id).eventWatch?.sources[0].directMessage, true);
+  h.clock.advance(1);
+  await tick();
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  assert.equal(h.runner.get(id).outside?.source, 'Slack');
+  h.clock.advance(300_001);
+  assert.equal(checks, 1);
 });

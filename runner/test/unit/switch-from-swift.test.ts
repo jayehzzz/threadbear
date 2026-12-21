@@ -146,21 +146,52 @@ test('with room it builds, installs into ~/Applications and says a first build t
   const r = run(w, 50 * GiB);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /STEP Building the new app \(a first build takes 20 to 40 minutes/);
+  assert.match(r.stdout, /Installed .*Threadbear\.app/);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app.installing')), false);
+});
+
+// The app was Threadbear GPUI.app until 11 Dec 2026, while the old Swift app
+// had the plain name. A script can't rename an app that's running, so it
+// goes on using the old name wherever that's still the app's, and the app
+// renames itself as it restarts (desktop/core/src/app_update.rs).
+test("beside the old Swift app, which has the plain name, it's installed under its old one", mac, () => {
+  const w = world();
+  const swift = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
+  fs.mkdirSync(swift, { recursive: true });
+  fs.writeFileSync(path.join(swift, 'Threadbear'), '#!/bin/sh\n', { mode: 0o755 });
+  const r = run(w, 50 * GiB);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Installed .*Threadbear GPUI\.app/);
   assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
-  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app.installing')), false);
+  assert.equal(fs.existsSync(path.join(swift, 'Threadbear')), true);
+  assert.equal(fs.existsSync(path.join(swift, 'threadbear-gpui')), false);
+});
+
+test("an app still installed under its old name gets main's build staged beside that one", mac, () => {
+  const w = world();
+  const old = path.join(w.home, 'Applications', 'Threadbear GPUI.app');
+  fs.mkdirSync(path.join(old, 'Contents', 'MacOS'), { recursive: true });
+  for (const b of ['threadbear-gpui', 'threadbear-web-helper']) fs.writeFileSync(path.join(old, 'Contents', 'MacOS', b), '#!/bin/sh\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(old, 'Contents', 'Resources'), { recursive: true });
+  fs.writeFileSync(path.join(old, 'Contents', 'Resources', 'build.json'), JSON.stringify({ appTree: 'an-older-tree' }));
+  const r = run(w, 50 * GiB);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /STEP Building main's version of the app/);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', '.Threadbear GPUI.app.next', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app')), false);
 });
 
 test("a folder left by a copy stopped partway isn't taken for the app: it's built and replaced", mac, () => {
   const w = world();
   // As an older script's ditto left it, killed after the main binary.
-  const macos = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS');
+  const macos = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
   fs.mkdirSync(macos, { recursive: true });
   fs.writeFileSync(path.join(macos, 'threadbear-gpui'), '#!/bin/sh\n', { mode: 0o755 });
   const r = run(w, 50 * GiB);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /STEP Building/);
-  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
+  assert.equal(fs.existsSync(path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS', 'threadbear-gpui')), true);
 });
 
 test('an app already installed is left alone, with nothing built', mac, () => {
@@ -176,12 +207,12 @@ test('an app already installed is left alone, with nothing built', mac, () => {
 // (Tinker Desk's second account, 19 Nov 2026: the app built it in the
 // background minutes after setup said all was done).
 function builtFrom(w: { home: string }, tree: string) {
-  const res = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'Resources');
+  const res = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'Resources');
   fs.mkdirSync(res, { recursive: true });
   fs.writeFileSync(path.join(res, 'build.json'), JSON.stringify({ appTree: tree }));
 }
 const mainTree = (w: { checkout: string }) => spawnSync('git', ['-C', w.checkout, 'rev-parse', 'refs/heads/main:desktop'], { encoding: 'utf8' }).stdout.trim();
-const next = (w: { home: string }) => path.join(w.home, 'Applications', '.Threadbear GPUI.app.next');
+const next = (w: { home: string }) => path.join(w.home, 'Applications', '.Threadbear.app.next');
 
 test("an installed app behind main gets main's build staged for its next start", mac, () => {
   const w = world();
@@ -215,7 +246,7 @@ test("an installed app behind main isn't rebuilt on a disk without room, and set
 
 test("main's build failing for an installed app doesn't fail setup: its own updates try again", mac, () => {
   const w = world({ stageExit: 1 });
-  const macos = path.join(w.home, 'Applications', 'Threadbear GPUI.app', 'Contents', 'MacOS');
+  const macos = path.join(w.home, 'Applications', 'Threadbear.app', 'Contents', 'MacOS');
   fs.mkdirSync(macos, { recursive: true });
   for (const b of ['threadbear-gpui', 'threadbear-web-helper']) fs.writeFileSync(path.join(macos, b), '#!/bin/sh\n', { mode: 0o755 });
   builtFrom(w, 'an-older-tree');

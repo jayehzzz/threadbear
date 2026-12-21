@@ -23,24 +23,50 @@ extension PhoneMessage {
         } else {
             text
         }
-        let found = "Its check found this:"
-        if let at = body.range(of: found, options: .backwards) {
-            if let line = FoldedMessage.firstLine(FoldedMessage.words(String(body[at.upperBound...]))) {
-                return FoldedMessage.clip(line)
-            }
-            return FoldedMessage.firstSentence(String(body[..<at.lowerBound]))
+        if let at = body.range(of: FoldedMessage.found, options: .backwards) {
+            return FoldedMessage.checkFound(String(body[at.upperBound...]))
+                ?? FoldedMessage.firstSentence(String(body[..<at.lowerBound]))
         }
         return FoldedMessage.firstSentence(body)
+    }
+
+    /// What a schedule's check found, when it found something: the first
+    /// line after "Its check found this:", clipped as the gist is (the
+    /// Mac's `UserMessage::check_found`).
+    public var checkFound: String? {
+        guard isFromSchedule, let body = ScheduledHeader(text)?.body,
+              let at = body.range(of: FoldedMessage.found, options: .backwards) else { return nil }
+        return FoldedMessage.checkFound(String(body[at.upperBound...]))
     }
 }
 
 public enum FoldedMessage {
+    static let found = "Its check found this:"
+
+    /// The first line of words in what follows "Its check found this:".
+    static func checkFound(_ after: String) -> String? {
+        firstLine(words(after)).map { clip(foundWords($0)) }
+    }
+
     /// The message the thread started with, once the transcript reaches back
     /// that far: a schedule's or another thread's message there sets the
     /// thread up, so it stays open where later ones fold
     /// (`TranscriptModel::opening_message` on the Mac).
     public static func openingSeq(_ messages: [PhoneMessage], atStart: Bool) -> Int? {
         atStart ? messages.first { $0.role == .user }?.seq : nil
+    }
+
+    /// A check's line as words: a check that prints tab-separated fields
+    /// after its words ("PR #65178 changed: OPEN\t2\t2\t893d05f9…") keeps
+    /// only the words, as the fields drew as wide gaps and a commit's whole
+    /// hash on the folded line (Mike, 18 Dec 2026); the whole output is in
+    /// the opened message. Runs of spaces close up too (`found_words`).
+    static func foundWords(_ line: String) -> String {
+        var words = Substring(line)
+        if let tab = line.firstIndex(of: "\t"), !line[..<tab].trimmingCharacters(in: .whitespaces).isEmpty {
+            words = line[..<tab]
+        }
+        return words.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
     /// Its first line of words, up to the first full stop, question or

@@ -42,21 +42,11 @@ export const ceilingPart = {
     return !above(this.authorityNow(st.rec.id), { mode: ceilingMode(ceiling) });
   },
 
-  // A restricted helper brief or update may be with the adapter while it
-  // prepares the prompt, and the run goes on past its turn by itself (a
-  // background job waking the CLI, the network or a login coming back).
-  // Keep the helper within the run's ceiling until the run ends, since the
-  // runner cannot tell when every provider has read the input.
   checkRaiseOverCeiling(this: Runner, st: ThreadState, mode: PermissionMode): void {
     // Lowering it, or setting what it has (effective, including any outside
     // hold), gives no words more access.
     if (!raises(mode, this.modeOf(st.rec))) return;
     const turn = st.rt.turn;
-    const ceiling = turn?.helperRunId ? turn.ceilings?.get(turn.turnId) : undefined;
-    const run = st.rec.coordinatorHelperFor ? this.coordinators?.helperCarryOn(st.rec.id)?.ceiling : undefined;
-    if ((ceiling && raises(mode, ceiling)) || (run && raises(mode, run))) {
-      throw new RpcError(ErrorCode.busy, 'This helper is working on words from its coordinator, which has less access. Try raising its permissions after its task is done.');
-    }
     // A message its CLI holds to start a turn with later, at the mode it
     // has then (Session.unstarted): not raised above that message's ceiling
     // till its agent has it, as the runner's own queue is checked
@@ -75,10 +65,7 @@ export const ceilingPart = {
   // back, a restart, a nudge) holds to: a helper's run ceiling, and the
   // lowest ceiling of words since its last completed turn, which its agent
   // may never have read (Gemini's third review of Daybreak finding 224).
-  // A helper goes by its run (raising it is refused until the run ends),
-  // so a carry-on it withholds always reaches the run's end.
-  carryOnCeiling(this: Runner, st: ThreadState): { ceiling?: PermissionMode; helperRunId?: string } {
-    if (st.rec.coordinatorHelperFor) return this.coordinators?.helperCarryOn(st.rec.id) ?? {};
+  carryOnCeiling(this: Runner, st: ThreadState): { ceiling?: PermissionMode } {
     return st.rec.carryCeiling !== undefined ? { ceiling: ceilingMode(st.rec.carryCeiling) } : {};
   },
 
@@ -104,8 +91,7 @@ export const ceilingPart = {
   // update_thread from another thread), nor with a session on its way out
   // (another folder or login in the same call: also `notMike`; picked in
   // another, raiseEndsCarry sees the handoff), a turn the
-  // runner answered itself, a compaction (its message still to go), or a
-  // coordinator's helper, which goes by its run's ceiling.
+  // runner answered itself, or a compaction (its message still to go).
   noteRaiseMidTurn(this: Runner, st: ThreadState, held: PermissionMode, was: PermissionMode, notMike: boolean): void {
     const turn = st.rt.turn;
     if (!turn) return;
@@ -114,7 +100,7 @@ export const ceilingPart = {
       delete turn.fullSeen;
       return;
     }
-    if (!raises(held, was) || notMike || !turn.dispatched || turn.local || turn.housekeeping || turn.precompact || turn.helperRunId || st.rec.coordinatorHelperFor) return;
+    if (!raises(held, was) || notMike || !turn.dispatched || turn.local || turn.housekeeping || turn.precompact) return;
     turn.raisedFull = true;
   },
 
@@ -178,7 +164,7 @@ export const ceilingPart = {
   // waited for (a CLI closing, a worktree, a compaction): raised above its
   // ceiling meanwhile, it isn't sent, and the turn ends there with nothing
   // sent, as a command the runner answers itself does. True if so.
-  heldAtDispatch(this: Runner, st: ThreadState, msg: Pick<QueuedSend, 'turnId' | 'text' | 'origin' | 'scheduleId' | 'ceiling' | 'helperRunId'>): boolean {
+  heldAtDispatch(this: Runner, st: ThreadState, msg: Pick<QueuedSend, 'turnId' | 'text' | 'origin' | 'scheduleId' | 'ceiling'>): boolean {
     const turn = st.rt.turn;
     const ceilings = [msg.ceiling, ...(turn?.ceilings ? [...turn.ceilings.values()] : []), ...(turn?.mergedCeilings ? [...turn.mergedCeilings.values()] : [])].filter((c) => c !== undefined);
     if (!turn || ceilings.every((c) => this.underCeiling(st, c))) return false;
@@ -241,11 +227,9 @@ export const ceilingPart = {
 
   // A message about to be handed to `st`'s agent whose ceiling it's above
   // now: held back, with a note saying what it was.
-  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq' | 'helperRunId'> & { turnId?: string }): void {
-    if (q.helperRunId) this.coordinators?.helperUpdateWithheld(st.rec.id, q.helperRunId);
+  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq'> & { turnId?: string }): void {
     // The runner's network carry-on, held as it left the queue: the wait
-    // carrying it ends (net-wait.ts, withheld). After the helper's run is
-    // told why, so a result held for the wait doesn't end it first.
+    // carrying it ends (net-wait.ts, withheld).
     if (q.turnId) this.netWait(st, { kind: 'withheld', turnId: q.turnId });
     // Queued again after its first showing never reached the agent: that
     // row is kept out of what an agent is told the thread said too.

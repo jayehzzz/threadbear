@@ -18,14 +18,22 @@ export const missingWords = (shows, text, { misreads = false } = {}) => {
 // The iPhone's words are read off its picture, and the text recognition
 // reads the odd letter wrong: "Both say wait tor one good release" twice on
 // 23 Nov. A phrase of 16 or more letters with one letter read as another
-// still counts; a shorter one, or two letters off, doesn't. Android reads
-// the screen's own text, so it never needs this.
+// still counts, and so does one letter read in that isn't there (a quote
+// mark read as "i" on 13 Dec: `rules: "- Always` came out `rules: i- Always`);
+// a shorter phrase, or two letters off, doesn't. Android reads the screen's
+// own text, so it never needs this.
 function nearly(have, want) {
   if (want.length < 16 || have.length < want.length) return false;
   for (let i = 0; i + want.length <= have.length; i++) {
     let off = 0;
     for (let k = 0; k < want.length && off < 2; k++) if (have[i + k] !== want[k]) off++;
     if (off < 2) return true;
+    // One extra letter somewhere inside: match up to it, skip it, match the rest.
+    if (i + want.length < have.length) {
+      let k = 0;
+      while (k < want.length && have[i + k] === want[k]) k++;
+      if (k > 0 && have.startsWith(want.slice(k), i + k + 1)) return true;
+    }
   }
   return false;
 }

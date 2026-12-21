@@ -95,8 +95,10 @@ scripts/install-app.sh                      # builds here, about 10 minutes
 scripts/install-app.sh --build-on <host>    # builds on another Mac and copies it
 ```
 
-That puts `Threadbear GPUI.app` in `~/Applications`, using the runner
-already there.
+That puts `Threadbear.app` in `~/Applications`, using the runner
+already there. It was `Threadbear GPUI.app` until 11 Dec 2026: an app still
+installed under that name is updated there, and renames itself as it next
+restarts for an update (`take_plain_name` in `core/src/app_update.rs`).
 
 The installed app then follows main
 (`gpui/src/app_update.rs`, built on a check host), so after landing a change an
@@ -244,6 +246,10 @@ says whose is whose. An instance quits after an hour with no command.
   look at it with `shot <file.png>`. After an edit, `rebuild` restarts it on
   the new build with the same thread open. Look at the images before saying
   it works, then `stop`. The commands are in `gpui/src/automation.rs`.
+- For a ⌘ badge, take a shot with the control visible, run
+  `scripts/dev-app.sh do '{"cmd":"hints","on":true}'` and take another.
+  Set `on` to `false` to check that the badge disappears. This tests how the
+  badges draw. To check the key event itself, use Tinker Desk's desktop.
 - A scripted app is never in front, so opening a thread doesn't mark it read
   until you send `{"cmd":"focus"}`.
 - A click that asks first says so: `click` and `click-at` reply "ok, and it
@@ -313,7 +319,7 @@ carry `@real-screen` and run on Tinker Desk under the host lease.
 
 ## Seeing it on a server
 
-`scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --type TEXT | --key KEY]... [--record S]`
+`scripts/shot.sh OUT_DIR [--home DIR] [--click X,Y | --right-click X,Y | --type TEXT | --key KEY]... [--record S]`
 runs the debug build (`cargo build -p threadbear-gpui`) on a virtual display
 (Xvfb) with Mesa's software Vulkan, against the mock (or the runner in
 `--home`), and saves screenshots: `0.png` before any step, then one after

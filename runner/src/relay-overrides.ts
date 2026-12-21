@@ -40,7 +40,7 @@ export const UNTIL_RESTART = '9999-12-31T00:00:00.000Z';
 // (`threads.hibernateWhen`): shown put away, and satisfied by any new snoozed row.
 export const PUT_AWAY = 'put-away';
 
-export type OverridePhase = 'idle' | 'pending' | 'settling';
+type OverridePhase = 'idle' | 'pending' | 'settling';
 
 export const OVERRIDE_STATES: Record<OverridePhase, { description: string }> = {
   idle: { description: 'No local override; the other runner’s backend row is authoritative.' },
@@ -56,7 +56,7 @@ export const OVERRIDE_MOVES: { from: OverridePhase[]; to: OverridePhase; on: str
   { from: ['settling'], to: 'idle', on: 'the backend row catches up (after differing, when a prior change was in flight), or the settling TTL expires' },
 ];
 
-export type SettlingState = {
+type SettlingState = {
   phase: 'settling';
   token: number;
   value: unknown;
@@ -68,7 +68,7 @@ export type SettlingState = {
   was?: unknown;
 };
 
-export type PendingState = {
+type PendingState = {
   phase: 'pending';
   token: number;
   value: unknown;
@@ -103,7 +103,7 @@ export type ReconcileResult =
  * archiving and starring carry that runner's own timestamps, so only whether
  * the field is set matters; snoozedUntil compares epoch ms.
  */
-export function shows(k: OverrideKey, row: unknown, kept: unknown, was?: unknown): boolean {
+function shows(k: OverrideKey, row: unknown, kept: unknown, was?: unknown): boolean {
   if (kept === PUT_AWAY) return typeof row === 'string' && row !== was;
   if (k === 'archivedAt' || k === 'starredAt') return (row !== undefined) === (kept !== undefined);
   if (k === 'snoozedUntil' && typeof row === 'string' && typeof kept === 'string') return Date.parse(row) === Date.parse(kept);

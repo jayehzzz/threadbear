@@ -74,6 +74,7 @@ actor PictureLoader {
     private let decoded = CostLRU<String, LoadedPicture>(limit: 96 * 1024 * 1024)
     /// A thread of pictures doesn't fetch them all at once.
     private let downloads = ConcurrencyLimit(4)
+    private let videoDecodes = ConcurrencyLimit(1)
 
     /// The largest side's pixels decoded: a phone's column doesn't need all
     /// of a big PNG in memory. Nil for full screen, which is still held to
@@ -83,9 +84,13 @@ actor PictureLoader {
         if let picture = decoded.value(for: key), picture.file.map({ moving.touch($0) }) ?? true { return picture }
         // The address is whatever an agent wrote, so the server is anyone's:
         // read with a byte cap, never the whole response (Daybreak finding 8).
+        // The permit is held through the decode too, so at most four files are
+        // ever held in memory, a video waiting its turn to make a poster included.
         let session = session
-        let data = try await downloads.run { try await CappedDownload.data(from: url, session: session) }
-        let picture = try await decode(data, url: url, maxPixels: maxPixels ?? PictureLimits.maxFullScreenSide)
+        let picture = try await downloads.run {
+            let data = try await CappedDownload.data(from: url, session: session)
+            return try await self.decode(data, url: url, maxPixels: maxPixels ?? PictureLimits.maxFullScreenSide)
+        }
         let cost = picture.image.cgImage.map { $0.bytesPerRow * $0.height } ?? Int(picture.image.size.width * picture.image.size.height * 4)
         decoded.set(picture, for: key, cost: cost)
         return picture
@@ -113,18 +118,57 @@ actor PictureLoader {
     /// from a URL with the right extension, so it goes in a file.
     private func decodeVideo(_ data: Data, url: URL, maxPixels: Int) async throws -> LoadedPicture {
         guard data.count > 12, data[4..<8] == Data("ftyp".utf8) else { throw URLError(.cannotDecodeContentData) }
+        // The generator decodes a frame at whatever size the file says before
+        // `maximumSize` scales it, and another Mac's runner may not have
+        // checked: every picture track's shown and coded size within budget,
+        // from the boxes first, then as AVFoundation reads them (Daybreak, 11 Dec).
+        try VideoBudget.check(data)
         let quickTime = data[8..<12] == Data("qt  ".utf8)
         let file = try saved(data, url: url, ext: quickTime ? "mov" : "mp4")
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
-        let poster = try await generator.image(at: .zero).image
+        let asset = AVURLAsset(url: file)
+        try await VideoTracks.check(asset)
+        // One poster decoding at a time: four 8K clips at once would hold four
+        // full frames, each within the budget but not together (Codex review).
+        let poster = try await videoDecodes.run {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
+            return try await generator.image(at: .zero).image
+        }
         return LoadedPicture(image: UIImage(cgImage: poster), motion: .video, file: file)
     }
 
     private func saved(_ data: Data, url: URL, ext: String) throws -> URL {
         let name = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
         return try moving.save(data, key: name, ext: ext)
+    }
+}
+
+/// A video's tracks as AVFoundation reads them, after VideoBudget has read
+/// its boxes: every video track's natural size and coded size (its format
+/// descriptions) within the same budget, before anything decodes a frame
+/// (Daybreak, 11 Dec 2026). `needsPicture: false` for a review's sound.
+enum VideoTracks {
+    static func check(_ asset: AVURLAsset, needsPicture: Bool = true) async throws {
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        guard !tracks.isEmpty || !needsPicture else { throw PictureDownloadError.tooManyPixels }
+        // Together too, as a player can decode every track at once.
+        var spent = 0
+        for track in tracks {
+            let (natural, formats) = try await track.load(.naturalSize, .formatDescriptions)
+            let w = abs(natural.width).rounded(.up), h = abs(natural.height).rounded(.up)
+            let side = CGFloat(VideoBudget.maxSide)
+            guard w.isFinite, h.isFinite, w <= side, h <= side, VideoBudget.fits(width: Int(w), height: Int(h)),
+                  !formats.isEmpty else { throw PictureDownloadError.tooManyPixels }
+            var biggest = 0
+            for format in formats {
+                let coded = CMVideoFormatDescriptionGetDimensions(format)
+                guard VideoBudget.fits(width: Int(coded.width), height: Int(coded.height)) else { throw PictureDownloadError.tooManyPixels }
+                biggest = max(biggest, Int(coded.width) * Int(coded.height))
+            }
+            spent += biggest
+            guard spent <= VideoBudget.maxPixels else { throw PictureDownloadError.tooManyPixels }
+        }
     }
 }
 

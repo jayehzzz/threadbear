@@ -136,7 +136,9 @@ export function runnerJsonBroken(home) {
   const file = path.join(home, 'runner.json');
   let text;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    // Keep the BOM in the text here. A rollback target can be an old
+    // runner that cannot parse it and would overwrite the settings.
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file));
   } catch (e) {
     if (e && e.code === 'ENOENT') {
       try {

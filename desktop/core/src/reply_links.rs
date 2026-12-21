@@ -1,9 +1,10 @@
 // What a link in a reply does, with no UI in it: the Swift app's FileLinks
 // (what a click on a file or web link does, and the right-click menus that
-// also set it), ChromeProfiles (a web link's "Open in Chrome: <profile>"
-// items) and LinkPeekCard's words (the card that shows after the pointer
-// rests on a link). The GPUI app draws and acts on these (gpui/src/reply_links.rs),
-// everything it opens going through its open gate.
+// also set it), ChromeProfiles and Chrome's windows from BrowserBear (a web
+// link's "Open in Chrome" items) and LinkPeekCard's words (the card that
+// shows after the pointer rests on a link). The GPUI app draws and acts on
+// these (gpui/src/reply_links.rs), everything it opens going through its
+// open gate.
 use crate::highlights::{self, text::address};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -285,6 +286,206 @@ pub fn offered_profiles(
     }
 }
 
+// ---------------------------------------------------------------- Chrome's windows
+
+/// A tab in one of Chrome's windows. Its icon is what tells two windows of
+/// one profile apart in the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChromeTab {
+    pub title: String,
+    /// The tab the window is showing.
+    pub active: bool,
+    /// Its favicon's key in `ChromeWindows::icons`, when Chrome has one.
+    pub icon: Option<String>,
+}
+
+/// One of Chrome's open windows, for a web link's "Open in Chrome" submenu.
+/// Mike keeps several windows across his profiles and wants the link in a
+/// particular one (18 Dec). Each is named by its profile and told apart by
+/// its tabs' icons (Mike, 19 Dec). The list comes from BrowserBear, whose
+/// extension runs in each profile: macOS keeps other apps out of Chrome's
+/// own files (`Local State`, `Sessions`), so Threadbear can't work out a
+/// window's profile itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChromeWindow {
+    /// BrowserBear's id for the profile, which opening in it takes.
+    pub profile_id: String,
+    /// The profile's name as Chrome shows it ("Michael (convex.dev)"), else
+    /// its email.
+    pub profile: String,
+    /// Chrome's id for the window.
+    pub window_id: i64,
+    pub incognito: bool,
+    pub tabs: Vec<ChromeTab>,
+}
+
+impl ChromeWindow {
+    /// What the window is showing: its front tab's title.
+    pub fn showing(&self) -> &str {
+        self.tabs
+            .iter()
+            .find(|t| t.active)
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Untitled window")
+    }
+
+    /// The profile's name, marked when the window is incognito.
+    pub fn label(&self) -> String {
+        if self.incognito {
+            format!("{} (Incognito)", self.profile)
+        } else {
+            self.profile.clone()
+        }
+    }
+}
+
+/// Chrome's windows, most recently used first, and their tabs' favicons
+/// (PNG bytes) by key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChromeWindows {
+    pub windows: Vec<ChromeWindow>,
+    pub icons: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// BrowserBear's command listing every Chrome window in every profile it's
+/// in, with the tabs' favicons, and the one opening a page in one of them.
+pub const CHROME_WINDOWS_COMMAND: &str = "panelChromeWindows";
+pub const CHROME_OPEN_COMMAND: &str = "panelChromeOpen";
+
+/// `CHROME_WINDOWS_COMMAND`'s answer read back: `{windows: [{profile: {id,
+/// name, email}, windowId, incognito, tabs: [{title, active, icon}]}],
+/// icons: {key: "data:image/png;base64,…"}}`. None when it isn't that, as
+/// from a BrowserBear too old to have the command.
+pub fn chrome_windows(result: &Value) -> Option<ChromeWindows> {
+    use base64::Engine as _;
+    let windows = result["windows"]
+        .as_array()?
+        .iter()
+        .filter_map(|w| {
+            let profile = &w["profile"];
+            let profile_id = profile["id"].as_str().filter(|id| !id.is_empty())?;
+            let name = [&profile["name"], &profile["email"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|n| !n.is_empty())
+                .unwrap_or("Chrome");
+            let tabs = w["tabs"]
+                .as_array()
+                .map(|tabs| {
+                    tabs.iter()
+                        .map(|t| ChromeTab {
+                            title: t["title"].as_str().unwrap_or("").to_owned(),
+                            active: t["active"].as_bool().unwrap_or(false),
+                            icon: t["icon"].as_str().map(str::to_owned),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(ChromeWindow {
+                profile_id: profile_id.to_owned(),
+                profile: name.to_owned(),
+                window_id: w["windowId"].as_i64()?,
+                incognito: w["incognito"].as_bool().unwrap_or(false),
+                tabs,
+            })
+        })
+        .collect();
+    let icons = result["icons"]
+        .as_object()
+        .map(|icons| {
+            icons
+                .iter()
+                .filter_map(|(key, data)| {
+                    let encoded = data.as_str()?.strip_prefix("data:image/png;base64,")?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(encoded)
+                        .ok()?;
+                    Some((key.clone(), bytes))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ChromeWindows { windows, icons })
+}
+
+/// What a web link's menu offers for Chrome, past its plain browser item.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChromeOffer {
+    /// Just the browser item: Chrome isn't the browser in use, or there's
+    /// one window, or one profile open.
+    #[default]
+    Nothing,
+    /// "Open in Chrome ›", a submenu of every window: more than one is open.
+    Windows(ChromeWindows),
+    /// "Open in Chrome: <profile>" each: when BrowserBear couldn't list
+    /// Chrome's windows, from `Local State` (which Windows and Linux let
+    /// Threadbear read, though macOS doesn't).
+    Profiles(Vec<ChromeProfile>),
+}
+
+impl ChromeOffer {
+    /// `windows` is BrowserBear's list, `None` when it couldn't be asked;
+    /// `profiles` the open ones `Local State` names, used only then.
+    pub fn new(
+        chrome_is_default_and_running: bool,
+        windows: Option<ChromeWindows>,
+        profiles: impl FnOnce() -> Vec<ChromeProfile>,
+    ) -> ChromeOffer {
+        if !chrome_is_default_and_running {
+            return ChromeOffer::Nothing;
+        }
+        match windows {
+            Some(windows) if windows.windows.len() > 1 => ChromeOffer::Windows(windows),
+            Some(_) => ChromeOffer::Nothing,
+            None => match offered_profiles(profiles(), true) {
+                profiles if profiles.is_empty() => ChromeOffer::Nothing,
+                profiles => ChromeOffer::Profiles(profiles),
+            },
+        }
+    }
+}
+
+pub const OPEN_IN_CHROME_TITLE: &str = "Open in Chrome";
+
+/// The most tab icons a window's row shows; past it, "+N".
+pub const WINDOW_ICONS: usize = 10;
+
+/// The "Open in Chrome" submenu: a row per window, its profile's name over
+/// its tabs' icons (Mike's pick, 19 Dec). A profile's windows sit
+/// together, the profiles in the order their latest window was used.
+pub fn chrome_window_entries(windows: &ChromeWindows) -> Vec<LinkMenuEntry> {
+    let mut order: Vec<&str> = Vec::new();
+    for w in &windows.windows {
+        if !order.contains(&w.profile_id.as_str()) {
+            order.push(&w.profile_id);
+        }
+    }
+    order
+        .into_iter()
+        .flat_map(|profile| {
+            windows
+                .windows
+                .iter()
+                .enumerate()
+                .filter(move |(_, w)| w.profile_id == profile)
+        })
+        .map(|(index, w)| LinkMenuEntry::Window {
+            title: format!("{}: {}", w.label(), w.showing()),
+            profile: w.label(),
+            icons: w
+                .tabs
+                .iter()
+                .take(WINDOW_ICONS)
+                .map(|t| (t.icon.clone(), t.active))
+                .collect(),
+            more: w.tabs.len().saturating_sub(WINDOW_ICONS),
+            choice: LinkChoice::OpenInWindow(index),
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- the menus
 
 /// What choosing a link menu's item does.
@@ -295,6 +496,8 @@ pub enum LinkChoice {
     OpenWeb(WebLinkAction),
     /// The `index`-th offered Chrome profile.
     OpenInProfile(usize),
+    /// The `index`-th offered Chrome window.
+    OpenInWindow(usize),
     SetWebClick(WebLinkAction),
     CopyPath,
     CopyLink,
@@ -314,6 +517,24 @@ pub enum LinkMenuEntry {
         symbol: &'static str,
     },
     Separator,
+    /// One of Chrome's windows in "Open in Chrome ›": its profile's name
+    /// over its tabs' icons (the key in `ChromeWindows::icons`, and whether
+    /// it's the tab in front), and how many more tabs there are. `title`
+    /// names it for scripts and screen readers: the profile and what the
+    /// window is showing.
+    Window {
+        title: String,
+        profile: String,
+        icons: Vec<(Option<String>, bool)>,
+        more: usize,
+        choice: LinkChoice,
+    },
+    /// A submenu: "Open in Chrome ›" and its windows.
+    Submenu {
+        title: String,
+        symbol: &'static str,
+        entries: Vec<LinkMenuEntry>,
+    },
     /// "Default", which sets what a plain click does: its choices, the
     /// current one ticked.
     Defaults {
@@ -325,7 +546,10 @@ impl LinkMenuEntry {
     /// The words a script names it by.
     pub fn title(&self) -> &str {
         match self {
-            LinkMenuEntry::Item { title, .. } | LinkMenuEntry::Note { title, .. } => title,
+            LinkMenuEntry::Item { title, .. }
+            | LinkMenuEntry::Note { title, .. }
+            | LinkMenuEntry::Window { title, .. }
+            | LinkMenuEntry::Submenu { title, .. } => title,
             LinkMenuEntry::Separator => "---",
             LinkMenuEntry::Defaults { .. } => "Default",
         }
@@ -399,27 +623,34 @@ pub fn file_link_menu(
     menu
 }
 
-/// A web link's right-click menu (`WebLinkMenu`): the browser, or one item
-/// per open Chrome profile, the pane, Copy Link, and Default.
+/// A web link's right-click menu (`WebLinkMenu`): the browser, or Chrome's
+/// windows in a submenu, or one item per open Chrome profile; the pane,
+/// Copy Link, and Default.
 pub fn web_link_menu(
     browser: Option<&str>,
-    profiles: &[ChromeProfile],
+    chrome: &ChromeOffer,
     click: WebLinkAction,
 ) -> Vec<LinkMenuEntry> {
     let mut menu = Vec::new();
-    if profiles.is_empty() {
-        menu.push(LinkMenuEntry::Item {
+    match chrome {
+        ChromeOffer::Nothing => menu.push(LinkMenuEntry::Item {
             title: WebLinkAction::Browser.title(browser),
             symbol: WebLinkAction::Browser.symbol(),
             choice: LinkChoice::OpenWeb(WebLinkAction::Browser),
-        });
-    } else {
-        for (index, profile) in profiles.iter().enumerate() {
-            menu.push(LinkMenuEntry::Item {
-                title: profile.title(),
-                symbol: WebLinkAction::Browser.symbol(),
-                choice: LinkChoice::OpenInProfile(index),
-            });
+        }),
+        ChromeOffer::Windows(windows) => menu.push(LinkMenuEntry::Submenu {
+            title: OPEN_IN_CHROME_TITLE.to_owned(),
+            symbol: WebLinkAction::Browser.symbol(),
+            entries: chrome_window_entries(windows),
+        }),
+        ChromeOffer::Profiles(profiles) => {
+            for (index, profile) in profiles.iter().enumerate() {
+                menu.push(LinkMenuEntry::Item {
+                    title: profile.title(),
+                    symbol: WebLinkAction::Browser.symbol(),
+                    choice: LinkChoice::OpenInProfile(index),
+                });
+            }
         }
     }
     menu.push(LinkMenuEntry::Item {
@@ -817,13 +1048,12 @@ mod tests {
 
     #[test]
     fn a_web_links_menu_has_one_item_a_profile_when_chrome_has_several_open() {
-        let titles = |menu: Vec<LinkMenuEntry>| {
-            menu.iter()
-                .map(|e| e.title().to_owned())
-                .collect::<Vec<_>>()
-        };
         assert_eq!(
-            titles(web_link_menu(Some("Safari"), &[], WebLinkAction::Browser)),
+            titles(web_link_menu(
+                Some("Safari"),
+                &ChromeOffer::Nothing,
+                WebLinkAction::Browser
+            )),
             [
                 "Open in Safari",
                 "Open in Panel",
@@ -845,7 +1075,11 @@ mod tests {
                 picture: None,
             },
         ];
-        let menu = web_link_menu(Some("Google Chrome"), &profiles, WebLinkAction::Panel);
+        let menu = web_link_menu(
+            Some("Google Chrome"),
+            &ChromeOffer::Profiles(profiles),
+            WebLinkAction::Panel,
+        );
         assert_eq!(
             titles(menu.clone()),
             [
@@ -876,8 +1110,208 @@ mod tests {
             [("Open in Google Chrome", false), ("Open in Panel", true)]
         );
         assert_eq!(
-            web_link_menu(None, &[], WebLinkAction::Browser)[0].title(),
+            web_link_menu(None, &ChromeOffer::Nothing, WebLinkAction::Browser)[0].title(),
             "Open in Browser"
+        );
+    }
+
+    fn titles(menu: Vec<LinkMenuEntry>) -> Vec<String> {
+        menu.iter().map(|e| e.title().to_owned()).collect()
+    }
+
+    fn tab(title: &str, active: bool, icon: Option<&str>) -> ChromeTab {
+        ChromeTab {
+            title: title.into(),
+            active,
+            icon: icon.map(str::to_owned),
+        }
+    }
+
+    fn window(profile: &str, id: i64, tabs: Vec<ChromeTab>) -> ChromeWindow {
+        ChromeWindow {
+            profile_id: format!("id-{profile}"),
+            profile: profile.into(),
+            window_id: id,
+            incognito: false,
+            tabs,
+        }
+    }
+
+    fn windows(list: Vec<ChromeWindow>) -> ChromeWindows {
+        ChromeWindows {
+            windows: list,
+            icons: Default::default(),
+        }
+    }
+
+    #[test]
+    fn browserbears_list_of_chromes_windows_is_read_with_their_profiles_and_icons() {
+        let png = [0x89, b'P', b'N', b'G'];
+        let answer = serde_json::json!({
+            "windows": [
+                {"profile": {"id": "a1", "name": "Alex", "email": "alex@example.com"},
+                 "windowId": 244022998, "focused": true, "incognito": false,
+                 "tabs": [{"title": "Inbox", "url": "https://mail.example.com", "active": true, "icon": "https://mail.example.com"},
+                          {"title": "New Tab", "url": "chrome://newtab/", "active": false, "icon": null}]},
+                {"profile": {"id": "w2", "name": null, "email": "alex@work.dev"},
+                 "windowId": 244023018, "incognito": true, "tabs": []},
+                {"profile": {"id": "", "name": "Lost"}, "windowId": 3, "tabs": []},
+                {"profile": {"id": "x"}, "tabs": []}
+            ],
+            "icons": {
+                "https://mail.example.com": "data:image/png;base64,iVBORw==",
+                "https://odd.example.com": "data:image/svg+xml;base64,PHN2Zz4=",
+                "https://bad.example.com": "data:image/png;base64,!!"
+            }
+        });
+        let read = chrome_windows(&answer).unwrap();
+        assert_eq!(
+            read.windows,
+            [
+                ChromeWindow {
+                    profile_id: "a1".into(),
+                    ..window(
+                        "Alex",
+                        244022998,
+                        vec![
+                            tab("Inbox", true, Some("https://mail.example.com")),
+                            tab("New Tab", false, None)
+                        ]
+                    )
+                },
+                ChromeWindow {
+                    profile_id: "w2".into(),
+                    profile: "alex@work.dev".into(),
+                    window_id: 244023018,
+                    incognito: true,
+                    tabs: vec![],
+                },
+            ],
+            "a profile with no name goes by its email; one with no id or window is left out"
+        );
+        assert_eq!(read.windows[0].showing(), "Inbox");
+        assert_eq!(read.windows[1].showing(), "Untitled window");
+        assert_eq!(read.windows[1].label(), "alex@work.dev (Incognito)");
+        assert_eq!(
+            read.icons.keys().collect::<Vec<_>>(),
+            ["https://mail.example.com"],
+            "only PNGs that decode"
+        );
+        assert_eq!(read.icons["https://mail.example.com"], png);
+        assert_eq!(
+            chrome_windows(&serde_json::json!({})),
+            None,
+            "a BrowserBear without the command"
+        );
+    }
+
+    #[test]
+    fn more_than_one_chrome_window_makes_a_submenu_of_profiles_over_their_tabs() {
+        let many: Vec<ChromeTab> = (0..13)
+            .map(|i| tab(&format!("Tab {i}"), i == 12, Some("k")))
+            .collect();
+        let list = windows(vec![
+            window("Alex", 1, vec![tab("PR #12 · alex/app", true, Some("gh"))]),
+            window(
+                "Work",
+                2,
+                vec![tab("Studio", true, Some("yt")), tab("Notion", false, None)],
+            ),
+            window("Alex", 3, many),
+        ]);
+        let offer = ChromeOffer::new(true, Some(list), Vec::new);
+        let menu = web_link_menu(Some("Google Chrome"), &offer, WebLinkAction::Browser);
+        assert_eq!(
+            titles(menu.clone()),
+            [
+                "Open in Chrome",
+                "Open in Panel",
+                "---",
+                "Copy Link",
+                "---",
+                "Default"
+            ]
+        );
+        let LinkMenuEntry::Submenu { entries, .. } = &menu[0] else {
+            panic!()
+        };
+        assert_eq!(
+            titles(entries.clone()),
+            ["Alex: PR #12 · alex/app", "Alex: Tab 12", "Work: Studio"],
+            "a profile's windows together, the profile used last first"
+        );
+        let LinkMenuEntry::Window {
+            profile,
+            icons,
+            more,
+            choice,
+            ..
+        } = &entries[1]
+        else {
+            panic!()
+        };
+        assert_eq!(profile, "Alex");
+        assert_eq!(icons.len(), WINDOW_ICONS);
+        assert_eq!(*more, 3);
+        assert_eq!(*choice, LinkChoice::OpenInWindow(2));
+        let LinkMenuEntry::Window { icons, .. } = &entries[2] else {
+            panic!()
+        };
+        assert_eq!(
+            icons,
+            &[(Some("yt".to_owned()), true), (None, false)],
+            "the tab in front is marked; one with no icon keeps its place"
+        );
+    }
+
+    #[test]
+    fn one_chrome_window_keeps_the_plain_item_and_no_browserbear_falls_back_to_profiles() {
+        let one = windows(vec![window("Alex", 1, vec![tab("PR", true, None)])]);
+        let profiles = || {
+            vec![
+                ChromeProfile {
+                    directory: "Default".into(),
+                    name: "Alex".into(),
+                    picture: None,
+                },
+                ChromeProfile {
+                    directory: "Profile 5".into(),
+                    name: "Work".into(),
+                    picture: None,
+                },
+            ]
+        };
+        assert_eq!(
+            ChromeOffer::new(true, Some(one.clone()), profiles),
+            ChromeOffer::Nothing
+        );
+        assert_eq!(
+            ChromeOffer::new(true, Some(ChromeWindows::default()), profiles),
+            ChromeOffer::Nothing
+        );
+        assert_eq!(
+            ChromeOffer::new(true, None, profiles),
+            ChromeOffer::Profiles(profiles()),
+            "BrowserBear couldn't be asked: the profiles Local State names"
+        );
+        assert_eq!(
+            ChromeOffer::new(true, None, || profiles()[..1].to_vec()),
+            ChromeOffer::Nothing
+        );
+        let mut two = one;
+        two.windows.push(window("Work", 2, vec![]));
+        assert_eq!(
+            ChromeOffer::new(false, Some(two), profiles),
+            ChromeOffer::Nothing,
+            "not the browser in use"
+        );
+        assert_eq!(
+            titles(web_link_menu(
+                Some("Google Chrome"),
+                &ChromeOffer::Nothing,
+                WebLinkAction::Browser
+            ))[0],
+            "Open in Google Chrome"
         );
     }
 

@@ -302,7 +302,7 @@ test('the real probe runs on this Mac', { skip: process.platform !== 'darwin' },
   assert.equal(typeof n, 'number');
 });
 
-test('a Mac with the desktop app (Threadbear GPUI.app) or the old one counts as having the app', () => {
+test('a Mac with the desktop app, under its old name (Threadbear GPUI.app) too, or the old one counts as having the app', () => {
   const apps = fs.mkdtempSync(path.join(os.tmpdir(), 'mac-screen-apps-'));
   try {
     assert.equal(hasAppIn([apps]), false);

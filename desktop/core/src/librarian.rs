@@ -31,6 +31,9 @@ pub enum Reason {
     /// A project's notes got long and were tidied: the entry is the
     /// project's, with no thread.
     Notes,
+    /// Old project tasks were closed as settled: the entry is the
+    /// project's, with no thread.
+    Tasks,
 }
 
 impl Reason {
@@ -42,6 +45,7 @@ impl Reason {
             "moved" => Reason::Moved,
             "catch-up" => Reason::CatchUp,
             "notes" => Reason::Notes,
+            "tasks" => Reason::Tasks,
             _ => Reason::Asked,
         }
     }
@@ -262,6 +266,7 @@ pub fn reason_text(reason: Reason) -> &'static str {
         Reason::CatchUp => "More turns since the last look",
         Reason::Asked => "Asked for",
         Reason::Notes => "Its notes got long",
+        Reason::Tasks => "Old tasks were already settled",
     }
 }
 

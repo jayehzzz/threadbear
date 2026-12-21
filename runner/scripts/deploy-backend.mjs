@@ -23,7 +23,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConvexAdminError, convexEnv, prodArgs, readConvexAdmin, websiteBuildAddress } from '../src/convex-admin.ts';
 import { Fail, stepRetryingNetwork } from './deploy-steps.mjs';
-import { backfillsAt, lastJson, rearmCursor, STEPPING_FILE, withStepping } from './backend-stones.mjs';
+import { BackfillStatusError, backfillsAt, isBackfillDone, lastJson, rearmCursor, STEPPING_FILE, withStepping } from './backend-stones.mjs';
 import { FUNCTION_PATHS, SITE_PATHS, EXPORT_PATHS } from './backend-snapshot.mjs';
 
 const HELP = `deploy-backend.mjs: deploy convex/ and web/ at a commit to the runner's Convex deployment, if they changed.
@@ -49,7 +49,7 @@ function treeOf(repo, commit, paths) {
 
 function readJson(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file)));
   } catch {
     return {};
   }
@@ -306,14 +306,9 @@ function main(argv) {
     // Stepping stones (backend-stones.mjs): backfills this commit needs to have
     // run on the deployment before its schema can go out.
     const run = (fn, args) => spawnSync(npx, ['convex', 'run', fn, JSON.stringify(args), ...prodArgs(admin)], { cwd: tmp, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-    // A deployment whose functions are older than migrations.ts can't say: not done.
-    const isDone = (name) => {
-      const r = run('migrations:done', { name });
-      return r.status === 0 && lastJson(r.stdout) === true;
-    };
     let pending = [];
     try {
-      pending = backfillsAt(repo, commit).filter((name) => !isDone(name));
+      pending = backfillsAt(repo, commit).filter((name) => !isBackfillDone(name, prodArgs(admin), opts));
     } catch (e) {
       failed('backfills', e);
     }
@@ -403,5 +398,6 @@ try {
 } catch (e) {
   if (!(e instanceof Fail)) throw e;
   console.error(e.message);
-  process.exitCode = 1;
+  // EX_IOERR tells the updater to retry the read on its next check. 75 is reserved by lockf.
+  process.exitCode = e instanceof BackfillStatusError ? 74 : 1;
 }

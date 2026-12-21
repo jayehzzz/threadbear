@@ -6,6 +6,9 @@ import type { WaitState } from './wait-state.ts';
 
 export const PROTOCOL_VERSION = 1;
 
+// The existing note row carries only text. The relay restores this one as an error.
+export const MISSING_LOGIN_PREFIX = 'Login unavailable on ';
+
 // Cursor, OpenCode, Grok and Antigravity run over ACP (adapters/acp/); each turns up as a
 // login only where its CLI is installed and logged in (adapters/acp/agents.ts).
 export type Provider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'grok' | 'antigravity';
@@ -35,7 +38,7 @@ export function isProvider(v: unknown): v is Provider {
 // reads and plans but changes nothing until Mike approves its plan
 // (docs/protocol/threads.md, "Plan first").
 export type PermissionMode = 'full' | 'ask' | 'auto' | 'plan';
-export const PERMISSION_MODES: readonly PermissionMode[] = ['full', 'ask', 'auto', 'plan'];
+const PERMISSION_MODES: readonly PermissionMode[] = ['full', 'ask', 'auto', 'plan'];
 
 // Every place a mode crosses from one process to another checks it with
 // this, so a mode added later can't be dropped by one hop's own list and
@@ -66,8 +69,12 @@ export function remoteCreateModeOf(a: { permissionMode?: unknown; plan?: unknown
   return a.permissionMode;
 }
 // 'ultra' is Codex's multi-agent level; Claude never offers it.
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
-export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+// 'persistent' is Codex's Persistent mode (GPT-6.3-Astra, Dec 2026): a turn
+// that may run for hours, sent as turn/start's `effort`. Only a model whose
+// model/list row lists it gets it (checkSettings), so never Claude's.
+export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent';
+export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+export const PERSISTENT_EFFORT = 'persistent' satisfies EffortLevel;
 
 export function isEffortLevel(v: unknown): v is EffortLevel {
   return typeof v === 'string' && (EFFORT_LEVELS as readonly string[]).includes(v);
@@ -76,6 +83,7 @@ export function isEffortLevel(v: unknown): v is EffortLevel {
 // One row of a CLI's model picker: `id` is what to send as a thread's model,
 // `model` the full id it runs as.
 export type ModelChoice = {
+  supportsFastMode?: true;
   id: string;
   model: string;
   title: string;
@@ -102,6 +110,7 @@ export type AccountUsage = {
   source: 'tokenStats' | 'live' | 'shared';
   stale?: boolean; // Token Stats has gone quiet and there's no live reading since
   blocked?: boolean; // the provider says this login is at its limit
+  spendLimitUntil?: string; // ISO time to retry this Claude login after a spend limit
   notice?: string; // Token Stats' own note
   // Codex: the usage-limit resets the login has left (docs/protocol/settings.md,
   // "Usage resets"), from its last account/rateLimits/read.
@@ -158,7 +167,7 @@ export type Account = {
 export type CliPolicy = 'auto' | 'notify' | 'off';
 export const CLI_POLICIES: readonly CliPolicy[] = ['auto', 'notify', 'off'];
 
-export type CliUpdateState = 'waiting' | 'running' | 'succeeded' | 'unchanged' | 'failed';
+type CliUpdateState = 'waiting' | 'running' | 'succeeded' | 'unchanged' | 'failed';
 
 export type CliStatus = {
   provider: Provider;
@@ -289,6 +298,7 @@ export type ThreadSummary = {
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
+  eventWatch?: WatchView;
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // hibernating until the runner next starts
   snoozedUntilRelease?: true; // with snoozedUntilRestart: until it starts on a new release
@@ -316,8 +326,6 @@ export type ThreadSummary = {
   // it's still archived by Threadbear (docs/protocol/threads.md, "Inbox guess").
   quietlyArchived?: { at: string; why: string };
   starredAt?: string; // in the Starred section above the Inbox, unless archived
-  /** This thread coordinates the project; absent for ordinary threads. */
-  coordinatorProjectId?: string;
   preview: string;
   lastSeq: number;
   lastSeenSeq: number;
@@ -391,9 +399,11 @@ export type ThreadSummary = {
 // unmerged: work it pushed to a branch (an open PR) that isn't on the
 // remote's default branch. scheduled: a schedule that will message it
 // again (at: when), which doesn't stop an archive. Clients show any other
-// kind as its text.
-export type LooseEndKind = 'unlanded' | 'uncommitted' | 'unpushed' | 'unmerged' | 'thread' | 'running' | 'scheduled';
-export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string };
+// kind as its text. An unmerged one naming an open PR also has url (the
+// PR's address), label (the chip's words, "<repo> #59") and after (the
+// words after the chip); text is still the whole line. Not sent to Convex.
+type LooseEndKind = 'unlanded' | 'uncommitted' | 'unpushed' | 'unmerged' | 'thread' | 'running' | 'scheduled';
+export type LooseEnd = { kind: LooseEndKind; text: string; threadId?: string; at?: string; url?: string; label?: string; after?: string };
 
 export type ShareAccess = 'off' | 'link';
 
@@ -420,17 +430,21 @@ export type PanelRequest = {
   at: string;
 };
 
-export type ThreadWorktree = { branch: string; mainCheckout: string; path: string };
+type ThreadWorktree = { branch: string; mainCheckout: string; path: string };
 
 // The schedule's title as it was when it started the thread.
 export type ThreadSchedule = { id: string; title: string };
-export type ThreadStartedByKind = 'tool' | 'thread' | 'schedule' | 'librarian' | 'runner';
+type ThreadStartedByKind = 'tool' | 'thread' | 'schedule' | 'librarian' | 'runner';
 export type ThreadStartedBy = {
   kind: ThreadStartedByKind;
   label: string; // "Sentry", "Agent", "Schedule"
   icon?: string; // an SF Symbol a tool asked for (tool only)
   threadId?: string; // the thread that started it (thread, librarian)
   threadTitle?: string; // that thread's title then
+  // kind thread, started on this runner for a thread on the main Mac, whose
+  // runner passes each reply back to it (far-reports.ts): a finished one is
+  // put away as a nested helper is (quiet-inbox.ts), though it's detached.
+  passedBack?: true;
   why?: string; // a few words: why it exists, then how it came out
   // kind schedule: the thread that made the schedule (its createdBy), absent
   // when Mike did, and the threads that changed what it sends, where or
@@ -489,15 +503,16 @@ export type ProjectIcon = {
   image?: ImageRef; // a copy in the runner's data dir, at most 256 px
   symbol?: string; // an SF Symbol name, when there's no picture
   from?: string; // the file the picture was copied from
-  // librarian: found by itself and kept up to date; mike or agent: chosen,
-  // and left alone until set back to automatic.
+  // librarian: found by itself and kept up to date; mike: chosen, and left
+  // alone until set back to automatic; agent: the same until the repo gets
+  // a new icon of its own (docs/protocol/projects.md, "Icons").
   by: ProjectMaker;
   updatedAt: string;
 };
 
 // 'notes': a project's notes got long and were tidied; the entry is the
 // project's, with an empty threadId.
-export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on';
+export type LibrarianReason = 'first-message' | 'first-turn' | 'new-folder' | 'moved' | 'catch-up' | 'asked' | 'notes' | 'waited-on' | 'tasks';
 
 export type LibrarianJob = {
   threadId: string;
@@ -564,7 +579,7 @@ export type Subagent = {
 // command in the thread's folder (its output goes into the transcript as an
 // action.run event), sends a canned prompt, or opens a web page on the
 // device it was pressed on (no RPC, nothing in the transcript).
-export type ActionKind = 'command' | 'prompt' | 'url';
+type ActionKind = 'command' | 'prompt' | 'url';
 export type Action = {
   id: string; // "<patch>.<slug of the title>"
   title: string;
@@ -585,8 +600,8 @@ export type Action = {
 // something happens (for now, when a turn completes), posted into the
 // transcript like an action, and told to the agent as a new message when
 // `tell` says so.
-export type HookTrigger = 'turn.end';
-export type HookTell = 'failures' | 'always' | 'never';
+type HookTrigger = 'turn.end';
+type HookTell = 'failures' | 'always' | 'never';
 export type Hook = {
   id: string; // "<patch>.<slug of the title>"
   title: string;
@@ -607,7 +622,7 @@ export type Hook = {
 // A patch that applies to a thread's folder and where it came from.
 // 'claude': the thread folder's Claude Code settings, listed while they run
 // commands that aren't trusted (claude-trust.ts).
-export type PatchSource = 'builtin' | 'home' | 'project' | 'claude';
+type PatchSource = 'builtin' | 'home' | 'project' | 'claude';
 export type PatchInfo = {
   id: string;
   source: PatchSource;
@@ -656,7 +671,7 @@ export type PatchChanges = {
 
 // A panel a patch gives a thread (docs/protocol/patches.md, "Patches"). The runner
 // works them out from the thread's folder; nothing is persisted.
-export type PanelKind = 'url' | 'image' | 'list';
+type PanelKind = 'url' | 'image' | 'list';
 export type Panel = {
   id: string; // unique within the thread, e.g. "convex.dashboard"
   title: string; // the tab's label
@@ -669,7 +684,7 @@ export type Panel = {
   note?: string; // one line about it: the deployment name, the booted device
   badge?: number; // a count on its rail button, from the patch's badge function
   summary?: string; // a line or few for its card in Highlights, from the patch's summary function
-  convex?: { deployment: string; deploymentUrl: string; team?: string; project?: string }; // the Convex panel's cloud deployment, for panels.convexKey
+  convex?: { deployment: string; deploymentUrl: string; team?: string; project?: string }; // the Convex panel's deployment (cloud, or a local one at http://127.0.0.1:<port>), for panels.convexKey
   from?: string; // a panel button's: the folder whose patch it is (Reply buttons)
 };
 
@@ -799,8 +814,8 @@ export type LabReviewLedger = {
 };
 
 // turn.completed's `usage`, per provider.
-export type ClaudeTurnUsage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
-export type CodexTurnUsage = {
+type ClaudeTurnUsage = { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+type CodexTurnUsage = {
   inputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens?: number;
@@ -816,7 +831,7 @@ export type CodexTurnUsage = {
 // window went in as its file path).
 // marks: Mike's own marks on the pictures,
 // each placed by a [Mark N] marker in reply.
-export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
+export type ReviewDraft = { noneFor?: string[]; later?: string[]; pickedId?: string; pickedIds?: string[]; notes: Record<string, string>; reply?: string; images?: ImageRef[]; none?: true; marks?: ReviewUserMark[] };
 
 // Marks on a picture (docs/protocol/events.md
 // "Marks: the canvas"). box: x0, y0, x1, y1 as fractions of the picture
@@ -824,10 +839,10 @@ export type ReviewDraft = { pickedId?: string; pickedIds?: string[]; notes: Reco
 // naming its option and shot (0-based), with the stroke he drew and a
 // cut-out of the picture there (image), kept as reply pictures are.
 export type MarkBox = [number, number, number, number];
-export type ReviewMarkKind = 'circle' | 'underline' | 'highlight' | 'arrow';
-export type ReviewMarkInk = 'yellow' | 'green' | 'rose';
+type ReviewMarkKind = 'circle' | 'underline' | 'highlight' | 'arrow';
+type ReviewMarkInk = 'yellow' | 'green' | 'rose';
 export type AgentMark = { kind: ReviewMarkKind; box: MarkBox; note?: string; ink?: ReviewMarkInk };
-export type ReviewUserMarkKind = 'circle' | 'highlight' | 'pin';
+type ReviewUserMarkKind = 'circle' | 'highlight' | 'pin';
 export type ReviewUserMark = { n: number; kind: ReviewUserMarkKind; optionId: string; shot: number; box: MarkBox; path?: [number, number][]; image?: ImageRef };
 
 // One picture of an option: its first, or another screen or state of it.
@@ -848,7 +863,7 @@ export type DesignReview = {
   // image is the option's first shot, kept for clients that only show one.
   // shots, when given, is every shot in order, image included. url: the
   // option running live, to open beside the pictures.
-  options: { id: string; title: string; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
+  options: { id: string; title: string; question?: string; suggested?: boolean; note?: string; reference?: boolean; image: ImageRef; shots?: ReviewShot[]; url?: string }[];
   status: 'pending' | 'answered' | 'cancelled' | 'superseded';
   revision: number;
   createdAt: string;
@@ -862,7 +877,7 @@ export type DesignReview = {
 // pressing it starts a thread with the brief, sends a message to a
 // thread, or opens another folder's patch panel beside this one. Exactly one
 // of start, send and panel.
-export type ReplyButtonStart = {
+type ReplyButtonStart = {
   text: string;
   title?: string;
   cwd: string;
@@ -873,10 +888,10 @@ export type ReplyButtonStart = {
   permissionMode: PermissionMode;
   why?: string;
 };
-export type ReplyButtonSend = { threadId: string; threadTitle: string; text: string };
+type ReplyButtonSend = { threadId: string; threadTitle: string; text: string };
 // A web panel of another folder's patches (its id there and its title),
 // shown beside the thread whose reply has the button.
-export type ReplyButtonPanel = { cwd: string; panelId: string; title: string };
+type ReplyButtonPanel = { cwd: string; panelId: string; title: string };
 export type ReplyButton = {
   id: string;
   title: string;
@@ -961,8 +976,6 @@ export type EventBody =
       errorKind?: TurnErrorKind;
       needs?: NeedsWho;
       asks?: OpenAsk[];
-      // The earlier card this coordinator wake carried forward, with its ticks.
-      carriedAsks?: { seq: number; ticked?: number[] };
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
       // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
@@ -988,7 +1001,7 @@ export type EventBody =
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
   | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
   | {
@@ -1017,7 +1030,7 @@ export type RewoundFiles = { undone: string[]; failed: { path: string; reason: s
 export type DeltaType = 'assistant.text.delta' | 'reasoning.delta' | 'tool.output.delta';
 export type DeltaBody = { type: DeltaType; itemId: string; text: string };
 
-export type Envelope = {
+type Envelope = {
   seq: number;
   ts: string;
   threadId: string;
@@ -1031,47 +1044,32 @@ export type NeedsWho = 'you' | 'nothing';
 // (suggested, an index into options) marked; he can always write his own.
 // optionNotes: with one reply, what each option does if Mike picks it, in
 // the options' order ("" for none); the card draws them under the labels.
-export type Ask = { action: string; taskId?: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] };
+export type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[]; rule?: AskRule };
+// A rule ask's change in parts (rule-cards.ts), for an app that draws it in
+// a block of its own rather than as the ask's words, which say the same:
+// the question, the rule line taken out and the lines put in. Each is drawn
+// as plain text, never Markdown. Only the runner makes one. It goes to the
+// backend too (API 150), for another Mac; the phone and the website still
+// draw the words.
+export type AskRule = { title: string; remove?: string[]; add?: string[] };
 // Somewhere to go to do or judge an ask: a web page, or a file or folder
 // on this Mac (an absolute or ~ path). The app shows each as a button.
 export type AskLink = { title: string; url: string };
 // Which of the open card's asks a message answers, and how, so the app
 // can show the answers as answers rather than as text Mike wrote. The
 // agent only ever sees the message's text.
-export type AskAnswer = { action: string; answer: string };
+// `rule`: the parts of a rule card the app drew in place of its words, as
+// sent with the answer (threads.send), so the runner can check them against
+// the proposal before the answer does anything. `extras`: the app drew more
+// of the ask than its words (or parts) and buttons (a reason, a note under a
+// button, a link), which a rule card has none of. Neither is stored with the message.
+// `options`: the buttons it drew for the ask.
+export type AskAnswer = { action: string; answer: string; options?: string[]; rule?: AskRule; extras?: true };
 export type OpenAsk = Ask & { ticked?: true };
 
 export type PersistedEvent = Envelope & EventBody;
-export type TransientEvent = Envelope & DeltaBody;
+type TransientEvent = Envelope & DeltaBody;
 export type AnyEvent = PersistedEvent | TransientEvent;
-
-export const PERSISTED_TYPES = new Set<string>([
-  'review.updated',
-  'button.updated',
-  'user.message',
-  'assistant.text',
-  'reasoning',
-  'tool.call',
-  'tool.result',
-  'edit.diff',
-  'approval.requested',
-  'approval.queued',
-  'question.requested',
-  'secret.requested',
-  'approval.resolved',
-  'plan.updated',
-  'plan.proposed',
-  'plan.resolved',
-  'turn.started',
-  'turn.completed',
-  'asks.ticked',
-  'system.note',
-  'error',
-  'action.run',
-  'thread.rewound',
-]);
-
-export const TRANSIENT_TYPES = new Set<string>(['assistant.text.delta', 'reasoning.delta', 'tool.output.delta']);
 
 export type InProgressItem = { itemId: string; type: 'assistant.text' | 'reasoning'; text: string };
 
@@ -1184,4 +1182,18 @@ export const LIMITS = {
   previewChars: 140,
   titleChars: 60,
   defaultEventsLimit: 500,
+};
+
+/** What a thread shows of a watch_for_event wait. Kept here, not in
+ * event-watch.ts, so the features typecheck needn't resolve zod. */
+export type WatchView = {
+  id: string;
+  title: string;
+  since: string;
+  until: string;
+  person?: string;
+  photo?: string;
+  sources: { kind: 'slack' | 'email' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
+  stopped?: true;
+  undo?: true;
 };

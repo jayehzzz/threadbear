@@ -23,15 +23,15 @@ export const ICON_MAX_SIDE = 4096;
 export const ICON_MAX_PIXELS = ICON_MAX_SIDE * ICON_MAX_SIDE;
 // What every picture in the file decodes to, in bytes, at its own depth: a
 // 4096 px square at 8 bits RGBA, no more.
-export const ICON_MAX_BYTES = ICON_MAX_PIXELS * 4;
+const ICON_MAX_BYTES = ICON_MAX_PIXELS * 4;
 // Pictures in one .ico or .icns (a full macOS set is ten).
-export const ICON_MAX_FRAMES = 32;
+const ICON_MAX_FRAMES = 32;
 // What a PNG's compressed text and colour profile may inflate to, each and in all.
 const PNG_INFLATED_MAX = 1024 * 1024;
 const PNG_INFLATED_TOTAL = 2 * 1024 * 1024;
 
 type Picture = { width: number; height: number; bytes: number };
-export type Size = { width: number; height: number };
+type Size = { width: number; height: number };
 export type IconCheck = { ok: true; kind: PictureKind; size: Size } | { ok: false; reason: string };
 
 const ICON_KINDS = new Set<PictureKind>(['png', 'ico', 'icns']);

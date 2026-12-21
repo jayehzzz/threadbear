@@ -318,23 +318,55 @@ rest, and `tb <command> --help` explains one.
 - What `./check.sh` runs: `--quick` is the runner's typecheck and unit tests
   (about a minute), and the GPUI port's core and client tests and a `cargo
   check` of the GPUI app when `desktop/` changed; the full run adds a
-  `cargo check` of the whole workspace. It lints the code files a landing changed (everything
+  `cargo check` of the whole workspace. Either way, when `ios/` changed it
+  runs the iPhone kit's `swift test`, and when something the iPhone app
+  compiles changed (its targets' folders, the project, the local packages)
+  it builds the app for the simulator with `xcodebuild` ("iphone app
+  build": arm64 only, unsigned, no simulator booted, its derived data kept
+  in `~/.cache/threadbear-check/build/iphone-app` on a check host),
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK. It lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
   after `--`. GitHub runs the same lint, all of it, on pull requests and
-  main (`.github/workflows/lint.yml`). Its "unused exports" step
+  main (`.github/workflows/lint.yml`). `eslint-suppressions.json` is ESLint's
+  to write, never edited by hand: `npx eslint <file> --suppress-rule <rule>`
+  records the problems a file has, `npx eslint <file> --prune-suppressions`
+  takes out the fixed ones. The "lint suppressions" step
+  (`scripts/check-suppressions.mjs`, when that file changed, and in the
+  workflow) holds a change to it: a count it raised from main's, or an entry
+  it added, must be exactly the number of problems ESLint finds for that rule
+  in that file, and the file must be the JSON ESLint writes. A count bumped
+  by hand past the real number is slack that lets the next problems in, and
+  the lint itself passes it. Counts left as they were or lowered aren't
+  looked at (one left too high after a fix is tolerated), and with nothing
+  raised no lint runs; otherwise ESLint runs over just the files whose counts
+  rose. Its failure names the file, the rule, the count written and the real
+  one, and the command that sets it right. "Main's" is the main branch's
+  copy where this checkout left it (never a tag called main), and a run that
+  can't get that copy fails rather than passes: no main branch here, a base
+  that didn't reach the check host (a file of that name the branch commits
+  is never used), or on GitHub the commit before a push that couldn't be
+  fetched. A branch can meet it with no hand
+  edit in one case: main fixed problems in a file without pruning while the
+  branch recorded new ones of the same rule there, so the rebased count is
+  above the code's; `npx eslint <file> --prune-suppressions` settles it. Its "unused exports" step
   (`scripts/unused-exports.mjs`, whenever code changed, and in that workflow)
   fails on an export nothing imports any more, in runner/src, runner/evals,
   relay/, convex/, web/src or features/: delete it, or drop `export` if its
   own file still uses it. It reads every code file each time (a second or
   two), as the export that lost its last importer is in a file the landing
   didn't touch. One only tests import passes, as do Convex functions and the
-  findings from the day it came in (`scripts/unused-exports-allow.txt`); one
-  that must stay is added with `node scripts/unused-exports.mjs --update` and
+  few that stay exported on purpose (`scripts/unused-exports-allow.txt`, each
+  with its reason); one that must stay is added with `node scripts/unused-exports.mjs --update` and
   its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
-  the live runner. In `--quick` (tb land's check) the runner's unit tests
+  the live runner. In `--quick` (tb land's check), if any checks through
+  desktop formatting fail, the run reports them before starting runner
+  tests or compiling apps. In a split check each host makes this decision
+  independently, so a Mac build already running can still finish. Full
+  checks, `--all`, `--fresh` and `--only` still work through all their steps.
+  In `--quick` the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,
   and run that file again alone: if it fails again the step fails there,
   with the files after it not run; if it passes (a test that only fails
@@ -381,6 +413,13 @@ rest, and `tb <command> --help` explains one.
   that a host's system lacks (ImageMagick on a Linux box, installed without
   sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
   after the system's own folders.
+- The short ssh setup commands in `desktop/scripts/remote.sh` each have a
+  minute. A timeout returns 255 so an installed app can try another host
+  or retry later. If the first folder setup stalls, the automatic app
+  updater first tries `~/.cache/threadbear-check/gpui-update` on that
+  same trusted Mac. A new cache needs 20 GiB free. This keeps the app building
+  if the main cache volume is waiting on a permission prompt. A transfer
+  times out after three minutes without data. The host queue and the build have their usual time to finish.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting
@@ -735,7 +774,11 @@ rollback covers a release that doesn't come up.
   `update.json` when a rerun is all it takes), watches `tb status` until
   main goes through and archives itself, so Mike only sees it when it needs
   him. One at a time: a failure at a newer commit goes to the open thread.
-  A failed backend deploy does the same. Only when no thread can be started
+  A failed backend deploy does the same. The read that checks each backfill
+  (`migrations:done`) gets one minute. If it times out or gives no usable
+  answer the deploy stops before changing the schema and releases the lock.
+  The updater retries on its next two checks before reporting the failure.
+  Only when no thread can be started
   (a release that doesn't record its checkout) is it a `runner.notice`
   warning instead. Either way `tb status` shows it. The failure is
   kept in `<home>/runner/update.json`, and not tried again until

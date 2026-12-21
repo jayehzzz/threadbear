@@ -14,7 +14,7 @@ const SINCE = new Date(T0).toISOString();
 const NONE: NetWait = { kind: 'none' };
 const WAITING: NetWait = { kind: 'waiting', since: SINCE, tries: 1 };
 const CARRYING: NetWait = { kind: 'carrying', turnId: 'c', since: SINCE, tries: 2 };
-const idleUp = { kind: 'up', now: T0 + 60_000, busy: false, movedOn: false, helperDone: false } as const;
+const idleUp = { kind: 'up', now: T0 + 60_000, busy: false, movedOn: false } as const;
 
 const cases: [string, NetWait, NetWaitEvent, NetWait, string[]][] = [
   // lost
@@ -46,15 +46,13 @@ const cases: [string, NetWait, NetWaitEvent, NetWait, string[]][] = [
   ['back, idle: carry on', WAITING, idleUp, NONE, ['carryOn:1']],
   ['back, a turn running: wait on', WAITING, { ...idleUp, busy: true }, WAITING, []],
   ['back, moved on', WAITING, { ...idleUp, movedOn: true }, NONE, []],
-  ["back, a helper's run is over", WAITING, { ...idleUp, helperDone: true }, NONE, []],
   ['back, too late', WAITING, { ...idleUp, now: T0 + NET_WAIT_MAX_MS + 1 }, NONE, ['note:gaveUp']],
   ['back, nothing waiting', CARRYING, idleUp, CARRYING, []],
-  // carriedOn, tick, reset
+  // carriedOn, tick
   ['the carry-on sent', NONE, { kind: 'carriedOn', turnId: 'c', since: SINCE, tries: 2 }, CARRYING, []],
   ['a carry-on over another wait', WAITING, { kind: 'carriedOn', turnId: 'c', since: SINCE, tries: 2 }, WAITING, []],
   ['a probe round in time', WAITING, { kind: 'tick', now: T0 + 1 }, WAITING, []],
   ['a probe round too late', WAITING, { kind: 'tick', now: T0 + NET_WAIT_MAX_MS + 1 }, NONE, ['note:gaveUp']],
-  ['reset', CARRYING, { kind: 'reset' }, NONE, []],
   // withheld: the carry-on held back as it left the queue (thread 60a6fb86)
   ['the carry-on held back as it leaves the queue', CARRYING, { kind: 'withheld', turnId: 'c' }, NONE, []],
   ['another message held back', CARRYING, { kind: 'withheld', turnId: 'x' }, CARRYING, []],
@@ -88,7 +86,7 @@ test('the record keeps its fields as they were, written only by moveNetWaitRecor
   assert.deepEqual(rec.netCarryOn, { turnId: 'c', since: SINCE, tries: 1 });
   assert.deepEqual(netWaitOf(rec), { kind: 'carrying', turnId: 'c', since: SINCE, tries: 1 });
   assert.equal(moveNetWaitRecord(rec, { kind: 'turnStarted', turnId: 'c' }).changed, false);
-  moveNetWaitRecord(rec, { kind: 'reset' });
+  moveNetWaitRecord(rec, { kind: 'withheld', turnId: 'c' });
   assert.deepEqual(rec, {});
 });
 

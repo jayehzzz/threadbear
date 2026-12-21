@@ -6,7 +6,9 @@
 //   whatever the sidebar picks, with its title line and menus in its bar and
 //   its transcript and box under them, as in the main panel. Picking it again
 //   anywhere brings its panel to the front. One transcript is drawn in one
-//   place, so a main panel left with it selected says so (`OpenElsewhereNote`);
+//   place, so a main panel left with it selected says so (`OpenElsewhereNote`).
+//   Open in New Tab and ⌘T put the same panel in the main panel's group as a
+//   tab, rather than beside it;
 // - tabs opened beside the main panel for what it shows (an agent's
 //   show_panel as a tab), which close when the main panel moves on unless
 //   they've been dragged out of its group.
@@ -151,6 +153,17 @@ impl Threadbear {
     /// transcript with it, and the main panel goes to a new thread. One
     /// that's in a panel already comes to the front.
     pub(crate) fn open_thread_in_panel(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_thread_panel(id, false, cx);
+    }
+
+    /// Open in New Tab: the same panel of its own, as a tab in the main
+    /// panel's group rather than a split beside it, in front of the main
+    /// panel's own tab.
+    pub(crate) fn open_thread_in_tab(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_thread_panel(id, true, cx);
+    }
+
+    fn open_thread_panel(&mut self, id: String, as_tab: bool, cx: &mut Context<Self>) {
         let panel = thread_panel(&id);
         if self.has_thread_panel(&id, cx) {
             self.dock.update(cx, |m, cx| {
@@ -176,13 +189,45 @@ impl Threadbear {
                 }
             }
             self.new_thread(cx);
+            // The main panel moving on brings its own tab to the front
+            // (`main_context_maybe_changed`): done now rather than once the
+            // app has changed, so the thread's tab opens in front of it.
+            if as_tab {
+                self.main_context_maybe_changed(cx);
+            }
         }
         let drop = match self.dock.read(cx).layout().group_containing(MAIN) {
+            Some(main) if as_tab => DockDrop::tab(main.id),
             Some(main) => DockDrop::edge(main.id, DockEdge::Right),
             None => DockDrop::window(DockEdge::Right),
         };
         self.dock.update(cx, |m, cx| m.open(&panel, drop, cx));
         cx.notify();
+    }
+
+    /// New Tab (⌘T), as a browser's: the thread in the main panel moves to a
+    /// tab of its own, its transcript going with it, and the main panel comes
+    /// to the front on a new thread with the cursor in its box. With no
+    /// thread showing there (the new-thread page, a project's page, a list's
+    /// home page), or one that's in a panel of its own already, it's New
+    /// Thread with the main panel brought to the front.
+    pub(crate) fn new_tab(&mut self, cx: &mut Context<Self>) {
+        let showing = self
+            .selected
+            .clone()
+            .filter(|_| self.projects.open.is_none() && self.home_page().is_none())
+            .filter(|id| !self.has_thread_panel(id, cx));
+        if let Some(id) = showing {
+            self.open_thread_in_tab(id, cx);
+        }
+        // Wherever that left the main panel (a thread that's gone from the
+        // list isn't moved): a new thread, the cursor in its box.
+        self.new_thread(cx);
+        self.dock.update(cx, |m, cx| {
+            if m.layout().contains(MAIN) {
+                m.select(MAIN, cx);
+            }
+        });
     }
 
     /// Move to Main Panel, and the note's Show it here: the panel closes and
@@ -743,6 +788,9 @@ impl Threadbear {
     /// on first visit after launch). Run whenever the app changes, as that's
     /// every way the main panel can move on.
     pub(crate) fn main_context_maybe_changed(&mut self, cx: &mut Context<Self>) {
+        // The Live pages page's viewer lets go of its file once the main
+        // panel shows something else (live_pages_list.rs).
+        self.live_pages_page_left(cx);
         let now = self.current_main_context();
         let before = self.thread_panels.context.replace(now.clone());
         let Some(prev) = before else {
@@ -852,7 +900,8 @@ impl Threadbear {
 }
 
 /// The automation's `open-panel`: a thread in a panel of its own, as the
-/// row's Open in New Panel, and `move-to-main`, as Move to Main Panel.
+/// row's Open in New Panel (Open in New Tab with `tab`), and `move-to-main`,
+/// as Move to Main Panel.
 #[cfg(feature = "automation")]
 pub(crate) fn automation(
     app: &Entity<Threadbear>,
@@ -893,6 +942,9 @@ pub(crate) fn automation(
             cx.notify();
             Ok(())
         })?,
+        _ if cmd["tab"].as_bool() == Some(true) => {
+            app.update(cx, |t, cx| t.open_thread_in_tab(id.clone(), cx))
+        }
         _ => app.update(cx, |t, cx| t.open_thread_in_panel(id.clone(), cx)),
     }
     // Drawn, so its transcript starts reading as a person would see it.

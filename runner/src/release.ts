@@ -185,7 +185,7 @@ export function takeRollbackNotice(home: string, log: Logger, now = Date.now()):
 // A release counts as good once it has been listening this long: launch.mjs
 // rolls back one that boots 3 times in 2 minutes without getting here.
 // THREADBEAR_GOOD_AFTER_MS shortens it for tests.
-export const GOOD_AFTER_MS = 60_000;
+const GOOD_AFTER_MS = 60_000;
 
 // Returns a cancel for main.ts's shutdown: a runner that is stopping (one
 // whose shutdown hangs, say) hasn't shown it stays up. then runs once it

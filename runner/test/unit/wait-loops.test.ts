@@ -61,6 +61,19 @@ test('the reason names the way to wait instead', () => {
   assert.ok(WAIT_LOOP_REASON.includes(SHORT_WAIT_MARK));
 });
 
+test('the reason keeps a job the turn started apart from a wait on something outside', () => {
+  // 18 Dec: told to snooze while its own tb land was in the queue, an agent lost the landing.
+  const own = WAIT_LOOP_REASON.indexOf('a job this turn started');
+  const outside = WAIT_LOOP_REASON.indexOf('something outside this CLI');
+  assert.ok(own >= 0 && outside > own, 'its own job comes first');
+  const ownPart = WAIT_LOOP_REASON.slice(own, outside);
+  assert.match(ownPart, /tb land/);
+  assert.match(ownPart, /end the turn without snooze/);
+  assert.match(ownPart, /leaves the queue/);
+  assert.doesNotMatch(ownPart, /schedule_message/);
+  assert.doesNotMatch(WAIT_LOOP_REASON.slice(outside), /landing/);
+});
+
 // CPU time of fn, the best of up to five runs while it's over limit: the
 // clock alone fails on a busy machine (a Linux follower's update build took
 // 78 ms, 18 Nov; Ville's Mac at a load of 37 took 169 ms, 20 Nov), and a

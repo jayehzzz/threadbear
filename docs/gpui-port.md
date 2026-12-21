@@ -236,7 +236,14 @@ kit draws every menu's rows itself (their height, padding and gaps, the tick
 in the icon's place) and nothing outside the crate reaches them, and every
 dropdown, context menu and the sidebar's menus go through it. Its first commit
 is the crate as published, so `git log -p desktop/vendor` is the whole fork;
-a gpui-kit bump copies the new version in and puts that back.
+a gpui-kit bump copies the new version in and puts that back. Its dialog
+also listens for modifier changes across the whole popup so New task can
+show shortcuts when the Close button has focus.
+
+The components crate also exposes `DiffFile::unified_lines` and
+`Diff::search_match` for the file pane. Only the kit knows which display
+bytes a source line occupies after expanding tabs, and paints the inline
+spans. The pane uses those same lines to search and reveal matches.
 
 `desktop/vendor/gpui-base` keeps the input, text and test-support fixes listed
 in `desktop/Cargo.toml`. `desktop/vendor/gpui-pre` is GPUI 0.3.11 with file
@@ -362,8 +369,8 @@ Decided: **A, the daily driver first.**
 ## Rollout
 
 1. **An experiment, on only for Mike** (AGENTS.md, "Experiments"). The app
-   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` with
-   its own bundle id, and connects to the same runner. Nobody else builds or
+   installs beside the Swift one, as `~/Applications/Threadbear GPUI.app` (it
+   took the plain name, `Threadbear.app`, on 11 Dec 2026) with its own bundle id, and connects to the same runner. Nobody else builds or
    gets it. `hello.experiments` tells it what's on.
 2. **Mike's daily app on the Mac.** It uses the same data folder and runner.
    Settings in UserDefaults (dock layout, zoom, appearance) get imported once.

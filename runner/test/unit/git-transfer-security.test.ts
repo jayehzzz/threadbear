@@ -7,13 +7,14 @@
 // source that says it's a partial clone lazily fetches through its own
 // core.sshCommand (review of findings 187/188, 27 Nov 2026), so these use
 // that as the planted hostile source: refusing it is what's checked here.
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { tmpDir } from '../helpers/tmp.ts';
-import { untrustedGit, untrustedGitRunSync, moduleHistoryBlobs, repoProofConfig, fileUrlPath, NEUTRAL_ATTRIBUTES } from '../../src/safe-git.ts';
+import { gitStepsForTests, untrustedGit, untrustedGitRunSync, moduleHistoryBlobs, repoProofConfig, fileUrlPath, NEUTRAL_ATTRIBUTES } from '../../src/safe-git.ts';
 
 const IS_WINDOWS = process.platform === 'win32';
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
@@ -669,5 +670,54 @@ test('local transfers allow only the file transport; mirrors and option values w
   for (const args of [['push', '-q', `--force-with-lease=main:${oid}`, 'origin', 'main'], ['push', '-q', '-o', 'k:v', 'origin', 'main'], ['fetch', '-q', '-o', 'k:v', 'origin']]) {
     const p = await untrustedGit(dest, args, { network: 'remote' });
     assert.doesNotMatch(p.stderr, /Threadbear refused/, args.join(' '));
+  }
+});
+
+test('a network clone refuses a global rewrite to a local source before creating a checkout', async () => {
+  const root = tmpDir();
+  const source = repoAt(path.join(root, 'mirror'));
+  const config = path.join(root, 'global');
+  const env = { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const url of ['https://example.invalid/team/project', 'ssh://git@example.invalid/team/project', 'git@example.invalid:team/project']) {
+    const to = path.join(root, 'copy');
+    g(root, 'config', '--file', config, `url.${pathToFileURL(source).href}.insteadOf`, url);
+    const r = await untrustedGit(root, ['clone', '--quiet', '--', url, to], { network: 'remote', env });
+    assert.equal(r.ok, false);
+    assert.match(r.stderr, /network clone/);
+    assert.ok(!fs.existsSync(to));
+  }
+});
+
+test('HTTPS and SSH reach clone with only network transports, even if the config changes after the check', async () => {
+  const root = tmpDir();
+  const source = repoAt(path.join(root, 'mirror'));
+  const config = path.join(root, 'global');
+  const env = { GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' };
+  for (const url of ['https://example.invalid/a', 'ssh://git@example.invalid/b', 'git@example.invalid:c']) {
+    const to = path.join(root, 'copy');
+    fs.writeFileSync(config, '');
+    gitStepsForTests.after = (args) => {
+      if (args.includes('--get-url')) g(root, 'config', '--file', config, `url.${pathToFileURL(source).href}.insteadOf`, url);
+    };
+    try {
+      const r = await untrustedGit(root, ['clone', '--quiet', '--', url, to], { network: 'remote', env });
+      assert.equal(r.ok, false);
+      assert.match(r.stderr, /transport 'file' not allowed/);
+    } finally {
+      delete gitStepsForTests.after;
+    }
+  }
+});
+
+test('plain HTTPS and SSH reach git clone with both network transports enabled', { skip: IS_WINDOWS }, async () => {
+  const { root, dest } = fixture();
+  const trace = path.join(root, 'trace');
+  const env = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TRACE2_EVENT: trace, GIT_TRACE2_ENV_VARS: 'GIT_ALLOW_PROTOCOL', LC_ALL: 'C' };
+  for (const url of ['https://example.invalid/a', 'ssh://git@example.invalid/b', 'git@example.invalid:c']) {
+    // A non-empty destination stops Git before any network I/O.
+    fs.rmSync(trace, { force: true });
+    const r = await untrustedGit(root, ['clone', '--quiet', '--', url, dest], { network: 'remote', env });
+    assert.match(r.stderr, /already exists/);
+    assert.match(fs.readFileSync(trace, 'utf8'), /GIT_ALLOW_PROTOCOL.*https:ssh"/);
   }
 });

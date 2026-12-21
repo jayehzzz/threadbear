@@ -25,19 +25,23 @@ export const SHORT_WAIT_MARK = '# short wait';
 
 // A sleep this long or longer by itself (not in a loop) is a timer to wake
 // the agent later, which a scheduled message does better.
-export const TIMER_SECONDS = 60;
+const TIMER_SECONDS = 60;
 
 // A loop in the foreground that sleeps this long between looks is a long
 // wait too: the CLI moves a command that hits its timeout to the background
 // (the SDK's timedOutAfterMs), where it's the same job (Codex's review,
 // 18 Nov). A shorter one is a server coming up.
-export const FOREGROUND_POLL_SECONDS = 30;
+const FOREGROUND_POLL_SECONDS = 30;
 
 export const WAIT_LOOP_REASON = [
-  "This looks like a wait that would outlast the turn as a background job. While one runs, this thread can't be hibernated: hibernating stops background jobs, so the user is asked to choose between killing it and leaving the thread awake.",
+  "This looks like a wait that would outlast the turn as a background job. While one runs, this thread can't be hibernated without stopping it, so the user is stuck with it awake.",
+  // 18 Dec: an agent polling its own background `tb land` was sent down the
+  // snooze route below, and snoozing stopped the landing while it was still
+  // in the queue, so it left the queue (land-detach.ts) and had to start again.
+  "If it waits on a job this turn started in the background (your own `tb land`, a build), don't poll it and don't snooze: end the turn without snooze and you get a turn when the job ends. Snoozing stops the job, and a `tb land` still waiting in the queue leaves the queue.",
   // A one-off (`when`) whose check prints nothing is skipped and done for
   // good, so the wait would be dropped (Codex's review, 18 Nov): cron only.
-  `If it waits on something outside this turn (a merge or landing, CI, a deploy, another thread, a person, a time), don't run it. Call schedule_message with cron "*/5 * * * *" and \`check\` set to a command that prints only once it's ready, saying in the message what to do then and to delete the schedule; then end_turn with snooze. The thread hibernates and the check wakes it.`,
+  `If it waits on something outside this CLI (CI, a deploy, a PR merging, another thread, a person, a time), don't run it. Call schedule_message with cron "*/5 * * * *" and \`check\` set to a command that prints only once it's ready, saying in the message what to do then and to delete the schedule; then end_turn with snooze. The thread hibernates and the check wakes it.`,
   `If it's a short wait you'll use within this turn (a server starting, a build you need next), add \`${SHORT_WAIT_MARK}\` at the end of the command and run it again.`,
 ].join(' ');
 
@@ -149,14 +153,14 @@ export function shellCode(command: string): string {
 // `while sleep 5; do …` and a sleep after a nested loop's `done` count (0
 // for one whose length can't be read, -1 with no loop or no sleep in it).
 // longestSleep: the longest sleep anywhere. watch: a CLI watching CI.
-export type WaitShape = { loopSleep: number; longestSleep: number; watch: boolean };
+type WaitShape = { loopSleep: number; longestSleep: number; watch: boolean };
 
 // Where a shell command can start.
 const START = String.raw`(?:^|[\s;&|(\x60{])`;
 const LOOP_RE = new RegExp(`${START}(?:while|until|for)\\s`);
 const SLEEP_RE = new RegExp(`${START}sleep\\s+([^\\s;&|)\\x60]+)`, 'g');
 
-export function waitShape(command: string): WaitShape {
+function waitShape(command: string): WaitShape {
   const code = shellCode(command);
   const loopAt = code.search(LOOP_RE);
   let loopSleep = -1;

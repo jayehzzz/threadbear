@@ -9,6 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { YearTokenMaker, urlState } from '../../src/year-token-maker.ts';
 import type { Account } from '../../src/protocol.ts';
+import { useYearTokenHome, getYearTokenPath } from '../../src/year-token.ts';
+
+useYearTokenHome({ home: fs.mkdtempSync(path.join(os.tmpdir(), 'tb-maker-home-')) });
 
 // Making a token runs setup-token in a pty (python3's pty module), which a
 // Windows runner doesn't do: it says so instead (year-token-maker.ts).
@@ -84,7 +87,7 @@ async function until<T extends { state?: string }>(f: () => Promise<T>, ok: (t: 
   }
 }
 
-test("a code from the page makes the token in the login's folder, and no answer or log has it", { skip: NO_PTY }, async () => {
+test("a code from the page makes a protected token, and no answer or log has it", { skip: NO_PTY }, async () => {
   const s = setUp();
   try {
     const first = await until(() => s.maker.step(s.account, {}), (a) => a.state !== 'starting');
@@ -98,7 +101,7 @@ test("a code from the page makes the token in the login's folder, and no answer 
     const last = answers.at(-1)!;
     assert.equal(last.state, 'done', JSON.stringify(last));
     assert.match(last.madeAt ?? '', /^\d{4}-\d\d-\d\dT/);
-    const file = path.join(s.login, 'threadbear-token.json');
+    const file = getYearTokenPath(s.login);
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).token, TOKEN);
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
     assert.ok(!JSON.stringify([first, ...answers, s.logs]).includes('sk-ant-oat01-'), 'the token stays in the file');
@@ -117,7 +120,7 @@ test("a code setup-token doesn't take fails rather than waiting out the session"
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state !== 'checking', 15_000);
     assert.equal(end.state, 'failed');
     assert.match(end.message ?? '', /didn't take that code/);
-    assert.ok(!fs.existsSync(path.join(s.login, 'threadbear-token.json')));
+    assert.ok(!fs.existsSync(getYearTokenPath(s.login)));
   } finally {
     s.done();
   }
@@ -164,7 +167,7 @@ test('a token that comes in two reads is saved whole, not cut at the first', { s
     await s.maker.step(s.account, { code: CODE });
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state === 'done' || a.state === 'failed');
     assert.equal(end.state, 'done');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(s.login, 'threadbear-token.json'), 'utf8')).token, TOKEN);
+    assert.equal(JSON.parse(fs.readFileSync(getYearTokenPath(s.login), 'utf8')).token, TOKEN);
   } finally {
     s.done();
   }
@@ -179,7 +182,7 @@ test("setup-token's short sign-in link (Claude Code 2.1.333) is offered, and its
     assert.equal((await s.maker.step(s.account, { code: CODE })).state !== 'failed', true);
     const last = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state === 'done' || a.state === 'failed');
     assert.equal(last.state, 'done', JSON.stringify(last));
-    assert.equal(JSON.parse(fs.readFileSync(path.join(s.login, 'threadbear-token.json'), 'utf8')).token, TOKEN);
+    assert.equal(JSON.parse(fs.readFileSync(getYearTokenPath(s.login), 'utf8')).token, TOKEN);
   } finally {
     s.done();
   }

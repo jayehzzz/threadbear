@@ -1,0 +1,49 @@
+{
+  "release": "2026-12-17",
+  "highlights": [
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Connectors in one list",
+      "text": "Open Settings, then Connectors. Your accounts sit together with each service’s logo, and Show at the bottom lists the services you can still add.",
+      "media": {
+        "type": "image",
+        "src": "connectors.webp",
+        "width": 632,
+        "height": 424,
+        "alt": "Settings, Connectors lists Notion, Sentry, Cloudflare, DeepWiki and a Gmail account together, each with its logo. Sentry is signed out with a Connect button, and Show at the bottom lists more services to add."
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Bigger Send and Stop",
+      "text": "Send and Stop are larger and easier to hit, and the controls beside them stay where they were.",
+      "media": {
+        "type": "image",
+        "src": "send-button.webp",
+        "width": 1000,
+        "height": 270,
+        "alt": "The message box with a large round Send button on the right, beside the computer, model and access choices."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "Start a text chat on your phone with no signal or while your Mac sleeps. The phone shows it hasn’t sent yet and sends it once it can. Photos and videos still need a connection.",
+    "When a connector lives on another of your computers, its sign-in and approval prompts now show in the thread that asked."
+  ],
+  "fixed": [
+    "On a Mac, an app update no longer restarts Threadbear while Voice Type is recording or pasting an answer. A card with several questions also comes back on the one you were on.",
+    "Scrolling the review window with the mouse wheel no longer gets stuck on an HTML option.",
+    "A Grok reply that arrives after a background task finishes no longer gets mixed up with your next message.",
+    "Antigravity no longer warns about its model list when the Mac is locked and its sign-in can’t be read.",
+    "Retrying a message that was cut off keeps its attached files’ names.",
+    {
+      "text": "Runner settings saved by a Windows editor no longer lose the runner’s port.",
+      "credit": "flow4b"
+    },
+    "On a self-hosted backend, pages with data now share one visitor limit. To count visitors separately, put a proxy in front that replaces each visitor’s forwarded address and set ARTIFACT_TRUST_PROXY=1 on the backend.",
+    "Security: moving a thread between computers could overwrite another Claude session’s memory, a move approved for a network repo could copy from a local folder instead, and Claude threads with restricted access could read the long-lived login tokens."
+  ]
+}

@@ -13,13 +13,15 @@ import { SHARED_PREVIEW_MAX } from './files.ts';
 // THREADBEAR_SYNC=off turns it off whatever runner.json says, which
 // check.sh sets so no test runner ever writes to the real project.
 import { CommandIntake } from './command-intake.ts';
-import { MEMORY_API_VERSION, VAULT_SYNC_API_VERSION, type MemoryBackend, type MemoryOffer, type MemoryRow } from './memory-sync.ts';
+import { cloudDelay } from './cloud-idle.ts';
+import { MEMORY_API_VERSION, memoryAccessFrom, VAULT_SYNC_API_VERSION, type MemoryBackend, type MemoryOffer, type MemoryRow } from './memory-sync.ts';
 import { wellFormedJson } from './well-formed-json.ts';
 import { moveInfoFrom, type MoveInfo, type MovePreview, type MoveRow, type MovesBackend } from './moves.ts';
 import { START_CARD } from './cross-runner.ts';
 import { asPushFailing, pushFailingText, type PushFailing } from './push-failing.ts';
 import { wakeNote } from './wake-note.ts';
 import type { PoolBackend } from './shared-pools.ts';
+import type { DoneTasks } from './project-tasks-store.ts';
 import type { SharedPool } from './pools.ts';
 import type { SharedReading } from './usage.ts';
 import { isSealed, type Sealed } from './secrets.ts';
@@ -31,16 +33,18 @@ import { ConvexClient } from 'convex/browser';
 import { UNREAD_DECLARATION, mayDropTables, parseArtifactTables, type ArtifactTableSpec } from './artifact-tables.ts';
 import { phonePicture } from './project-icons.ts';
 import { RunnerStats, type MachineStats } from './runner-stats.ts';
-import { screenInfoOf, type ScreenInfo } from './screen.ts';
 import { draftFromPhone, mergePhoneMarks, phoneReview, reviewStills } from './phone-reviews.ts';
+import type { HostedPage } from './live-pages-store.ts';
 import { imagesInEvent, PAGE_TYPE, pastedImagesInEvent, readReplyImage, readShareImage, readShareMedia, replyImagesInEvent, type ReplyImage, type ShareImage } from './share-images.ts';
 import { extForMediaType, MAX_PHONE_VIDEO_BYTES, readVideoInfo, sniffImage, type PhoneVideoInput } from './media.ts';
 import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
+import type { AddTextAnswer, DropAnswer, ArchiveTextBackend, TextThreadAnswer } from './archive-upload.ts';
+import type { ArchiveLimits } from './archive-limits.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
-import type { AskViews } from './rule-cards.ts';
-import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadSummary } from './protocol.ts';
+import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
+import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
 import type { ScheduleBackend, StoredSchedule } from './schedules.ts';
@@ -64,6 +68,7 @@ import { withNetworkCause } from './network-cause.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
+import { noteCard, type NoteCard } from './note-card.ts';
 // How soon what the backend left out of a closed thread id goes again.
 const CLOSED_RETRY_MS = 30_000;
 // A `call` for files.list answers with at most this many entries (the backend keeps it a day).
@@ -74,7 +79,7 @@ const CALL_ENTRIES = 500;
 export const SYNC_COALESCE_MS = 2000;
 export const HEARTBEAT_MS = 60_000;
 // How many heartbeats a finishCommand that failed is tried again with.
-export const FINISH_TRIES = 60;
+const FINISH_TRIES = 60;
 // How often other runners' usage readings are read (followSharedUsage).
 export const SHARED_USAGE_POLL_MS = 5 * 60_000;
 // Threads per upsert mutation, and messages per append.
@@ -103,7 +108,7 @@ export function prependAll<T>(target: T[], items: readonly T[]): void {
   appendAll(target, items);
   appendAll(target, rest);
 }
-export const MESSAGE_BATCH = 100;
+const MESSAGE_BATCH = 100;
 // A message longer than this is cut on the phone; the Mac has it all.
 export const MESSAGE_CHARS = 8000;
 // A login's note (role "note") is a sentence or two of the runner's.
@@ -145,7 +150,7 @@ export const SETTLE_MS = 20_000;
 // linkSent's "the mirror's link isn't known": never a slug.
 const LINK_UNKNOWN = '?';
 // How often a row whose thread's messages are held for it is tried again.
-export const ROW_RETRY_MS = 60_000;
+const ROW_RETRY_MS = 60_000;
 // How often what's been sent is saved (sync-cache.ts), and on stopping.
 const CACHE_SAVE_MS = 30_000;
 const BACKOFF_MIN_MS = 5000;
@@ -155,7 +160,7 @@ const POST_TIMEOUT_MS = 15_000;
 const PICTURES_PAUSE_MS = 10 * 60_000;
 const ALL: ('inbox' | 'snoozed' | 'archived')[] = ['inbox', 'snoozed', 'archived'];
 
-export type SyncConfig = {
+type SyncConfig = {
   enabled: boolean;
   url?: string;
   site?: string;
@@ -180,11 +185,70 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-// API 135: private snapshots explicitly shared from desktop file previews.
 // API 134: a `send` command can say an agent sent it (`by: "agent"`, with
 // its ceiling and outside source). relay.ts AGENT_SEND_API.
-export const BACKEND_API_VERSION = 135;
-const SHARED_PREVIEWS_API_VERSION = 135;
+// API 135: a `create` command and a request for a thread on another runner
+// can carry `outside`, so a thread a held-back one starts elsewhere starts
+// held back as it would here.
+// API 136: a `create` command can say an agent's thread asked for it (`by:
+// "agent"`, `starter`). relay.ts AGENT_CREATE_API.
+// API 137: sync:artifactsList, every hosted page for the Live pages list.
+// API 138: a `create` can say its replies go back to its starter
+// (`passedBack`), and a `send` can be a note from the main Mac's own tools
+// (`by: "runner"`, `wakeReason`). relay.ts PASSED_BACK_API, RUNNER_SEND_API.
+// API 139: a Claude login's spend-limit retry time travels with its usage.
+// API 140: read one hosted page into the desktop viewer.
+const ARTIFACT_PREVIEW_API_VERSION = 140;
+const SPEND_LIMIT_API_VERSION = 139;
+// API 141: task capture, membership and activity history.
+// API 142: phone:create accepts a retry key for queued text threads.
+// API 143: the other-runner lists can say when a personal cloud runner can be woken.
+// API 144: the main Mac says which runners get its memory
+// (memory-sync.ts MEMORY_ACCESS_API_VERSION, memory-access.ts).
+// API 145: thread rows carry `doneTasks`, the done card's Tasks strip, and
+// phone:update takes taskClosing (DONE_TASKS_API_VERSION; its trackOffer is
+// refused since offers were retired, 18 Dec 2026).
+// API 146: sync:deleteProjectTasks, a task deleted for good (tasks.delete).
+// API 147: phone:createTask takes details and threadId (Save as task on the phone and web).
+// API 148: the heartbeat's `taskBadge` (task-badge.ts), the Tasks count for the phone and web.
+// API 149: a note row carries `noteCard`, what its pill shows (note-card.ts).
+// API 150: an open card's asks carry `rule`, a rule card's change in parts.
+// API 151: the archive's text files (convex/archive.ts, ARCHIVE_TEXT_API_VERSION).
+// API 152: the archive's text limit, re-sends and kept marks (ARCHIVE_LIMITS_API_VERSION).
+// API 153: phone:createTask's autoFields, kept on the row as `autoFill` for
+// this runner's model to fill in (project-tasks-store.ts heard).
+// API 154: thread numbers for the archive's index segments (archive:nums, ARCHIVE_NUMS_API_VERSION).
+// API 155: phone:updateTask, a task changed from the phone's Tasks screen
+// (project-tasks-store.ts heard takes the row as it comes).
+// API 156: an unarchive can carry Quiet inbox's "Should've shown me" verdict,
+// which the website's and the phones' note button sends (the `update`
+// command below) and relay.ts sends on to another runner's thread
+// (SHOULD_HAVE_SHOWN_API there).
+export const BACKEND_API_VERSION = 157;
+// From this one the backend takes the archive's text files (archive:textUploadUrl,
+// the /archive/upload route, archive:addText; archive-upload.ts). Older, nothing uploads.
+const ARCHIVE_TEXT_API_VERSION = 151;
+// API 152: the archive's limits (archive:setLimits, textLimits), its usage
+// alone (textUsage), and a re-send's ticket and a file's size
+// (textUploadUrl `resend`, `bytes`) and a drop that keeps the thread's
+// mark (dropText `keep`). Sent only to a backend of 152 or later, which an
+// older one would refuse as arguments it doesn't know.
+const ARCHIVE_LIMITS_API_VERSION = 152;
+// API 154: archive:nums, the numbers the index segments key threads by
+// (archive-build.ts). Against an older backend no segment is built, and
+// tb status says why; nothing else changes.
+const ARCHIVE_NUMS_API_VERSION = 154;
+const TASK_BADGE_API_VERSION = 148;
+// From this one a note row (role "note") carries `noteCard`, so the phones
+// and the website draw its pill as the Mac does; before it the validator
+// refuses the field, and they draw a plain pill from the words.
+export const NOTE_CARD_API_VERSION = 149;
+export const TASK_WORKSPACE_API_VERSION = 141;
+export const TASK_DELETE_API_VERSION = 146;
+export const ARTIFACT_LIST_API_VERSION = 137;
+const HELD_CREATE_API_VERSION = 135;
+// API 157: private snapshots explicitly shared from desktop file previews.
+const SHARED_PREVIEWS_API_VERSION = 157;
 // API 131: optional Linear-style metadata (`list`, `priority`, `kind`, `links`) on projectTasks.
 export const PROJECT_TASK_METADATA_API_VERSION = 131;
 // API 130: usagePools entries carry optional `folderKept: true` for pools tied
@@ -201,14 +265,14 @@ export const LIST_PAGES_API_VERSION = 128;
 // runner key's most) at 64 a page is 47, and the main Mac's are its own.
 const MAX_LIST_PAGES = 1_000;
 const OLD_BACKEND = Symbol('a backend from before list pages');
-export const SCHEDULE_SAFE_SAVE_API_VERSION = 127;
-export const MOVE_LOOKUP_API_VERSION = 127;
+const SCHEDULE_SAFE_SAVE_API_VERSION = 127;
+const MOVE_LOOKUP_API_VERSION = 127;
 // From this one project tasks live in Convex (project-tasks-store.ts).
-export const PROJECT_TASKS_API_VERSION = 122;
+const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
 // authority in the backend transaction.
-export const SCHEDULE_AUTHORITY_API_VERSION = 120;
-export const PHONE_VIDEOS_API_VERSION = 114;
+const SCHEDULE_AUTHORITY_API_VERSION = 120;
+const PHONE_VIDEOS_API_VERSION = 114;
 // From this one an approval card on the thread's row carries `reason`, what
 // made it ask (Auto's safety check, a rule, a hook), so the phones and the
 // website say why as the Mac does (Ville's fork, 16 Nov 2026). An older
@@ -219,8 +283,7 @@ const ARTIFACTS_API_VERSION = 109;
 const ARTIFACT_DATA_API_VERSION = 123;
 // sync:artifactDataWatch: an open Data view follows its page's rows.
 const ARTIFACT_WATCH_API_VERSION = 125;
-export const INDEX_POOL_API_VERSION = 101;
-export const COORDINATORS_API_VERSION = 102;
+const INDEX_POOL_API_VERSION = 101;
 export const NEXT_PICK_API_VERSION = 103;
 // From this one an account can carry `resetHint` and `usage.resets` (with its
 // readAt), and a `call` can be accounts.useReset.
@@ -235,13 +298,6 @@ export const MOBILE_PICKER_API_VERSION = 107;
 export const LIVE_REQUEST_API_VERSION = 108;
 // A logins call older than this is refused (the clocks' drift included).
 const SHARE_STALE_MS = 5 * 60_000;
-// Runner screens (experiment runnerScreens, screen.ts): the heartbeat's
-// `screen`, and the screen.set and screen.token calls.
-export const SCREEN_API_VERSION = 132;
-// The heartbeat's screen carries the port it's served on (screen.ts).
-export const SCREEN_PORT_API_VERSION = 133;
-// A screen call older than this is refused, like a logins one.
-const SCREEN_STALE_MS = 5 * 60_000;
 // From this one sync:removeThreads takes the runner's id and leaves a row
 // that's another runner's alone (a thread moved away), whatever the key.
 export const REMOVE_OWN_ROWS_API_VERSION = 92;
@@ -252,36 +308,34 @@ const HELD_NOTES = 200;
 // From this one sync:sharedThreads lists a runner's rows shared by link, which
 // it checks against its own threads on every start and every
 // SHARE_RECONCILE_MS (reconcileShares).
-export const SHARED_THREADS_API_VERSION = 60;
+const SHARED_THREADS_API_VERSION = 60;
 // How often the shared rows are checked again while the runner keeps running:
 // a stop or a delete the mirror missed doesn't wait for the next start.
-export const SHARE_RECONCILE_MS = 60 * 60_000;
+const SHARE_RECONCILE_MS = 60 * 60_000;
 // From this one a runner key's archived threads stay in the sidebar table, so
 // those an older backend dropped go again, once (thread-index.ts resendArchived).
-export const ARCHIVED_INDEX_API_VERSION = 54;
+const ARCHIVED_INDEX_API_VERSION = 54;
 // From this one the main Mac reads and steers other runners' threads through
 // the backend (convex/relay.ts): commands can be `interrupt` or `call`, and a
 // pending approval carries its event's seq (docs/protocol/runners.md, "Other
 // runners' threads through the backend").
-export const RELAY_API_VERSION = 44;
-// Pictures in a message to another runner's thread (relay.ts, relay:queueCommand's images).
-export const RELAY_PICTURES_API_VERSION = 63;
+const RELAY_API_VERSION = 44;
 // From this one a user's message row says how many pictures it came with
 // (`pictures`), and the main Mac's relay reads them (relay:picturesAtSeqs),
 // so another Mac shows them without guessing from the words.
 export const MESSAGE_PICTURES_API_VERSION = 87;
 // From this one a user's message row carries the asks it answered
 // (`answers`), so the phone draws them as answers, as the Mac does.
-export const MESSAGE_ANSWERS_API_VERSION = 89;
+const MESSAGE_ANSWERS_API_VERSION = 89;
 // From this one a runner's own message row says why it sent it
 // (`wakeReason`), so the phones, the website and another Mac head its note
 // as this Mac does ("Sent by the runner: codex answered").
 export const MESSAGE_WAKE_REASON_API_VERSION = 98;
 // From this one an accounts row carries a Claude login's sign-in
-// (loginEndsAt, signedOut, yearToken's madeAt), for the Mac's Runners panel,
+// (loginEndsAt, signedOut, yearToken's madeAt), for the Mac's Settings > Runners,
 // and a `call` can be accounts.yearToken.
 export const LOGIN_STATE_API_VERSION = 90;
-// From this one the Mac app's Runners panel can ask for every runner's machine
+// From this one the Mac app's Settings > Runners can ask for every runner's machine
 // figures (runners.stats): sync:watchRunnersFromMac and sync:runnerStatsList,
 // on top of the website's runnerStats rows (API 45).
 export const MAC_RUNNER_STATS_API_VERSION = 46;
@@ -289,23 +343,23 @@ export const MAC_RUNNER_STATS_API_VERSION = 46;
 // its threads' login. An older backend's validator would turn it down.
 export const SCHEDULE_POOLS_API_VERSION = 36;
 // From this one an owned schedule can carry `check`.
-export const SCHEDULE_CHECK_API_VERSION = 51;
+const SCHEDULE_CHECK_API_VERSION = 51;
 // From this one it can carry `checkTimeoutSecs` too.
-export const SCHEDULE_CHECK_TIMEOUT_API_VERSION = 55;
+const SCHEDULE_CHECK_TIMEOUT_API_VERSION = 55;
 // From this one it can carry `provider`, the kind of login in its pool.
 export const SCHEDULE_PROVIDER_API_VERSION = 97;
 // From this one it can carry `starThreads`: each new thread starts starred.
 export const SCHEDULE_STAR_API_VERSION = 100;
 export const SCHEDULE_MODEL_FALLBACK_API_VERSION = 115;
 // Pools shared between runners: the pools table (shared-pools.ts).
-export const SHARED_POOLS_API_VERSION = 38;
+const SHARED_POOLS_API_VERSION = 38;
 // From this one sync:pools gives other runners' keys a member that has an
 // email and a runner id too, so a login sharing its email with another
 // here can be saved by id (pools.ts memberOf, issue 18).
-export const POOL_PINS_API_VERSION = 75;
-export const POOL_BACKUPS_API_VERSION = 111;
+const POOL_PINS_API_VERSION = 75;
+const POOL_BACKUPS_API_VERSION = 111;
 // Other runners' usage readings of the same logins (sync:sharedUsage).
-export const SHARED_USAGE_API_VERSION = 39;
+const SHARED_USAGE_API_VERSION = 39;
 // From this one the backend scrubs secrets again before storing what a runner
 // sends (convex/redaction.ts). A runner scrubs first either way.
 // From this one the backend takes tool output (sync:appendBodies) and a `picture`
@@ -328,7 +382,7 @@ export const SCRUB_API_VERSION = 47;
 export const SHARED_USAGE_OTHERS_API_VERSION = 48;
 // From this one the scheduler follows only the schedules written since it last
 // heard (sync:schedulesSince), rather than the whole table on every change.
-export const SCHEDULES_FOLLOW_API_VERSION = 48;
+const SCHEDULES_FOLLOW_API_VERSION = 48;
 export function sharedUsageArgs<K>(key: K, runnerId: string | undefined, backend: number): { key: K; runnerId?: string } {
   // An older backend's validator would turn the extra argument down.
   return runnerId && backend >= SHARED_USAGE_OTHERS_API_VERSION ? { key, runnerId } : { key };
@@ -337,11 +391,16 @@ export function sharedUsageArgs<K>(key: K, runnerId: string | undefined, backend
 // turn's next steps, and a message row can be `summary` (end_turn's
 // bullets), so the phone shows end-of-turn cards. An older backend's
 // validators would turn the write down, so it gets them without.
-export const ASKS_API_VERSION = 14;
+const ASKS_API_VERSION = 14;
 // From this one an ask on that card keeps its optionNotes (what each answer
 // does), so the relay's card on a Mac draws them; an older backend's
 // validator doesn't know the field, so it gets the asks without.
 export const OPTION_NOTES_API_VERSION = 61;
+// From this one an ask keeps its `rule` (a rule card's change in parts,
+// rule-cards.ts), so another Mac draws the change in a block; an older
+// backend's validator doesn't know the field, so it gets the asks without,
+// and their words say the same.
+export const ASK_RULE_API_VERSION = 150;
 // From this backend version a project's picture goes up to file storage
 // (sync:iconUploadUrl, sync:setProjectIcon); an older backend gets the
 // project without it and the phone shows its symbol or first letter.
@@ -359,7 +418,7 @@ export const SCHEDULES_API_VERSION = 9;
 // older backend's validator would turn the heartbeat down.
 export const RUNNER_ICON_API_VERSION = 11;
 // From this one there's the sidebar table (thread-index.ts).
-export const THREAD_INDEX_API_VERSION = 12;
+const THREAD_INDEX_API_VERSION = 12;
 // From this one a thread's row carries `woke` (back from hibernating, not
 // opened yet), for the phone's "Woke up". An older backend's validator
 // would turn the row down, so it goes without.
@@ -383,7 +442,7 @@ export const STARTED_BY_API_VERSION = 22;
 
 // From this one a threadIndex row carries `startedBy` too, for the Mac's
 // byline on another runner's threads.
-export const INDEX_STARTED_BY_API_VERSION = 23;
+const INDEX_STARTED_BY_API_VERSION = 23;
 
 // From this one the pictures in agents' replies and pinned pictures go to
 // file storage for the phone, for every thread (sync:addReplyImage).
@@ -403,21 +462,21 @@ export const LINKS_API_VERSION = 28;
 // The other runners' rows can be watched from where the last answer left off
 // (sync:otherRunnersList and sync:threadIndexSince), rather than read whole
 // on every change.
-export const INDEX_SINCE_API_VERSION = 29;
+const INDEX_SINCE_API_VERSION = 29;
 // sync:runnerOrder and sync:setRunnerOrder, for the Mac's Settings > Runners.
-export const RUNNER_ORDER_API_VERSION = 58;
+const RUNNER_ORDER_API_VERSION = 58;
 // sync:starredModels and sync:setStarredModels, for model picker favourites shared across Mac and phones.
 export const STARRED_MODELS_API_VERSION = 116;
 // sync:userPrefs and sync:setUserPrefs, for cross-device user preferences (recentSlash, lastPicker, accent, dictationWords).
 export const USER_PREFS_API_VERSION = 118;
 export const MAX_STARRED_MODELS = 100;
-export const MAX_STARRED_MODEL_LEN = 200;
+const MAX_STARRED_MODEL_LEN = 200;
 
-export const USER_PREF_ACCENTS = ['system', 'fur', 'honey', 'berry', 'rose', 'plum', 'sky', 'moss', 'slate'] as const;
+const USER_PREF_ACCENTS = ['system', 'fur', 'honey', 'berry', 'rose', 'plum', 'sky', 'moss', 'slate'] as const;
 const USER_PREF_ACCENT_SET = new Set<string>(USER_PREF_ACCENTS);
 const USER_PREF_FIELDS = ['recentSlash', 'lastPicker', 'accent', 'dictationWords'] as const;
 
-export type LastPickerPrefs = {
+type LastPickerPrefs = {
   poolId?: string;
   poolProviders?: Record<string, string>;
   models?: Record<string, string>;
@@ -510,9 +569,9 @@ export function validStarredModelKey(key: unknown): key is string {
   return sep > 0 && sep < key.length - 1;
 }
 // Virtual runners from the Mac (docs/virtual-runners.md, slice 5): boxes:runnerServices to watch, startThread with cwd, cloud tokens' states.
-export const VIRTUAL_RUNNERS_API_VERSION = 94;
+const VIRTUAL_RUNNERS_API_VERSION = 94;
 // Moving a thread to another runner (convex/moves.ts).
-export const MOVES_API_VERSION = 64;
+const MOVES_API_VERSION = 64;
 // sync:takeCommand takes `attempt`, and relay:decideRequest `claim`, so a take
 // or a claim whose answer was lost can ask again.
 export const COMMAND_ATTEMPT_API_VERSION = 85;
@@ -524,7 +583,7 @@ export const PROJECTS_DIFF_API_VERSION = 30;
 export const NOTES_APART_API_VERSION = 50;
 // Since this API: sync:upsertAccounts, one account's usage moving rewrites
 // that account rather than all of them; a heartbeat says firstSeen.
-export const ACCOUNTS_DIFF_API_VERSION = 37;
+const ACCOUNTS_DIFF_API_VERSION = 37;
 // From this one a thread's row carries `asked`, what Mike last said to it,
 // for the phone's row. An older backend's validator would turn the row
 // down, so it goes without.
@@ -535,7 +594,7 @@ export const ASKED_API_VERSION = 31;
 export const WAKE_NOTE_API_VERSION = 49;
 // From this one a threadIndex row carries `asked` too, for the Mac's
 // "You: ..." under another runner's threads.
-export const INDEX_ASKED_API_VERSION = 32;
+const INDEX_ASKED_API_VERSION = 32;
 // From this one the first message row of a turn the CLI started itself, as
 // background work finished, carries `wokeBy`, what finished, for the
 // phone's "6 min later · Mine the repo finished" divider. An older
@@ -557,10 +616,10 @@ export const SECRETS_API_VERSION = 35;
 // From this one a runner reports its machine's figures while someone's watching
 // (runner-stats.ts), and its heartbeat carries `pressure`; an older backend's
 // validator would turn the heartbeat down.
-export const RUNNER_STATS_API_VERSION = 45;
+const RUNNER_STATS_API_VERSION = 45;
 // From this one a heartbeat can carry `followProblem` (follow-origin.ts); an
 // older backend's validator would turn the heartbeat down.
-export const FOLLOW_PROBLEM_API_VERSION = 67;
+const FOLLOW_PROBLEM_API_VERSION = 67;
 // From this one a heartbeat can carry `updateFailed`, a following machine's
 // failed update for the main Mac to fix (fix-update.ts), and the main key
 // reads it with the other runners' rows. An older backend's validator would
@@ -577,6 +636,9 @@ function failedLine(f: RemoteFailure): string {
 // row, for the phone's done card. An older backend's validator would turn
 // the row down, so it goes without.
 export const LOOSE_ENDS_API_VERSION = 73;
+// The done card's Tasks strip on a thread row (`doneTasks`;
+// docs/protocol/task-workspace.md, "On the phone and the website").
+const DONE_TASKS_API_VERSION = 145;
 // What another Mac's relay needs to draw a thread's cards as its own Mac
 // does: another lab's review ledger from the last turn and the turn the
 // done card's fields are from (`review` and `cardTurn` on a thread row), and
@@ -596,19 +658,19 @@ export const KEYWORDS_API_VERSION = 74;
 // another Mac's composer shows its real access (it showed Full access for
 // every other runner's thread, 18 Nov 2026). An older backend's validator
 // would turn the row down, so it goes without.
-export const INDEX_MODE_API_VERSION = 88;
+const INDEX_MODE_API_VERSION = 88;
 // From this one addReplyImage takes a live page (text/html,
 // docs/live-pages-design) and the phone's pictures say their type. An older backend
 // would turn the row down.
 export const LIVE_PAGES_API_VERSION = 95;
 // From this one addReplyImage takes a design review's sound (audio types,
 // with a review: src), so a review's videos and sounds go up for the phone.
-export const REVIEW_MEDIA_API_VERSION = 106;
+const REVIEW_MEDIA_API_VERSION = 106;
 // From this one a thread's row and its threadIndex row carry `waitState`
 // (docs/protocol/needs-you.md, "Wait state"), and a thread waiting on its own
 // work is in view "inbox" though hibernating, as it's drawn under Running.
 // An older backend's validator would turn the row down, so it goes without.
-export const WAIT_STATE_API_VERSION = 99;
+const WAIT_STATE_API_VERSION = 99;
 // How far back a start looks for pictures, as new ones go up as they come.
 // Reading a whole log for each thread is too much to do for all of them on
 // every start, and it's the threads in use that Mike opens on the phone.
@@ -713,7 +775,6 @@ export type ThreadDoc = {
   keywords?: string;
   archivedAt?: string;
   starredAt?: string;
-  coordinatorProjectId?: string;
   costUsd?: number;
   projects?: { id: string; title: string }[];
   working?: string;
@@ -726,6 +787,7 @@ export type ThreadDoc = {
   nextPick?: 'one';
   nextSuggested?: number;
   looseEnds?: { kind: string; text: string; threadId?: string; at?: string }[];
+  doneTasks?: DoneTasks;
   review?: LabReviewLedger;
   cardTurn?: string;
   needs?: 'you' | 'nothing';
@@ -740,25 +802,25 @@ export type ThreadDoc = {
 // An open ask as the phone sees it (convex/schema.ts): no `where`, which the
 // paragraph already says, and only links the phone can open (web pages,
 // thread: and review:), as a file on the Mac can't be opened from there.
-export type PhoneAsk = { action: string; why?: string; reply?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean };
+export type PhoneAsk = { action: string; why?: string; reply?: string; options?: string[]; optionNotes?: string[]; rule?: { title: string; remove?: string[]; add?: string[] }; suggested?: number; links?: { title: string; url: string }[]; ticked?: boolean };
 
 // A text message, or one line for a tool call (role "tool", since backend
 // API 2): what the phone and the website show of a thread.
-export type WokeByDoc = { kind: string; description: string };
-export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: true; plan?: true; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: WokeByDoc[]; buttons?: MessageButton[]; pictures?: number; answers?: AskAnswer[]; wakeReason?: string; at: string; pagedAt?: number };
+type WokeByDoc = { kind: string; description: string };
+export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: true; plan?: true; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: WokeByDoc[]; buttons?: MessageButton[]; pictures?: number; answers?: AskAnswer[]; wakeReason?: string; noteCard?: NoteCard; at: string; pagedAt?: number };
 // A reply button as a message row carries it (API 59): enough to draw it
 // and say where it goes, never its brief or message, which stay on the Mac.
 // target: the new thread's folder name, or the title of the thread it messages.
-export type MessageButton = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
+type MessageButton = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
 
 // The button ids an assistant message links, as [title](button:<id>).
-export function linkedButtonIds(text: string): string[] {
+function linkedButtonIds(text: string): string[] {
   const ids = new Set<string>();
   for (const m of text.matchAll(/\]\(button:([a-z0-9]{8})\)/g)) ids.add(m[1]!);
   return [...ids];
 }
 
-export function messageButton(b: ReplyButton): MessageButton {
+function messageButton(b: ReplyButton): MessageButton {
   const target = b.start ? path.basename(b.start.cwd) : b.send?.threadTitle;
   return {
     id: b.id,
@@ -871,7 +933,7 @@ export type CommandHost = {
   // origin: absent for a message Mike sent from the main Mac (a command `from: "mac"`).
   // notOwner, ceiling, outside: an agent on the main Mac sent it (a `send`
   // command with `by: "agent"`), as rpc-gate.ts marks one sent on this runner.
-  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone'; answers?: AskAnswer[]; askViews?: AskViews; videos?: PhoneVideoInput[]; notOwner?: true; ceiling?: PermissionMode; outside?: string }): unknown;
+  send(threadId: string, text: string, images: ImageRef[], opts: { origin?: 'phone' | 'runner'; wakeReason?: string; answers?: AskAnswer[]; askViews?: AskViews; videos?: PhoneVideoInput[]; notOwner?: true; ceiling?: PermissionMode; outside?: string }): unknown;
   confirmRequestStart?(threadId: string, approvalId: string, claim: string, release: boolean): unknown;
   respondApproval(p: { threadId: string; approvalId: string; decision: ApprovalDecision; message?: string; answers?: Record<string, string>; remote?: boolean }): unknown;
   answerSecret(p: { threadId: string; approvalId: string; secret?: string; decline?: boolean }): unknown;
@@ -880,7 +942,8 @@ export type CommandHost = {
     title?: string;
     snoozedUntil?: string | null;
     archived?: boolean;
-    verdict?: ArchiveVerdict;
+    // With archived: false, only 'shouldHaveShown' (runner.ts, threads.update).
+    verdict?: ArchiveVerdict | UnarchiveVerdict;
     starred?: boolean;
     // A login, pool, model or effort change from the main Mac (API 77) or phone (API 107).
     accountId?: string;
@@ -895,7 +958,7 @@ export type CommandHost = {
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
   // Seen up to the last event it has.
   markSeen(threadId: string): unknown;
-  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone'; fromThread?: true }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
+  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone'; fromThread?: true; startedBy?: ThreadStartedBy; detached?: boolean; outside?: string }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
   // Stops the thread's turn (a command from the main Mac, API 44).
   interrupt?(threadId: string, opts?: { byMike?: boolean }): unknown;
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
@@ -908,24 +971,17 @@ export type CommandHost = {
   // The Mac's Move sheet (`moves.describe` and `moves.preview` calls).
   moveDescribe?: (threadId: string) => Promise<MoveInfo>;
   movePreview?: (p: { info: MoveInfo; cwd?: string; accountId?: string }) => Promise<MovePreview>;
-  // The Mac's Runners panel: Year-long token… for a login here (an
+  // The Mac's Settings > Runners: Year-long token… for a login here (an
   // `accounts.yearToken` call, year-token-maker.ts). Never on a box.
   yearToken?: (accountId: string, p: { code?: string; check?: boolean; cancel?: boolean }) => Promise<unknown>;
   // `accounts.useReset` from the main Mac (rpc.ts useResetElsewhere).
   useReset?: (accountId: string) => Promise<unknown>;
-  // The Mac's Runners panel's Use this Mac's Claude logins (login-share.ts):
+  // The Mac's Settings > Runners' Use this Mac's Claude logins (login-share.ts):
   // this runner's public sealing key, and the main Mac's logins sealed to it,
   // with when the backend queued them (an older one than the newest applied
   // is refused). Never on a box.
   loginsSealKey?: () => string;
   loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown>;
-  // The Runners panel's Screen switch and open button on the main Mac, for
-  // this runner (screen.ts): its new state, and its password sealed to the
-  // main Mac's key with where the screen is. Absent where there's no screen.
-  // A screen.set older than the newest applied (sentAt, its createdAt)
-  // changes nothing (screen.ts).
-  screenSet?: (on: boolean, sentAt: number) => Promise<unknown>;
-  screenToken?: (key: string) => unknown;
   // The phone's Reviews sheet (API 86).
   listReviews?: (threadId: string) => unknown;
   getReview?: (threadId: string, reviewId: string) => unknown;
@@ -937,6 +993,7 @@ export type CommandHost = {
 };
 
 export type SyncDeps = {
+  cloudMachineId?: string;
   config: SyncConfig;
   key?: string;
   // Whether Mike is at this Mac (presence.ts), checked every PRESENCE_MS and
@@ -981,9 +1038,19 @@ export type SyncDeps = {
   sharedUsage?: { setShared(rows: SharedReading[]): void };
   // This machine's figures (runner-stats.ts). Absent in tests, which report none.
   sample?: () => Promise<MachineStats>;
-  // This Mac's own screen (screen.ts), for the heartbeat; undefined where
-  // there can't be one.
-  screen?: () => ScreenInfo | undefined;
+  taskWorkspace?: () => boolean;
+  // The Tasks badge's count and tone, or nothing pressing (task-badge.ts).
+  taskBadge?: () => { count: number; tone: 'amber' | 'red' } | undefined;
+  // The done card's Tasks strip (project-tasks-store.ts doneTasks), and what
+  // a tick on it from the phone or the website does there: the same as the
+  // Mac's (docs/protocol/task-workspace.md, "On the phone and the website").
+  doneTasks?: {
+    shown(threadId: string): DoneTasks | undefined;
+    threads(): Set<string>;
+    // Tasks switched on: a change sends every open done card again.
+    on?(): boolean;
+    setClosing(threadId: string, taskId: string, on: boolean): void;
+  };
   // Called when a sync flush fails because of a transport/network error, so
   // the runner knows connectivity was disrupted.
   onNetworkError?: () => void;
@@ -1044,7 +1111,7 @@ export const MISSING_GRACE_MS = 2 * 60_000;
 // What tb status and the app say while the backend turns this runner's
 // key down (keyRejected). Every minute's heartbeat is still tried, so it
 // clears by itself if the old key comes back.
-export const KEY_REJECTED =
+const KEY_REJECTED =
   "The Convex backend turned down this runner's key (bad runner key), so nothing here reaches the phone or the other runners. The main key was probably rotated (tb runner rotate-owner) while this runner still had a copy, or its runner key was revoked. On the main Mac, give it its own: tb runner add <name> --ssh <this host> --id <this runner's id> --replace. It restarts onto the new key by itself.";
 
 // "bad runner key" (convex/lib.ts runnerAuth): kind auth, in the error's
@@ -1136,7 +1203,7 @@ export function convexUploader(fetchFn: typeof fetch = fetch): Upload {
 
 // A photo the phone sent, from file storage. Capped so a bad upload can't
 // fill the disk: the phone sends JPEGs of a few MB at most.
-export function convexDownloader(fetchFn: typeof fetch = fetch): Download {
+function convexDownloader(fetchFn: typeof fetch = fetch): Download {
   return async (url) => {
     const res = await fetchFn(url, { signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1150,7 +1217,7 @@ const VIDEO_CHUNK_TIMEOUT_MS = 2 * 60_000;
 const MAX_PHONE_VIDEOS = 6;
 const MAX_PHONE_VIDEO_CHUNKS = 12;
 
-export function phoneVideoDownloader(fetchFn: typeof fetch = fetch): Download {
+function phoneVideoDownloader(fetchFn: typeof fetch = fetch): Download {
   return async (url) => {
     const problem = credentialUrlProblem(url);
     if (problem) throw new Error(`The video chunk URL ${problem}.`);
@@ -1273,9 +1340,8 @@ export function defaultRunnerName(hostname = os.hostname()): string {
 
 // Which of the phone's lists a thread's in. A starred one that's hibernating
 // stays in the inbox list: the phone has Starred at the top of its inbox, and
-// doesn't load Hibernating at all while that's folded. An idle quiet
-// coordinator (waitState "hibernating") goes to Hibernating unless starred.
-function threadView(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil' | 'starredAt' | 'coordinatorProjectId'> & { waitState?: string }, now: number): ThreadDoc['view'] {
+// doesn't load Hibernating at all while that's folded.
+function threadView(t: Pick<ThreadSummary, 'archivedAt' | 'snoozedUntil' | 'starredAt'> & { waitState?: string }, now: number): ThreadDoc['view'] {
   if (t.archivedAt) return 'den';
   if (t.starredAt) return 'inbox';
   // Waiting on its own work: drawn under Running, so it's with the inbox's rows.
@@ -1304,11 +1370,11 @@ export function holdAllowIfScrubbed(doc: ThreadDoc, scrub: (text: string) => str
 // still needs him (docs/protocol/needs-you.md, "Put away"; review, 23 Nov
 // 2026). The Mac's own summary keeps needsYou as it was: its lists sort
 // put-away threads by archivedAt and snoozedUntil themselves.
-export function phoneNeedsYou(t: Pick<ThreadSummary, 'needsYou' | 'archivedAt' | 'snoozedUntil'>, now: number): boolean {
+function phoneNeedsYou(t: Pick<ThreadSummary, 'needsYou' | 'archivedAt' | 'snoozedUntil'>, now: number): boolean {
   return t.needsYou && !t.archivedAt && !(t.snoozedUntil && Date.parse(t.snoozedUntil) > now);
 }
 
-export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[], scrub?: (text: string) => string, review?: LabReviewLedger, cardTurn?: string, nextPick?: 'one', nextSuggested?: number): ThreadDoc {
+export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[], scrub?: (text: string) => string, review?: LabReviewLedger, cardTurn?: string, nextPick?: 'one', nextSuggested?: number, doneTasks?: DoneTasks): ThreadDoc {
   const doc: ThreadDoc = {
     threadId: t.id,
     runnerId,
@@ -1342,7 +1408,6 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   if (t.keywords) doc.keywords = t.keywords;
   if (t.archivedAt) doc.archivedAt = t.archivedAt;
   if (t.starredAt) doc.starredAt = t.starredAt;
-  if (typeof t.coordinatorProjectId === 'string' && t.coordinatorProjectId.trim()) doc.coordinatorProjectId = t.coordinatorProjectId;
   // To the cent: a running thread's cost moves every turn and the phone
   // doesn't need a write for the fourth decimal.
   if (t.costUsd !== undefined) doc.costUsd = Math.round(t.costUsd * 100) / 100;
@@ -1354,7 +1419,9 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   // "off" goes up too, so Mike's own page for the link can offer Share again.
   if (t.share) doc.share = { access: t.share.access, slug: t.share.slug };
   if (t.asks?.length && t.asksSeq !== undefined) {
-    doc.asks = t.asks.map(toPhoneAsk);
+    // A rule card's words scrubbed as the rule they hold (ruleAskSent), here
+    // while the ask still says it's one: an older backend's row loses `rule`.
+    doc.asks = t.asks.map((a) => toPhoneAsk(scrub ? ruleAskSent(a, scrub) : a));
     doc.asksSeq = t.asksSeq;
   }
   if (next?.length) {
@@ -1373,6 +1440,8 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   if (t.looseEnds && t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) {
     doc.looseEnds = t.looseEnds.ends.map((e) => ({ kind: e.kind, text: e.text, ...(e.threadId ? { threadId: e.threadId } : {}), ...(e.at ? { at: e.at } : {}) }));
   }
+  // The done card's Tasks strip, on the same card as the loose ends.
+  if (doneTasks && t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) doc.doneTasks = { closes: doneTasks.closes.map((c) => ({ ...c })) };
   // Another lab's review of the last turn, for another Mac (the relay draws
   // it on that turn's end, as this runner's own Mac does), scrubbed as a
   // reply is: a finding can quote the code it's about.
@@ -1455,7 +1524,6 @@ export const THREAD_DOC_SHAPE = {
   keywords: 1,
   archivedAt: 1,
   starredAt: 1,
-  coordinatorProjectId: 1,
   costUsd: 1,
   projects: [{ id: 1, title: 1 }],
   working: 1,
@@ -1476,12 +1544,13 @@ export const THREAD_DOC_SHAPE = {
   },
   earliestSeq: 1,
   share: { access: 1, slug: 1 },
-  asks: [{ action: 1, why: 1, reply: 1, options: 1, optionNotes: 1, suggested: 1, links: [{ title: 1, url: 1 }], ticked: 1 }],
+  asks: [{ action: 1, why: 1, reply: 1, options: 1, optionNotes: 1, rule: { title: 1, remove: 1, add: 1 }, suggested: 1, links: [{ title: 1, url: 1 }], ticked: 1 }],
   asksSeq: 1,
   next: 1,
   nextPick: 1,
   nextSuggested: 1,
   looseEnds: [{ kind: 1, text: 1, threadId: 1, at: 1 }],
+  doneTasks: { closes: [{ taskId: 1, number: 1, title: 1, on: 1 }] },
   review: {
     reviewer: 1,
     independent: 1,
@@ -1508,7 +1577,7 @@ const threadSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
 // The field shape forBackend emits at API version v. Archived rows omit
 // earliestSeq (immutable once set, avoiding opening thousands of archived event
 // logs on startup) and links (already omitted by toThreadDoc).
-export function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: FieldShape } {
+function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: FieldShape } {
   const key = `${v}:${archived ? 1 : 0}`;
   const cached = threadSchemaMemo.get(key);
   if (cached) return cached;
@@ -1516,7 +1585,9 @@ export function threadSchemaFor(v: number, archived: boolean): { sid: string; sh
   if (archived) {
     delete out.earliestSeq;
     delete out.links;
+    delete out.doneTasks;
   }
+  if (v < DONE_TASKS_API_VERSION) delete out.doneTasks;
   if (v < MOBILE_PICKER_API_VERSION) {
     delete out.poolId;
     delete out.modelInUse;
@@ -1537,7 +1608,6 @@ export function threadSchemaFor(v: number, archived: boolean): { sid: string; sh
   if (v < KEYWORDS_API_VERSION) delete out.keywords;
   if (v < WAKE_NOTE_API_VERSION) delete out.wakeNote;
   if (v < WAIT_STATE_API_VERSION) delete out.waitState;
-  if (v < COORDINATORS_API_VERSION) delete out.coordinatorProjectId;
   if (v < NEXT_PICK_API_VERSION) {
     delete out.nextPick;
     delete out.nextSuggested;
@@ -1555,7 +1625,10 @@ export function threadSchemaFor(v: number, archived: boolean): { sid: string; sh
     delete out.nextPick;
     delete out.nextSuggested;
   } else if (v < OPTION_NOTES_API_VERSION) {
-    const { optionNotes: _notes, ...ask } = THREAD_DOC_SHAPE.asks[0];
+    const { optionNotes: _notes, rule: _rule, ...ask } = THREAD_DOC_SHAPE.asks[0];
+    out.asks = [ask];
+  } else if (v < ASK_RULE_API_VERSION) {
+    const { rule: _rule, ...ask } = THREAD_DOC_SHAPE.asks[0];
     out.asks = [ask];
   }
   const pa: Record<string, FieldShape> = { ...THREAD_DOC_SHAPE.pendingApproval };
@@ -1600,6 +1673,9 @@ export function toPhoneAsk(a: OpenAsk): PhoneAsk {
     if (a.optionNotes?.length === a.options.length && a.optionNotes.some(Boolean)) out.optionNotes = a.optionNotes;
     if (a.suggested !== undefined) out.suggested = a.suggested;
   }
+  // A rule card's change in parts, as the runner made it (rule-cards.ts).
+  const rule = a.rule === undefined ? undefined : askRuleOf(a.rule);
+  if (rule) out.rule = rule;
   // Web pages, thread:<id> (another thread, which the phone and the web open
   // in place) and review:<id> (this thread's show_options review, which the
   // phone opens in its Reviews sheet); a file only opens on the Mac.
@@ -1607,6 +1683,28 @@ export function toPhoneAsk(a: OpenAsk): PhoneAsk {
   if (links?.length) out.links = links.map((l) => ({ title: l.title, url: l.url }));
   if (a.ticked) out.ticked = true;
   return out;
+}
+
+/**
+ * A rule card's ask as the backend gets it. Its words hold the rule with
+ * Markdown's characters escaped (rule-cards.ts literal), which can split a
+ * value the scrubbing would know (`ghp\_...`), so they're scrubbed as the
+ * plain text they stand for and escaped again when that changes them.
+ */
+export function ruleAskSent<A extends { action: string; rule?: unknown }>(a: A, scrub: (text: string) => string): A {
+  if (!a.rule) return a;
+  const action = throughEscapes(a.action, scrub);
+  return action === a.action ? a : { ...a, action };
+}
+
+// Words that may hold Markdown's characters escaped, scrubbed as what they
+// read as: as they are when that hides nothing, else the scrubbed reading,
+// escaped again.
+function throughEscapes(text: string, scrub: (text: string) => string): string {
+  const plain = unliteral(text);
+  if (plain === text) return text;
+  const safe = scrub(plain);
+  return safe === plain ? text : literal(safe);
 }
 
 // A phone send's `answers`, kept only when well formed.
@@ -1630,7 +1728,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   const asks = d.asks !== undefined || d.asksSeq !== undefined || d.next !== undefined;
   const sections = d.needs !== undefined || d.pendingReviews !== undefined || d.waitingForRoom !== undefined;
   const mobilePicker = d.poolId !== undefined || d.modelInUse !== undefined || d.effort !== undefined || d.effortInUse !== undefined;
-  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= COORDINATORS_API_VERSION || !d.coordinatorProjectId) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
+  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
   const out = { ...d };
   if (v < MOBILE_PICKER_API_VERSION) {
     delete out.poolId;
@@ -1668,10 +1766,6 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
     delete out.waitState;
     out.view = threadView(out, now);
   }
-  if (v < COORDINATORS_API_VERSION && out.coordinatorProjectId) {
-    delete out.coordinatorProjectId;
-    out.view = threadView(out, now);
-  }
   if (v < NEXT_PICK_API_VERSION) {
     delete out.nextPick;
     delete out.nextSuggested;
@@ -1681,6 +1775,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
     delete out.starredAt;
     out.view = threadView(out, now);
   }
+  if (v < DONE_TASKS_API_VERSION) delete out.doneTasks;
   if (v < LOOSE_ENDS_API_VERSION) delete out.looseEnds;
   if (v < RELAY_CARDS_API_VERSION) {
     delete out.review;
@@ -1688,6 +1783,9 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   }
   if (v < OPTION_NOTES_API_VERSION && out.asks?.some((a) => a.optionNotes)) {
     out.asks = out.asks.map(({ optionNotes: _notes, ...a }) => a);
+  }
+  if (v < ASK_RULE_API_VERSION && out.asks?.some((a) => a.rule)) {
+    out.asks = out.asks.map(({ rule: _rule, ...a }) => a);
   }
   if (v < ASKS_API_VERSION) {
     delete out.asks;
@@ -1704,8 +1802,7 @@ function rawChars(b: RawBody): number {
   return (b.text?.length ?? 0) + (b.reasoning?.length ?? 0) + (b.input ? JSON.stringify(b.input).length : 0) + (b.diffs ? JSON.stringify(b.diffs).length : 0);
 }
 
-// A persisted user.message or assistant.text as a message row; anything
-// else is undefined.
+// Only events meant for the other apps become message rows.
 // Scrubbed before it's cut, the one place a value could be split in two and
 // each half missed; everything is scrubbed again on the way up (this.post).
 export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: string) => string = (t) => t): MessageDoc | undefined {
@@ -1713,6 +1810,12 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
   // message.
   const turn = e.turnId ? { turn: e.turnId.slice(0, 8) } : {};
   if (e.type === 'tool.call') return { threadId, seq: e.seq, role: 'tool', text: toolLine(e, scrub), toolKind: e.kind, ...turn, at: e.ts };
+  // A missing login is safe to explain on the phone. Never mirror a raw CLI
+  // error, even if the provider uses the same words.
+  if (e.type === 'error' && e.loginNotice) {
+    const text = scrub(e.loginNotice).trim().slice(0, NOTE_CHARS);
+    return text ? { threadId, seq: e.seq, role: 'note', text, noteCard: noteCard(text), ...turn, at: e.ts } : undefined;
+  }
   // A login's note (the thread moved to another login, or waits for room),
   // or an early Stop saving a message: without it a thread on the Pixel that changed login
   // showed the limit's words on the Mac and then just carried on (13 Nov).
@@ -1726,7 +1829,7 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
     // And that an ask was ticked off the card as handled in another thread
     // (elsewhere, cross-thread.ts): the card changes there too, so why does.
     const text = e.login || e.folder || e.savedMessage || e.boxLost || e.outside || e.elsewhere || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
-    return text ? { threadId, seq: e.seq, role: 'note', text, ...turn, at: e.ts } : undefined;
+    return text ? { threadId, seq: e.seq, role: 'note', text, noteCard: noteCard(text), ...turn, at: e.ts } : undefined;
   }
   if (e.type === 'plan.proposed') {
     // The plan in full (up to PLAN_CHARS), scrubbed as a reply is, so the
@@ -1736,7 +1839,12 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
     return text.trim() ? { threadId, seq: e.seq, role: 'assistant', text, plan: true, ...turn, at: e.ts } : undefined;
   }
   if (e.type !== 'user.message' && e.type !== 'assistant.text') return undefined;
-  const clean = scrub(e.text);
+  // The asks a message answered lead its text in their own words, a rule
+  // card's with Markdown's characters escaped (rule-cards.ts literal),
+  // which would hide a value from the scrubbing: each goes as what it reads
+  // as (throughEscapes), in the text and in `answers`.
+  const answered = e.type === 'user.message' ? (e.answers ?? []).map((a) => ({ ...a, sent: throughEscapes(a.action, scrub) })) : [];
+  const clean = scrub(answered.reduce((text, a) => (a.sent === a.action ? text : text.split(a.action).join(a.sent)), e.text));
   const cut = clean.length > MESSAGE_CHARS ? clean.slice(0, MESSAGE_CHARS) + '\n\n[cut: the rest is on the Mac]' : clean;
   // Mike's own pictures stay on the Mac, so the phone and website get a line saying
   // there were some; a photo sent with no words would be an empty bubble.
@@ -1754,7 +1862,7 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
   // The asks it answered, scrubbed as its words are, so the phone draws
   // them as the Mac does (it finds them at the start of the text).
   if (e.type === 'user.message' && e.answers?.length) {
-    const answers = answersInText(text, e.answers.map((a) => ({ action: scrub(a.action), answer: scrub(a.answer) })));
+    const answers = answersInText(text, answered.map((a) => ({ action: scrub(a.sent), answer: scrub(a.answer) })));
     if (answers) doc.answers = answers;
   }
   // Why the runner sent its own message (a few words, "Codex answered"),
@@ -1779,7 +1887,7 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
 // review, 18 Nov).
 // The same check as convex/sync.ts answersInText, so a runner never sends
 // answers its own scrub would have hidden in the text.
-export function answersInText<A extends { action: string; answer: string }>(text: string, answers: A[] | undefined): A[] | undefined {
+function answersInText<A extends { action: string; answer: string }>(text: string, answers: A[] | undefined): A[] | undefined {
   if (!answers?.length) return undefined;
   let rest = text;
   for (const a of answers) {
@@ -1835,7 +1943,7 @@ function shortLine(s: string): string {
   return line.length > 200 ? line.slice(0, 199) + '…' : line;
 }
 
-export function toProjectDoc(p: Project) {
+function toProjectDoc(p: Project) {
   return {
     id: p.id,
     title: p.title,
@@ -1862,7 +1970,7 @@ export function pictureName(iconPath: string): string {
   return dot > 0 ? base.slice(0, dot) : base;
 }
 
-export function toScheduleDoc(s: Schedule) {
+function toScheduleDoc(s: Schedule) {
   const out: Record<string, unknown> = {
     id: s.id,
     title: s.title,
@@ -1907,7 +2015,7 @@ export function toOwnedScheduleDoc(s: StoredSchedule, apiVersion = BACKEND_API_V
   if (s.checkTimeoutSecs !== undefined && apiVersion >= SCHEDULE_CHECK_TIMEOUT_API_VERSION) out.checkTimeoutSecs = s.checkTimeoutSecs;
   if (s.provider !== undefined && apiVersion >= SCHEDULE_PROVIDER_API_VERSION) out.provider = s.provider;
   if (s.starThreads && apiVersion >= SCHEDULE_STAR_API_VERSION) out.starThreads = true;
-  if (s.modelFallback && apiVersion >= SCHEDULE_MODEL_FALLBACK_API_VERSION) out.modelFallback = true;
+  if (s.modelFallback !== undefined && apiVersion >= SCHEDULE_MODEL_FALLBACK_API_VERSION) out.modelFallback = s.modelFallback;
   if (s.lastRun) {
     out.lastRun = { at: s.lastRun.at, outcome: s.lastRun.outcome, ...(s.lastRun.threadId ? { threadId: s.lastRun.threadId } : {}), ...(s.lastRun.note ? { note: s.lastRun.note } : {}) };
   }
@@ -1946,6 +2054,7 @@ export function toAccountDoc(a: Account, apiVersion = 0) {
       source: u.source,
       ...(u.stale ? { stale: true } : {}),
       ...(u.blocked ? { blocked: true } : {}),
+      ...(u.spendLimitUntil && apiVersion >= SPEND_LIMIT_API_VERSION ? { spendLimitUntil: u.spendLimitUntil } : {}),
       ...(u.notice ? { notice: u.notice } : {}),
       ...(u.resets && apiVersion >= RESET_HINT_API_VERSION ? { resets: { available: u.resets.available, ...(u.resets.nextExpiresAt ? { nextExpiresAt: u.resets.nextExpiresAt } : {}), ...(u.resets.readAt ? { readAt: u.resets.readAt } : {}) } } : {}),
     };
@@ -1958,7 +2067,10 @@ export function toAccountDoc(a: Account, apiVersion = 0) {
 type ListName = 'projects' | 'schedules' | 'accounts';
 
 // A request for a thread on another runner (convex/relay.ts fileRequest).
-export type RunnerRequestInput = { text: string; title?: string; cwd?: string; model?: string; effort?: string; permissionMode?: string; why?: string };
+// `outside`: the thread asking is held back by outside content (its source,
+// runner/outside.ts), so the thread it asks for starts held back too. Set
+// by its runner, never by its agent.
+export type RunnerRequestInput = { text: string; title?: string; cwd?: string; model?: string; effort?: string; permissionMode?: string; why?: string; outside?: string };
 export type RunnerRequestRow = RunnerRequestInput & {
   docId: string;
   requestId: string;
@@ -2054,6 +2166,10 @@ export class ConvexSync {
   // mark goes through even while settling, as a card is what Mike acts on
   // and a draining thread isn't looked at again when the settle ends.
   private cardChanged = new Set<string>();
+  // Threads whose row last went up with a Tasks strip: a change to the tasks
+  // can take it away, which the task store no longer knows about.
+  private withDoneTasks = new Set<string>();
+  private doneTasksOn: boolean | undefined;
   // start({ hold }) till release(): see release.
   private holding = false;
   private earliest = new Map<string, number | null>(); // threadId -> seq of its first text message (null: none yet)
@@ -2141,6 +2257,8 @@ export class ConvexSync {
   // replacing inFlight / untaken / attempts / unfinished / finishing.
   private unsubCommands?: () => void;
   private intake = new CommandIntake<Command>();
+  private cloudIdleMs?: number;
+  private commandGeneration = 0;
   // Each thread's command being applied, so the next one for that thread
   // waits for it: every update of the pending list starts its own run of
   // takeCommands, and a text sent after a photo reached the agent first
@@ -2191,6 +2309,7 @@ export class ConvexSync {
   constructor(deps: SyncDeps) {
     this.deps = deps;
     this.runnerId = deps.config.runnerId ?? 'runner';
+    this.doneTasksOn = deps.doneTasks?.on?.();
     this.name = deps.config.name ?? defaultRunnerName();
     const { enabled, url } = deps.config;
     if (!enabled) this.off = 'sync.enabled is false';
@@ -2264,9 +2383,12 @@ export class ConvexSync {
       const clean = this.scrubber.doc(args);
       // The last scrub can know a secret toMessageDoc's didn't (a .env read
       // since): a message's answers go only as that text still says them
-      // (Codex's review, 18 Nov).
+      // (Codex's review, 18 Nov), and a note's card is read again from its
+      // text as it is now, as a piece of a secret cut off in a fact or a
+      // clipped detail is one the scrub can miss.
       if (fn === 'sync:appendMessages' && Array.isArray(clean.messages)) {
         clean.messages = (clean.messages as MessageDoc[]).map((m) => {
+          if (m.noteCard) m = { ...m, noteCard: noteCard(m.text) };
           if (!m.answers) return m;
           const { answers, ...rest } = m;
           const kept = answersInText(m.text, answers);
@@ -2296,7 +2418,6 @@ export class ConvexSync {
         takesMode: () => (this.backendApiVersion ?? 0) >= INDEX_MODE_API_VERSION,
         takesWaitState: () => (this.backendApiVersion ?? 0) >= WAIT_STATE_API_VERSION,
         takesPool: () => (this.backendApiVersion ?? 0) >= INDEX_POOL_API_VERSION,
-        takesCoordinator: () => (this.backendApiVersion ?? 0) >= COORDINATORS_API_VERSION,
         takesSince: () => (this.backendApiVersion ?? 0) >= INDEX_SINCE_API_VERSION,
         takesOrder: () => (this.backendApiVersion ?? 0) >= RUNNER_ORDER_API_VERSION,
         takesServices: () => this.virtualRunnersReady(),
@@ -2367,6 +2488,19 @@ export class ConvexSync {
     this.deps.log.info('convex sync on', { url: this.deps.config.url, runnerId: this.runnerId, name: this.name, commands: Boolean(this.deps.commands) });
   }
 
+  // A successful heartbeat must name this Fly machine. A take which hasn't
+  // answered yet, an unfinished receipt, and a pending retry all count as work.
+  cloudQuiet(): { generation: number; delay: number } | null {
+    if (!this.running || !this.cloudIdleMs || this.commandsState !== 'on' || this.intake.size || this.applying.size) return null;
+    return { generation: this.commandGeneration, delay: this.cloudIdleMs };
+  }
+
+  async prepareCloudSleep(): Promise<boolean> {
+    await this.flushAll(15_000);
+    const pending = await this.post('query', 'sync:pendingCommands', { key: this.deps.key, runnerId: this.runnerId });
+    return Array.isArray(pending) && pending.length === 0;
+  }
+
   // A draining runner stops without a word: the new release writes
   // everything again under the same runnerId. A runner stopping for good
   // says bye, so the phone shows it offline now.
@@ -2402,6 +2536,8 @@ export class ConvexSync {
     this.index?.stop();
     this.flushTimer?.cancel();
     this.heartbeatTimer?.cancel();
+    this.badgeTimer?.cancel();
+    this.badgeTimer = undefined;
     this.sharedUsageTimer?.cancel();
     this.sharedUsageTimer = undefined;
     this.presenceTimer?.cancel();
@@ -2460,7 +2596,7 @@ export class ConvexSync {
       const card = (t: ThreadSummary) => Boolean(t.asks?.length) || (t.needs === 'nothing' && t.status === 'idle' && !t.archivedAt);
       // Likewise needs, reviews and waiting for room, for the phone's sections.
       const sections = (t: ThreadSummary) => Boolean(t.needs || t.pendingReviews || t.waitingForRoom);
-      for (const t of this.deps.runner.list(ALL)) if ((t.coordinatorProjectId && v >= COORDINATORS_API_VERSION) || t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
+      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
       this.scheduleFlush();
     }
     // The pictures wait for the first heartbeat to say the backend takes them.
@@ -2573,6 +2709,34 @@ export class ConvexSync {
       url: this.rewriteArtifactUrl(result.url),
       visibility: result.visibility ?? (result.url ? 'public' : null),
     };
+  }
+
+  // Every hosted page, for the Live pages list (API 137): undefined when
+  // there is nothing to ask (sync off, not the owner's key, an older
+  // backend), and the list is then the runner's own record alone.
+  async artifactsList(): Promise<HostedPage[] | undefined> {
+    const key = this.deps.key;
+    if (this.off || !key || !this.ownerKey()) return undefined;
+    if (!this.backendHeard || (this.backendApiVersion ?? 0) < ARTIFACT_LIST_API_VERSION) return undefined;
+    const rows = (await this.backend('query', 'sync:artifactsList', { key })) as HostedPage[];
+    return rows.map((row) => ({ ...row, url: this.rewriteArtifactUrl(row.url) ?? row.url }));
+  }
+
+  // The app names the page. Only the owner's backend supplies a download address.
+  async fetchArtifactPreview(url: string): Promise<{ html: string }> {
+    const key = this.deps.key;
+    const slug = this.artifactSlugFromUrl(url);
+    if (!slug) throw new Error('Choose a live page link.');
+    if (this.off || !key || !this.ownerKey()) throw new Error('Connect Threadbear to its backend to open this page.');
+    if (this.backendHeard && (this.backendApiVersion ?? 0) < ARTIFACT_PREVIEW_API_VERSION) {
+      throw new Error('Update the Threadbear backend to open this page here.');
+    }
+    const page = await this.backend('query', 'sync:artifactPreview', { key, slug }) as { html: string } | { download: string } | null;
+    if (!page) throw new Error('This page is no longer on the web.');
+    if ('html' in page) return page;
+    const bytes = await (this.deps.download ?? convexDownloader())(page.download);
+    if (bytes.byteLength > 10 * 1024 * 1024) throw new Error('Live pages can be up to 10 MB.');
+    return { html: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
   }
 
   // A hosted page's own tables, for its owner's Data view in the app
@@ -3235,6 +3399,49 @@ export class ConvexSync {
     return Boolean(this.deps.key?.startsWith('tbr_'));
   }
 
+  /**
+   * The archive's text in Convex (convex/archive.ts; archive-upload.ts), when
+   * sync is running and the backend takes it: 'tooOld' when it's heard and
+   * doesn't. Never a box's (a box's key may not call it either).
+   */
+  archiveText(): ArchiveTextBackend | 'tooOld' | undefined {
+    const key = this.deps.key;
+    if (this.off || !this.running || !key || this.deps.box || this.backendApiVersion === undefined) return undefined;
+    if (this.backendApiVersion < ARCHIVE_TEXT_API_VERSION) return 'tooOld';
+    const runnerId = this.runnerId;
+    const post = (kind: 'mutation' | 'query', fn: string, args: Record<string, unknown>) => this.post(kind, fn, { key, runnerId, ...args });
+    const v152 = this.backendApiVersion >= ARCHIVE_LIMITS_API_VERSION;
+    return {
+      uploadUrl: async (resend, bytes) => (await post('mutation', 'archive:textUploadUrl', v152 ? { ...(resend ? { resend } : {}), ...(bytes !== undefined ? { bytes } : {}) } : {})) as string,
+      upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
+      addText: async (a) => (await post('mutation', 'archive:addText', a)) as AddTextAnswer,
+      dropText: async (threadId, fromSeq, keep) => (await post('mutation', 'archive:dropText', { threadId, fromSeq, ...(keep && v152 ? { keep } : {}) })) as DropAnswer,
+      marks: async (cursor) => (await post('query', 'archive:textMarks', cursor ? { cursor } : {})) as Awaited<ReturnType<ArchiveTextBackend['marks']>>,
+      ...(v152 ? { usage: async () => (await post('query', 'archive:textUsage', {})) as Awaited<ReturnType<NonNullable<ArchiveTextBackend['usage']>>> } : {}),
+      thread: async (threadId) => (await post('query', 'archive:textThread', { threadId })) as TextThreadAnswer,
+      discard: async (storageIds) => {
+        await post('mutation', 'archive:discardText', { storageIds });
+      },
+      runnerId,
+      ...(this.backendApiVersion >= ARCHIVE_NUMS_API_VERSION ? { nums: async (threadIds: string[]) => (await post('mutation', 'archive:nums', { threadIds })) as { threadId: string; num: number }[] } : {}),
+    };
+  }
+
+  /**
+   * The archive's limits (API 152; `tb archive limits`): read, or with
+   * `text` set (bytes, or null for the default). Only the owner key may;
+   * a backend older than 152 has none to read or set.
+   */
+  async archiveLimits(text?: number | null): Promise<ArchiveLimits> {
+    const key = this.deps.key;
+    if (this.off || !key || this.deps.box) throw new Error('sync is off here, so there is no archive in Convex to set limits on');
+    if (!this.ownerKey()) throw new Error("only the main Mac (the owner key) can see or set the archive's limits");
+    if (this.backendApiVersion === undefined) throw new Error('not connected to the Convex backend yet; try again in a moment');
+    if (this.backendApiVersion < ARCHIVE_LIMITS_API_VERSION) throw new Error(`the Convex backend (API ${this.backendApiVersion}) has no archive limits yet; it gets them with the next backend deploy`);
+    if (text === undefined) return (await this.post('query', 'archive:textLimits', { key })) as ArchiveLimits;
+    return (await this.post('mutation', 'archive:setLimits', { key, text })) as ArchiveLimits;
+  }
+
   // A runner key (tbr_) or a box key (tbb_) isn't the owner's: such a runner
   // asks the main Mac (create_thread on another runner files a request).
   ownerKey(): boolean {
@@ -3288,6 +3495,8 @@ export class ConvexSync {
 
   async fileRequest(p: { requestId: string; threadId: string; target: string; request: RunnerRequestInput }): Promise<void> {
     this.mustBeOn();
+    // A backend from before would refuse the field anyway; this says why.
+    if (p.request.outside && (this.relaySource()?.apiVersion ?? 0) < HELD_CREATE_API_VERSION) throw new Error('Asking for a thread on another runner from a thread outside content holds back works once your Convex backend is updated, which happens with the next runner update.');
     await this.backend('mutation', 'relay:fileRequest', { key: this.deps.key, ...p });
   }
 
@@ -3694,6 +3903,42 @@ export class ConvexSync {
         this.mark(n.params.thread);
         this.scheduleFlush();
         break;
+      case 'settings.updated': {
+        // Tasks switched on or off: every open done card gains or loses its strip.
+        const on = this.deps.doneTasks?.on?.();
+        if (on === this.doneTasksOn) break;
+        this.doneTasksOn = on;
+        for (const t of this.deps.runner.list(['inbox', 'snoozed'])) {
+          if (t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) this.mark(t);
+        }
+        for (const id of this.withDoneTasks) {
+          try {
+            this.mark(this.getThread(id));
+          } catch {
+            this.withDoneTasks.delete(id);
+          }
+        }
+        this.scheduleFlush();
+        break;
+      }
+      case 'tasks.updated': {
+        // An offer added, a close ticked or settled: the done cards that show them.
+        const ids = new Set([...(this.deps.doneTasks?.threads() ?? []), ...this.withDoneTasks]);
+        if (!ids.size) break;
+        for (const id of ids) {
+          let t: ThreadSummary;
+          try {
+            t = this.getThread(id);
+          } catch {
+            this.withDoneTasks.delete(id);
+            continue;
+          }
+          // An archived row shows no strip: only one that still has it changes.
+          if (!t.archivedAt || this.withDoneTasks.has(id)) this.mark(t);
+        }
+        this.scheduleFlush();
+        break;
+      }
       case 'thread.deleted': {
         const id = n.params.threadId;
         // A move's own delete, after its switch: the row is the other
@@ -3966,6 +4211,7 @@ export class ConvexSync {
   // Everything this runner keeps about a thread's row and what's queued for
   // it, for one that's gone from here (deleted, or moved away).
   private forgetThread(id: string): void {
+    this.withDoneTasks.delete(id);
     this.dirty.delete(id);
     this.sent.delete(id);
     this.held.delete(id);
@@ -4042,8 +4288,11 @@ export class ConvexSync {
         end?.turn,
         t.needs === 'nothing' ? end?.nextPick : undefined,
         t.needs === 'nothing' ? end?.nextSuggested : undefined,
+        t.needs === 'nothing' && !t.archivedAt ? this.deps.doneTasks?.shown(t.id) : undefined,
       );
     let doc = build(archivedCached ? undefined : this.earliestSeq(t));
+    if (doc.doneTasks) this.withDoneTasks.add(t.id);
+    else this.withDoneTasks.delete(t.id);
     // Against the row as this backend took it: `sent` holds that, without
     // the fields an older one doesn't know, which would otherwise make every
     // summary of a thread with one look new.
@@ -5292,6 +5541,8 @@ export class ConvexSync {
     if (v === undefined || v < MESSAGE_ANSWERS_API_VERSION) messages = messages.map((m) => (m.answers ? (({ answers, ...rest }) => rest)(m) : m));
     // Before API 98 the validator has no `wakeReason`; the note just has no header.
     if (v === undefined || v < MESSAGE_WAKE_REASON_API_VERSION) messages = messages.map((m) => (m.wakeReason ? (({ wakeReason, ...rest }) => rest)(m) : m));
+    // Before API 148 the validator has no `noteCard`; the apps draw a plain pill.
+    if (v === undefined || v < NOTE_CARD_API_VERSION) messages = messages.map((m) => (m.noteCard ? (({ noteCard, ...rest }) => rest)(m) : m));
     // The buttons' state as it is now, not when the row was made: a press
     // while the row waited would otherwise go up stale.
     if (v !== undefined && v >= BUTTONS_API_VERSION) messages = messages.map((m) => this.withButtons(m));
@@ -5574,6 +5825,26 @@ export class ConvexSync {
     this.presenceTimer = this.deps.clock.setTimeout(() => void this.checkPresence(), PRESENCE_MS);
   }
 
+  // The Tasks badge last sent, and a heartbeat brought forward when a task
+  // change moves it, so the phone's count follows in seconds, not a minute
+  // (docs/protocol/task-workspace.md, "The Tasks badge").
+  private sentBadge = '';
+  private badgeTimer?: TimerHandle;
+
+  taskBadgeChanged(): void {
+    if (!this.running || this.badgeTimer || (this.backendApiVersion ?? 0) < TASK_BADGE_API_VERSION) return;
+    this.badgeTimer = this.deps.clock.setTimeout(() => {
+      this.badgeTimer = undefined;
+      if (!this.running || JSON.stringify(this.badgeNow() ?? null) === this.sentBadge) return;
+      this.heartbeatTimer?.cancel();
+      this.heartbeat();
+    }, 2000);
+  }
+
+  private badgeNow(): { count: number; tone: 'amber' | 'red' } | undefined {
+    return (this.backendApiVersion ?? 0) >= TASK_BADGE_API_VERSION && this.deps.taskWorkspace?.() ? this.deps.taskBadge?.() : undefined;
+  }
+
   private heartbeat(): void {
     if (!this.running) return;
     this.scrubber.known.refreshIfDue();
@@ -5620,7 +5891,12 @@ export class ConvexSync {
         : {}),
       ...(this.deps.config.icon && (this.backendApiVersion ?? 0) >= RUNNER_ICON_API_VERSION ? { icon: this.deps.config.icon } : {}),
       ...(this.stats?.pressure && (this.backendApiVersion ?? 0) >= RUNNER_STATS_API_VERSION ? { pressure: this.stats.pressure } : {}),
-      ...this.screenField(),
+      ...((this.backendApiVersion ?? 0) >= TASK_WORKSPACE_API_VERSION && this.deps.taskWorkspace?.() ? {taskWorkspace:true} : {}),
+      ...(() => {
+        const badge = this.badgeNow();
+        this.sentBadge = JSON.stringify(badge ?? null);
+        return badge ? { taskBadge: badge } : {};
+      })(),
       ...followProblem,
       ...updateFailed,
       // A box's machine (boxes.ts exchange's machineId): a box's backend is
@@ -5634,6 +5910,7 @@ export class ConvexSync {
         if (typeof boxState === 'string') this.deps.box?.heard?.(boxState, sentAt);
         if (!this.backendHeard && this.startupHeartbeatRetryMs > 1000) this.deps.log.info('convex startup heartbeat recovered');
         this.sawBackend(r);
+        this.cloudIdleMs = cloudDelay(this.deps.cloudMachineId, (r as { cloudIdle?: unknown } | null)?.cloudIdle);
         // A start whose first flush went before a heartbeat said the
         // backend can list the shared rows checks them now.
         if (this.sharesCheckDue()) this.scheduleFlush();
@@ -5686,29 +5963,6 @@ export class ConvexSync {
       this.scheduleFlush();
     }
     this.heartbeatTimer = this.deps.clock.setTimeout(() => this.heartbeat(), HEARTBEAT_MS);
-  }
-
-  // This Mac's screen for the heartbeat, its message through the scrubber.
-  private screenField(): { screen?: ScreenInfo } {
-    if ((this.backendApiVersion ?? 0) < SCREEN_API_VERSION || this.deps.box) return {};
-    let screen: ScreenInfo | undefined;
-    try {
-      screen = this.deps.screen?.();
-    } catch (e) {
-      this.deps.log.debug('screen state unreadable', { error: String(e) });
-      return {};
-    }
-    if (!screen) return {};
-    const { port, ...rest } = screen;
-    const sent = (this.backendApiVersion ?? 0) >= SCREEN_PORT_API_VERSION && port !== undefined ? { ...rest, port } : rest;
-    return { screen: sent.message ? { ...sent, message: this.scrubber.safeText(sent.message).slice(0, 200) } : sent };
-  }
-
-  /** A heartbeat now, as something it carries has changed (screen.ts). */
-  beatNow(): void {
-    if (!this.running || this.superseded || !this.backendHeard) return;
-    this.heartbeatTimer?.cancel();
-    this.heartbeat();
   }
 
   // Box mode: the box key was turned down, which only happens once a newer
@@ -5888,7 +6142,7 @@ export class ConvexSync {
 
   /**
    * runners.stats: each runner's latest CPU, memory and disk, for the Mac
-   * app's Runners panel while a runner's details are open. Asking marks the
+   * app's Settings > Runners while a runner's details are open. Asking marks the
    * figures wanted, as the website's Runners view does (runner-stats.ts), so
    * every runner reports every few seconds until nobody asks for a while.
    * Empty with sync off, on an older backend, or on a runner key, which
@@ -6006,8 +6260,8 @@ export class ConvexSync {
       },
       save: async (sc, expectedAuthority, opts) => {
         if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule edits are safe.');
-        if (sc.modelFallback && (this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
-          throw new Error('The backend needs an update before this schedule can fall back to another model.');
+        if (sc.modelFallback !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
+          throw new Error('The backend needs an update before this schedule can set a model fallback policy.');
         }
         const safeSave = (this.backendApiVersion ?? 0) >= SCHEDULE_SAFE_SAVE_API_VERSION;
         await call('mutation', 'sync:saveSchedule', {
@@ -6023,9 +6277,9 @@ export class ConvexSync {
       },
       adopt: async (rows) => {
         if ((this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
-          const held = rows.filter((row) => row.modelFallback).map((row) => ({
+          const held = rows.filter((row) => row.modelFallback !== undefined).map((row) => ({
             id: row.id,
-            why: 'The backend needs an update before this schedule can fall back to another model.',
+            why: 'The backend needs an update before this schedule can set a model fallback policy.',
           }));
           if (held.length) return { held };
         }
@@ -6054,12 +6308,11 @@ export class ConvexSync {
         if (this.deps.key?.startsWith('tbr_')) return [];
         const rows = await call('query', 'sync:runnersList', {});
         return Array.isArray(rows)
-          ? (rows as { runnerId: string; name: string; lastSeenAt: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean; screen?: unknown }[]).map((r) => ({
+          ? (rows as { runnerId: string; name: string; lastSeenAt: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean }[]).map((r) => ({
               id: r.runnerId,
               name: r.name,
               lastSeenAt: r.lastSeenAt,
               ...(r.icon ? { icon: r.icon } : {}),
-              ...(screenInfoOf(r.screen) ? { screen: screenInfoOf(r.screen) } : {}),
               ...(r.version ? { version: r.version } : {}),
               ...(r.release ? { release: r.release } : {}),
               ...(r.startedAt ? { startedAt: r.startedAt } : {}),
@@ -6163,8 +6416,9 @@ export class ConvexSync {
       vaultSync: (this.backendApiVersion ?? 0) >= VAULT_SYNC_API_VERSION,
       put: async (files) => Number(await this.backend('mutation', 'sync:putMemory', { key, files })) || 0,
       since: async (after) => {
-        const r = (await this.backend('query', 'sync:memorySince', { key, after })) as { rows?: MemoryRow[]; more?: boolean; seq?: number } | null;
-        return { rows: Array.isArray(r?.rows) ? r!.rows : [], more: r?.more === true, seq: typeof r?.seq === 'number' ? r.seq : 0 };
+        const r = (await this.backend('query', 'sync:memorySince', { key, after })) as { rows?: MemoryRow[]; more?: boolean; seq?: number; access?: unknown } | null;
+        const access = memoryAccessFrom(r?.access);
+        return { rows: Array.isArray(r?.rows) ? r!.rows : [], more: r?.more === true, seq: typeof r?.seq === 'number' ? r.seq : 0, ...(access ? { access } : {}) };
       },
       offer: async (files) => {
         await this.backend('mutation', 'sync:offerMemory', { key, runnerId, files });
@@ -6213,6 +6467,7 @@ export class ConvexSync {
     const ordered = [...commands].sort((a, b) => a.createdAt - b.createdAt);
     for (const c of ordered) {
       if (!this.running || !this.intake.enter(c)) continue;
+      this.commandGeneration++;
       // Its place in its thread's line is kept from here, before the take:
       // a slow answer to an earlier command's take let a later one for the
       // same thread go first (Codex's review). Other threads' don't wait.
@@ -6456,23 +6711,28 @@ export class ConvexSync {
   // second review).
   private realAskAnswers(threadId: string, answers: AskAnswer[]): { answers: AskAnswer[]; views: AskViews } {
     const views: AskViews = {};
-    let asks: { action: string }[] | undefined;
+    let asks: OpenAsk[] | undefined;
     try {
       asks = this.deps.runner.get(threadId).asks;
     } catch {
       return { answers, views };
     }
     if (!asks?.length) return { answers, views };
+    const safe = this.scrubber.safeText;
+    // An ask's words as they went up, and whether those or any part of the
+    // rule it shows lost something on the way: then it wasn't seen whole.
+    const sent = (k: OpenAsk) => safe(ruleAskSent(k, safe).action);
+    const hidden = (k: OpenAsk) => sent(k) !== k.action || [k.rule?.title, ...(k.rule?.remove ?? []), ...(k.rule?.add ?? [])].some((x) => typeof x === 'string' && safe(x) !== x);
     const out = answers.map((a) => {
       const direct = asks.find((k) => k.action === a.action);
-      const seen = direct ? [direct] : asks.filter((k) => this.scrubber.safeText(k.action) === a.action);
+      const seen = direct ? [direct] : asks.filter((k) => sent(k) === a.action);
       if (seen.length > 1) {
         (views.unclear ??= []).push(...seen.map((k) => k.action));
         return a;
       }
       const ask = seen[0];
       if (!ask) return a;
-      if (this.scrubber.safeText(ask.action) !== ask.action) (views.partial ??= []).push(ask.action);
+      if (hidden(ask)) (views.partial ??= []).push(ask.action);
       return { ...a, action: ask.action };
     });
     return { answers: out, views };
@@ -6500,14 +6760,20 @@ export class ConvexSync {
         // ceiling reaches (9 Dec 2026: these were dropped on the way, and
         // it arrived as his own words at this thread's full reach).
         const agent = a.by === 'agent';
+        // A note from the main Mac's own tools (its origin "runner", API
+        // 138): this runner's note, with why it woke the thread, not Mike's
+        // words (13 Dec 2026: it arrived as his).
+        // Only ever the main Mac's (the phone's never says so).
+        const tools = a.by === 'runner' && a.from === 'mac';
         // A ceiling this runner can't read (a newer main Mac's) is refused,
         // not sent at full reach.
-        if (agent && a.ceiling !== undefined && !isPermissionMode(a.ceiling)) throw new Error("This runner can't read how far that message may reach. It works once this runner has updated.");
-        const answers = agent ? undefined : phoneAnswers(a.answers);
+        if ((agent || tools) && a.ceiling !== undefined && !isPermissionMode(a.ceiling)) throw new Error("This runner can't read how far that message may reach. It works once this runner has updated.");
+        const reach = { ...(isPermissionMode(a.ceiling) ? { ceiling: a.ceiling } : {}), ...(typeof a.outside === 'string' && a.outside ? { outside: a.outside.slice(0, 40) } : {}) };
+        const answers = agent || tools ? undefined : phoneAnswers(a.answers);
         const real = answers ? this.realAskAnswers(needThread(), answers) : undefined;
         await this.withPhoneMedia(a.images, a.videos, (images, videos) =>
           host.send(needThread(), text, images, {
-            ...(agent ? { notOwner: true as const, ...(isPermissionMode(a.ceiling) ? { ceiling: a.ceiling } : {}), ...(typeof a.outside === 'string' && a.outside ? { outside: a.outside.slice(0, 40) } : {}) } : origin),
+            ...(agent ? { notOwner: true as const, ...reach } : tools ? { origin: 'runner' as const, ...(typeof a.wakeReason === 'string' && a.wakeReason ? { wakeReason: a.wakeReason.slice(0, 200) } : {}), ...reach } : origin),
             ...(real ? { answers: real.answers, ...(real.views.partial?.length || real.views.unclear?.length ? { askViews: real.views } : {}) } : {}),
             ...(videos.length ? { videos } : {}),
           }),
@@ -6562,9 +6828,26 @@ export class ConvexSync {
           // A verdict still rides along if sent (backend API 42), though no app sends one now.
           const verdict = ARCHIVE_VERDICTS.includes(a.verdict as ArchiveVerdict) ? { verdict: a.verdict as ArchiveVerdict } : {};
           // `by: "agent"`: an agent on the main Mac archived it (relay.ts).
-          await host.update({ threadId: id, archived: true, ...verdict, ...(a.by === 'agent' ? { archivedBy: 'agent' as const } : {}) });
+          await host.update({ threadId: id, archived: true, ...verdict, ...(a.by === 'agent' ? { archivedBy: 'agent' as const } : {}), ...noteWhy(a.why) });
         }
-        else if (a.unarchive) await host.update({ threadId: id, archived: false });
+        else if (typeof a.trackOffer === 'string') {
+          // A "Track: " row ticked on an older phone or website build: task
+          // offers are gone (18 Dec 2026), a follow-up is saved as a task on the Mac.
+          throw new Error('Adding a task from the Done card is on the Mac now: Save as task on the follow-up.');
+        } else if (a.taskClosing && typeof a.taskClosing === 'object') {
+          const c = a.taskClosing as { taskId?: unknown; on?: unknown };
+          if (typeof c.taskId !== 'string' || typeof c.on !== 'boolean') throw new Error('taskClosing is { taskId, on }.');
+          if (!this.deps.doneTasks) throw new Error('Tasks is off on this Mac.');
+          this.deps.doneTasks.setClosing(id, c.taskId, c.on);
+          return { threadId: id };
+        }
+        // An agent's (update_thread on the main Mac) says so, and which thread.
+        // Quiet inbox's "Should've shown me" from a note's button on the
+        // website or a phone (backend API 156) rides along as the Mac's does.
+        else if (a.unarchive) {
+          const wrong = a.verdict === 'shouldHaveShown' ? { verdict: 'shouldHaveShown' as const } : {};
+          await host.update({ threadId: id, archived: false, ...wrong, ...(a.by === 'agent' ? { byAgent: true } : {}), ...noteWhy(a.why) });
+        }
         else if (a.markSeen) await host.markSeen(id);
         else if (typeof a.star === 'boolean') await host.update({ threadId: id, starred: a.star });
         else if (typeof a.title === 'string') await host.update({ threadId: id, title: a.title });
@@ -6610,6 +6893,11 @@ export class ConvexSync {
         // Before anything is made: a mode it can't read refuses the
         // command rather than starting on full access.
         const mode = remoteCreateModeOf(a);
+        // The main Mac's thread that asked for it (API 135; only its runner
+        // can say so: the phone's create has no `by`).
+        const starter = a.by === 'agent' && typeof a.starter === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(a.starter) ? a.starter : undefined;
+        // An agent's with nobody named would start as the user's own.
+        if (a.by === 'agent' && !starter) throw new Error("This new thread is an agent's, but doesn't say which thread asked for it, so it wasn't started.");
         const { thread } = await this.withPhoneMedia(a.images, a.videos, (images, videos) => host.create({
           text,
           ...(images.length ? { images } : {}),
@@ -6625,7 +6913,23 @@ export class ConvexSync {
           // first: cross-runner.ts startedHeader and askedHeader, rpc.ts): that thread's
           // words, held to the new thread's own mode (new-threads.ts,
           // startCeiling; Codex's review of Daybreak finding 224).
-          ...(sentByAgent(text) || /^\[(?:Started|Asked for) by thread [A-Za-z0-9_-]+ on /.test(text) ? { fromThread: true as const } : {}),
+          ...(sentByAgent(text) || /^\[(?:Started|Asked for) by thread [A-Za-z0-9_-]+ on /.test(text) || a.by === 'agent' ? { fromThread: true as const } : {}),
+          // And that thread started it, not Mike: without a starter it read
+          // as his own (live memory writes, "Started by: the user" to the
+          // card reviewer, a first turn that was his; 10 Dec 2026). A
+          // starter this runner doesn't have counts as remote to the memory
+          // vault. Said by the command, never read from the brief: Mike
+          // pasting such a first line is still Mike. A row of its own
+          // (detached), as nothing here says its result reaches its starter:
+          // it isn't put away as a finished helper (quiet-inbox.ts).
+          // Unless the main Mac passes its replies back (`passedBack`, API
+          // 138, far-reports.ts): then it's put away once finished, as a
+          // nested helper is (13 Dec 2026).
+          ...(starter ? { startedBy: { kind: 'thread' as const, label: 'Agent', threadId: starter, ...(a.passedBack === true ? { passedBack: true as const } : {}) }, detached: true } : {}),
+          // The thread that asked is held back by outside content (API 135):
+          // this one starts held back too, as one it started on its own
+          // runner would (runner/outside.ts). Only ever holding back.
+          ...(typeof a.outside === 'string' && a.outside ? { outside: a.outside.slice(0, 40) } : {}),
           ...origin,
         }));
         return { threadId: thread.id };
@@ -6662,10 +6966,10 @@ export class ConvexSync {
           if (!info) throw new Error("The move preview didn't say what thread it's for.");
           return { result: await host.movePreview({ info, ...(typeof params.cwd === 'string' && params.cwd ? { cwd: params.cwd } : {}), ...(typeof params.accountId === 'string' && params.accountId ? { accountId: params.accountId } : {}) }) };
         }
-        // Year-long token… from the main Mac's Runners panel: only its own
+        // Year-long token… from the main Mac's Settings > Runners: only its own
         // (a phone's command never says from: "mac"), and the answer is a
         // state and the claude.ai page, never the token.
-        // Use this Mac's Claude logins, from the main Mac's Runners panel
+        // Use this Mac's Claude logins, from the main Mac's Settings > Runners
         // (login-share.ts): only a command the owner key queued (from:
         // "mac"), never a phone's or another runner's. The answers carry
         // a public key and how each login went, never a token.
@@ -6682,22 +6986,6 @@ export class ConvexSync {
           if (!host.loginsShare) throw new Error("This runner can't take another Mac's logins.");
           if (!Array.isArray(params.logins)) throw new Error('Which logins?');
           return { result: await host.loginsShare(params.logins as { email: unknown; box: unknown }[], c.createdAt) };
-        }
-        // The Runners panel's Screen switch and open button on the main Mac
-        // (screen.ts): only a command the owner key queued (from: "mac"),
-        // and only fresh, as an old "on" could start a screen switched off
-        // since. The password goes sealed to the key it gave, never clear.
-        if (a.method === 'screen.set' || a.method === 'screen.token') {
-          if (a.from !== 'mac') throw new Error("Only the main Mac changes or opens this runner's screen.");
-          if (this.deps.clock.now() - c.createdAt > SCREEN_STALE_MS) throw new Error('That was sent a while ago; ask again.');
-          if (a.method === 'screen.set') {
-            if (!host.screenSet) throw new Error("This runner can't share its screen.");
-            if (typeof params.on !== 'boolean') throw new Error('on: true or false');
-            return { result: { screen: await host.screenSet(params.on, c.createdAt) } };
-          }
-          if (!host.screenToken) throw new Error("This runner can't share its screen.");
-          if (typeof params.key !== 'string') throw new Error('Which key?');
-          return { result: host.screenToken(params.key) };
         }
         if (a.method === 'accounts.yearToken') {
           if (!host.yearToken) throw new Error("This runner can't make tokens from another Mac.");
@@ -6849,6 +7137,11 @@ export class ConvexSync {
 }
 
 // A deployment on Convex cloud, whose plans have the Free limits convex-use.ts warns about.
+// A command's `why` for the note an archive or unarchive leaves (convex/relay.ts keeps it).
+function noteWhy(why: unknown): { why?: string } {
+  return typeof why === 'string' && why.trim() ? { why: why.trim().slice(0, 300) } : {};
+}
+
 export function isConvexCloud(url: string | undefined): boolean {
   try {
     return url !== undefined && /\.convex\.cloud$/.test(new URL(url).hostname);

@@ -8,13 +8,13 @@
 // `{"sleep":500}`. "{id}" in one is the opened thread's id, and "{cwd}" its
 // folder (for `{"cmd":"preview","path":"{cwd}/mockups/drawn.html"}`).
 import { GpuiDriver } from '../support/gpui.ts';
-import { sleep, type Driver } from '../support/driver.ts';
+import { sleep } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
 await ensurePerfLock();
 
 const [title, out, ...rest] = process.argv.slice(2);
-const app: Driver = new GpuiDriver();
+const app = new GpuiDriver();
 await app.start();
 try {
   let id = '';
@@ -40,7 +40,7 @@ try {
     }
   }
   await sleep(800);
-  await app.shot(out);
+  await app.saveWindowShot(out);
   console.log(`saved ${out}`);
 } finally {
   await app.stop();

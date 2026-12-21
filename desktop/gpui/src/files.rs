@@ -17,6 +17,7 @@
 use crate::app::Threadbear;
 use crate::file_edit::{FileEdit, SaveFile};
 use crate::file_find::{FindBar, FindNext, FindPrevious};
+use crate::file_patch::PatchPreview;
 use crate::file_watch::FolderWatch;
 use crate::files_store::FilePrefs;
 use crate::folders::Move;
@@ -65,6 +66,12 @@ const HIGHLIGHT_LIMIT: usize = 400_000;
 /// A line of code in the pane: the Swift text view's for its 12 point
 /// monospaced font (measured, 15 apart).
 pub(crate) const CODE_LINE: f32 = 15.;
+
+/// What the Live pages page's viewer is kept under (live_pages_list.rs): a
+/// file panel's state for the page picked there, drawn in the main panel
+/// rather than in a dock panel of its own, so it has no path bar to turn
+/// into a folder's and belongs to no thread.
+pub(crate) const HOSTED_PAGE: &str = "threadbear.livepages.page";
 
 /// Metadata for a file open in its own BearDock panel (`threadbear.file:<path>`).
 #[derive(Clone, Debug)]
@@ -161,6 +168,10 @@ impl OpenFile {
         self.edit.as_ref().map(|e| e.editor.clone())
     }
 
+    fn has_patch(&self) -> bool {
+        matches!(self.body, FileBody::Text { patch: Some(_), .. })
+    }
+
     /// Text this pane shows that can be worked on as text: Markdown or code
     /// that came whole and isn't too big (`TextFileView.shows`, `canEdit`).
     fn is_whole_text(&self) -> bool {
@@ -236,6 +247,7 @@ pub(crate) enum FileBody {
     /// is made at the next frame, as it needs a window.
     Text {
         editor: Option<Entity<EditorState>>,
+        patch: Option<std::rc::Rc<PatchPreview>>,
         text: Arc<str>,
         language: Option<&'static str>,
     },
@@ -244,6 +256,7 @@ pub(crate) enum FileBody {
     Picture {
         image: Arc<Image>,
         size: Option<(u32, u32)>,
+        picture: Entity<crate::zoom_picture::ZoomPicture>,
     },
     /// Something only its own app can show.
     Opaque {
@@ -268,8 +281,9 @@ pub(crate) struct LocalPage {
     /// Whether it has scripts, and the digest of the bytes scanned; None
     /// until the scan's back (or a file that couldn't be scanned).
     pub scan: Option<(bool, String)>,
-    /// A live page opened big from its card: the card's running page shows
-    /// here (live_pages::pane_view), not the file's own preview.
+    /// A live page opened from its transcript bar (`live_pages.rs`): served as
+    /// a single self-contained file (`Site::page_only`) with `worker-src blob:`
+    /// allowed when its scripts run.
     pub live: bool,
     publication: Publication,
     /// Its saved rows, when it has tables (page_data.rs).
@@ -347,6 +361,14 @@ impl LocalPage {
             Some((true, digest)) if crate::web_runtime::pages_may_run() => Some(digest),
             _ => None,
         }
+    }
+
+    /// The scanned digest when this is a live page (`Site::page_only` +
+    /// `worker-src blob:` when scripts run).
+    pub(crate) fn live_digest(&self) -> Option<&str> {
+        self.live
+            .then(|| self.scan.as_ref().map(|(_, digest)| digest.as_str()))
+            .flatten()
     }
 
     /// Whether the page has scripts that can't run in this copy because
@@ -542,6 +564,39 @@ impl Selectable for VisibilityLabel {
 
 impl DropdownMenu for VisibilityLabel {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileView {
+    Markdown(MarkdownView),
+    Unified,
+    Raw,
+}
+
+impl FileView {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.title(),
+            Self::Unified => "Unified",
+            Self::Raw => "Raw",
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.tip(),
+            Self::Unified => "Showing changes by file. Pick Raw to see the patch text.",
+            Self::Raw => "Showing the patch text. Pick Unified to see changes by file.",
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::Markdown(view) => view.symbol(),
+            Self::Unified => "doc.richtext",
+            Self::Raw => "chevron.left.forwardslash.chevron.right",
+        }
+    }
+}
+
 /// The label of the bar's Preview/Markdown menu (`MarkdownViewMenu`): its
 /// pick and a small chevron, grey until the pointer's on it, then a rounded
 /// fill behind.
@@ -643,15 +698,40 @@ impl SidePane {
     ) {
         let panel_id = core::file_panel(path);
         self.stop_explaining(&thread.id);
+        let here = !thread.is_remote();
+        // A local web page already open in the same mode stays mounted while
+        // we check off the main thread whether its file changed, so focusing
+        // it from the transcript doesn't reset scroll or 3D camera state.
+        if here
+            && core::viewer_for_path(path) == Viewer::Web
+            && self.file_panels.contains_key(&panel_id)
+            && self.files.open.get(&panel_id).is_some_and(|open| {
+                open.path == path && matches!(&open.body, FileBody::Page(page) if page.live == live)
+            })
+        {
+            if let Some(meta) = self.file_panels.get_mut(&panel_id) {
+                if let Some(title) = title {
+                    meta.title = title;
+                }
+                meta.thread_id = thread.id.clone();
+                meta.runner_id = thread.runner_id.clone();
+            }
+            self.menu = None;
+            self.refresh_local_page(&panel_id, path, live, cx);
+            cx.refresh_windows();
+            cx.notify();
+            return;
+        }
         self.preview_opened += 1;
         let opened = self.preview_opened;
         let title = title.unwrap_or_else(|| core::last_component(path).to_owned());
-        let here = !thread.is_remote();
-        let editing = here
-            && threadbear_core::text_file::MarkdownView::opens_raw(
-                path,
-                self.files.prefs.markdown_view,
-            );
+        // A line link addresses the patch source, not either side of the diff.
+        let editing = (lines.is_some() && core::code_language(path) == Some("diff"))
+            || here
+                && threadbear_core::text_file::MarkdownView::opens_raw(
+                    path,
+                    self.files.prefs.markdown_view,
+                );
         self.file_panels.insert(
             panel_id.clone(),
             FilePanelMeta {
@@ -763,9 +843,7 @@ impl SidePane {
             ..
         }) = self.files.open.remove(panel_id)
         {
-            if !page.live {
-                crate::web_panels::close_local_pages(&page.real, cx);
-            }
+            crate::web_panels::close_local_pages(&page.real, cx);
         }
         self.file_panels.remove(panel_id);
         self.navs.remove(panel_id);
@@ -777,6 +855,64 @@ impl SidePane {
         {
             self.menu = None;
         }
+        cx.notify();
+    }
+
+    /// The page the Live pages page shows (`HOSTED_PAGE`), and whether it's
+    /// sealed as a live page.
+    pub(crate) fn hosted_page(&self) -> Option<(&str, bool)> {
+        self.file_panels
+            .get(HOSTED_PAGE)
+            .map(|meta| (meta.path.as_str(), meta.live))
+    }
+
+    /// A file may disappear between listing it and the viewer's actual read.
+    pub(crate) fn hosted_page_failed(&self, cx: &App) -> bool {
+        self.files
+            .open
+            .get(HOSTED_PAGE)
+            .is_some_and(|file| match &file.body {
+                FileBody::Opaque { .. } | FileBody::Failed { .. } => true,
+                FileBody::Page(page) => crate::web_panels::local_page_failed(&page.real, cx),
+                _ => false,
+            })
+    }
+
+    /// Puts `path` in the Live pages page's viewer, in place of the page it
+    /// had, or with None empties it. The page is read and drawn as any HTML
+    /// file panel's is (`show_local_page`, `render_file_panel`), bar and all.
+    pub(crate) fn show_hosted_page(
+        &mut self,
+        page: Option<(&str, String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hosted_page() == page.as_ref().map(|(path, _, live)| (*path, *live)) {
+            return;
+        }
+        if self.file_panels.contains_key(HOSTED_PAGE) || self.files.open.contains_key(HOSTED_PAGE) {
+            self.drop_file_panel(HOSTED_PAGE, cx);
+        }
+        let Some((path, title, live)) = page else {
+            return;
+        };
+        self.preview_opened += 1;
+        self.file_panels.insert(
+            HOSTED_PAGE.to_owned(),
+            FilePanelMeta {
+                path: path.to_owned(),
+                title,
+                thread_id: String::new(),
+                runner_id: None,
+                remote: false,
+                opened: self.preview_opened,
+                editing: false,
+                live,
+                lines: None,
+                back: vec![],
+            },
+        );
+        self.begin_file_panel(HOSTED_PAGE, cx);
+        cx.refresh_windows();
         cx.notify();
     }
 
@@ -805,40 +941,40 @@ impl SidePane {
         ) {
             Ok(real) => real,
             Err(note) => {
-                self.files.open.insert(
+                if let Some(OpenFile {
+                    body: FileBody::Page(old),
+                    ..
+                }) = self.files.open.insert(
                     panel_id.to_owned(),
                     OpenFile::new(path.to_owned(), opened, FileBody::Opaque { note }),
-                );
+                ) {
+                    crate::web_panels::close_local_pages(&old.real, cx);
+                }
                 cx.notify();
                 return;
             }
         };
-        let real_text = real.to_string_lossy().into_owned();
-        if live {
-            // The card's Run already checked it for scripts; still auto-sync it
-            // for a web link when the experiment is on.
-            let page = LocalPage {
-                real: real_text,
-                scan: Some((false, String::new())),
-                live: true,
-                publication: Publication::Syncing {
-                    url: None,
-                    visibility: Visibility::Private,
-                },
-                data: Default::default(),
-            };
-            self.files.open.insert(
+        if live
+            && std::fs::metadata(&real).is_ok_and(|m| m.len() > crate::live_pages::MAX_PAGE_BYTES)
+        {
+            let note = "This page is over 10 MB, so it doesn't run here.".to_owned();
+            if let Some(OpenFile {
+                body: FileBody::Page(old),
+                ..
+            }) = self.files.open.insert(
                 panel_id.to_owned(),
-                OpenFile::new(path.to_owned(), opened, FileBody::Page(page)),
-            );
-            self.change_publication(panel_id, opened, PublishAction::Sync, cx);
+                OpenFile::new(path.to_owned(), opened, FileBody::Opaque { note }),
+            ) {
+                crate::web_panels::close_local_pages(&old.real, cx);
+            }
             cx.notify();
             return;
         }
+        let real_text = real.to_string_lossy().into_owned();
         let page = LocalPage {
             real: real_text,
             scan: None,
-            live: false,
+            live,
             publication: Publication::Syncing {
                 url: None,
                 visibility: Visibility::Private,
@@ -866,15 +1002,130 @@ impl SidePane {
                 else {
                     return;
                 };
-                if let FileBody::Page(page) = &mut open.body {
-                    page.scan = found;
-                    if page.scan.is_some() {
-                        pane.change_publication(&panel_id, opened, PublishAction::Sync, cx);
-                    } else {
-                        page.publication = Publication::Unavailable;
+                match found {
+                    Some(scan) => {
+                        if let FileBody::Page(page) = &mut open.body {
+                            page.scan = Some(scan);
+                            pane.change_publication(&panel_id, opened, PublishAction::Sync, cx);
+                        }
+                    }
+                    None => {
+                        open.body = FileBody::Opaque {
+                            note: "Threadbear couldn't read that page.".into(),
+                        };
+                        if panel_id == HOSTED_PAGE {
+                            cx.refresh_windows();
+                        }
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Re-checks an already-open local web page off the main thread; reloads
+    /// the view and web copy only when its bytes, path or eligibility changed.
+    fn refresh_local_page(
+        &mut self,
+        panel_id: &str,
+        path: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((expected_opened, old_real, old_scan)) =
+            self.files.open.get(panel_id).and_then(|open| {
+                let FileBody::Page(page) = &open.body else {
+                    return None;
+                };
+                // Initial scan is still in flight; it will load the fresh bytes.
+                page.scan.as_ref()?;
+                Some((open.opened, page.real.clone(), page.scan.clone()))
+            })
+        else {
+            return;
+        };
+        let (panel_id, path_owned) = (panel_id.to_owned(), path.to_owned());
+        cx.spawn(async move |this, cx| {
+            let path_for_bg = path_owned.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let real = threadbear_core::local_preview::decide_page(
+                        &path_for_bg,
+                        crate::open_gate::Origin::ThisMac,
+                    )?;
+                    if live
+                        && std::fs::metadata(&real)
+                            .is_ok_and(|m| m.len() > crate::live_pages::MAX_PAGE_BYTES)
+                    {
+                        return Err("This page is over 10 MB, so it doesn't run here.".into());
+                    }
+                    let real_text = real.to_string_lossy().into_owned();
+                    let found = threadbear_core::local_preview::scan(&real);
+                    Ok::<(String, Option<(bool, String)>), String>((real_text, found))
+                })
+                .await;
+            this.update(cx, |pane, cx| {
+                let still_same = pane.file_panels.get(&panel_id).is_some_and(|meta| {
+                    meta.opened == expected_opened && meta.path == path_owned && meta.live == live
+                });
+                if !still_same {
+                    return;
+                }
+                match outcome {
+                    Err(note) => {
+                        pane.files.open.insert(
+                            panel_id.clone(),
+                            OpenFile::new(
+                                path_owned.clone(),
+                                expected_opened,
+                                FileBody::Opaque { note },
+                            ),
+                        );
+                        crate::web_panels::close_local_pages(&old_real, cx);
+                        cx.notify();
+                    }
+                    Ok((new_real, new_scan)) => {
+                        if new_real == old_real && new_scan == old_scan {
+                            return;
+                        }
+                        pane.preview_opened += 1;
+                        let next_opened = pane.preview_opened;
+                        if let Some(meta) = pane.file_panels.get_mut(&panel_id) {
+                            meta.opened = next_opened;
+                        }
+                        if new_real != old_real {
+                            crate::web_panels::close_local_pages(&old_real, cx);
+                        }
+                        let Some(open) = pane.files.open.get_mut(&panel_id) else {
+                            return;
+                        };
+                        open.opened = next_opened;
+                        match new_scan {
+                            Some(scan) => {
+                                if let FileBody::Page(page) = &mut open.body {
+                                    page.real = new_real;
+                                    page.scan = Some(scan);
+                                    pane.change_publication(
+                                        &panel_id,
+                                        next_opened,
+                                        PublishAction::Sync,
+                                        cx,
+                                    );
+                                }
+                            }
+                            None => {
+                                crate::web_panels::close_local_pages(&old_real, cx);
+                                open.body = FileBody::Opaque {
+                                    note: "Threadbear couldn't read that page.".into(),
+                                };
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
             })
             .ok();
         })
@@ -1188,12 +1439,15 @@ impl SidePane {
         page: &LocalPage,
         thread_id: &str,
         opened: u64,
+        hosted_title: Option<&str>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         use crate::push_button::PushButton;
         let (url, visibility, error, copied, working, initial_sync) = match &page.publication {
-            Publication::Unavailable => return None,
+            Publication::Unavailable => {
+                return hosted_title.map(|title| hosted_page_header(title, None, None, p));
+            }
             Publication::Syncing { url, visibility } => {
                 (url.clone(), *visibility, None, false, true, url.is_none())
             }
@@ -1215,49 +1469,35 @@ impl SidePane {
             ),
         };
         if initial_sync {
+            let syncing = h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .items_center()
+                .child(Spinner::new().color(p.secondary).with_size(px(11.)))
+                .child(
+                    div()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(p.secondary)
+                        .child("Uploading web copy…"),
+                )
+                .into_any_element();
+            if let Some(title) = hosted_title {
+                return Some(hosted_page_header(title, Some(syncing), None, p));
+            }
             return Some(
                 h_flex()
                     .flex_none()
                     .w_full()
                     .px(px(10.))
                     .py(px(6.))
-                    .gap(px(6.))
                     .items_center()
-                    .child(Spinner::new().color(p.secondary).with_size(px(11.)))
-                    .child(
-                        div()
-                            .text_size(px(style::size::SMALL))
-                            .text_color(p.secondary)
-                            .child("Uploading web copy…"),
-                    )
+                    .child(syncing)
                     .into_any_element(),
             );
         }
         let mut row = h_flex().flex_wrap().gap(px(6.)).items_center();
         if let Some(open_link) = url {
-            let open_button = crate::highlights::tipped(
-                div()
-                    .id("hl-page-open-web")
-                    .flex_none()
-                    .h(px(26.))
-                    .px(px(11.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .bg(p.accent)
-                    .text_size(px(style::size::LABEL))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .text_color(gpui::white())
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .active(|s| s.opacity(0.8))
-                    .child(icons::symbol("arrow.up.right").with_size(px(12.)))
-                    .child("Open on web"),
-                "Open this page on the web",
-            )
-            .on_click(move |_, _, cx| open_web(&open_link, cx));
+            let open_button = open_web_button(open_link, p);
             row = row
                 .child(open_button)
                 .child(self.artifact_visibility_menu(thread_id, opened, visibility, working, cx));
@@ -1329,6 +1569,14 @@ impl SidePane {
                 ),
             );
         }
+        if let Some(title) = hosted_title {
+            return Some(hosted_page_header(
+                title,
+                Some(row.into_any_element()),
+                error,
+                p,
+            ));
+        }
         Some(
             v_flex()
                 .flex_none()
@@ -1398,7 +1646,7 @@ impl SidePane {
     /// The bar over a page with scripts when Chromium isn't sandboxed in this
     /// copy (`!web_runtime::pages_may_run`): says why its scripts aren't
     /// running yet.
-    fn scripts_bar(&self, p: Palette) -> AnyElement {
+    pub(crate) fn scripts_bar(&self, p: Palette) -> AnyElement {
         use threadbear_core::local_preview::words;
         v_flex()
             .flex_none()
@@ -1743,10 +1991,24 @@ impl SidePane {
                 Some(format) => {
                     // encoded: the file's own bytes; drawn through the picture budget.
                     let image = Arc::new(Image::from_bytes(format, read.data));
+                    let size = crate::fit_picture::size_of(image.bytes())
+                        .or_else(|| picture_size(image.bytes()));
+                    // Keep the zoom with this read. A new file starts fitted
+                    // and replacing the body releases the old picture.
+                    let picture = cx.new(|cx| {
+                        let mut view = crate::zoom_picture::ZoomPicture::new(true, true, cx);
+                        view.show(
+                            path,
+                            crate::fit_picture::file_bytes_source(image.clone()),
+                            size,
+                            "Couldn't show this picture.",
+                        );
+                        view
+                    });
                     FileBody::Picture {
-                        size: crate::fit_picture::size_of(image.bytes())
-                            .or_else(|| picture_size(image.bytes())),
                         image,
+                        size,
+                        picture,
                     }
                 }
                 None if !whole => FileBody::Opaque {
@@ -1789,12 +2051,35 @@ impl SidePane {
             (
                 FileBody::Text { text, language, .. },
                 Some(FileBody::Text {
-                    editor, text: was, ..
+                    editor,
+                    patch,
+                    text: was,
+                    ..
                 }),
-            ) if text == *was => FileBody::Text {
-                editor: editor.clone(),
+            ) if text == *was
+                && read.truncated == previous.as_ref().is_some_and(|f| f.truncated) =>
+            {
+                FileBody::Text {
+                    editor: editor.clone(),
+                    patch: patch.clone(),
+                    text,
+                    language,
+                }
+            }
+            // Parse only after checking for unchanged text. Reuse the old
+            // scroll position, file folds and Find target on a no-op reload.
+            (
+                FileBody::Text {
+                    text,
+                    language: Some("diff"),
+                    ..
+                },
+                _,
+            ) if !read.truncated => FileBody::Text {
+                patch: PatchPreview::parse(&text, cx),
+                editor: None,
                 text,
-                language,
+                language: Some("diff"),
             },
             // New words on the same page: read again where it was.
             (FileBody::Markdown { text, doc: fresh }, Some(FileBody::Markdown { doc, .. })) => {
@@ -1921,6 +2206,7 @@ impl SidePane {
         let language = core::code_language(path).filter(|_| text.len() < HIGHLIGHT_LIMIT);
         // The editor is made at the next frame, with a window (render_file).
         FileBody::Text {
+            patch: None,
             editor: None,
             text,
             language,
@@ -2009,22 +2295,26 @@ impl SidePane {
         row
     }
 
-    /// `MarkdownViewMenu`: Preview or Markdown, the pick remembered for the
-    /// next Markdown file, drawn in BearDock's bar for `panel_id`.
-    pub(crate) fn markdown_menu_for(
+    /// The file tab's view menu. A patch always starts in Unified, independent
+    /// of the preference for Markdown pages.
+    fn file_view_menu_for(
         &self,
         panel_id: &str,
         editing: bool,
         p: Palette,
-        cx: &App,
         side: WeakEntity<SidePane>,
     ) -> AnyElement {
-        let _ = cx;
-        let showing = if editing {
-            MarkdownView::Markdown
+        let views = if self
+            .files
+            .open
+            .get(panel_id)
+            .is_some_and(OpenFile::has_patch)
+        {
+            [FileView::Unified, FileView::Raw]
         } else {
-            MarkdownView::Preview
+            MarkdownView::ALL.map(FileView::Markdown)
         };
+        let showing = views[usize::from(editing)];
         let tip = showing.tip();
         let panel_key = panel_id.to_owned();
         if crate::popup_host::supported() {
@@ -2059,7 +2349,7 @@ impl SidePane {
                         window,
                         cx,
                         move |mut menu: PopupMenu, _, _| {
-                            for view in MarkdownView::ALL {
+                            for view in views {
                                 let (side, panel_key) = (side.clone(), panel_key.clone());
                                 let item = PopupMenuItem::new(view.title())
                                     .checked(view == showing)
@@ -2070,7 +2360,7 @@ impl SidePane {
                                             let _ =
                                                 owner_handle.update(cx, |_, owner_window, cx| {
                                                     side.update(cx, |this, cx| {
-                                                        this.pick_markdown_view_for(
+                                                        this.pick_file_view_for(
                                                             &panel_key,
                                                             view,
                                                             owner_window,
@@ -2104,14 +2394,14 @@ impl SidePane {
         )
         .dropdown_menu(move |menu: PopupMenu, _, _| {
             let mut menu = menu;
-            for view in MarkdownView::ALL {
+            for view in views {
                 let (side, panel_key) = (side.clone(), panel_key.clone());
                 let item = PopupMenuItem::new(view.title())
                     .checked(view == showing)
                     .icon(icons::symbol(view.symbol()))
                     .on_click(move |_, window, cx| {
                         side.update(cx, |this, cx| {
-                            this.pick_markdown_view_for(&panel_key, view, window, cx)
+                            this.pick_file_view_for(&panel_key, view, window, cx)
                         })
                         .ok();
                     });
@@ -2122,18 +2412,22 @@ impl SidePane {
         holder.child(menu).into_any_element()
     }
 
-    /// A pick from the Markdown menu: this file panel shows that way, and so
-    /// does the next Markdown file opened (`MarkdownView.current`).
-    pub(crate) fn pick_markdown_view_for(
+    fn pick_file_view_for(
         &mut self,
         panel_id: &str,
-        view: MarkdownView,
+        view: FileView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.files.prefs.markdown_view = view;
-        crate::files_store::save(&self.files.prefs);
-        self.set_file_panel_editing(panel_id, view == MarkdownView::Markdown, window, cx);
+        if let FileView::Markdown(preference) = view {
+            self.files.prefs.markdown_view = preference;
+            crate::files_store::save(&self.files.prefs);
+        }
+        let raw = matches!(
+            view,
+            FileView::Raw | FileView::Markdown(MarkdownView::Markdown)
+        );
+        self.set_file_panel_editing(panel_id, raw, window, cx);
     }
 
     /// The pencil or Done, from BearDock's bar, where there's no window to
@@ -2208,13 +2502,78 @@ impl SidePane {
                 self.reread_file(panel_id, cx);
             }
         }
-        self.ensure_edit_for(panel_id, window, cx);
+        self.prepare_file_editors(panel_id, window, cx);
         // The find bar stays, searching what shows now.
         if had_find {
             self.find_changed(panel_id, cx);
         }
         cx.refresh_windows();
         cx.notify();
+    }
+
+    // Set up the visible search target before carrying an open Find bar
+    // between Unified and Raw. Remote raw text stays in a read-only editor.
+    fn prepare_file_editors(
+        &mut self,
+        panel_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.file_panels.get(panel_id) else {
+            return;
+        };
+        let editing = meta.editing
+            && self
+                .files
+                .open
+                .get(panel_id)
+                .is_none_or(|open| !open.shared_preview);
+        let path = &meta.path;
+        let mut made_editor = false;
+        if let Some(open) = self
+            .files
+            .open
+            .get_mut(panel_id)
+            .filter(|f| f.path == *path)
+        {
+            if let FileBody::Text {
+                editor,
+                text,
+                language,
+                patch,
+            } = &mut open.body
+            {
+                if patch.is_some() && !editing {
+                    *editor = None;
+                } else if editor.is_none() && (patch.is_none() || meta.remote) {
+                    let (value, language) = (text.to_string(), *language);
+                    let made = cx.new(|cx| {
+                        // Reading: line numbers, so a line an agent names can
+                        // be found, but no folds or guides, and ⌘F left to
+                        // the pane's own find bar.
+                        let state = EditorState::new(window, cx)
+                            .soft_wrap(true)
+                            .line_number(true)
+                            .folding(false)
+                            .indent_guides(false)
+                            .searchable(false);
+                        match language {
+                            Some(language) => state.language(language),
+                            None => state,
+                        }
+                    });
+                    made.update(cx, |state, cx| state.set_value(value, window, cx));
+                    *editor = Some(made);
+                    made_editor = true;
+                }
+            }
+        }
+        if made_editor {
+            self.refresh_file_review_marks(panel_id, cx);
+        }
+        if editing {
+            self.ensure_edit_for(panel_id, window, cx);
+        }
     }
 
     /// The file's own text for a panel that's showing it, made once there's
@@ -2390,49 +2749,7 @@ impl SidePane {
                 .get(panel_id)
                 .is_none_or(|open| !open.shared_preview);
         let lines = meta.lines.map(|l| (l, meta.opened));
-        // A file's text that's waiting for its editor gets one now.
-        let mut made_editor = false;
-        if let Some(open) = self
-            .files
-            .open
-            .get_mut(panel_id)
-            .filter(|f| f.path == *path)
-        {
-            if let FileBody::Text {
-                editor,
-                text,
-                language,
-            } = &mut open.body
-            {
-                if editor.is_none() {
-                    let (value, language) = (text.to_string(), *language);
-                    let made = cx.new(|cx| {
-                        // Reading: line numbers, so a line an agent names can
-                        // be found, but no folds or guides, and ⌘F left to
-                        // the pane's own find bar.
-                        let state = EditorState::new(window, cx)
-                            .soft_wrap(true)
-                            .line_number(true)
-                            .folding(false)
-                            .indent_guides(false)
-                            .searchable(false);
-                        match language {
-                            Some(language) => state.language(language),
-                            None => state,
-                        }
-                    });
-                    made.update(cx, |state, cx| state.set_value(value, window, cx));
-                    *editor = Some(made);
-                    made_editor = true;
-                }
-            }
-        }
-        if made_editor {
-            self.refresh_file_review_marks(panel_id, cx);
-        }
-        if editing {
-            self.ensure_edit_for(panel_id, window, cx);
-        }
+        self.prepare_file_editors(panel_id, window, cx);
         self.show_lines(panel_id, path, lines, window, cx);
         self.files.window = Some(window.window_handle());
         let focus = self
@@ -2512,7 +2829,8 @@ impl SidePane {
             FileBody::Page(page) => {
                 let page = page.clone();
                 let bar = page.cant_run().then(|| self.scripts_bar(p));
-                let publish = self.publish_bar(&page, &panel_key, open.opened, p, cx);
+                let hosted_title = (panel_id == HOSTED_PAGE).then_some(meta.title.as_str());
+                let publish = self.publish_bar(&page, &panel_key, open.opened, hosted_title, p, cx);
                 // Until the scan's back nothing's made, so a page with scripts
                 // loads once with them already on.
                 let body = if page.scan.is_none() {
@@ -2551,18 +2869,15 @@ impl SidePane {
                         .app
                         .upgrade()
                         .is_some_and(|app| app.read(cx).main_window == window.window_handle());
-                    if page.live {
-                        crate::live_pages::pane_view(&page.real, main, window, cx)
-                    } else {
-                        crate::web_panels::local_page(
-                            &page.real,
-                            page.scripts_for(),
-                            open.opened,
-                            main,
-                            window,
-                            cx,
-                        )
-                    }
+                    crate::web_panels::local_page(
+                        &page.real,
+                        page.scripts_for(),
+                        page.live_digest(),
+                        open.opened,
+                        main,
+                        window,
+                        cx,
+                    )
                 };
                 v_flex()
                     .id("hl-page")
@@ -2614,8 +2929,7 @@ impl SidePane {
                     Err(why) => pane_note(&why, p).into_any_element(),
                 }
             }
-            FileBody::Picture { image, .. } => {
-                let source = crate::fit_picture::file_bytes_source(image.clone());
+            FileBody::Picture { picture, .. } => {
                 let (path2, menu_owner, entity) =
                     (path.to_owned(), panel_key.clone(), cx.entity().downgrade());
                 // Dragged, it's the file itself, from this Mac's own threads
@@ -2638,19 +2952,9 @@ impl SidePane {
                             })
                             .ok();
                     })
-                    // An id, which GPUI only plays a GIF's frames with (its
-                    // frame and timing are kept under it). Mike, 19 Nov: "GIFs
-                    // don't play in Threadbear".
-                    .child(
-                        img(source)
-                            .id(SharedString::from(format!("hl-picture-{path}")))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain)
-                            // Over the picture budget, or refused as it's decoded.
-                            .with_fallback(move || {
-                                pane_note("Couldn't show this picture.", p).into_any_element()
-                            }),
-                    )
+                    // An id inside, which GPUI only plays a GIF's frames with.
+                    // Mike, 19 Nov: "GIFs don't play in Threadbear".
+                    .child(picture.clone())
                     // Found by scripts, for a drag from it.
                     .test_support()
                     .into_any_element()
@@ -2698,6 +3002,9 @@ impl SidePane {
                     .size_full()
                     .into_any_element()
             }
+            FileBody::Text {
+                patch: Some(patch), ..
+            } if !editing => patch.render_patch(open.find.as_ref().map(|bar| &bar.finder), cx),
             FileBody::Text {
                 editor: Some(editor),
                 ..
@@ -2752,7 +3059,13 @@ impl SidePane {
             }));
         let review = self.file_review_bar(&meta, cx);
         let find = self.render_find_bar(&panel_key, cx);
-        let path_bar = self.file_path_bar(&panel_key, path, meta.remote, p, window, cx);
+        // The Live pages page's viewer is no dock panel: a folder in its
+        // path bar would have nowhere to open.
+        let path_bar = if panel_id == HOSTED_PAGE {
+            None
+        } else {
+            self.file_path_bar(&panel_key, path, meta.remote, p, window, cx)
+        };
         let column = v_flex()
             .size_full()
             .when_some(cut, |s, c| s.child(c))
@@ -3240,6 +3553,12 @@ impl SidePane {
                     json!(text.chars().take(4000).collect::<String>()),
                 );
             }
+            FileBody::Text {
+                patch: Some(patch), ..
+            } if !meta.editing => {
+                pane.insert("previewKind".into(), json!("patch"));
+                pane.insert("previewText".into(), json!(patch.visible_text(cx)));
+            }
             FileBody::Text { text, language, .. } => {
                 pane.insert(
                     "previewKind".into(),
@@ -3265,7 +3584,7 @@ pub(crate) struct FilePanelView {
 }
 
 impl FilePanelView {
-    fn new(side: Entity<SidePane>, panel_id: String, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(side: Entity<SidePane>, panel_id: String, cx: &mut Context<Self>) -> Self {
         let watch = cx.observe(&side, |_, _, cx| cx.notify());
         FilePanelView {
             side,
@@ -3312,12 +3631,45 @@ pub(crate) fn is_iwork_package(path: &str) -> bool {
 
 impl Threadbear {
     /// Opens a file or folder path as a normal dock panel beside Highlights
-    /// (or `preferred_section` when opened from `Files`).
+    /// (or `preferred_section` when opened from `Files`), as the user opening
+    /// it from a thread: an HTML page not already open there is counted on
+    /// the Live pages list (live_pages_list.rs, `record_page_open`).
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors the open options (title, lines, live, preferred section, thread)"
     )]
     pub(crate) fn open_preview_panel(
+        &mut self,
+        path: &str,
+        title: Option<String>,
+        lines: Option<(usize, usize)>,
+        live: bool,
+        preferred_section: Option<&str>,
+        thread: &ThreadSummary,
+        cx: &mut Context<Self>,
+    ) {
+        // Not one open already (brought forward, or read again), nor another
+        // Mac's file.
+        let open_already = self
+            .dock
+            .read(cx)
+            .layout()
+            .contains(&core::file_panel(path));
+        if !open_already && !thread.is_remote() {
+            self.record_page_open(path, Some(&thread.id));
+        }
+        self.show_preview_panel(path, title, lines, live, preferred_section, thread, cx);
+    }
+
+    /// `open_preview_panel` without the count: a panel put back at launch, a
+    /// file an agent showed, and a page picked from the Live pages list or a
+    /// project's Live pages panel (browsing the list mustn't make a page
+    /// opened once look returned to).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the open options (title, lines, live, preferred section, thread)"
+    )]
+    pub(crate) fn show_preview_panel(
         &mut self,
         path: &str,
         title: Option<String>,
@@ -3633,7 +3985,7 @@ impl Threadbear {
                 self.open_folder_panel(&open.path, Some(open.title), None, &thread, cx);
                 restored_ids.push(core::folder_panel(&open.path));
             } else {
-                self.open_preview_panel(
+                self.show_preview_panel(
                     &open.path,
                     Some(open.title),
                     None,
@@ -3709,12 +4061,18 @@ impl Threadbear {
             )
         };
         let mut row = h_flex().flex_none().items_center().pr(px(4.));
-        if offers_text {
-            if core::is_markdown(&path) {
+        let patch = side
+            .read(cx)
+            .files
+            .open
+            .get(panel)
+            .is_some_and(OpenFile::has_patch);
+        if offers_text || patch {
+            if core::is_markdown(&path) || patch {
                 let weak_side = side.downgrade();
                 let menu = side
                     .read(cx)
-                    .markdown_menu_for(panel, editing, p, cx, weak_side);
+                    .file_view_menu_for(panel, editing, p, weak_side);
                 row = row.child(menu);
             } else {
                 let (symbol, tip) = if editing {
@@ -4201,7 +4559,7 @@ pub(crate) fn preview_command(
             return Err("no Markdown file is open in the pane".into());
         }
         side.update(cx, |pane, cx| {
-            pane.pick_markdown_view_for(&id, view, window, cx)
+            pane.pick_file_view_for(&id, FileView::Markdown(view), window, cx)
         });
     } else if cmd["close"].as_bool() == Some(true) {
         if let Some(panel) = active_panel(side, cx) {
@@ -4282,6 +4640,75 @@ pub(crate) fn preview_command(
         })
         .unwrap_or_else(|| "no preview".to_owned());
     Ok(json!(format!("ok {shown}")))
+}
+
+pub(crate) fn open_web_button(open_link: String, p: Palette) -> AnyElement {
+    crate::highlights::tipped(
+        div()
+            .id("hl-page-open-web")
+            .flex_none()
+            .h(px(26.))
+            .px(px(11.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .bg(p.accent)
+            .text_size(px(style::size::LABEL))
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .text_color(gpui::white())
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .active(|s| s.opacity(0.8))
+            .child(icons::symbol("arrow.up.right").with_size(px(12.)))
+            .child("Open on web"),
+        "Open this page on the web",
+    )
+    .on_click(move |_, _, cx| open_web(&open_link, cx))
+    .into_any_element()
+}
+
+/// The top bar when an HTML page is shown in the Live pages page's main area
+/// (`HOSTED_PAGE`): its title on the left, the publish/data controls on the right.
+pub(crate) fn hosted_page_header(
+    title: &str,
+    controls: Option<AnyElement>,
+    error: Option<String>,
+    p: Palette,
+) -> AnyElement {
+    v_flex()
+        .flex_none()
+        .w_full()
+        .px(px(14.))
+        .py(px(8.))
+        .gap(px(4.))
+        .border_b_1()
+        .border_color(p.hairline)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(style::size::CARD_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child(title.to_owned()),
+                )
+                .children(controls),
+        )
+        .children(error.map(|message| {
+            div()
+                .text_size(px(style::size::SMALL))
+                .text_color(p.secondary)
+                .child(message)
+        }))
+        .into_any_element()
 }
 
 /// The Files panel has no preview stored: its section shows the thread's folder.

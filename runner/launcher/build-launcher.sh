@@ -27,10 +27,14 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="Threadbear Runner"
 BUNDLE_ID="com.mikerosoft.threadbear.runner"
 ICON_SOURCE="$HERE/../../shared/icons/threadbear.png"
+# Icon version 2, the green bear (11 Dec 2026). Bump it when
+# shared/icons/threadbear.png changes: this file's bytes are in the sources
+# hash, so the next update rebuilds the app with the new icon. The icon
+# file itself isn't hashed, as a release and the updater's copy of runner/
+# don't carry shared/.
 
 # Everything that goes into the app: a change to any of these means a
-# rebuild. The icon isn't in it on purpose (a new icon isn't worth
-# resigning the app for; the next source change picks it up).
+# rebuild (the icon through its version above).
 sources_hash() {
   cat "$HERE/main.swift" "$HERE/Info.plist" "$HERE/build-launcher.sh" | shasum -a 256 | cut -d' ' -f1
 }

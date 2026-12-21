@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Behaviour specs for Threadbear's desktop app: .feature files run against the GPUI app on the Mac, Windows and Linux.",
   "scripts": {
-    "check": "node verify-pairing.mjs && cucumber-js --dry-run --format summary",
+    "check": "node verify-pairing.mjs && node check-steps.mjs",
     "test": "cucumber-js",
     "typecheck": "tsc --noEmit -p ."
   },

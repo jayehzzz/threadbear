@@ -109,8 +109,11 @@ object SlashPalette {
      * What the palette offers partway through a message: skills the agent can
      * run when it reads one named there. A CLI's own commands, and skills that
      * only run as the start of a message, do nothing there (claude -p, 9 Nov 2026).
+     * And `/council`, the one command of Threadbear's that does something there:
+     * the agent reads it and asks the council itself (ask_council).
      */
-    fun midMessage(commands: List<SlashCommand>): List<SlashCommand> = commands.filter { it.isSkill && it.userOnly != true }
+    fun midMessage(commands: List<SlashCommand>): List<SlashCommand> =
+        commands.filter { (it.isSkill && it.userOnly != true) || (it.isThreadbear && it.name == "council") }
 
     /**
      * The command being typed, without its slash, while the message is only

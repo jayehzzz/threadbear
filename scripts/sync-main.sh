@@ -42,7 +42,11 @@ if [ "${THREADBEAR_SYNC_LOCKED:-}" != 1 ]; then
   fi
   if git -C "$MAIN" merge-base --is-ancestor "$there" "$here"; then
     # Refused if GitHub moved meanwhile; then it goes the long way, below.
-    if git -C "$MAIN" push -q origin "$here:refs/heads/main"; then
+    # THREADBEAR_PUSH_MAIN=1, here and at the two pushes further down: the
+    # repo's pre-push hook refuses a push of main made by hand
+    # (scripts/git-hooks/pre-push), and this one is the landing's own. It
+    # pushes only this Mac's main, which only tb land and this script move.
+    if THREADBEAR_PUSH_MAIN=1 git -C "$MAIN" push -q origin "$here:refs/heads/main"; then
       echo "Pushed main to GitHub ($(git -C "$MAIN" rev-list --count "$there..$here") commits)."
       exit 0
     fi
@@ -119,13 +123,17 @@ if [ "$here" = "$there" ]; then
   exit 0
 fi
 if git merge-base --is-ancestor main origin/main; then
-  git merge -q --ff-only origin/main
+  # THREADBEAR_MOVE_MAIN=1, here and at the reset further down: the repo's
+  # reference-transaction hook refuses an agent moving main by hand
+  # (scripts/git-hooks/reference-transaction), and this is GitHub's main
+  # coming in, under the landing lock.
+  THREADBEAR_MOVE_MAIN=1 git merge -q --ff-only origin/main
   echo "main fast-forwarded to GitHub's ($(git log --oneline "$here..main" | wc -l | tr -d ' ') commits)."
   refresh_installs
   exit 0
 fi
 if git merge-base --is-ancestor origin/main main; then
-  git push -q origin main:main
+  THREADBEAR_PUSH_MAIN=1 git push -q origin main:main
   echo "Pushed main to GitHub ($(git log --oneline "$there..main" | wc -l | tr -d ' ') commits)."
   exit 0
 fi
@@ -198,9 +206,9 @@ done
 [ "$(git rev-parse main)" = "$here" ] || die "main moved while this ran; nothing synced."
 # reset --keep keeps unstaged changes but not what's staged: refuse those.
 git diff --cached --quiet || die "$MAIN has staged changes, which moving main would unstage; commit or unstage them. Nothing synced."
-git reset -q --keep "$new" || die "main's checkout has changes in files this would change; nothing synced."
+THREADBEAR_MOVE_MAIN=1 git reset -q --keep "$new" || die "main's checkout has changes in files this would change; nothing synced."
 [ "$(git rev-parse main)" = "$new" ] && [ "$(git reflog -1 --format=%H refs/heads/main)" = "$new" ] &&
   [ "$(git symbolic-ref -q HEAD || true)" = refs/heads/main ] || die "main didn't end up at the checked $new; look at git reflog in $MAIN. Not pushed."
 refresh_installs
-git push -q origin main:main
+THREADBEAR_PUSH_MAIN=1 git push -q origin main:main
 echo "main is now GitHub's with this Mac's $(git log --oneline "$there..main" | wc -l | tr -d ' ') commits on top, checked and pushed."

@@ -311,3 +311,35 @@ export function hookTrust(hooks: MainHook[], mainDir: string, loginDir: string):
   }
   return Object.keys(state).length ? { 'hooks.state': state } : {};
 }
+
+// A plugin's own CODEX_HOME holding a second copy of the login. An old Codex
+// Security plugin made <home>/state/plugins/codex-security/codex-home with
+// auth.json hard-linked or copied from the login's (in ~/.codex on 10 Nov
+// 2026 and in codex-1 on 30 Nov). A refresh token works once: when either
+// copy refreshes, the other is left holding a used one, and Codex 0.178+
+// won't save over a hard-linked file at all. ~/.codex got "refresh token was
+// already used" on 30 Nov and couldn't save a sign-in on 17 Dec. Today's
+// plugin doesn't use that file, so any such name is removed (the login's own
+// auth.json keeps its data). Only names are looked at, never the contents.
+export function dropPluginLoginCopies(home: string): string[] {
+  const removed: string[] = [];
+  const plugins = path.join(home, 'state', 'plugins');
+  let names: string[];
+  try {
+    names = fs.readdirSync(plugins);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    const copy = path.join(plugins, name, 'codex-home', 'auth.json');
+    const st = fs.lstatSync(copy, { throwIfNoEntry: false });
+    if (!st || st.isDirectory()) continue;
+    try {
+      fs.unlinkSync(copy);
+      removed.push(copy);
+    } catch {
+      // Gone already (another process), or not ours to remove: left.
+    }
+  }
+  return removed;
+}

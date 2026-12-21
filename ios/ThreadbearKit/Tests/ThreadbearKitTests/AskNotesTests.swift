@@ -11,13 +11,12 @@ struct AskNotesTests {
         let ask = try JSONDecoder().decode(PhoneAsk.self, from: Data(json.utf8))
         #expect(ask.note(0) == "One thread that moves")
         #expect(ask.note(1) == "The old one is archived")
-        #expect(ask.hasNotes)
     }
 
     @Test func notesThatDontLineUpOrAreBlankAreNone() {
-        #expect(!PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["only one"]).hasNotes)
+        #expect(PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["only one"]).note(0) == nil)
         #expect(PhoneAsk(action: "x", options: ["A", "B"], optionNotes: ["", " "]).note(0) == nil)
-        #expect(!PhoneAsk(action: "x", reply: "done", optionNotes: ["a"]).hasNotes, "a reply-only ask has no options to note")
-        #expect(!PhoneAsk(action: "x", options: ["A"]).hasNotes)
+        #expect(PhoneAsk(action: "x", reply: "done", optionNotes: ["a"]).note(0) == nil, "a reply-only ask has no options to note")
+        #expect(PhoneAsk(action: "x", options: ["A"]).note(0) == nil)
     }
 }

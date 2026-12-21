@@ -8,7 +8,20 @@ import type { ImageRef } from './protocol.ts';
 
 export type MessagePart = { text: string } | { image: ImageRef };
 
-const MARKER = /\[Picture (\d{1,3})\]/g;
+// Match absolute paths first so a filename like "logo [Picture 1].svg"
+// stays intact, even if its own preview failed. See desktop/core/src/chips.rs.
+const PATH_OR_MARKER = /`(?:\/|~\/|[a-zA-Z]:[\\/]|\\\\)[^`\n]*`|\[Picture (\d{1,3})\]/g;
+
+function* markers(text: string) {
+  for (const match of text.matchAll(PATH_OR_MARKER)) {
+    if (match[1] !== undefined) yield match;
+  }
+}
+
+// Carry file paths through unchanged when a retry or a review renumbers pictures.
+export function rewritePictureMarkers(text: string, rewrite: (marker: string, digits: string) => string): string {
+  return text.replace(PATH_OR_MARKER, (match, digits) => digits === undefined ? match : rewrite(match, digits));
+}
 
 export function placePictures(text: string, images: ImageRef[]): MessagePart[] {
   const cuts = pictureCuts(text, images.length);
@@ -33,7 +46,7 @@ export function placePictures(text: string, images: ImageRef[]): MessagePart[] {
 function pictureCuts(text: string, count: number): { at: number; index: number }[] {
   const placed = new Set<number>();
   const cuts: { at: number; index: number }[] = [];
-  for (const m of text.matchAll(MARKER)) {
+  for (const m of markers(text)) {
     const index = Number(m[1]) - 1;
     if (index < 0 || index >= count || placed.has(index)) continue;
     placed.add(index);
@@ -68,7 +81,7 @@ export function picturesSaid(text: string): { count: number; words: string } {
   const line = COUNT_LINE.exec(text);
   const unplaced = line ? Number(line[1] ?? 1) : 0;
   const words = line ? text.slice(0, line.index) : text;
-  const named = [...new Set([...words.matchAll(MARKER)].map((m) => Number(m[1])))];
+  const named = [...new Set([...markers(words)].map((m) => Number(m[1])))];
   for (let count = unplaced + named.length; count > unplaced; count--) {
     if (unplaced + named.filter((n) => n >= 1 && n <= count).length === count) return { count, words };
   }

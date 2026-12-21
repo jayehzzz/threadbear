@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { tmpDir } from '../helpers/tmp.ts';
-import { readInstance, stateRoot, validInstance } from '../../../desktop/scripts/dev-app.ts';
+import { CHECKOUT, readInstance, since, stateRoot, validInstance } from '../../../desktop/scripts/dev-app.ts';
 
 const DEV_APP = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scripts', 'dev-app.sh');
 const POSIX = process.platform !== 'win32';
@@ -65,6 +65,36 @@ test('an instance is the folder it was read from, with the fields start writes',
   assert.ok(!validInstance(null, 'g1'));
   assert.equal(readInstance('../x'), null);
   assert.equal(readInstance('a/b'), null);
+});
+
+test('instance lookup keeps the exact directory across relaunch and rejects a stale app PID', { skip: !POSIX }, () => {
+  const tmp = fs.realpathSync(tmpDir('gpui-state-instance-'));
+  const dir = path.join(stateRoot(tmp), 'film');
+  fs.mkdirSync(dir, { mode: 0o700 });
+  const file = path.join(dir, 'instance.json');
+  const instance = { ...forged('film'), checkout: CHECKOUT, supervisor: process.pid, supervisorSince: since(process.pid) };
+  fs.writeFileSync(file, JSON.stringify(instance));
+  // The supervisor stays put through a relaunch, even while app.json changes.
+  const live = status(tmp, 'instance-dir', '--id', 'film');
+  assert.equal(live.status, 0, live.out);
+  assert.equal(live.out.trim(), dir);
+  const appFile = path.join(dir, 'app.json');
+  fs.writeFileSync(appFile, JSON.stringify({ app: process.pid, appSince: 'different process' }));
+  const staleApp = status(tmp, 'instance-pid', '--id', 'film');
+  assert.notEqual(staleApp.status, 0, staleApp.out);
+  assert.match(staleApp.out, /no live app for film/);
+  fs.writeFileSync(appFile, JSON.stringify({ app: process.pid, appSince: since(process.pid) }));
+  const liveApp = status(tmp, 'instance-pid', '--id', 'film');
+  assert.equal(liveApp.status, 0, liveApp.out);
+  assert.equal(liveApp.out.trim(), String(process.pid));
+  fs.writeFileSync(file, JSON.stringify({ ...instance, checkout: '/elsewhere' }));
+  const foreign = status(tmp, 'instance-dir', '--id', 'film');
+  assert.notEqual(foreign.status, 0, foreign.out);
+  assert.match(foreign.out, /no running instance film in this checkout/);
+  fs.writeFileSync(file, JSON.stringify({ ...instance, supervisorSince: 'already stopped' }));
+  const stopped = status(tmp, 'instance-dir', '--id', 'film');
+  assert.notEqual(stopped.status, 0, stopped.out);
+  assert.match(stopped.out, /no running instance film in this checkout/);
 });
 
 test('on a TMPDIR anyone can write to, the folder has the uid in its name and is refused unless it is ours alone', { skip: !POSIX }, () => {

@@ -2108,7 +2108,7 @@ fn header_fill(recipe: &Recipe, radius: f32) -> AnyElement {
         Some(path) => fill
             .overflow_hidden()
             .child(
-                img(crate::fit_picture::icon_source(path))
+                img(crate::fit_picture::icon_source(path, None))
                     .size_full()
                     .object_fit(ObjectFit::Cover),
             )

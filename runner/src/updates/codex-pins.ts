@@ -1,6 +1,6 @@
 // Approved-main trust anchors, independently copied from OpenAI's GitHub
-// release asset digests, never from npm metadata. New versions require a
-// reviewed repository update. Sources: https://github.com/openai/codex/releases
+// release asset digests, never from npm metadata. New stable versions use
+// signed npm provenance (codex-provenance.ts). These pins also work offline. Sources: https://github.com/openai/codex/releases
 export const CODEX_PINS: Record<string, Record<string, string>> = {
   "0.177.4": {
     "launcher": "875d72c9480526b60ddbce70c969fef8c6c81dbc890b9d23483bdb8ca96ffa41",
@@ -10,6 +10,15 @@ export const CODEX_PINS: Record<string, Record<string, string>> = {
     "linux-x64": "59e1a39c26fefa79dc757aaaa0bdcb5416d68b0cb27f0f810b63f653c3709182",
     "win32-arm64": "fcfff83753a886b7b067bff3ef9d7ce7d93e48060bf411c9266d1731eb5b9aa6",
     "win32-x64": "1974a4c0f4d21b92f01a957c4f98b638abf82c98232c66830743048e4dcbffb1"
+  },
+  "0.177.3": {
+    "launcher": "3bcbeb5c8384cd6bce9f1c1e77bab745622eea9aa089940e05cb371f3092618c",
+    "darwin-arm64": "36c1be20358cb69de2152265ebede052e9fc5cc0160f26a739d429e87cebe357",
+    "darwin-x64": "6b2129bbbca3acd3cc297a2d882c6a011cc4b10666331afa5bff750108d5c8ef",
+    "linux-arm64": "b0e25a0111b6302ede307ce9736daa7623c88cfe174dab345d0a94f6840a91dd",
+    "linux-x64": "1f073be2c74e5e2377e7e0590ba428b1638f38e22939bc1796f8d9040187c008",
+    "win32-arm64": "ba9d34945cb789b52f072f93cdfb8bdd0a6e7c505be16ac262eab658e59dd407",
+    "win32-x64": "f519573db75b9a5174d8e28339e7a5d523c663ab5d66b1fdaee822092324dcc3"
   },
   "0.172.0": {
     "launcher": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",

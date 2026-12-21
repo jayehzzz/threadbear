@@ -236,6 +236,21 @@ pub struct RunnerSettings {
     /// true): a strong model archives finished threads you didn't need to see.
     /// None from a runner from before it, and Settings then hides the switch.
     pub quiet_inbox: Option<bool>,
+    /// A pull request a thread opens is watched for it, as if its auto-fix
+    /// wand had been clicked (runner.json `prAutoFix`, on unless false). None
+    /// from a runner from before it, and Settings then hides the switch.
+    pub pr_auto_fix: Option<bool>,
+    /// Where that happens beyond your own repos, and where it never does
+    /// (runner.json `prAutoFixAlso` and `prAutoFixNever`): owners, repos or
+    /// `*`. None from a runner from before them, and Settings then shows no
+    /// boxes.
+    pub pr_auto_fix_also: Option<Vec<String>>,
+    pub pr_auto_fix_never: Option<Vec<String>>,
+    /// An email reaching a thread nobody is watching holds it on Auto, with
+    /// sends and posts asking first (runner.json `outsideHold`, on unless
+    /// false). None from a runner from before it, and Settings then hides the
+    /// switch.
+    pub outside_hold: Option<bool>,
     pub bring_in: BringIn,
     pub bring_in_supported: bool,
     /// The pool whose supported logins answer small jobs (titles, the
@@ -252,6 +267,34 @@ pub struct RunnerSettings {
     pub private_folders: Vec<String>,
     /// Every experiment there is, oldest first.
     pub experiments: Vec<Experiment>,
+}
+
+/// A list of strings if that's what's there: None for a runner from before
+/// the field, or one that sends something else in its place.
+fn strings(v: &Value) -> Option<Vec<String>> {
+    Some(
+        v.as_array()?
+            .iter()
+            .filter_map(|e| e.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// What's typed in a Pull requests repo box as the list it means: owners,
+/// repos or `*`, with commas, spaces or new lines between, each once.
+pub fn parse_repo_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in text.split(|c: char| c == ',' || c.is_whitespace()) {
+        if !entry.is_empty() && !out.iter().any(|e| e == entry) {
+            out.push(entry.to_owned());
+        }
+    }
+    out
+}
+
+/// A repo list as its box shows it.
+pub fn repo_list_text(list: &[String]) -> String {
+    list.join(", ")
 }
 
 impl RunnerSettings {
@@ -289,6 +332,10 @@ impl RunnerSettings {
             full_sync: v["fullSync"].as_bool(),
             spare_week: v["spareWeek"].as_bool(),
             quiet_inbox: v["quietInbox"].as_bool(),
+            pr_auto_fix: v["prAutoFix"].as_bool(),
+            pr_auto_fix_also: strings(&v["prAutoFixAlso"]),
+            pr_auto_fix_never: strings(&v["prAutoFixNever"]),
+            outside_hold: v["outsideHold"].as_bool(),
             bring_in_supported: bring_in.is_some(),
             bring_in: bring_in.unwrap_or(BringIn::STANDARD),
             pool: models["pool"]
@@ -751,7 +798,7 @@ mod tests {
     #[test]
     fn settings_read_leniently() {
         let s = RunnerSettings::decode(&json!({
-            "defaultCwd": "/Users/alex/code/misc", "labReview": false, "keepAwake": true, "fullSync": false, "spareWeek": false, "quietInbox": true, "bringIn": "important",
+            "defaultCwd": "/Users/alex/code/misc", "labReview": false, "keepAwake": true, "fullSync": false, "spareWeek": false, "quietInbox": true, "prAutoFix": false, "prAutoFixAlso": ["acme", "me/tools"], "prAutoFixNever": [], "outsideHold": false, "bringIn": "important",
             "models": { "pool": "claude", "privateFolders": ["~/private"] },
             "experiments": [{ "id": "gpuiApp", "name": "GPUI app", "does": "The `GPUI`  app.", "on": true }, { "id": "bare" }],
         }));
@@ -760,6 +807,13 @@ mod tests {
         assert_eq!(s.full_sync, Some(false));
         assert_eq!(s.spare_week, Some(false));
         assert_eq!(s.quiet_inbox, Some(true));
+        assert_eq!(s.pr_auto_fix, Some(false));
+        assert_eq!(
+            s.pr_auto_fix_also,
+            Some(vec!["acme".to_owned(), "me/tools".to_owned()])
+        );
+        assert_eq!(s.pr_auto_fix_never, Some(vec![]));
+        assert_eq!(s.outside_hold, Some(false));
         assert_eq!(s.bring_in, BringIn::Important);
         assert_eq!(s.pool.as_deref(), Some("claude"));
         assert_eq!(s.private_folders, vec!["~/private"]);
@@ -785,6 +839,26 @@ mod tests {
         assert!(
             old.quiet_inbox.is_none(),
             "an older runner shows no Quiet inbox switch"
+        );
+        assert!(
+            old.pr_auto_fix.is_none(),
+            "an older runner shows no pull request switch"
+        );
+        assert!(
+            old.pr_auto_fix_also.is_none() && old.pr_auto_fix_never.is_none(),
+            "nor its repo boxes"
+        );
+        assert_eq!(
+            parse_repo_list(" acme, me/tools\nacme  * ,"),
+            vec!["acme", "me/tools", "*"]
+        );
+        assert_eq!(
+            repo_list_text(&["acme".to_owned(), "me/tools".to_owned()]),
+            "acme, me/tools"
+        );
+        assert!(
+            old.outside_hold.is_none(),
+            "an older runner shows no email hold switch"
         );
         let none = RunnerSettings::decode(&json!({ "models": { "pool": null } }));
         assert!(
@@ -1024,54 +1098,54 @@ mod tests {
         assert_eq!(lab_of_model("zai/glm-5"), None);
     }
 
-    fn sample_settings(coordinators: bool, keep_awake: bool, lab_review: bool) -> Value {
+    fn sample_settings(project_tasks: bool, keep_awake: bool, lab_review: bool) -> Value {
         json!({
             "defaultCwd": "/Users/alex/code",
             "keepAwake": keep_awake,
             "labReview": lab_review,
             "models": { "pool": "claude", "privateFolders": [] },
             "experiments": [
-                { "id": "coordinators", "name": "Project coordinators", "does": "Work.", "on": coordinators },
+                { "id": "projectTasks", "name": "Project tasks", "does": "Work.", "on": project_tasks },
                 { "id": "inboxGuess", "name": "Inbox guess", "does": "Guess.", "on": false }
             ]
         })
     }
 
     #[test]
-    fn rapid_coordinator_toggle_off_then_on_is_serialized_and_never_clobbered() {
+    fn rapid_experiment_toggle_off_then_on_is_serialized_and_never_clobbered() {
         let mut state = RunnerSettingsState::default();
         let tok = state.begin_get();
         assert!(state.on_get_ok(tok, sample_settings(true, true, true)));
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
 
-        // 1. User turns coordinators OFF: sends RPC 1 immediately.
+        // 1. User turns the experiment OFF: sends RPC 1 immediately.
         let (seq1, c1) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("first update sends immediately");
-        assert_eq!(c1, json!({ "experiments": { "coordinators": false } }));
-        assert_eq!(state.experiment_on("coordinators"), Some(false));
-        assert!(state.has_pending_experiment("coordinators"));
+        assert_eq!(c1, json!({ "experiments": { "projectTasks": false } }));
+        assert_eq!(state.experiment_on("projectTasks"), Some(false));
+        assert!(state.has_pending_experiment("projectTasks"));
 
-        // 2. While RPC 1 is still in flight, user turns coordinators back ON.
+        // 2. While RPC 1 is still in flight, user turns the experiment back ON.
         //    Must NOT send RPC 2 yet (so it cannot overtake RPC 1 on a slow runner),
         //    and displayed state must immediately be ON.
         assert_eq!(
-            state.queue_update(json!({ "experiments": { "coordinators": true } })),
+            state.queue_update(json!({ "experiments": { "projectTasks": true } })),
             None,
             "second update queues behind in-flight first update"
         );
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
-        assert!(state.has_pending_experiment("coordinators"));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
+        assert!(state.has_pending_experiment("projectTasks"));
 
-        // 3. RPC 1's settings.updated push arrives (coordinators = false):
+        // 3. RPC 1's settings.updated push arrives (projectTasks = false):
         //    must NOT clobber the optimistic ON state!
         state.on_updated(sample_settings(false, true, true));
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
-        assert_eq!(state.confirmed_experiment_on("coordinators"), Some(false));
-        assert!(state.has_pending_experiment("coordinators"));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
+        assert_eq!(state.confirmed_experiment_on("projectTasks"), Some(false));
+        assert!(state.has_pending_experiment("projectTasks"));
 
-        // 4. RPC 1 replies Ok (coordinators = false):
-        //    must keep displayed ON and now flush RPC 2 (coordinators = true).
+        // 4. RPC 1 replies Ok (projectTasks = false):
+        //    must keep displayed ON and now flush RPC 2 (projectTasks = true).
         let outcome1 = state.on_update_ok(seq1, sample_settings(false, true, true));
         let (seq2, c2) = match outcome1 {
             UpdateOutcome::Applied {
@@ -1080,12 +1154,12 @@ mod tests {
             } => next,
             other => panic!("expected queued update to flush, got {other:?}"),
         };
-        assert_eq!(c2, json!({ "experiments": { "coordinators": true } }));
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
-        assert_eq!(state.confirmed_experiment_on("coordinators"), Some(false));
-        assert!(state.has_pending_experiment("coordinators"));
+        assert_eq!(c2, json!({ "experiments": { "projectTasks": true } }));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
+        assert_eq!(state.confirmed_experiment_on("projectTasks"), Some(false));
+        assert!(state.has_pending_experiment("projectTasks"));
 
-        // 5. RPC 2's settings.updated and Ok arrive (coordinators = true):
+        // 5. RPC 2's settings.updated and Ok arrive (projectTasks = true):
         state.on_updated(sample_settings(true, true, true));
         assert_eq!(
             state.on_update_ok(seq2, sample_settings(true, true, true)),
@@ -1094,10 +1168,10 @@ mod tests {
                 should_reload: false,
             }
         );
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
-        assert_eq!(state.confirmed_experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
+        assert_eq!(state.confirmed_experiment_on("projectTasks"), Some(true));
         assert!(!state.has_pending());
-        assert!(!state.has_pending_experiment("coordinators"));
+        assert!(!state.has_pending_experiment("projectTasks"));
     }
 
     #[test]
@@ -1106,16 +1180,16 @@ mod tests {
         let tok_initial = state.begin_get();
         assert!(state.on_get_ok(tok_initial, sample_settings(true, true, true)));
 
-        // Start a settings.get, then user toggles coordinators off before get finishes.
+        // Start a settings.get, then user toggles the experiment off before get finishes.
         let tok_old = state.begin_get();
         let (seq1, _) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("sends");
-        assert_eq!(state.experiment_on("coordinators"), Some(false));
+        assert_eq!(state.experiment_on("projectTasks"), Some(false));
 
         // Even if tok_old arrives before seq1 completes, optimistic edit stays overlaid.
         assert!(state.on_get_ok(tok_old, sample_settings(true, true, true)));
-        assert_eq!(state.experiment_on("coordinators"), Some(false));
+        assert_eq!(state.experiment_on("projectTasks"), Some(false));
 
         // Start another get, let seq1 complete first, then the old get arrives late: ignored!
         let tok_stale = state.begin_get();
@@ -1124,7 +1198,7 @@ mod tests {
             !state.on_get_ok(tok_stale, sample_settings(true, true, true)),
             "settings.get started before update_ok must be ignored"
         );
-        assert_eq!(state.experiment_on("coordinators"), Some(false));
+        assert_eq!(state.experiment_on("projectTasks"), Some(false));
 
         // A settings.get started before settings.updated is also ignored.
         let tok_before_push = state.begin_get();
@@ -1133,7 +1207,7 @@ mod tests {
             !state.on_get_ok(tok_before_push, sample_settings(false, true, true)),
             "settings.get started before settings.updated must be ignored"
         );
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
         assert_eq!(state.displayed().unwrap()["keepAwake"], json!(false));
     }
 
@@ -1281,7 +1355,7 @@ mod tests {
         state.on_get_ok(tok, sample_settings(true, true, true));
 
         let (seq1, _) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("sends");
         assert_eq!(state.queue_update(json!({ "keepAwake": false })), None);
         assert!(state.has_pending());
@@ -1290,12 +1364,12 @@ mod tests {
         state.on_connected("The runner disconnected before your change was saved.");
         assert!(!state.has_pending());
         assert_eq!(
-            state.experiment_on("coordinators"),
+            state.experiment_on("projectTasks"),
             Some(true),
             "cached confirmed state remains visible while fresh settings.get loads"
         );
         assert_eq!(
-            state.confirmed_experiment_on("coordinators"),
+            state.confirmed_experiment_on("projectTasks"),
             None,
             "cached snapshot is not treated as confirmed on the new connection"
         );
@@ -1322,7 +1396,7 @@ mod tests {
         // Fresh settings.get on new connection applies cleanly.
         let tok2 = state.begin_get();
         assert!(state.on_get_ok(tok2, sample_settings(true, false, true)));
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
         assert_eq!(state.displayed().unwrap()["keepAwake"], json!(false));
     }
 
@@ -1333,10 +1407,10 @@ mod tests {
         state.on_get_ok(tok, sample_settings(true, true, true));
 
         let (seq1, _) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("first sends");
         assert_eq!(
-            state.queue_update(json!({ "experiments": { "coordinators": true } })),
+            state.queue_update(json!({ "experiments": { "projectTasks": true } })),
             None
         );
 
@@ -1349,12 +1423,12 @@ mod tests {
             } => next,
             other => panic!("expected seq2, got {other:?}"),
         };
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
 
         // Now the delayed settings.updated(false) from RPC 1 arrives while seq2 is in flight.
         state.on_updated(sample_settings(false, true, true));
         assert_eq!(
-            state.experiment_on("coordinators"),
+            state.experiment_on("projectTasks"),
             Some(true),
             "in-flight second edit stays overlaid on delayed first push"
         );
@@ -1362,7 +1436,7 @@ mod tests {
         // RPC 2 finishes.
         state.on_updated(sample_settings(true, true, true));
         state.on_update_ok(seq2, sample_settings(true, true, true));
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
         assert!(!state.has_pending());
     }
 
@@ -1437,10 +1511,10 @@ mod tests {
         state.on_get_ok(tok, sample_settings(true, true, true));
 
         let (seq1, _) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("sends");
         assert_eq!(
-            state.queue_update(json!({ "experiments": { "coordinators": true } })),
+            state.queue_update(json!({ "experiments": { "projectTasks": true } })),
             None
         );
 
@@ -1464,12 +1538,12 @@ mod tests {
         // cached confirmation stale until fresh settings arrive.
         state.on_connected("The runner disconnected before your change was saved.");
         assert_eq!(state.error(), Some("Connection closed"));
-        assert_eq!(state.confirmed_experiment_on("coordinators"), None);
+        assert_eq!(state.confirmed_experiment_on("projectTasks"), None);
 
         let tok2 = state.begin_get();
         assert!(state.on_get_ok(tok2, sample_settings(false, true, true)));
-        assert_eq!(state.confirmed_experiment_on("coordinators"), Some(false));
-        assert_eq!(state.experiment_on("coordinators"), Some(false));
+        assert_eq!(state.confirmed_experiment_on("projectTasks"), Some(false));
+        assert_eq!(state.experiment_on("projectTasks"), Some(false));
 
         // Case B: on_disconnected fires while pending edits exist.
         let (seq2, _) = state
@@ -1499,10 +1573,10 @@ mod tests {
         state.on_get_ok(tok, sample_settings(true, true, true));
 
         let (seq1, _) = state
-            .queue_update(json!({ "experiments": { "coordinators": false } }))
+            .queue_update(json!({ "experiments": { "projectTasks": false } }))
             .expect("sends");
         assert_eq!(
-            state.queue_update(json!({ "experiments": { "coordinators": true } })),
+            state.queue_update(json!({ "experiments": { "projectTasks": true } })),
             None
         );
 
@@ -1523,6 +1597,6 @@ mod tests {
             state.error(),
             Some("The runner didn't answer settings.update")
         );
-        assert_eq!(state.experiment_on("coordinators"), Some(true));
+        assert_eq!(state.experiment_on("projectTasks"), Some(true));
     }
 }

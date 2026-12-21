@@ -15,8 +15,8 @@ import { replaceLinks, trimEndOf } from './linear-text.ts';
 import type { CiRun } from './ci-runs.ts';
 import { isLocalPath } from './platform.ts';
 
-export type HighlightKind = 'file' | 'link' | 'pr' | 'commit';
-export type HighlightHow = 'pinned' | 'written' | 'opened' | 'mentioned' | 'created' | 'committed';
+type HighlightKind = 'file' | 'link' | 'pr' | 'commit';
+type HighlightHow = 'pinned' | 'written' | 'opened' | 'mentioned' | 'created' | 'committed';
 
 export type Highlight = {
   id: string;
@@ -66,11 +66,11 @@ export type Dispatch = { seq: number; workflow: string; ref?: string; repo?: str
 const DISPATCHES_KEPT = 20;
 
 export const HIGHLIGHTS_KEPT = 80;
-export const EDITED_KEPT = 200;
+const EDITED_KEPT = 200;
 const REMOVED_KEPT = 200;
 
 // What Mike would open to look at, rather than code.
-export const REVIEW_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.heic', '.mp4', '.mov', '.m4v', '.webm', '.csv', '.txt']);
+const REVIEW_EXTENSIONS = new Set(['.md', '.markdown', '.html', '.htm', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.heic', '.mp4', '.mov', '.m4v', '.webm', '.csv', '.txt']);
 
 export function emptyHighlights(): HighlightState {
   return { seq: 0, items: [], edited: [] };
@@ -120,7 +120,7 @@ export function observe(state: HighlightState, events: Iterable<PersistedEvent>,
               if (isFile(abs)) add({ id: `file:${abs}`, kind: 'file', title: path.basename(abs), path: abs, how: 'opened', seq: e.seq }, e);
             }
           }
-          if (gitRuns(input.command, 'commit') || gitRuns(input.command, 'push') || /\bgh\s+pr\s+create\b/.test(input.command) || /\bgh\s+(?:workflow\s+run|run\s+rerun)\b/.test(input.command)) {
+          if (gitRuns(input.command, 'commit') || gitRuns(input.command, 'push') || createsPr(input.command) || /\bgh\s+(?:workflow\s+run|run\s+rerun)\b/.test(input.command)) {
             (state.pending ??= {})[e.itemId] = { command: input.command };
           }
         }
@@ -132,9 +132,7 @@ export function observe(state: HighlightState, events: Iterable<PersistedEvent>,
         delete state.pending![e.itemId];
         if (!Object.keys(state.pending!).length) delete state.pending;
         const text = e.text ?? '';
-        if (/\bgh\s+pr\s+create\b/.test(call.command)) {
-          for (const url of text.match(PR_URL_G) ?? []) add({ ...linkItem(url), how: 'created', seq: e.seq }, e);
-        }
+        for (const url of createdPrs(call.command, text)) add({ ...linkItem(url), how: 'created', seq: e.seq }, e);
         const committing = gitRuns(call.command, 'commit');
         const commits: { branch?: string; sha: string; message: string }[] = commitsIn(text);
         // Agents mostly commit with -q, which prints nothing, then show it
@@ -263,6 +261,14 @@ export const MAX_URL = 2000;
 
 const PR_URL = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/i;
 const PR_URL_G = /https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/gi;
+
+/** Whether a shell command opens a pull request. */
+export const createsPr = (command: string) => /\bgh\s+pr\s+create\b/.test(command);
+
+/** The pull requests `gh pr create` printed, as their links. */
+export function createdPrs(command: string, output: string): string[] {
+  return createsPr(command) ? [...new Set(output.match(PR_URL_G) ?? [])] : [];
+}
 
 export function linkItem(url: string): Pick<Highlight, 'id' | 'kind' | 'title' | 'url'> {
   // Trailing punctuation and Markdown emphasis ("**https://x.dev**") aren't
@@ -469,7 +475,7 @@ export function commitsIn(text: string): { branch: string; sha: string; message:
 
 // `456680b Find one episode` (or `456680b (HEAD -> main) Find…`) from
 // `git log --oneline`.
-export function onelineCommits(text: string): { branch?: string; sha: string; message: string }[] {
+function onelineCommits(text: string): { branch?: string; sha: string; message: string }[] {
   const out: { branch?: string; sha: string; message: string }[] = [];
   for (const m of text.matchAll(/^([0-9a-f]{7,12})(?: \(([^)]*)\))? (.+)$/gm)) {
     const head = /HEAD -> ([^,)\s]+)/.exec(m[2] ?? '');
@@ -482,7 +488,7 @@ export function onelineCommits(text: string): { branch?: string; sha: string; me
 
 // The branches a push command names: `git push -u origin feat` and
 // `git push origin HEAD:feat`. Not `HEAD` alone, which says nothing.
-export function pushArgBranches(command: string): string[] {
+function pushArgBranches(command: string): string[] {
   const out: string[] = [];
   for (const m of command.matchAll(/\bgit\b(?:\s+-C\s+\S+)?\s+push\b([^;&|\n]*)/g)) {
     const words = shellWords(m[1]!.trim()).filter((w) => !w.startsWith('-'));
@@ -623,7 +629,7 @@ function stripFileUrl(p: string): string {
   return decodeURIComponentSafe(p.slice('file://'.length));
 }
 
-function decodeURIComponentSafe(s: string): string {
+export function decodeURIComponentSafe(s: string): string {
   try {
     return decodeURIComponent(s);
   } catch {

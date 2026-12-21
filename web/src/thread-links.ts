@@ -142,7 +142,7 @@ function search(q: string, seq: number, rows: readonly Row[], page: Page): numbe
   return step;
 }
 
-export const SCAN_BUDGET = 2_000_000;
+const SCAN_BUDGET = 2_000_000;
 // The longest link destination (escaped, so three characters for some) read
 // as a step's words or an id. Keeps each link's own cost small, whatever the
 // page.

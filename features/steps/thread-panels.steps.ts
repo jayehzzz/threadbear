@@ -27,6 +27,29 @@ When('I open {string} in a new panel', async function (this: ThreadbearWorld, ti
   await this.app.do({ cmd: 'open-panel', id: await threadId(this, title) });
 });
 
+// As the row's Open in New Tab does.
+When('I open {string} in a new tab', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'open-panel', id: await threadId(this, title), tab: true });
+});
+
+// The tabs of the main panel's group in the layout's one line
+// ("thread+thread:<id>*", the one in front starred), when the thread's own
+// panel is one of them.
+function tabsWithMain(d: Dump, id: string): { front: boolean } | undefined {
+  for (const group of (d.dock ?? '').split(/[\s|/[\]]+/)) {
+    const tabs = group.split('+');
+    if (!tabs.some((t) => t.replace(/\*$/, '') === 'thread')) continue;
+    if (tabs.includes(`thread:${id}*`)) return { front: true };
+    if (tabs.includes(`thread:${id}`)) return { front: false };
+  }
+  return undefined;
+}
+
+Then(/^"([^"]*)" is a tab with the main panel, (in front|behind it)$/, async function (this: ThreadbearWorld, title: string, where: string) {
+  const id = await threadId(this, title);
+  await this.until(`${title} in a tab with the main panel, ${where}`, (d) => tabsWithMain(d, id)?.front === (where === 'in front'));
+});
+
 // The box in the thread's own panel, reached by its thread
 // (`composer-menu` and `ask` take `thread`).
 When('I pick {string} from the {string} menu in the panel of {string}', async function (this: ThreadbearWorld, item: string, menu: string, title: string) {

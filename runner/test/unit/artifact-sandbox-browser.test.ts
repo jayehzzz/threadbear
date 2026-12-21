@@ -287,3 +287,148 @@ test('a page\'s scripts get only so many data requests through the viewer, in re
     server.close();
   }
 });
+
+// A page's own download buttons: Safari and Firefox count a download from the
+// frame as loading it there (frame-src 'none' blocks it), so the frame hands the
+// file to the viewer, which waits for Save. Ari's report, 18 Dec 2026: a page's .har
+// button did nothing in Safari and worked in Chrome.
+const DOWNLOADS = `<body><div id=root><button id=attached>a</button><button id=detached>b</button><button id=data>c</button><button id=cancelled>d</button><a id=plain download="plain.txt">e</a><button id=filesaver>f</button><button id=connected>g</button><a id=lazy>h</a><a id=react download="react.txt">i</a><a id=stopped download="stopped.txt">j</a><button id=percent>k</button><button id=downloadjs>l</button><div id=row><a id=inrow download="inrow.txt">m</a></div><a id=empty href="" download="empty.txt">n</a><button id=reuse>o</button><button id=nested>p</button><div id=menu><a id=swallowed download="swallowed.txt">q</a></div><button id=immediate>r</button></div><script>
+  const blob=(s,type='text/plain')=>URL.createObjectURL(new Blob([s],{type}));
+  const batch=document.createElement('button');batch.id='batch';batch.textContent='Export batch';document.body.append(batch);
+  batch.onclick=()=>{for(let i=0;i<9;i++){const a=document.createElement('a');a.download='item'+i+'.txt';a.href=blob('item');a.click()}};
+  const invalid=document.createElement('button');invalid.id='invalid';invalid.textContent='Unsupported';document.body.append(invalid);
+  invalid.onclick=()=>{const a=document.createElement('a');a.download='unsupported.txt';a.href=blob('unsupported','application/x-unknown');a.click()};
+  plain.href=blob('plain body');
+  // An ordinary export on load must stay pending until the viewer decides.
+  plain.click();
+  attached.onclick=()=>{const a=document.createElement('a');a.href=blob('{"log":1}','application/json');a.download='dashboard.har';document.body.append(a);a.click();a.remove()};
+  detached.onclick=()=>{const a=document.createElement('a');const u=blob('detached body');a.href=u;a.download='detached.txt';a.click();URL.revokeObjectURL(u)};
+  data.onclick=()=>{const a=document.createElement('a');a.href='data:text/csv;base64,'+btoa('a,b\\n1,2');a.download='table.csv';document.body.append(a);a.click()};
+  percent.onclick=()=>{const a=document.createElement('a');a.href='data:text/plain,100%25 and 100% %FF#frag';a.download='percent.txt';document.body.append(a);a.click()};
+  cancelled.onclick=()=>{const a=document.createElement('a');a.href=blob('no');a.download='cancelled.txt';a.onclick=e=>e.preventDefault();document.body.append(a);a.click()};
+  filesaver.onclick=()=>{const a=document.createElement('a');a.href=blob('saved like FileSaver.js');a.download='filesaver.txt';a.dispatchEvent(new MouseEvent('click'))};
+  connected.onclick=()=>{const a=document.createElement('a');a.href=blob('not cancelable');a.download='connected.txt';document.body.append(a);a.dispatchEvent(new MouseEvent('click'));setTimeout(()=>console.log('href back '+a.href.startsWith('blob:')))};
+  // download.js stops the click on the link; a table row stops it on the way up.
+  downloadjs.onclick=()=>{const a=document.createElement('a');a.href=blob('download.js body');a.download='downloadjs.txt';a.addEventListener('click',e=>e.stopPropagation());document.body.append(a);a.click()};
+  inrow.href=blob('in a row');row.addEventListener('click',e=>e.stopPropagation());
+  // One detached link reused for several files, each click uncancellable.
+  reuse.onclick=()=>{const a=document.createElement('a');for(const n of ['1','2']){a.href=blob('reused '+n);a.download='reuse'+n+'.txt';a.dispatchEvent(new MouseEvent('click'))}};
+  // Stopped on the way down, as a menu swallowing outside clicks does, and stopped outright.
+  swallowed.href=blob('swallowed');menu.addEventListener('click',e=>e.stopPropagation(),true);
+  immediate.onclick=()=>{const a=document.createElement('a');a.href=blob('immediate');a.download='immediate.txt';a.addEventListener('click',e=>e.stopImmediatePropagation());document.body.append(a);a.click()};
+  // A click inside the handling of another one.
+  nested.onclick=()=>{const a=document.createElement('a');a.href=blob('outer');a.download='outer.txt';document.body.append(a);const b=document.createElement('button');document.body.append(b);addEventListener('click',function f(e){if(e.target===a){removeEventListener('click',f);b.click()}});a.click()};
+  // Set up as it's clicked, and by a handler on the root, as React does.
+  empty.onclick=()=>{empty.href=blob('empty body')};
+  lazy.onclick=()=>{lazy.download='lazy.txt';lazy.href=blob('lazy body')};
+  root.addEventListener('click',e=>{if(e.target===react)react.href=blob('react body')});
+  root.addEventListener('click',e=>{if(e.target===stopped)e.preventDefault()});
+</script>`;
+
+test('a page\'s download buttons save their files in real browsers', { skip: pw ? false : 'playwright-core not found (THREADBEAR_PLAYWRIGHT_CORE)', timeout: 300_000 }, async () => {
+  const server = http.createServer(async (req, res) => {
+    if (!req.url?.startsWith('/a/')) { res.end(); return; }
+    const page = artifactPage(`<!doctype html>${DOWNLOADS}`, undefined, 'T');
+    if (req.url === '/a/native') {
+      // Same sandbox as the real viewer, just a static link, no bridge.
+      const sandbox = (await page.text()).match(/<iframe [^>]*sandbox="[^"]+"/)![0];
+      res.writeHead(200, Object.fromEntries(page.headers));
+      res.end(`${sandbox} srcdoc="<a href='data:text/plain,example' download='example.txt'>Export</a>"></iframe>`);
+      return;
+    }
+    res.writeHead(page.status, Object.fromEntries(page.headers));
+    void page.arrayBuffer().then((body) => res.end(Buffer.from(body)));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = String((server.address() as AddressInfo).port);
+  type Download = { suggestedFilename(): string; path(): Promise<string | null> };
+  type Tab = Page & {
+    on(event: 'download', fn: (d: Download) => void): void;
+    frameLocator(s: string): { locator(s: string): { click(): Promise<void> } };
+    locator(s: string): { click(): Promise<void>; allTextContents(): Promise<string[]>; dispatchEvent(name: string): Promise<void> };
+  };
+  type Ctx = { newPage(): Promise<Tab>; close(): Promise<void> };
+  const { readFile } = await import('node:fs/promises');
+  try {
+    for (const engine of ['chromium', 'webkit', 'firefox']) {
+      const browser = await pw![engine]!.launch({ headless: true }) as unknown as { newContext(o: object): Promise<Ctx>; close(): Promise<void> };
+      try {
+        const context = await browser.newContext({ acceptDownloads: true });
+        const tab = await context.newPage();
+        const saved: Promise<[string, string]>[] = [];
+        const logs: string[] = [];
+        tab.on('console', (m) => logs.push(m.text()));
+        tab.on('download', (d) => saved.push(d.path().then(async (p) => [d.suggestedFilename(), p ? await readFile(p, 'latin1') : ''])));
+        await tab.goto(`http://127.0.0.1:${port}/a/${SLUG}`);
+        await tab.waitForTimeout(500);
+        const frame = tab.frameLocator('iframe');
+        const names = tab.locator('#downloads bdi');
+        assert.deepEqual(await names.allTextContents(), ['plain.txt'], engine);
+        assert.equal(saved.length, 0, engine);
+        await tab.locator('#downloads .save').dispatchEvent('click');
+        assert.deepEqual(await names.allTextContents(), ['plain.txt']);
+        await tab.locator('#downloads .dismiss').click();
+        assert.deepEqual(await names.allTextContents(), []);
+        let confirmed = 0;
+        for (const id of ['attached', 'detached', 'data', 'percent', 'cancelled', 'plain', 'filesaver', 'connected', 'lazy', 'react', 'stopped', 'downloadjs', 'inrow', 'empty', 'reuse', 'nested', 'swallowed', 'immediate']) {
+          await frame.locator(`#${id}`).click();
+          await tab.waitForTimeout(150);
+          const pending = await names.allTextContents();
+          assert.equal(saved.length, confirmed, engine + ' before Save for ' + id);
+          const count = ['cancelled', 'stopped'].includes(id) ? 0 : id === 'reuse' ? 2 : 1;
+          assert.equal(pending.length, count, engine + ' pending for ' + id);
+          for (const name of pending.reverse()) {
+            await tab.locator('#downloads .file:has-text("' + name + '") .save').click();
+            confirmed++;
+            await tab.waitForTimeout(200);
+          }
+          assert.deepEqual(await names.allTextContents(), []);
+        }
+        await frame.locator('#invalid').click();
+        await tab.waitForTimeout(200);
+        assert.deepEqual(await names.allTextContents(), []);
+        const notices = tab.locator('#downloads .notice span');
+        assert.match((await notices.allTextContents()).join(''), /Cannot save/);
+        await frame.locator('#batch').click();
+        await tab.waitForTimeout(250);
+        assert.equal((await names.allTextContents()).length, 8);
+        assert.match((await notices.allTextContents()).join(''), /Downloads full/);
+        await tab.locator('#downloads .notice button').click();
+        await tab.locator('#downloads .file:has-text("item0.txt") .dismiss').click();
+        await frame.locator('#plain').click();
+        await tab.waitForTimeout(200);
+        assert.ok((await names.allTextContents()).includes('plain.txt'));
+        await tab.goto(`http://127.0.0.1:${port}/a/native`);
+        await tab.frameLocator('iframe').locator('a').click();
+        await tab.waitForTimeout(500);
+        // Each once: a list, not a map, so a file saved twice shows.
+        const files = (await Promise.all(saved)).sort(([a], [b]) => a.localeCompare(b));
+        assert.deepEqual(files, [
+          ['connected.txt', 'not cancelable'],
+          ['dashboard.har', '{"log":1}'],
+          ['detached.txt', 'detached body'],
+          ['downloadjs.txt', 'download.js body'],
+          ['empty.txt', 'empty body'],
+          ['filesaver.txt', 'saved like FileSaver.js'],
+          ['immediate.txt', 'immediate'],
+          ['inrow.txt', 'in a row'],
+          ['lazy.txt', 'lazy body'],
+          ['outer.txt', 'outer'],
+          ['percent.txt', '100% and 100% \xff'],
+          ['plain.txt', 'plain body'],
+          ['react.txt', 'react body'],
+          ['reuse1.txt', 'reused 1'],
+          ['reuse2.txt', 'reused 2'],
+          ['swallowed.txt', 'swallowed'],
+          ['table.csv', 'a,b\n1,2'],
+        ], `${engine}: saved files`);
+        assert.ok(logs.includes('href back true'), `${engine}: the link got its href back`);
+        await context.close();
+      } finally {
+        await browser.close();
+      }
+    }
+  } finally {
+    server.close();
+  }
+});

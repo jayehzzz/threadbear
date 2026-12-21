@@ -645,7 +645,7 @@ test('the old runner of a handover refuses a run its thread is raised above, so 
   assert.throws(() => r({ threadId: target, text: PAYLOAD, scheduleId: 'x', ceiling: 'ask' }), /Not sent/);
 });
 
-test('a thread moved to the main Mac brings its queue, held reports and waits at most Ask', async () => {
+test('a thread moved to another computer brings its queue, held reports and waits at most Ask', async () => {
   const { capMovedCeilings } = await import('../../src/runner/moves.ts');
   const rec: Record<string, unknown> = {
     queue: [{ turnId: 'a', text: 'x', images: [] }, { turnId: 'b', text: 'y', images: [], ceiling: 'full', byOwner: true }],

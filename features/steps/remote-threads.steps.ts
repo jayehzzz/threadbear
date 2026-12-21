@@ -313,3 +313,9 @@ When('the runner says where it would go', async function (this: ThreadbearWorld)
 When("I pick {string} from the box's machine menu", async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'composer-menu', menu: 'machine', click: title });
 });
+
+When('the remote runner will lose the open thread on the next update', async function (this: ThreadbearWorld) {
+  const { selection } = await this.app.dump();
+  assert.ok(selection?.id);
+  await this.app.do({ cmd: 'mock', method: 'vanishOnUpdate', params: { threadId: selection.id } });
+});

@@ -44,7 +44,7 @@ const BEAR_HEIGHT: f32 = 104.;
 
 /// The six bear pictures (docs/threadbear-design/sprites): the cards' big
 /// pictures, so raster rather than the line glyphs the small places use.
-fn bear(pose: Pose) -> Arc<Image> {
+pub(crate) fn bear(pose: Pose) -> Arc<Image> {
     static BEARS: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
     let all = BEARS.get_or_init(|| {
         [
@@ -80,7 +80,7 @@ struct Adding {
 #[derive(Default)]
 pub(crate) struct HelloState {
     /// The card on show; None while the cards are away.
-    at: Option<Card>,
+    pub(crate) at: Option<Card>,
     focus: Option<FocusHandle>,
     /// A login whose Sign in… opened Terminal, till it's signed in.
     signing: Option<String>,
@@ -201,10 +201,8 @@ impl Threadbear {
             composer.update(cx, |c, cx| c.focus(window, cx));
             crate::web_panels::keyboard_to_app(window);
         }
-        if std::mem::take(&mut self.hello.open_connectors)
-            && !self.activity_panel_showing(crate::shell::CONNECTORS, cx)
-        {
-            self.toggle_under_threads(crate::shell::CONNECTORS, cx);
+        if std::mem::take(&mut self.hello.open_connectors) {
+            self.open_settings(Some(crate::settings_window::Tab::Connectors), cx);
         }
         if self.setup_checklist().left() > 0 {
             self.show_setup(cx);

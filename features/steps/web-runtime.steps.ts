@@ -8,7 +8,7 @@ import path from 'node:path';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The dump's `webRuntime` (desktop/gpui/src/web_runtime.rs). */
-export type WebRuntimeInfo = { state: string; words: string; percent?: number | null; notNow: boolean; engine: string };
+type WebRuntimeInfo = { state: string; words: string; percent?: number | null; notNow: boolean; engine: string };
 export const webRuntime = (d: unknown) => (d as { webRuntime?: WebRuntimeInfo | null }).webRuntime;
 
 /** Unpacking 330 MB takes a while on a busy Tinker Desk. */

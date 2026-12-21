@@ -29,15 +29,13 @@ use threadbear_core::projects::{self as rules, Project, TextField, Update};
 /// Which sub-view of an open project is active in the main panel.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ProjectSubView {
-    /// Top-level project click: Coordinator chat when coordinated, else Brief.
+    /// Top-level project click: the project's page.
     #[default]
     Home,
     Threads,
     PullRequests,
     /// Full-width Linear Tasks workspace, optionally filtered to a List.
     Tasks(Option<String>),
-    /// Project Brief (Goals, State, Notes, Folders, Patches) even when coordinated.
-    Brief,
 }
 
 impl ProjectSubView {
@@ -47,7 +45,6 @@ impl ProjectSubView {
             Self::Threads => "threads",
             Self::PullRequests => "pullRequests",
             Self::Tasks(_) => "tasks",
-            Self::Brief => "brief",
         }
     }
 }
@@ -105,8 +102,6 @@ pub(crate) struct ProjectsState {
     /// collapsed so the list stays compact; clicking a project's count or
     /// chevron unfolds its threads.
     pub(crate) expanded: HashSet<String>,
-    /// The sidebar's Coordinated and Other projects groups, folded away.
-    pub(crate) folded_groups: HashSet<&'static str>,
     /// How many archived threads each project shows in the sidebar.
     pub(crate) archived_shown: HashMap<String, usize>,
     /// What's under the pointer in the project views (a heading, a card, a
@@ -145,6 +140,9 @@ pub(crate) struct Editing {
     pub(crate) input: Entity<TextareaState>,
     pub(crate) baseline: String,
     pub(crate) saving: bool,
+    /// Back on this project with the draft kept: the next frame puts the
+    /// caret back in it, so typing and ⌘Return reach it again.
+    pub(crate) refocus: bool,
     _events: Subscription,
 }
 
@@ -173,6 +171,14 @@ impl Threadbear {
     /// was merged or deleted has nothing to show, so it closes.
     pub(crate) fn receive_projects(&mut self, value: &Value) {
         self.projects.list = Project::list(value);
+        if self
+            .projects
+            .editing
+            .as_ref()
+            .is_some_and(|e| self.project(&e.project).is_none())
+        {
+            self.projects.editing = None;
+        }
         if let Some(open) = &self.projects.open {
             if !self.projects.list.iter().any(|p| &p.id == open) {
                 self.projects.open = None;
@@ -204,12 +210,6 @@ impl Threadbear {
         let Some(project) = self.open_project() else {
             return self.open_thread().cloned();
         };
-        if let Some(coordinator) = self.coordinator_for_project(&project.id) {
-            return self
-                .threads
-                .get(&coordinator.thread_id)
-                .map(|t| (**t).clone());
-        }
         if let Some((id, made)) = self.projects.pane_cache.borrow().as_ref() {
             if *id == project.id {
                 return made.clone();
@@ -269,8 +269,7 @@ impl Threadbear {
         }
         let prev = self.projects.open.clone();
         if prev.as_deref() != Some(id) {
-            self.projects.editing = None;
-            self.refresh_task_board(id, cx);
+            self.refocus_kept_draft(id);
             if self.project_tasks_on() {
                 if let Some(old_id) = prev {
                     self.projects.expanded.remove(&old_id);
@@ -282,7 +281,6 @@ impl Threadbear {
         }
         self.projects.open = Some(id.to_owned());
         self.projects.subview = ProjectSubView::Home;
-        self.coordinators.tab = crate::coordinators::Tab::Conversation;
         self.shows_home = false;
         self.note_navigation();
         cx.notify();
@@ -300,8 +298,7 @@ impl Threadbear {
         }
         let prev = self.projects.open.clone();
         if prev.as_deref() != Some(id) {
-            self.projects.editing = None;
-            self.refresh_task_board(id, cx);
+            self.refocus_kept_draft(id);
             if self.project_tasks_on() {
                 if let Some(old_id) = prev {
                     self.projects.expanded.remove(&old_id);
@@ -314,22 +311,14 @@ impl Threadbear {
         match &subview {
             ProjectSubView::Tasks(Some(list)) => {
                 self.tasks.list_filter.insert(id.to_owned(), list.clone());
-                self.coordinators.tab = crate::coordinators::Tab::Tasks;
             }
             ProjectSubView::Tasks(None) => {
                 self.tasks.list_filter.remove(id);
-                self.coordinators.tab = crate::coordinators::Tab::Tasks;
             }
             ProjectSubView::PullRequests => {
                 self.load_project_prs(id, false, cx);
             }
-            ProjectSubView::Threads => {
-                self.coordinators.tab = crate::coordinators::Tab::Threads;
-            }
-            ProjectSubView::Home => {
-                self.coordinators.tab = crate::coordinators::Tab::Conversation;
-            }
-            ProjectSubView::Brief => {}
+            ProjectSubView::Threads | ProjectSubView::Home => {}
         }
         self.projects.open = Some(id.to_owned());
         self.projects.subview = subview;
@@ -1261,6 +1250,26 @@ impl Threadbear {
         let Some(text) = self.project(id).map(|p| field.text(p).to_owned()) else {
             return;
         };
+        if let Some(edit) = self.projects.editing.as_ref() {
+            if edit.project == id && edit.field == field {
+                edit.input.clone().update(cx, |s, cx| s.focus(window, cx));
+                crate::web_panels::keyboard_to_app(window);
+                return;
+            }
+            if edit.saving || edit.input.read(cx).value().as_ref() != edit.baseline.as_str() {
+                if let Some(project) = self.project(&edit.project) {
+                    self.show_error(
+                        format!(
+                            "Finish editing {} in {} first. Your draft is still there.",
+                            edit.field.title(),
+                            project.title
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
         let rows = if field == TextField::Notes {
             (10, 30)
         } else {
@@ -1291,9 +1300,34 @@ impl Threadbear {
             input,
             baseline: text,
             saving: false,
+            refocus: false,
             _events: events,
         });
         cx.notify();
+    }
+
+    /// Opening the project whose goals, state or notes are still being
+    /// edited (kept across a visit elsewhere) asks for the box's focus back.
+    fn refocus_kept_draft(&mut self, id: &str) {
+        if let Some(edit) = self.projects.editing.as_mut().filter(|e| e.project == id) {
+            edit.refocus = true;
+        }
+    }
+
+    /// The focus `refocus_kept_draft` asked for, given once its project is open.
+    pub(crate) fn take_draft_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.projects.open.clone();
+        let Some(edit) = self
+            .projects
+            .editing
+            .as_mut()
+            .filter(|e| e.refocus && open.as_deref() == Some(e.project.as_str()))
+        else {
+            return;
+        };
+        edit.refocus = false;
+        edit.input.clone().update(cx, |s, cx| s.focus(window, cx));
+        crate::web_panels::keyboard_to_app(window);
     }
 
     /// Save or Cancel. A save that changes nothing sends nothing.
@@ -1444,7 +1478,7 @@ impl Threadbear {
 
     /// The open page in the dump (`AppDump.project`).
     #[cfg(feature = "automation")]
-    pub(crate) fn project_page_dump(&self) -> Value {
+    pub(crate) fn project_page_dump(&self, cx: &App) -> Value {
         let Some(project) = self.open_project() else {
             return Value::Null;
         };
@@ -1457,6 +1491,13 @@ impl Threadbear {
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
             "archived": project.archived,
+            "goals": TextField::Goals.text(project),
+            // A text section's draft while its box is open, on any project's page.
+            "editing": self.projects.editing.as_ref().map(|e| json!({
+                "project": e.project,
+                "field": e.field.title(),
+                "draft": e.input.read(cx).value().to_string(),
+            })),
             "tasks": self.project_tasks_dump(&project.id),
             "prs": match self.projects.prs.get(&project.id) {
                 Some(crate::project_prs::ProjectPrsLoad::Ready { prs, .. }) => json!(prs.iter().map(|p| p.title.clone()).collect::<Vec<_>>()),
@@ -1464,41 +1505,6 @@ impl Threadbear {
             },
         })
     }
-}
-
-/// A project's icon with the ring that marks its coordinator's own thread,
-/// `gap` out from its edge; grey while the coordinator's paused. Drawn over
-/// the icon's own box, so rows keep their height.
-pub(crate) fn coordinator_ringed(
-    icon: AnyElement,
-    size: f32,
-    gap: f32,
-    paused: bool,
-    cx: &App,
-) -> AnyElement {
-    let width = (size * 0.07).clamp(1.5, 2.5);
-    let out = gap + width;
-    let color = if paused {
-        style::faint_text(cx)
-    } else {
-        style::coordinator_ring(cx)
-    };
-    div()
-        .relative()
-        .flex_none()
-        .size(px(size))
-        .child(icon)
-        .child(
-            div()
-                .absolute()
-                .top(px(-out))
-                .left(px(-out))
-                .size(px(size + 2. * out))
-                .rounded(px(size * 0.24 + out))
-                .border(px(width))
-                .border_color(color),
-        )
-        .into_any_element()
 }
 
 /// `ProjectIconView`: the project's picture, else its symbol, else the title's
@@ -1536,7 +1542,7 @@ pub(crate) fn project_icon(
         // The letter stands in if the file can't be read (a project on
         // another Mac's disk, or a picture this app can't draw).
         let fallback = letter_tile;
-        return img(crate::fit_picture::icon_source(&path))
+        return img(crate::fit_picture::icon_source(&path, Some(size)))
             .size(px(size))
             .flex_none()
             .rounded(px(size * 0.22))
@@ -1595,6 +1601,13 @@ pub(crate) fn automation(
     };
     match cmd["cmd"].as_str().unwrap_or("") {
         "project" => {
+            if cmd["scrollTaskToEnd"].as_bool() == Some(true) {
+                app.update(cx, |t, cx| {
+                    t.tasks.drawer_scroll.scroll_to_bottom();
+                    cx.notify();
+                });
+                return Ok(json!("ok"));
+            }
             // `scrollBy`: the open page scrolled down that many points, as a
             // wheel would, for a spec to reach what's below a small screen's fold.
             if let Some(by) = cmd["scrollBy"].as_f64() {

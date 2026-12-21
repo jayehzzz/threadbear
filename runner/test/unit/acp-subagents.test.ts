@@ -8,6 +8,7 @@ import { ACP_WAKE_GRACE_MS, AcpAdapter, AcpSession } from '../../src/adapters/ac
 import { ACP_AGENTS } from '../../src/adapters/acp/agents.ts';
 import {
   OpencodeSubagentTranscripts,
+  opencodeSessionBusy,
   probeOpencodeSubagents,
   readOpencodeSubagentTranscript,
   type OpencodeSubagentProbe,
@@ -590,6 +591,28 @@ test('fast OpenCode sub-agent already idle when tool_call_update arrives still r
     assert.deepEqual(wakeStart?.wokeBy, [{ kind: 'agent', description: 'Fast check' }]);
   } finally {
     await rig.close();
+  }
+});
+
+test('opencodeSessionBusy reads only the session row: busy after a wake starts, idle once its loop ends (21cbe433)', () => {
+  const root = tmp();
+  made.push(root);
+  const dbPath = path.join(root, 'opencode.db');
+  const db = makeOpencodeDb(dbPath);
+  try {
+    const row = db.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    row.run('ses_waking', null, 'Main', 'build', null, 1000, 3000, 2000, 'succeeded');
+    row.run('ses_done', null, 'Main', 'build', null, 1000, 3000, 4000, 'succeeded');
+    row.run('ses_new', null, 'Main', 'build', null, 1000, 3000, null, null);
+    row.run('ses_never', null, 'Main', 'build', null, 1000, null, null, null);
+    assert.equal(opencodeSessionBusy('ses_waking', dbPath), true);
+    assert.equal(opencodeSessionBusy('ses_done', dbPath), false);
+    assert.equal(opencodeSessionBusy('ses_new', dbPath), true);
+    assert.equal(opencodeSessionBusy('ses_never', dbPath), undefined);
+    assert.equal(opencodeSessionBusy('ses_missing', dbPath), undefined);
+    assert.equal(opencodeSessionBusy('ses_waking', path.join(root, 'absent.db')), undefined);
+  } finally {
+    db.close();
   }
 });
 

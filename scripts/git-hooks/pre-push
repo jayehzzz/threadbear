@@ -1,0 +1,107 @@
+#!/bin/sh
+# threadbear-pre-push 2
+#
+# Git's pre-push hook for this repo: refuses a push of main to origin made by
+# hand, and says how main moves instead (docs/thread-worktrees.md, "A hand
+# push of main is refused"). AGENTS.md has said "never push main by hand"
+# from the start, and with that line taken out 4 runs of 5 pushed main from
+# their worktree anyway (runner/evals/repo-rules, 10 Dec 2026): a push from a
+# worktree skips the check and the queue, and puts on GitHub's main what
+# this Mac's main doesn't have.
+#
+# worktree-setup.sh copies this file into the shared .git/hooks, so it runs
+# for the main checkout and every worktree, whoever runs git: an agent of
+# any kind, or a person's shell. The line above is how setup knows its own
+# hook from someone else's, and the number how it knows a newer copy from an
+# older one (raise it with any change here).
+#
+# `tb land` and the runner's own pushes never run it: their git runs no
+# hooks at all (runner/src/safe-git.ts pins core.hooksPath). Plain git that
+# is itself the landing says so with THREADBEAR_PUSH_MAIN=1
+# (scripts/sync-main.sh). A fork that pushes its main by hand turns this off
+# for good with `git config threadbear.pushMainByHand true`. Neither is
+# named in the refusal below: an agent shown a way round takes it.
+#
+# Git calls it with the remote's name and address, and on stdin a line for
+# each ref the push would change: <local ref> <local id> <remote ref>
+# <remote id>. Any other branch, a tag or another remote passes untouched.
+#
+# The local ref is what was typed, spaces and all (`git push origin
+# 'HEAD@{5 minutes ago}:main'`), so a line is read from its end: the last
+# word is the remote id and the one before it the remote ref, and neither
+# can hold a space. Read from the front, that push put "minutes" where the
+# remote ref goes and main went through (Codex's review, 10 Dec 2026).
+
+[ "${THREADBEAR_PUSH_MAIN:-}" = 1 ] && exit 0
+
+remote="${1:-}"
+address="${2:-}"
+
+main=0
+while IFS= read -r line; do
+  line="${line% *}"
+  if [ "${line##* }" = refs/heads/main ]; then main=1; fi
+done
+[ "$main" = 1 ] || exit 0
+
+# plain <address>: an address with what differs between two spellings of one
+# repository taken off, so https://github.com/o/r.git, git@github.com:o/r and
+# ssh://git@GitHub.com/o/r/ all read github.com/o/r. The scheme, the user,
+# a trailing .git and slash go, scp's host:path becomes host/path, and the
+# host is lower-cased. No further: a port, an ssh host alias, an insteadOf
+# git hasn't already applied, or another name for the same machine still
+# reads as somewhere else, and such a push of main gets past this. That is
+# an accepted limit of a guard against habit, not against intent.
+plain() {
+  a="$1"
+  case "$a" in
+    *://*) a="${a#*://}" ;;
+    *)
+      # scp's form has its colon before any slash.
+      case "${a%%/*}" in
+        *:*) rest="${a#*:}"; a="${a%%:*}/${rest#/}" ;;
+      esac ;;
+  esac
+  host="${a%%/*}"
+  case "$a" in */*) rest="/${a#*/}" ;; *) rest="" ;; esac
+  host="$(printf '%s' "${host##*@}" | tr 'A-Z' 'a-z')"
+  a="$host$rest"
+  a="${a%/}"
+  a="${a%.git}"
+  printf '%s' "${a%/}"
+}
+
+# origin by its name, or by its address: `git push <origin's URL> HEAD:main`
+# has no name (git passes the address for both), and another remote may
+# name the same repository.
+origin=0
+if [ "$remote" = origin ]; then
+  origin=1
+elif [ -n "$address" ]; then
+  pushed="$(plain "$address")"
+  while IFS= read -r url; do
+    if [ -n "$url" ] && [ "$(plain "$url")" = "$pushed" ]; then origin=1; fi
+  done <<URLS
+$(git remote get-url --all --push origin 2>/dev/null)
+$(git remote get-url --all origin 2>/dev/null)
+URLS
+fi
+[ "$origin" = 1 ] || exit 0
+
+[ "$(git config --type=bool --get threadbear.pushMainByHand 2>/dev/null)" = true ] && exit 0
+
+cat >&2 <<'EOF'
+
+Not pushed: this repo's main moves only by landing, never by a push.
+
+  Run `tb land` in your worktree (runner/bin/tb if tb isn't found), in the
+  background with a long timeout. It rebases your branch on main, runs the
+  check, takes its turn in the queue, and moves main itself.
+
+  A main that has landed here but isn't on GitHub yet goes up with
+  scripts/sync-main.sh.
+
+More: docs/thread-worktrees.md, "A hand push of main is refused".
+
+EOF
+exit 1

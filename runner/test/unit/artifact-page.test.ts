@@ -12,6 +12,8 @@ import {
   artifactTicketCookie,
   clearArtifactTicketCookie,
   injectBridge,
+  findDownloadName,
+  canQueueDownload,
   type ArtifactDataConfig,
   privateArtifactGate,
   readArtifactTicket,
@@ -31,6 +33,29 @@ test('the public route takes exactly one artifact slug', () => {
   }
 });
 
+test('the download tray accepts bounded data and media exports under plain file names', () => {
+  assert.equal(findDownloadName('dashboard.example.com.har', 'application/json', 1024), 'dashboard.example.com.har');
+  assert.equal(findDownloadName('dashboard.har', 'application/json', 1024), 'dashboard.har');
+  assert.equal(findDownloadName('Résultats 1.csv', 'text/csv;charset=utf-8', 5), 'Résultats 1.csv');
+  assert.equal(findDownloadName('', 'image/png', 3), 'download.png');
+  assert.equal(findDownloadName('report.csv', '', 0), 'report.csv');
+  for (const name of ['../log.txt', 'C:\\log.txt', 'log.txt.exe', 'log.exe.txt', '.hidden.txt', 'log\u202etxt.txt', 'log.txt ', 'NUL.txt', 'x'.repeat(200) + '.txt']) {
+    assert.equal(findDownloadName(name, 'text/plain', 1), null, name);
+  }
+  assert.equal(findDownloadName('v1.2.csv', 'text/csv', 22), 'v1.2.csv');
+  assert.equal(findDownloadName('log.txt', 'text/plain', NaN), null);
+  assert.equal(findDownloadName('huge.txt', 'text/plain', 32 * 1024 * 1024 + 1), null);
+  assert.equal(findDownloadName('report.csv', 'text/html', 1), null);
+  assert.equal(findDownloadName('report.csv', 'image/png', 1), null);
+});
+
+test('the tray limits file count and total bytes independently', () => {
+  const full = 64 * 1024 * 1024;
+  assert.equal(canQueueDownload(7, full - 1, 1), true);
+  assert.equal(canQueueDownload(8, 0, 0), false);
+  assert.equal(canQueueDownload(2, full, 1), false);
+});
+
 test('artifacts allow up to 10 MiB and run authored scripts inside an opaque offline sandbox', async () => {
   assert.equal(MAX_ARTIFACT_BYTES, 10 * 1024 * 1024);
   const html = '<!doctype html><title>Interactive</title><script>window.ok = true;</script><p>Hi</p>';
@@ -38,7 +63,7 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.equal(response.status, 200);
   const page = await response.text();
   assert.ok(!page.includes(html));
-  assert.match(page, /sandbox="allow-scripts allow-forms allow-downloads"/);
+  assert.match(page, /sandbox="allow-scripts allow-forms"/);
   const encoded = [...page.matchAll(/parts.push\("([A-Za-z0-9+/=]+)"\)/g)].map((m) => Buffer.from(m[1], 'base64'));
   assert.equal(Buffer.concat(encoded).toString('utf8'), html);
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -48,6 +73,7 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   const policy = response.headers.get('content-security-policy') ?? '';
   assert.equal(policy, ARTIFACT_CSP);
+  assert.match(policy, /^sandbox [^;]*\ballow-downloads\b/); // the outer viewer's Save button
   assert.match(policy, /(?:^|; )frame-src 'none'(?:;|$)/);
   assert.doesNotMatch(policy, /allow-same-origin/);
   assert.match(policy, /(?:^|; )default-src 'none'(?:;|$)/);
@@ -126,6 +152,13 @@ test('artifact viewer streams stop cleanly on a reader cancellation', async () =
 });
 
 type Listener = (event: Record<string, unknown>) => void;
+// EventTarget's own methods, which the frame bridge borrows, on a fake window's.
+type Target = { addEventListener(t: string, f: Listener): void; removeEventListener(t: string, f: Listener): void };
+const fakeEventTarget = { prototype: {
+  addEventListener(this: Target, t: string, f: Listener) { this.addEventListener(t, f); },
+  removeEventListener(this: Target, t: string, f: Listener) { this.removeEventListener(t, f); },
+  dispatchEvent() { return true; },
+} };
 function fakeWindow<T extends object>(extra: T) {
   const listeners = new Map<string, Listener[]>();
   return {
@@ -188,7 +221,7 @@ async function artifactInBrowser(href: string, data?: ArtifactDataConfig, html =
     parts: [...page.matchAll(/parts.push\("([^"]+)"\)/g)].map((m) => m[1]),
     TextDecoder, atob, Uint8Array, URL, URLSearchParams,
   });
-  const frame = fakeWindow({ parent, location: inner.location, history: inner.history, URL, Element: class {}, HTMLFormElement: class {}, window: {} });
+  const frame = fakeWindow({ parent, location: inner.location, history: inner.history, URL: class extends URL {}, Element: class {}, HTMLFormElement: class {}, HTMLAnchorElement: class {}, HTMLAreaElement: class {}, EventTarget: fakeEventTarget, Event: class {}, Blob, TextEncoder, TextDecoder, window: {} });
   runInNewContext(finish, viewer);
   // The frame parses its srcdoc: the bridge's script runs before anything authored.
   assert.match(iframe.srcdoc, /^<base href="about:srcdoc"><meta http-equiv="Content-Security-Policy" content="connect-src 'none'"><script>/);
@@ -285,8 +318,8 @@ test('outside links still reach the Open link bar under the about:srcdoc base', 
     const click = (raw: string) => {
       let prevented = false;
       // Under the base a.href can't resolve a relative link, so the bridge must not use it.
-      const anchor = { href: raw.startsWith('#') ? 'about:srcdoc' + raw : raw, getAttribute: () => raw };
-      at.frame.dispatch('click', { target: { closest: () => anchor }, preventDefault() { prevented = true; } });
+      const anchor = { href: raw.startsWith('#') ? 'about:srcdoc' + raw : raw, getAttribute: () => raw, hasAttribute: () => false };
+      at.frame.dispatch('click', { target: { closest: () => anchor }, composedPath: () => [anchor], preventDefault() { prevented = true; } });
       at.flush();
       const shown = at.element('destination').textContent;
       at.element('link').hidden = true;
@@ -669,4 +702,33 @@ test('a frame guard that cannot take hold stops the page before anything authore
   const late = guardedFrame(guard, { inBody: true });
   assert.equal(late.stopped(), 1);
   assert.equal(guardedFrame(guard).stopped(), 0);
+});
+
+test('Live page previews use authored metadata or visible text within a bounded prefix', async () => {
+  const { readPreviewText } = await import('../../../convex/livePagePreview.ts');
+  const read = (html: string) => readPreviewText(new Blob([html]), 'index');
+  const intro = 'Bring a picnic to the foreshore on Saturday. Tap to RSVP.';
+  assert.deepEqual(await read(`<title>Picnic</title><meta content="Party &amp; lunch" property="og:title">
+    <meta name="description" content="old"><meta property='og:description' content="A &quot;new&quot; plan">`),
+  { title: 'Party & lunch', description: 'A "new" plan' });
+  assert.deepEqual(await read(`<!-- <title>old</title> --><script>const s = '<h1>ignore</h1>'</script>
+    <template><p>${intro} old</p></template><svg><title>icon</title></svg>
+    <h1>Southwest <em>Tech</em> picnic</h1><p>Skip</p><p hidden>${intro} cancelled</p><p>${intro}</p>`),
+  { title: 'Southwest Tech picnic', description: intro });
+  assert.deepEqual(await read(' '.repeat(140_000) + '<title>Too late</title>'), { title: 'index', description: '' });
+  assert.deepEqual(await readPreviewText('<title>A &amp; B</title><h1>C</h1>', 'index'), { title: 'A & B', description: '' });
+});
+
+test('the Live page renderer makes a landscape PNG using Threadbear’s static assets', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { drawPreview } = await import('../../../convex/drawPreview.ts');
+  const asset = (path: string) => readFile(new URL('../../../web/public/' + path, import.meta.url));
+  const icon = await asset('icon.png');
+  const fontBuffers = await Promise.all(['fonts/allo/Allo-Bold.otf', 'fonts/allo/Allo-Regular.otf', 'fonts/Caveat-Bold.ttf'].map(asset));
+  const text = { title: 'A & B <picnic>', description: 'Saturday '.repeat(22) };
+  const png = Buffer.from(await drawPreview(text, { icon, fontBuffers }));
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(png.readUInt32BE(16), 1200);
+  assert.equal(png.readUInt32BE(20), 630);
+  assert.ok(png.length < 1_000_000);
 });

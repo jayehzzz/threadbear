@@ -1,0 +1,145 @@
+{
+  "release": "2026-12-19",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Fast mode for one reply",
+      "text": "In a new or idle local thread, right-click Send and choose Send fast once if your model supports it. Claude uses paid credits and Codex uses more of your allowance.",
+      "media": {
+        "type": "clip",
+        "src": "fast.mp4",
+        "alt": "The Send menu opens on an Opus draft. Choosing Send fast once sends the message.",
+        "poster": "fast.webp",
+        "width": 1544,
+        "height": 440
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Open a note between replies",
+      "text": "Click a note to see the details, like who put the thread to sleep and when it’s due back. You can open notes on your phone and the web too.",
+      "media": {
+        "type": "clip",
+        "src": "notes.mp4",
+        "alt": "The Hibernating note opens to show the wake time and who asked for it.",
+        "poster": "notes.webp",
+        "width": 1034,
+        "height": 402
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "What the schedule found",
+      "text": "A scheduled message shows the name of the schedule and what its check found. Click to read the full message.",
+      "media": {
+        "type": "clip",
+        "src": "schedule.mp4",
+        "alt": "Opening the calendar note for a pull request reveals the scheduled instructions and check result.",
+        "poster": "schedule.webp",
+        "width": 1034,
+        "height": 548
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Pick a Chrome window",
+      "text": "On Mac, right-click a link in a reply or Highlights and choose Open in Chrome. If Chrome is your browser and you have several windows open, you can pick one by profile and tab title.",
+      "media": {
+        "type": "clip",
+        "src": "chrome.mp4",
+        "alt": "The gallery link’s menu lists Photo library and Uploads under Alex, and Studio calendar under Work.",
+        "poster": "chrome.webp",
+        "width": 1180,
+        "height": 548
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Screenshots in pull requests",
+      "text": "Open a pull request on desktop to see pictures from GitHub in the description and comments. Pictures hosted elsewhere stay hidden.",
+      "media": {
+        "type": "image",
+        "src": "pr.webp",
+        "alt": "A screenshot in a GitHub comment appears in the pull request panel.",
+        "width": 532,
+        "height": 610
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "More room for dictation on iPhone",
+      "text": "When you dictate a new thread or a reply, the keyboard moves out of the way. The timer sits beside the sound wave and Stop spans the width of the screen.",
+      "media": {
+        "type": "clip",
+        "src": "dictate.mp4",
+        "alt": "The recording timer counts up beside the red waveform, with a wide Stop button underneath.",
+        "poster": "dictate.webp",
+        "width": 1320,
+        "height": 762
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Start a thread on iPhone",
+      "text": "The New button now sits in the middle of the bar at the bottom of the Inbox.",
+      "media": {
+        "type": "image",
+        "src": "new.webp",
+        "alt": "The raised blue New button in the iPhone Inbox.",
+        "width": 1320,
+        "height": 540
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Several pictures in a reply",
+      "text": "On desktop, pictures on consecutive lines now appear at full size, one below the other.",
+      "media": {
+        "type": "clip",
+        "src": "pictures.mp4",
+        "alt": "An upload screen and a chart of upload times appear one below the other in the same reply.",
+        "poster": "pictures.webp",
+        "width": 1034,
+        "height": 1010
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "Attach a picture with ⇧⌘A",
+      "text": "On Mac, using the Attach shortcut no longer closes the app. Your draft stays in the message box.",
+      "media": {
+        "type": "clip",
+        "src": "attach.mp4",
+        "alt": "A picture joins a draft in the message box without disturbing the text.",
+        "poster": "attach.webp",
+        "width": 1034,
+        "height": 428
+      }
+    }
+  ],
+  "added": [
+    "Your agent can search across connected services in one go. For example, ask it to find a booking in your mail, calendar and messages.",
+    "If you run your own connector host, you can connect it to an MCP server on the same computer."
+  ],
+  "changed": [
+    "On iPhone, you can start dictating while Whisper gets ready after an update. The app tells you if it’s still loading.",
+    "When a project gets its own icon, the librarian can use it in place of one an agent picked. An icon you chose stays put."
+  ],
+  "fixed": [
+    "Download buttons on live pages now work in Safari and Firefox.",
+    "An old Codex plugin could leave a second copy of your login behind and stop you signing in again.",
+    "Threads in Ask, Auto and Plan can now use a secret you enter on a card when Threadbear can keep it in a private folder.",
+    "On Macs with a taskbar, double-clicking the empty space in a panel bar now zooms the window and restores it on the next double-click.",
+    "On Mac, sending a message to a thread on another computer no longer adds a stray “Moments later” above it.",
+    "On Android, follow-ups on the Done card show the words of a link without the Markdown."
+  ]
+}

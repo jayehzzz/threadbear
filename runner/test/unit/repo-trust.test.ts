@@ -13,8 +13,7 @@ import { SHELL, shPath } from '../helpers/platform.ts';
 import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
 import { Exposure, setExposure } from '../../src/patch-exposure.ts';
 import { RepoStore } from '../../src/patch-repos.ts';
-import { inPatchFolder, PATCH_FOLDER_GLOB, PATCH_FOLDER_REFUSED, patchFolderDenies } from '../../src/code-writes.ts';
-import { unsafeSecretsSandbox, protectedRunnerPaths } from '../../src/secrets-guard.ts';
+import { inPatchFolder, PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { ClaudeAdapter } from '../../src/adapters/claude/adapter.ts';
 type AdapterDeps = ConstructorParameters<typeof ClaudeAdapter>[0];
 import { CodexApprovals, type ApprovalsDeps } from '../../src/adapters/codex/approvals.ts';
@@ -166,7 +165,7 @@ test("a patch folder changed while a thread below Full could have written it unw
   assert.equal((await trust.check(file, 0)).trusted, true);
 });
 
-test('on Windows (no sandbox, a settable ctime) a change made while a session below Full ran re-asks; one made with none running loads', async () => {
+test('on Windows (a settable ctime) a change made while a session below Full ran re-asks; one made with none running loads', async () => {
   const exposure = new Exposure();
   setExposure(exposure);
   const { file } = repo();
@@ -223,37 +222,30 @@ test('a per-version approval from before repo trust becomes repo trust: no card,
   assert.equal(!w.trusted && w.reason, 'changed');
 });
 
-test('below Full access nothing can write a patch folder: the edit check and the sandbox both say so', async () => {
+// Nothing confines a restricted Claude shell (Mike, 17 Dec 2026): its
+// session is an exposure window, Auto's rules forbid a .threadbear folder,
+// and the edit tools are refused one outright.
+test('below Full access no edit tool can write a patch folder, and auto mode is told not to', async () => {
   for (const f of ['/r/.threadbear/patches/x.ts', '/r/.Threadbear/lib.ts', '/r/sub/.threadbear', '/r/.threadbear/patches/../../.threadbear/a.ts']) assert.ok(inPatchFolder(f), f);
   assert.equal(inPatchFolder('/r/src/threadbear.ts'), false);
-  assert.deepEqual(patchFolderDenies('darwin', '/r'), [PATCH_FOLDER_GLOB]);
-  // Linux's list is of real paths, so it's only asked for on Linux (or a Mac).
-  if (!IS_WINDOWS) {
-    assert.ok(patchFolderDenies('linux', '/r/a', '/home/m').includes('/r/a/.threadbear'));
-    assert.ok(patchFolderDenies('linux', '/r/a', '/home/m').includes('/home/m/.threadbear'));
-  }
-  // The CLI's effective sandbox must carry the deny, or Ask shells are refused.
   const home = tmpDir();
-  const p = protectedRunnerPaths(home);
-  const sandbox = (denyWrite: string[]) => ({ sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, excludedCommands: [], filesystem: { denyRead: p.secrets, denyWrite } } });
-  assert.equal(unsafeSecretsSandbox(sandbox([...p.secrets, ...p.tools, ...p.home, PATCH_FOLDER_GLOB]), home, [PATCH_FOLDER_GLOB]), undefined);
-  assert.match(unsafeSecretsSandbox(sandbox([...p.secrets, ...p.tools, ...p.home]), home, [PATCH_FOLDER_GLOB]) ?? '', /patch folders/);
 
-  // Claude, on Ask and Auto: the sandbox setting, and Edit, Write and
-  // NotebookEdit into .threadbear refused by the PreToolUse hook.
+  // Claude, on Ask and Auto: the rules, and Edit, Write and NotebookEdit
+  // into .threadbear refused by the PreToolUse hook.
   for (const mode of ['ask', 'auto', 'plan'] as const) {
     type Hook = (input: unknown) => Promise<{ hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } } | undefined>;
-    type Options = { sandbox: { filesystem: { denyWrite: string[] } }; hooks: { PreToolUse: { hooks: Hook[] }[] } };
+    type Options = { sandbox?: unknown; settings: { autoMode: { hard_deny: string[] } }; hooks: { PreToolUse: { hooks: Hook[] }[] } };
     let options = undefined as unknown as Options;
     const fn = ((args: { options: Options }) => {
       options = args.options;
-      return { async *[Symbol.asyncIterator]() {}, getSettings: async () => ({ effective: { sandbox: options.sandbox } }), close() {}, interrupt: async () => {}, setPermissionMode: async () => {}, applyFlagSettings: async () => {} };
+      return { async *[Symbol.asyncIterator]() {}, close() {}, interrupt: async () => {}, setPermissionMode: async () => {}, applyFlagSettings: async () => {} };
     }) as unknown as AdapterDeps['queryFn'];
     const sink: SessionSink = { output: () => {}, requestApproval: async () => ({ decision: 'allow' }), requestQuestion: async () => ({ answers: null }), exited: () => {} };
     const dir = fs.realpathSync(tmpDir());
-    const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined, platform: 'darwin' } as unknown as AdapterDeps);
+    const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn } as unknown as AdapterDeps);
     adapter.start({ threadId: 't', cwd: dir, account: { id: 'c', provider: 'claude', title: 'x', configDir: dir }, permissionMode: mode, sessionId: '00000000-0000-0000-0000-000000000009', resume: false, mediaDir: dir, blobsDir: dir, tmpDir: dir, allowRules: [], env: { THREADBEAR_HOME: home } } as unknown as Parameters<ClaudeAdapter['start']>[0], sink);
-    assert.ok(options.sandbox.filesystem.denyWrite.includes(PATCH_FOLDER_GLOB), mode);
+    assert.equal(options.sandbox, undefined, mode);
+    assert.match(options.settings.autoMode.hard_deny.join('\n'), /any `\.threadbear` folder/, mode);
     const hook = options.hooks.PreToolUse[0].hooks[0];
     for (const [tool, input] of [
       ['Write', { file_path: '.threadbear/patches/x.ts', content: 'x' }],
@@ -267,7 +259,7 @@ test('below Full access nothing can write a patch folder: the edit check and the
     }
     const plain = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: `${mode}-ok`, tool_input: { file_path: path.join(dir, 'a.txt'), content: 'x' }, permission_mode: 'default' });
     assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny');
-    // Another server's MCP tool runs outside the sandbox: one naming a
+    // Another server's MCP tool may write files: one naming a
     // .threadbear folder is refused; Threadbear's own aren't touched.
     const mcp = await hook({ hook_event_name: 'PreToolUse', tool_name: 'mcp__fs__write_file', tool_use_id: `${mode}-mcp`, tool_input: { path: path.join(dir, '.ThreadBear', 'patches', 'x.ts'), content: 'x' }, permission_mode: 'default' });
     assert.equal(mcp?.hookSpecificOutput?.permissionDecision, 'deny', `${mode} mcp`);
@@ -451,7 +443,7 @@ test("a home patch written in a window before its first look waits; one that's a
   assert.deepEqual(set.actions, []);
 });
 
-test('a patch folder spelt in another case on disk, found by .threadbear on a Mac disk, is refused: the sandbox deny matches the name as spelt', { skip: process.platform === 'linux' }, async () => {
+test('a patch folder spelt in another case on disk, found by .threadbear on a Mac disk, is refused', { skip: process.platform === 'linux' }, async () => {
   setExposure(new Exposure());
   const dir = fs.realpathSync(tmpDir());
   fs.mkdirSync(path.join(dir, '.git'));

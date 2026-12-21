@@ -84,6 +84,15 @@ if [ -f "$hooks/pre-commit" ] && grep -q threadbear-swift-freeze "$hooks/pre-com
   echo "pre-commit: took out the old Swift app freeze hook"
 fi
 
+# A hand push of main to origin is refused by git's pre-push hook, and an
+# agent's hand move of the local main by its reference-transaction and
+# pre-rebase hooks (each file in scripts/git-hooks says why and what it lets
+# through), which scripts/git-hooks/install.sh puts in the shared
+# .git/hooks: one copy there serves the main checkout and every worktree.
+if [ -f "$ROOT/scripts/git-hooks/install.sh" ]; then
+  bash "$ROOT/scripts/git-hooks/install.sh"
+fi
+
 # docs/experiments.md merges line by line (.gitattributes' merge=lines,
 # scripts/merge-lines.mjs), so a rebase in `tb land` neither conflicts on
 # two threads' new experiments nor brings back one either side took out,

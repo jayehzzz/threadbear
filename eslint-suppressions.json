@@ -894,7 +894,7 @@
   },
   "web/src/pages.tsx": {
     "react-hooks/purity": {
-      "count": 2
+      "count": 1
     },
     "react-hooks/set-state-in-effect": {
       "count": 1

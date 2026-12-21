@@ -54,7 +54,30 @@ fn utf16_len(text: &str) -> usize {
 
 // ---------------------------------------------------------------- the draft
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum QuestionAction {
+    None,
+    Later,
+}
+
 impl ReviewDraft {
+    pub fn unanswered_question<'a>(&self, options: &'a [ReviewOption]) -> Option<&'a str> {
+        if self.none {
+            return None;
+        }
+        options
+            .iter()
+            .filter_map(|o| o.question.as_ref())
+            .find(|q| {
+                !self.none_for.contains(q)
+                    && !self.later.contains(q)
+                    && !options
+                        .iter()
+                        .any(|o| o.question.as_ref() == Some(q) && self.picked_ids.contains(&o.id))
+            })
+            .map(String::as_str)
+    }
+
     pub fn has_notes(&self) -> bool {
         self.notes.values().any(|note| !note.trim().is_empty())
     }
@@ -93,7 +116,13 @@ impl ReviewDraft {
         {
             return false;
         }
+        if self.unanswered_question(options).is_some()
+            || (!self.later.is_empty() && self.picked_ids.is_empty() && self.none_for.is_empty())
+        {
+            return false;
+        }
         !self.picked_ids.is_empty()
+            || !self.none_for.is_empty()
             || self.none
             || self.has_reply()
             || !self.images.is_empty()
@@ -147,6 +176,12 @@ impl ReviewDraft {
             out.insert("pickedId".into(), json!(first));
         }
         out.insert("pickedIds".into(), json!(self.picked_ids));
+        if !self.none_for.is_empty() {
+            out.insert("noneFor".into(), json!(self.none_for));
+        }
+        if !self.later.is_empty() {
+            out.insert("later".into(), json!(self.later));
+        }
         if let Some(reply) = &self.reply {
             out.insert("reply".into(), json!(reply));
         }
@@ -180,6 +215,8 @@ impl ReviewDraft {
         let reply = self.reply.as_deref().unwrap_or("").trim();
         ReviewDraft {
             picked_ids: self.picked_ids.clone(),
+            none_for: self.none_for.clone(),
+            later: self.later.clone(),
             notes: self
                 .notes
                 .iter()
@@ -903,21 +940,72 @@ impl ReviewSession {
         {
             return false;
         }
-        let mut picked: Vec<String> = self.draft.picked_ids.clone();
-        if let Some(at) = picked.iter().position(|p| p == id) {
-            picked.remove(at);
-        } else {
-            picked.push(id.to_owned());
-        }
         let mut next = self.draft.clone();
+        let was_picked = next.picked_ids.iter().any(|p| p == id);
+        if let Some(q) = self
+            .review
+            .options
+            .iter()
+            .find(|o| o.id == id)
+            .and_then(|o| o.question.as_deref())
+        {
+            self.clear_question(&mut next, q);
+        }
         next.picked_ids = self
             .review
             .options
             .iter()
+            .filter(|o| {
+                if o.id == id {
+                    !was_picked
+                } else {
+                    next.picked_ids.contains(&o.id)
+                }
+            })
             .map(|o| o.id.clone())
-            .filter(|o| picked.contains(o))
             .collect();
         next.none = false;
+        self.edit(next)
+    }
+
+    fn clear_question(&self, next: &mut ReviewDraft, question: &str) {
+        next.none = false;
+        next.picked_ids.retain(|id| {
+            !self
+                .review
+                .options
+                .iter()
+                .any(|o| o.question.as_deref() == Some(question) && o.id == *id)
+        });
+        next.none_for.retain(|q| q != question);
+        next.later.retain(|q| q != question);
+    }
+
+    pub fn toggle_question(&mut self, question: &str, action: QuestionAction) -> bool {
+        if !self.editable()
+            || !self
+                .review
+                .options
+                .iter()
+                .any(|o| o.question.as_deref() == Some(question))
+        {
+            return false;
+        }
+        let mut next = self.draft.clone();
+        self.clear_question(&mut next, question);
+        let (was, list) = match action {
+            QuestionAction::None => (&self.draft.none_for, &mut next.none_for),
+            QuestionAction::Later => (&self.draft.later, &mut next.later),
+        };
+        if !was.iter().any(|q| q == question) {
+            list.push(question.to_owned());
+            list.sort_by_key(|q| {
+                self.review
+                    .options
+                    .iter()
+                    .position(|o| o.question.as_ref() == Some(q))
+            });
+        }
         self.edit(next)
     }
 
@@ -930,6 +1018,8 @@ impl ReviewSession {
         next.none = !next.none;
         if next.none {
             next.picked_ids.clear();
+            next.none_for.clear();
+            next.later.clear();
         }
         self.edit(next)
     }
@@ -2239,6 +2329,8 @@ mod tests {
 
     fn option(id: &str) -> ReviewOption {
         ReviewOption {
+            question: None,
+            suggested: false,
             id: id.into(),
             title: format!("Option {id}"),
             note: Some(format!("Why {id}")),
@@ -2339,6 +2431,33 @@ mod tests {
 
     fn session(review: DesignReview) -> ReviewSession {
         ReviewSession::new("thread", review, DraftCache::shared())
+    }
+
+    #[test]
+    fn tabbed_answers_replace_only_the_current_question_and_round_trip() {
+        let mut review = rail();
+        for (index, o) in review.options.iter_mut().enumerate() {
+            o.question = Some(if index < 2 { "Shot" } else { "Light" }.into());
+        }
+        let mut s = session(review);
+        assert!(s.pick("A"));
+        assert!(!s.can_submit());
+        assert!(s.pick("B"));
+        assert_eq!(s.draft().picked_ids, ["B"]);
+        assert!(s.toggle_question("Light", QuestionAction::Later));
+        assert!(s.can_submit());
+        assert_eq!(
+            ReviewDraft::decode(&s.draft().to_json()).as_ref(),
+            Some(s.draft())
+        );
+        assert!(s.pick("C"));
+        assert!(s.draft().later.is_empty());
+        assert_eq!(s.draft().picked_ids, ["B", "C"]);
+        assert!(s.toggle_question("Shot", QuestionAction::None));
+        assert_eq!(s.draft().picked_ids, ["C"]);
+        assert!(s.can_submit());
+        assert!(s.toggle_question("Shot", QuestionAction::None));
+        assert!(!s.can_submit());
     }
 
     fn at(s: &ReviewSession) -> (String, usize) {

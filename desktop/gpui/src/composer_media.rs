@@ -175,6 +175,23 @@ pub(crate) fn install(cx: &mut gpui_kit::App) {
 /// which go in as their path as a dropped file does. AppKit filters the sheet
 /// by type; elsewhere GPUI's unfiltered picker is checked before anything is added.
 pub(crate) fn choose_images(
+    svg_previews: bool,
+    window: &gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> impl std::future::Future<Output = Result<Option<Vec<PathBuf>>, String>> {
+    use futures::future::{ready, Either};
+    if let Some(path) =
+        std::env::var_os("THREADBEAR_TEST_ATTACHMENT").filter(|_| crate::scripted::scripted())
+    {
+        return Either::Left(ready(
+            image_selection(svg_previews, vec![path.into()]).map(Some),
+        ));
+    }
+    Either::Right(choose_native_images(svg_previews, window, cx))
+}
+
+fn choose_native_images(
+    svg_previews: bool,
     window: &gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> impl std::future::Future<Output = Result<Option<Vec<PathBuf>>, String>> {
@@ -194,6 +211,7 @@ pub(crate) fn choose_images(
                 unsafe {
                     tb_composer_choose_images(
                         handle.ns_view.as_ptr(),
+                        svg_previews,
                         image_picker_finished,
                         context,
                     );
@@ -207,7 +225,7 @@ pub(crate) fn choose_images(
             receive
                 .await
                 .map_err(|_| "Couldn't open the image picker".to_owned())?
-                .map(image_selection)
+                .map(|paths| image_selection(svg_previews, paths))
                 .transpose()
         }
     }
@@ -225,17 +243,18 @@ pub(crate) fn choose_images(
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?
-                .map(image_selection)
+                .map(|paths| image_selection(svg_previews, paths))
                 .transpose()
         }
     }
 }
 
-fn image_selection(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
-    if paths
-        .iter()
-        .any(|path| !crate::composer::is_picture(path) && !crate::composer::is_markdown(path))
-    {
+fn image_selection(svg_previews: bool, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    if paths.iter().any(|path| {
+        !(crate::composer::is_picture(path)
+            || crate::composer::is_markdown(path)
+            || (svg_previews && crate::composer::is_svg(path)))
+    }) {
         return Err("Choose images or Markdown files to attach.".to_owned());
     }
     Ok(paths)
@@ -303,6 +322,7 @@ type Sink = extern "C" fn(
 extern "C" {
     fn tb_composer_choose_images(
         view: *mut std::ffi::c_void,
+        svg_previews: bool,
         finished: extern "C" fn(*mut std::ffi::c_void, *const *const std::ffi::c_char, usize),
         context: *mut std::ffi::c_void,
     );
@@ -874,23 +894,26 @@ pub extern "C" fn tb_drag_html_shows_image(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn image_picker_takes_pictures_and_markdown_only() {
+    fn image_picker_takes_pictures_and_markdown_and_optional_svgs() {
         let image = std::path::PathBuf::from("photo.HEIC");
         let notes = std::path::PathBuf::from("notes.md");
         let readme = std::path::PathBuf::from("README.Markdown");
         assert_eq!(
-            super::image_selection(vec![image.clone()]).unwrap(),
+            super::image_selection(false, vec![image.clone()]).unwrap(),
             vec![image.clone()]
         );
         assert_eq!(
-            super::image_selection(vec![image.clone(), notes.clone(), readme.clone()]).unwrap(),
+            super::image_selection(false, vec![image.clone(), notes.clone(), readme.clone()])
+                .unwrap(),
             vec![image.clone(), notes, readme]
         );
-        assert!(super::image_selection(vec![image, "report.pdf".into()]).is_err());
-        assert!(super::image_selection(vec!["notes.md.command".into()]).is_err());
-        assert!(super::image_selection(vec!["photo.png.command".into()]).is_err());
-        assert!(super::image_selection(vec!["drawing.svg".into()]).is_err());
-        assert!(super::image_selection(vec!["icon.ico".into()]).is_err());
+        assert!(super::image_selection(false, vec![image, "report.pdf".into()]).is_err());
+        assert!(super::image_selection(false, vec!["notes.md.command".into()]).is_err());
+        assert!(super::image_selection(false, vec!["photo.png.command".into()]).is_err());
+        assert!(super::image_selection(true, vec!["logo.SVG".into(), "readme.md".into()]).is_ok());
+        assert!(super::image_selection(true, vec!["logo.svg.command".into()]).is_err());
+        assert!(super::image_selection(false, vec!["drawing.svg".into()]).is_err());
+        assert!(super::image_selection(false, vec!["icon.ico".into()]).is_err());
     }
 
     #[cfg(target_os = "macos")]

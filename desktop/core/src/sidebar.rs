@@ -288,6 +288,8 @@ struct StartedBy {
 
 /// The line under the title of a thread Mike didn't start: a symbol for who
 /// started it, then its place, who and why in the tooltip (`ThreadByline`).
+/// Open Anything puts the same symbol where a thread's icon goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Byline {
     pub symbol: String,
     pub tip: String,
@@ -322,6 +324,9 @@ pub fn byline(t: &ThreadSummary) -> Option<Byline> {
         "librarian" => from.map_or("Started by the librarian".to_string(), |f| {
             format!("Started by the librarian, from: {f}")
         }),
+        // A schedule's thread from before they carried a label has none.
+        "schedule" if started.label.is_empty() => "Started by a schedule".to_string(),
+        _ if started.label.is_empty() => "Started by a tool".to_string(),
         _ => format!("Started by {}", started.label),
     };
     let tip = match started.why.filter(|w| !w.is_empty()) {
@@ -1390,23 +1395,83 @@ pub fn preview_plain(text: &str) -> String {
 }
 
 /// Which archived threads the Archived section draws: the most recent few,
-/// every match while searching, and the open thread always (`ArchiveRows`).
+/// and every match while searching (`ArchiveRows`). An open archived thread
+/// past the current page no longer expands every row above it, or opening an
+/// older archived thread dumps hundreds of rows into the sidebar and hides
+/// "Show 50 more" off the bottom.
 pub const ARCHIVE_FIRST: usize = 20;
 pub const ARCHIVE_STEP: usize = 50;
 
 /// How many rows to draw and how many are left out.
-pub fn archive_rows(
-    count: usize,
-    limit: usize,
-    searching: bool,
-    selected_index: Option<usize>,
-) -> (usize, usize) {
+pub fn archive_rows(count: usize, limit: usize, searching: bool) -> (usize, usize) {
     if searching {
         return (count, 0);
     }
-    let selected = selected_index.map_or(0, |i| i + 1);
-    let shown = count.min(limit.max(selected));
+    let shown = count.min(limit);
     (shown, count - shown)
+}
+
+/// One visible section heading in display order, measured from the list's top,
+/// for deciding which heading pins to the top of the sidebar as it scrolls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyHeading {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub folded: bool,
+    pub top: f32,
+    pub height: f32,
+}
+
+/// The open section currently pinned to the top of the sidebar, with `push_up`
+/// (`<= 0`) sliding it out of the way as the next section heading reaches it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickySection {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub push_up: f32,
+}
+
+/// A heading's top padding sits above its icon and title (`pt(18.)` on ~40 pt):
+/// the sticky bar takes over right as the heading text reaches the top edge,
+/// and the next heading pushes it out along the same line.
+const HEADING_VISUAL_TOP: f32 = 0.35;
+
+/// Picks the open section whose heading has scrolled past the top of the
+/// sidebar list, or `None` when at the top or under a folded heading.
+pub fn sticky_section(
+    headings: &[StickyHeading],
+    scroll_y: f32,
+    bar_height: f32,
+) -> Option<StickySection> {
+    if scroll_y <= 0. || bar_height <= 0. {
+        return None;
+    }
+    let visual_top = |h: &StickyHeading| h.top + h.height * HEADING_VISUAL_TOP;
+    let active_idx = headings
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, h)| h.height > 0. && scroll_y > visual_top(h))
+        .map(|(i, _)| i)?;
+    let active = headings[active_idx];
+    if active.folded {
+        return None;
+    }
+    let next_top = headings[active_idx + 1..]
+        .iter()
+        .find(|h| h.height > 0.)
+        .map(visual_top);
+    let push_up = next_top
+        .map(|nt| ((nt - scroll_y) - bar_height).min(0.))
+        .unwrap_or(0.);
+    if push_up <= -bar_height {
+        return None;
+    }
+    Some(StickySection {
+        key: active.key,
+        title: active.title,
+        push_up,
+    })
 }
 
 /// What a thread on a virtual runner's row says at its right, from its box
@@ -1603,6 +1668,7 @@ mod tests {
             text: "Look at the nightly run".into(),
             thread_id: None,
             at: at.map(String::from),
+            pr: None,
         };
         assert_eq!(
             loose_end_line(&end("booked", Some("2026-11-12T22:30:00Z")), &now),
@@ -1940,11 +2006,78 @@ mod tests {
 
     #[test]
     fn archive_paging() {
-        assert_eq!(archive_rows(30, 20, false, None), (20, 10));
-        assert_eq!(archive_rows(30, 20, true, None), (30, 0));
-        // The open thread is always in, even if it's past the limit.
-        assert_eq!(archive_rows(30, 20, false, Some(25)), (26, 4));
-        assert_eq!(archive_rows(10, 20, false, None), (10, 0));
+        assert_eq!(archive_rows(30, 20, false), (20, 10));
+        assert_eq!(archive_rows(30, 20, true), (30, 0));
+        assert_eq!(archive_rows(30, 70, false), (30, 0));
+        assert_eq!(archive_rows(10, 20, false), (10, 0));
+    }
+
+    #[test]
+    fn sticky_section_tracks_scroll_and_push_up() {
+        let headings = [
+            StickyHeading {
+                key: "inbox",
+                title: "Inbox",
+                folded: false,
+                top: 0.,
+                height: 40.,
+            },
+            StickyHeading {
+                key: "hibernating",
+                title: "Hibernating",
+                folded: true,
+                top: 280.,
+                height: 40.,
+            },
+            StickyHeading {
+                key: "archived",
+                title: "Archived",
+                folded: false,
+                top: 320.,
+                height: 40.,
+            },
+        ];
+        // At rest or still inside the first heading's top padding: nothing pinned.
+        assert_eq!(sticky_section(&headings, 0., 32.), None);
+        assert_eq!(sticky_section(&headings, 14., 32.), None);
+        // Scrolled into Inbox: Inbox pins at the top with no push-up.
+        assert_eq!(
+            sticky_section(&headings, 100., 32.),
+            Some(StickySection {
+                key: "inbox",
+                title: "Inbox",
+                push_up: 0.,
+            })
+        );
+        // Approaching Hibernating (visual top 280 + 14 = 294): Inbox slides up cleanly.
+        assert_eq!(
+            sticky_section(&headings, 274., 32.),
+            Some(StickySection {
+                key: "inbox",
+                title: "Inbox",
+                push_up: -12.,
+            })
+        );
+        // Past Hibernating (which is folded) and before Archived: nothing pinned.
+        assert_eq!(sticky_section(&headings, 300., 32.), None);
+        // Scrolled past Archived's visual top (320 + 14 = 334): Archived pins at 0.
+        assert_eq!(
+            sticky_section(&headings, 400., 32.),
+            Some(StickySection {
+                key: "archived",
+                title: "Archived",
+                push_up: 0.,
+            })
+        );
+        // Unmeasured headings (height 0) are safely skipped.
+        let unmeasured = [StickyHeading {
+            key: "archived",
+            title: "Archived",
+            folded: false,
+            top: 0.,
+            height: 0.,
+        }];
+        assert_eq!(sticky_section(&unmeasured, 200., 32.), None);
     }
 
     #[test]
@@ -2013,6 +2146,11 @@ mod tests {
         assert_eq!(line.symbol, "clock");
         assert_eq!(line.tip, "Started by Schedule (every morning)");
         assert!(byline(&loose).is_none());
+        // One from before a starter carried its name still reads whole.
+        let unnamed = thread(json!({ "startedBy": { "kind": "schedule" } }));
+        assert_eq!(byline(&unnamed).unwrap().tip, "Started by a schedule");
+        let tool = thread(json!({ "startedBy": { "kind": "tool" } }));
+        assert_eq!(byline(&tool).unwrap().tip, "Started by a tool");
     }
 
     #[test]

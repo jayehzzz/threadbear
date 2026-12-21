@@ -29,11 +29,11 @@ const DAY_MS = 86_400_000;
 
 export type ImportLimits = { files: number; bytes: number };
 
-export const PER_THREAD: ImportLimits = { files: 50, bytes: 200 * 1024 * 1024 };
-export const ALL_THREADS: ImportLimits = { files: 200, bytes: 1024 * 1024 * 1024 };
+const PER_THREAD: ImportLimits = { files: 50, bytes: 200 * 1024 * 1024 };
+const ALL_THREADS: ImportLimits = { files: 200, bytes: 1024 * 1024 * 1024 };
 // Biggest picture such a thread may import (a screenshot is a few MB): what
 // a send copies at once stays small.
-export const MAX_PICTURE_BYTES = 25 * 1024 * 1024;
+const MAX_PICTURE_BYTES = 25 * 1024 * 1024;
 // Imports running at once, across the threads metered here.
 const MAX_RUNNING = 2;
 // Pictures one message or new thread may carry from such a thread.

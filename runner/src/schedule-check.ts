@@ -31,6 +31,7 @@ import { safeStart, safeStartOfPartial } from './safe-cut.ts';
 import { DIRECT_SHELL_BUILTINS, executableAliasProblem, resolveProgramOnPath, sanitizeExecutionEnv } from './script-trust.ts';
 import { startupEnv } from './startup-env.ts';
 import { plainShell } from './system-tools.ts';
+import { checkMetaFile, clearOwnerSaid, takeOwnerSaid } from './owner-said.ts';
 
 // How long a check may run unless its schedule says (checkTimeoutSecs),
 // and the most it can say: a Slack read through `codex exec` took 77 s by
@@ -38,10 +39,11 @@ import { plainShell } from './system-tools.ts';
 // The cap keeps a stuck check from holding a runner's stop for long.
 export const CHECK_TIMEOUT_MS = 60_000;
 export const MAX_CHECK_TIMEOUT_SECS = 300;
-export const CHECK_OUTPUT_CHARS = 8000;
+const CHECK_OUTPUT_CHARS = 8000;
 export const MAX_CHECK_CHARS = 2000;
 
-export type CheckResult = { ok: true; output: string } | { ok: false; output: string; why: string };
+// `ownerSaid`: what it left in THREADBEAR_CHECK_META (owner-said.ts).
+export type CheckResult = { ok: true; output: string; ownerSaid?: string[] } | { ok: false; output: string; why: string };
 
 export function checkStateFile(home: string, scheduleId: string): string {
   return path.join(home, 'schedule-checks', `${scheduleId}.state`);
@@ -279,6 +281,8 @@ export function prepareCheckSpawn(p: {
   home: string;
   scheduleId: string;
   env?: NodeJS.ProcessEnv;
+  // Where this run may leave words the user said aloud (owner-said.ts).
+  meta?: string;
 }): PreparedCheckSpawn {
   const state = checkStateFile(p.home, p.scheduleId);
   const cwd = fs.existsSync(p.cwd) ? p.cwd : undefined;
@@ -291,6 +295,7 @@ export function prepareCheckSpawn(p: {
     ...(sanitized as NodeJS.ProcessEnv),
     THREADBEAR_SCHEDULE_ID: p.scheduleId,
     THREADBEAR_CHECK_STATE: state,
+    ...(p.meta ? { THREADBEAR_CHECK_META: p.meta } : {}),
   };
   if (!IS_WINDOWS) {
     const entries = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
@@ -333,14 +338,18 @@ export function prepareCheckSpawn(p: {
   return { bin: shell, args: [...shellArgs, p.command], cwd, env };
 }
 
-export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; clock?: { now(): number; slept(): number } }): Promise<CheckResult> {
+// `ownerVoice`: the schedule is one the user listed as hearing their own
+// voice, as it was when the check began: only then is it given a file for
+// the words it matched, and only then is that file read (owner-said.ts).
+export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv; clock?: { now(): number; slept(): number }; ownerVoice?: boolean }): Promise<CheckResult> {
   const state = checkStateFile(p.home, p.scheduleId);
   try {
     fs.mkdirSync(path.dirname(state), { recursive: true });
   } catch {
     // The check can still run; it just has nowhere to keep state.
   }
-  const prepared = prepareCheckSpawn(p);
+  const meta = p.ownerVoice ? checkMetaFile(p.home, p.scheduleId) : undefined;
+  const prepared = prepareCheckSpawn({ ...p, meta });
   if ('refused' in prepared) return Promise.resolve({ ok: false, output: '', why: prepared.refused });
   return new Promise((resolve) => {
     let out = '';
@@ -349,6 +358,8 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
       if (done) return;
       done = true;
       clearTimeout(timer);
+      // Whatever is left there (a failed run's, one that timed out) is nobody's.
+      if (meta) clearOwnerSaid(meta);
       resolve(r);
     };
     const child = spawn(prepared.bin, prepared.args, {
@@ -395,7 +406,13 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
     let timer = arm(limit);
     child.on('error', (e) => finish({ ok: false, output: clip(out, cutFront), why: e.message }));
     child.on('close', (code, signal) => {
-      if (code === 0) finish({ ok: true, output: clip(out, cutFront) });
+      // One that timed out may have written its file since it was cleared.
+      if (meta && done) clearOwnerSaid(meta);
+      if (code === 0) {
+        // Not once it has timed out: that run is over, and so is its file.
+        const ownerSaid = meta && !done ? takeOwnerSaid(meta) : [];
+        finish({ ok: true, output: clip(out, cutFront), ...(ownerSaid.length ? { ownerSaid } : {}) });
+      }
       else finish({ ok: false, output: clip(out, cutFront), why: signal ? `it was stopped by ${signal}` : `it exited with ${code}` });
     });
   });
@@ -414,9 +431,14 @@ function clip(s: string, cutFront: boolean): string {
 }
 
 // What goes under the scheduled message, or that the run is skipped.
-export function checkOutcome(r: CheckResult): { skip: string } | { extra: string } {
+// `said`: the signed line for words the check matched to the user's voice
+// (owner-said.ts), for a schedule the user vouched for; '' for any other.
+export function checkOutcome(r: CheckResult, said?: (words: string[], block: string) => string): { skip: string } | { extra: string } {
   if (r.ok && !r.output) return { skip: 'Its check found nothing new.' };
   const block = r.output ? `\n\n\`\`\`\n${r.output.replaceAll('```', "'''")}\n\`\`\`` : '';
-  if (r.ok) return { extra: `\n\nIts check found this:${block}` };
+  if (r.ok) {
+    const found = `\n\nIts check found this:${block}`;
+    return { extra: `${found}${r.ownerSaid?.length && said ? said(r.ownerSaid, found) : ''}` };
+  }
   return { extra: `\n\nIts check failed (${r.why}), so this run went ahead anyway. If it keeps failing, fix the check with update_schedule.${block}` };
 }

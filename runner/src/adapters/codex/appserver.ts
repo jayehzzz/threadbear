@@ -263,7 +263,7 @@ function describeLine(head: Buffer, tail: Buffer, bytes: number): OversizedLine 
 
 // ---- The process
 
-export class CodexRpcError extends Error {
+class CodexRpcError extends Error {
   readonly code: number;
   readonly data: unknown;
   constructor(method: string, body: RpcErrorBody) {
@@ -288,7 +288,7 @@ export type AppServerTimings = {
   spawnRetryForMs: number; // how long to keep trying
   closeWaitMs: number; // after closing stdin, before killing the group
 };
-export const DEFAULT_TIMINGS: AppServerTimings = {
+const DEFAULT_TIMINGS: AppServerTimings = {
   requestMs: 30_000,
   turnStartMs: 60_000,
   spawnRetryMs: 1000,

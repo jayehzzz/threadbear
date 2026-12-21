@@ -1,7 +1,7 @@
 // node --test web/src/project-tasks.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { canAddTasks, cleanTitle, grouped, isPending, nextState, ownerLabel, statusOf, threadLive, withAdding, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
+import { canAddTasks, canSaveFollowUps, cleanTitle, followUpTitle, grouped, isPending, nextState, ownerLabel, statusOf, threadLive, withAdding, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
 import type { ThreadRow } from './sections.ts';
 
 let n = 0;
@@ -53,6 +53,14 @@ test("a task's threads raise its status", () => {
   assert.equal(statusOf(t, () => 'needsYou'), 'needsYou');
   assert.equal(statusOf(t, () => 'idle'), 'todo');
   assert.equal(statusOf({ ...t, state: 'done' }, () => 'needsYou'), 'done');
+});
+
+test('a question or task on Mike is in progress while its thread runs, and needs him again once it stops', () => {
+  for (const t of [task({ type: 'question', threadIds: ['t1'] }), task({ owner: { kind: 'you' }, threadIds: ['t1'] })]) {
+    assert.equal(statusOf(t, () => 'running'), 'doing');
+    assert.equal(statusOf(t, () => 'idle'), 'needsYou');
+    assert.equal(statusOf({ ...t, threadIds: ['t1', 't2'] }, (id) => (id === 't1' ? 'running' : 'needsYou')), 'needsYou');
+  }
 });
 
 test('a thread row says whether it runs or needs Mike', () => {
@@ -119,4 +127,37 @@ test('several being added keep the order they were typed in, even with no tasks 
     { key: '2', title: 'Second' },
   ]);
   assert.deepEqual(shape(shown), [['todo', ['pending:1@0', 'pending:2@0']]]);
+});
+
+test('Tasks puts Backlog and Up next under their own headings and surfaces a waiting child even if its parent is done', () => {
+  const parent = task({ state: 'done' });
+  const child = task({ parentId: parent.id, state: 'waiting' });
+  const next = task({ list: 'Up next' });
+  const backlog = task({ list: 'Backlog' });
+  const groups = grouped([parent, child, next, backlog], quiet, true);
+  assert.deepEqual(groups.map((group) => group.status), ['waiting', 'upNext', 'backlog', 'done']);
+  assert.equal(groups[0].rows[0].task.id, child.id);
+  assert.equal(groups.at(-1)?.rows.length, 1);
+  assert.deepEqual(grouped([next, backlog], quiet).map((group) => group.status), ['todo']);
+});
+
+test('Save as task fills the title from a follow-up: link words, cut at a word to fit 80', () => {
+  assert.equal(followUpTitle('Rename the helper file'), 'Rename the helper file');
+  assert.equal(followUpTitle('Review [PR #59](https://github.com/o/r/pull/59) with [the fix](thread:abc).'), 'Review PR #59 with the fix');
+  const long = 'Install the latest Threadbear iPhone build on my phone, then check the Done card, the Tasks sheet and the new Save as task button';
+  const title = followUpTitle(long);
+  assert.ok(title.length <= 80, title);
+  assert.ok(long.startsWith(title));
+  assert.equal(title, 'Install the latest Threadbear iPhone build on my phone, then check the Done card');
+  // The cut drops a comma it lands after.
+  const comma = 'a'.repeat(70) + ' ninety, and then a great deal more that does not fit';
+  assert.equal(followUpTitle(comma), 'a'.repeat(70) + ' ninety');
+  assert.equal(followUpTitle('x'.repeat(100)), 'x'.repeat(80));
+  assert.equal(followUpTitle('Ship it.'), 'Ship it');
+});
+
+test('Save as task needs a backend with createTask details and threadId (API 147)', () => {
+  assert.equal(canSaveFollowUps(undefined), false);
+  assert.equal(canSaveFollowUps(146), false);
+  assert.equal(canSaveFollowUps(147), true);
 });

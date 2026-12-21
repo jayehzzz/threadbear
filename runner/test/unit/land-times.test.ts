@@ -53,11 +53,22 @@ test('parseCheckTimes reads check.sh lines: host, copy, steps, skips and a step 
   });
 });
 
+test('parallel hosts wait at the same time and quick failures are distinct from a timeout', () => {
+  const r = parseCheckTimes([
+    'Checking on busy (copied in 3s)', 'Left check host queue after 27s',
+    'Checking on cloud+desk (copied in 4s; split)',
+    'Check host wait: 11s', 'Check host wait: 3s', 'Quick check stopped before the slow steps.',
+  ].join('\n'));
+  assert.equal(r.hostWaitSeconds, 11);
+  assert.equal(r.abandonedWaitSeconds, 27);
+  assert.equal(r.stoppedEarly, true);
+});
+
 // The updater reads `host` as where the steps ran (update.ts,
 // passedLandCheck), so steps from a host that dropped out, or run here
 // after none could take it, mustn't be logged as a host's.
 test('parseCheckTimes: the host and steps are the last run\'s, and a run that fell back to this Mac has no host', () => {
-  const dropped = ['Checking on build-box (copied in 2s; x)', 'ok    runner typecheck        1s', 'FAIL  runner unit tests      9s  /x.log'];
+  const dropped = ['Checking on build-box (copied in 2s; x)', 'Check host wait: 94s', 'ok    runner typecheck        1s', 'FAIL  runner unit tests      9s  /x.log'];
   assert.deepEqual(parseCheckTimes([...dropped, 'Checking on cloud (its copy is already there)', 'ok    runner typecheck        2s', 'ok    runner unit tests    300s'].join('\n')), {
     host: 'cloud',
     steps: [{ name: 'runner typecheck', status: 'ok', seconds: 2 }, { name: 'runner unit tests', status: 'ok', seconds: 300 }],
@@ -93,6 +104,10 @@ test('a landing logs its check, and what it prints is unchanged', async () => {
   assert.equal(e.ok, true);
   assert.equal(typeof e.seconds, 'number');
   assert.equal(typeof e.waitedSeconds, 'number');
+  assert.equal(typeof e.lockGapSeconds, 'number');
+  assert.equal(e.attempt, 1);
+  assert.equal(typeof e.landingId, 'string');
+  assert.equal(typeof e.checkGapSeconds, 'number');
   assert.deepEqual(e.steps, [{ name: 'runner typecheck', status: 'ok', seconds: 3 }]);
   assert.ok(!Number.isNaN(Date.parse(e.at)));
   assert.equal(e.dryRun, undefined);

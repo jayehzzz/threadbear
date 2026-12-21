@@ -74,7 +74,7 @@ export interface WindowPick {
 }
 
 /** How big a window must be to count as an app's main window rather than a tooltip, menu or popup. */
-export const MAIN_MIN = 300;
+const MAIN_MIN = 300;
 
 /**
  * The process's main window: with `windowId`, that one; otherwise its one
@@ -227,7 +227,7 @@ export function executableProcesses(read = processSnapshot): { pid: number; name
 export interface ConsoleSession { user: string; onConsole: boolean; locked: boolean }
 
 /** Every login's session on this Mac, from the window server's list. */
-export function consoleSessions(): ConsoleSession[] {
+function consoleSessions(): ConsoleSession[] {
   const plist = execFileSync('ioreg', ['-n', 'Root', '-d1', '-a']);
   const json = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', '-'], { input: plist }).toString()) as { IOConsoleUsers?: Record<string, unknown>[] };
   return (json.IOConsoleUsers ?? []).map((u) => ({ user: String(u.kCGSSessionUserNameKey ?? ''), onConsole: u.kCGSSessionOnConsoleKey === true, locked: u.CGSSessionScreenIsLocked === true }));
@@ -292,7 +292,7 @@ export function windowsAbove(pid: number, x: number, y: number, pick: WindowPick
 }
 
 /** The compiled window-at, for the helpers to look again just before they press (realdrag's RD_GUARD). */
-export function windowAtTool(): string {
+function windowAtTool(): string {
   if (!fs.existsSync(finder)) windowAt(-100000, -100000);
   return finder;
 }
@@ -309,7 +309,7 @@ export interface Screen {
   /** Throws unless this login has the screen (assertOwnScreen); left out of made-up screens. */
   ownScreen?(): void;
 }
-export const realScreen: Screen = { windowAt, windowFrame, windowsAbove, windowUnder: (pid, x, y) => windowUnder(pid, x, y), displays, recording, ownScreen: () => assertOwnScreen() };
+const realScreen: Screen = { windowAt, windowFrame, windowsAbove, windowUnder: (pid, x, y) => windowUnder(pid, x, y), displays, recording, ownScreen: () => assertOwnScreen() };
 
 /**
  * How far in from a display's edge a point an event lands on must be: the

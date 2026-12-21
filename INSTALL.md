@@ -141,7 +141,7 @@ Tell them, so they can leave it running. Along the way:
 - Any other stop says what's wrong; fix it and run the same command again. It
   carries on from where it got to.
 
-It opens the app once it's built (`~/Applications/Threadbear GPUI.app`) and
+It opens the app once it's built (`~/Applications/Threadbear.app`) and
 finishes with "Threadbear is set up." The app starts with a few setup cards:
 their agents, where threads start, the phone, and a few things worth turning
 on. **Ask** them to go through them.

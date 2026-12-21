@@ -29,6 +29,16 @@ Feature: Design reviews
     And I press the picture of "B. One picker" on the review's card
     Then the review is beside the thread on option "B"
 
+  # Beside Highlights in a narrow window the two tabs don't both fit at full
+  # length: the review's tab cuts its title short and keeps its × on screen,
+  # rather than the strip running it past the bar's buttons (10 Dec 2026).
+  @review.pane @dock.bars
+  Scenario: The review's tab keeps its × in a narrow window
+    When the window is 900 by 640 points
+    And I press the picture of "C. Account pools" on the review's card
+    Then the review is beside the thread on option "C"
+    When I close the "Account picker" review beside the thread
+
   @review.pane
   Scenario: A review: link in the agent's reply opens that review
     When I follow the link "review:review_account" in the agent's last reply

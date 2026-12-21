@@ -1,5 +1,5 @@
-// check.sh --quick (what tb land runs) runs features/verify-pairing.mjs when
-// a spec, its steps or features.md changed. On 13 Nov a board.feature with
+// check.sh --quick (what tb land runs) checks feature pairing and step
+// definitions when a spec, its steps or features.md changed. On 13 Nov a board.feature with
 // its id tag on the Feature line, not on each scenario, passed tb land and
 // then failed the Desktop workflow on all three systems at that step
 // (actions run 43435160875), holding up every desktop landing after it.
@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-function checkout(feature: string, typecheck = 'true') {
+function checkout(feature: string, typecheck = 'true', stepCheck = '') {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tb-check-features-'));
   const put = (rel: string, text: string) => {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -31,19 +31,22 @@ function checkout(feature: string, typecheck = 'true') {
   copy('features/verify-pairing.mjs');
   // Every other step check.sh --quick runs, passing.
   put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-  put('runner/node_modules/.keep', '');
+  put('runner/node_modules/.package-lock.json', '{}');
   put('runner/test/helpers/clean-env.ts', '');
   put('runner/test/unit/ok.test.ts', "import { test } from 'node:test';\ntest('ok', () => {});\n");
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
-  put('node_modules/.keep', '');
+  put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
   put('scripts/unused-exports.mjs', '');
   put('docs/gpui-port/features.md', '| `highlights.board` | The board |\n');
   put('features/board.feature', feature);
   put('features/steps/board.steps.ts', '');
-  // The steps' typecheck (features/tsconfig.json), a stand-in too.
-  put('features/package.json', JSON.stringify({ scripts: { typecheck } }));
-  put('features/node_modules/.keep', '');
+  // Use the real check script with a stand-in for Cucumber so the unit test
+  // doesn't need the features package's dependencies.
+  const { scripts: { check } } = JSON.parse(fs.readFileSync(path.join(repo, 'features/package.json'), 'utf8'));
+  put('features/package.json', JSON.stringify({ scripts: { check, typecheck } }));
+  put('features/check-steps.mjs', stepCheck);
+  put('features/node_modules/.package-lock.json', '{}');
   return root;
 }
 
@@ -97,6 +100,18 @@ test('a change nowhere near the specs skips it', () => {
   }
 });
 
+test('ambiguous step definitions fail --quick', () => {
+  const root = checkout(perScenario, 'true', "console.error('Multiple matching step definitions found'); process.exitCode = 1;");
+  try {
+    const r = quick(root, ['features/steps/board.steps.ts']);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /^FAIL  feature pairing/m, r.out);
+    assert.match(r.out, /Multiple matching step definitions found/, r.out);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // The steps and tools are TypeScript Node runs as it is: before features/ had
 // a tsconfig, a type error there showed up only when the Desktop workflow ran
 // that spec. --quick typechecks them when they, or the one file outside
@@ -125,4 +140,34 @@ test("the specs' steps typechecking passes --quick", () => {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// features/ typechecks the runner files it imports without the runner's
+// node_modules (CI installs only features'), so those files, and every file
+// they import, even for types, may name only node: modules. On 15 Dec a type
+// import of event-watch.ts (which imports zod) into protocol.ts turned the
+// Desktop workflow red on every system (actions run 49438622519).
+test('runner files the specs import need no runner packages', () => {
+  const importsOf = (file: string) =>
+    [...fs.readFileSync(file, 'utf8').matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+'([^']+)'/gm)].map(m => m[1]!);
+  const tsIn = (dir: string): string[] =>
+    fs.readdirSync(dir, { withFileTypes: true }).flatMap(e =>
+      e.name === 'node_modules' ? [] : e.isDirectory() ? tsIn(path.join(dir, e.name)) : e.name.endsWith('.ts') ? [path.join(dir, e.name)] : []);
+  const runnerSrc = path.join(repo, 'runner/src') + path.sep;
+  const queue = ['support', 'steps', 'tools'].flatMap(d => tsIn(path.join(repo, 'features', d)))
+    .flatMap(f => importsOf(f).filter(s => s.startsWith('.')).map(s => path.resolve(path.dirname(f), s)))
+    .filter(f => f.startsWith(runnerSrc));
+  assert.ok(queue.length > 0, 'the specs import nothing from runner/src: update this test');
+  const seen = new Set<string>();
+  const bad: string[] = [];
+  while (queue.length) {
+    const file = queue.pop()!;
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const spec of importsOf(file)) {
+      if (spec.startsWith('.')) queue.push(path.resolve(path.dirname(file), spec));
+      else if (!spec.startsWith('node:')) bad.push(`${path.relative(repo, file)} imports '${spec}'`);
+    }
+  }
+  assert.deepEqual(bad, []);
 });

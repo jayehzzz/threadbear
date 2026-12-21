@@ -47,11 +47,19 @@ background out and splits a sheet into transparent PNGs (pure Python
 plus `sips`, nothing to install). In the app they'd ship as PNG assets at
 2x and 3x; there's no need for them to be vector.
 
+Since 13 Dec 2026 the bear is green and half machine, like the app icon
+(`shared/icons/threadbear.png`): a riveted metal plate on the right of its
+head (as you look at it), a glowing green robot eye and a curly cable.
+Mike picked this over a plain green bear and one with small machine hints.
+Every sprite, both Home page pictures (`shared/art/`) and the workbench
+were redrawn from the brown ones with OpenAI's image model through Codex;
+asleep, the robot eye is off. A new pose or picture follows the same design.
+
 Colour rule, from Mike: keep it quiet. Greys for structure, the accent
 blue only on the primary button and a running time, orange only for
 "waiting on you", red only for a failure, amber only for honey. Patch
 glyphs are grey; a brand-new patch gets a thin amber outline and nothing
-else. The bear's own honey-brown is the one warm thing on screen.
+else. The bear's own green is the one bright thing on screen.
 
 ## Scenario 1: a Convex project, the dashboard beside the thread
 
@@ -165,8 +173,9 @@ all of them.)
    called Threadbear, the working line is "Bear with me · 12s" with the
    waving sprite, Snooze is Hibernate (Wake to undo), Archive is Den,
    the effort menu has the porridge under each level, and the icon is
-   `mascot-a` (`app/icons/make-icon.swift` cut it out of the tile; now
-   `ios/scripts/make-icon.swift`).
+   `mascot-a` (`app/icons/make-icon.swift` cut it out of the tile). Since
+   11 Dec 2026 every app's icon is the green bear in
+   `shared/icons/threadbear.png`, and that script is gone.
 2. **Panels from a manifest.** The panel bar, web view panels, built-in
    Convex (dashboard URL) and xcode (Simulator screenshot) patches. The
    Convex dashboard alone pays for it. A day or two. Landed 2026-10-27:

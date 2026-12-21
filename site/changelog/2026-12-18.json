@@ -1,0 +1,103 @@
+{
+  "release": "2026-12-18",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Search a patch",
+      "text": "Open a .patch or .diff file on desktop to see what changed in each file. Click a name to fold it away, or press ⌘F on Mac to search even the folded files.",
+      "media": {
+        "type": "clip",
+        "src": "patch.mp4",
+        "alt": "The settings file folds away. Searching for “resume” opens it again and highlights the matching line.",
+        "poster": "patch.webp",
+        "width": 1038,
+        "height": 1040
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Set up Slack with an agent",
+      "text": "In Settings › Connectors, choose Set up with an agent beside Slack. A thread walks you through creating the Slack app your agents need to search public channels and save drafts.",
+      "media": {
+        "type": "clip",
+        "src": "slack.mp4",
+        "alt": "Opening the list of services in Connectors reveals the Set up with an agent button beside Slack.",
+        "poster": "slack.webp",
+        "width": 1300,
+        "height": 536
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Open a pull request from the Done card",
+      "text": "On desktop, click a pull request, thread or Notion link in a follow-up to open it without ticking the row. Each pull request appears just once under Still open.",
+      "media": {
+        "type": "clip",
+        "src": "done.mp4",
+        "alt": "Clicking app #72 opens the pull request beside the thread. Both follow-ups stay unticked.",
+        "poster": "done.webp",
+        "width": 1598,
+        "height": 1340
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "A closer look at a reply picture",
+      "text": "A picture on its own in a desktop reply now has a frame. Click it to enlarge it and press Escape to go back.",
+      "media": {
+        "type": "clip",
+        "src": "picture.mp4",
+        "alt": "An upload timings chart opens over the thread, then closes back to the reply.",
+        "poster": "picture.webp",
+        "width": 1656,
+        "height": 1152
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "The iPhone Inbox",
+      "text": "Search stays at the top. Settings, Projects and New thread share a bar at the bottom that hides while you search.",
+      "media": {
+        "type": "image",
+        "src": "inbox.webp",
+        "alt": "The iPhone Inbox with Search at the top and a single glass bar along the bottom.",
+        "width": 1320,
+        "height": 2868
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "An empty weekly bar when usage is unknown",
+      "text": "New thread no longer uses the five-hour figure to fill in a missing weekly reading.",
+      "credit": "Yukihiro Shinoda",
+      "media": {
+        "type": "image",
+        "src": "week.webp",
+        "alt": "Alex’s five-hour bar is a quarter full. Only the work login has a weekly reading.",
+        "width": 526,
+        "height": 156
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "On Mac and Linux, Claude commands in Ask, Auto and Plan now run as your user without a sandbox unless you turn one on in Claude Code. Auto still checks commands, but scripts can reach your files and keys.",
+    "Pull request links in your own desktop messages now open beside the thread. On iPhone and the web, follow-ups show link text without the Markdown."
+  ],
+  "fixed": [
+    "After a move to another computer, a thread with Full access or Auto now asks before edits. Plan first still waits for your approval, then asks before edits too.",
+    "If Codex needs you to sign in again, the thread names the computer that needs the login, even when you’re reading on your phone.",
+    "You can reload connectors while Threadbear waits for new mail.",
+    {
+      "text": "VoiceOver follows the right controls after a list scrolls by itself. Editing a draft no longer closes the desktop app in debug builds.",
+      "credit": "Seth Raphael"
+    },
+    "An oversized reply from a connected service can no longer stop the runner."
+  ]
+}

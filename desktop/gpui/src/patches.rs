@@ -1774,7 +1774,7 @@ fn project_badge_face(mark: crate::patch_icons::ProjectMark, p: Palette) -> AnyE
             ..
         }) => {
             let letter = mark.letter.clone();
-            img(crate::fit_picture::icon_source(&path))
+            img(crate::fit_picture::icon_source(&path, Some(14.)))
                 .size(px(14.))
                 .rounded(px(3.))
                 .object_fit(ObjectFit::Contain)

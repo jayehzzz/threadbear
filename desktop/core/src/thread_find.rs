@@ -267,6 +267,9 @@ enum Source<'a> {
     },
     /// A tool's line, and the output it opens to.
     Tool { title: String, output: &'a str },
+    /// A system note: its pill shows a few of its words and the rest is in
+    /// the box it opens into (note.rs), so a match in it opens it.
+    Note(&'a str),
 }
 
 impl<'a> Source<'a> {
@@ -297,7 +300,7 @@ impl<'a> Source<'a> {
                     None => &tool.live_output,
                 },
             },
-            RowContent::Note(note) => Source::Plain(note),
+            RowContent::Note(note) => Source::Note(note),
             RowContent::Error { message, .. } => Source::Plain(message),
             _ => return None,
         })
@@ -306,7 +309,7 @@ impl<'a> Source<'a> {
     fn hash(&self) -> u64 {
         let mut h = DefaultHasher::new();
         match self {
-            Source::Plain(text) => text.hash(&mut h),
+            Source::Plain(text) | Source::Note(text) => text.hash(&mut h),
             Source::Markdown { text, .. } => text.hash(&mut h),
             Source::Tool { title, output } => (title, output).hash(&mut h),
         }
@@ -315,7 +318,7 @@ impl<'a> Source<'a> {
 
     fn words(&self) -> String {
         match self {
-            Source::Plain(text) => (*text).to_owned(),
+            Source::Plain(text) | Source::Note(text) => (*text).to_owned(),
             Source::Markdown { text, .. } => markdown_words(text),
             Source::Tool { title, output: "" } => title.clone(),
             Source::Tool { title, output } => format!("{title}\n{output}"),
@@ -325,7 +328,7 @@ impl<'a> Source<'a> {
     fn shown(&self) -> Option<usize> {
         match self {
             Source::Tool { title, .. } => Some(title.len()),
-            Source::Markdown { folded: true, .. } => Some(0),
+            Source::Markdown { folded: true, .. } | Source::Note(_) => Some(0),
             _ => None,
         }
     }

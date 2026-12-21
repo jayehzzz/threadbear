@@ -6,7 +6,7 @@
 // little before the newest row heard, which only re-reads a row or two.
 export const SCHEDULE_MARGIN_MS = 5000;
 
-export type ScheduleAnswer<R> = { rows: (R & { updatedMs?: number })[]; gone: string[]; at: number; more?: boolean };
+type ScheduleAnswer<R> = { rows: (R & { updatedMs?: number })[]; gone: string[]; at: number; more?: boolean };
 type Subscribe = (fn: string, args: Record<string, unknown>, onUpdate: (v: unknown) => void, onError: (e: Error) => void) => () => void;
 
 function defaultWait(run: () => void, ms: number): () => void {

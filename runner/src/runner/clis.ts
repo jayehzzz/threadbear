@@ -174,13 +174,13 @@ export const clisPart = {
     }
   },
 
-  // E's CliUpdates: hello and clis.updated carry its statuses, and a Codex
-  // update that activates asks every Codex account for its models again.
+  // Remember the installed versions so a change can bypass the picker's
+  // cooldown, even when the previous CLI is still listing its models.
   attachClis(this: Runner, clis: CliControl): void {
     this.clis = clis;
-    const codex = this.cliList()?.find((c) => c.provider === 'codex');
-    this.codexVersion = codex?.installedVersion;
-    this.codexMissing = codex?.status === 'missing';
+    for (const c of this.cliList() ?? []) {
+      if (c.provider === 'codex' || c.provider === 'claude') this.modelCliVersions[c.provider] = c.status === 'missing' ? null : c.installedVersion;
+    }
     this.unsubs.push(clis.onChange((list) => this.clisChanged(list)));
   },
 
@@ -204,14 +204,15 @@ export const clisPart = {
 
   clisChanged(this: Runner, list: CliStatus[]): void {
     this.notify({ method: 'clis.updated', params: { clis: list } });
-    const codex = list.find((c) => c.provider === 'codex');
-    const version = codex?.installedVersion;
-    if (version && version !== this.codexVersion) {
-      const changed = this.codexVersion !== undefined || this.codexMissing;
-      this.codexVersion = version;
-      if (changed && !this.stopping) void this.probeModels((a) => a.provider === 'codex', true);
+    for (const { provider, installedVersion, status } of list) {
+      if (provider !== 'codex' && provider !== 'claude') continue;
+      const previous = this.modelCliVersions[provider];
+      if (status === 'missing') this.modelCliVersions[provider] = null;
+      else if (installedVersion && installedVersion !== previous) {
+        this.modelCliVersions[provider] = installedVersion;
+        if (previous !== undefined && !this.stopping) void this.probeModels((a) => a.provider === provider, true);
+      }
     }
-    this.codexMissing = codex?.status === 'missing';
   },
 };
 

@@ -211,22 +211,22 @@ test('tally: Codex counts each total less the last, with cached input as cache r
 test('tally: old files are skipped on the first read, old hours are dropped, rows filter by time', async () => {
   const s = setup();
   const old = path.join(s.claudeDir, 'projects', 'proj', 'old.jsonl');
-  fs.writeFileSync(old, assistant('o1', '2026-10-01T10:00:00Z', { input: 99 }) + '\n');
-  const oldTime = new Date('2026-10-01T10:00:00Z');
+  fs.writeFileSync(old, assistant('o1', '2026-07-01T10:00:00Z', { input: 99 }) + '\n');
+  const oldTime = new Date('2026-07-01T10:00:00Z');
   fs.utimesSync(old, oldTime, oldTime);
   const f = path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl');
-  fs.writeFileSync(f, assistant('a1', '2026-10-13T10:00:00Z', { input: 7 }) + '\n' + assistant('a2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
+  fs.writeFileSync(f, assistant('a1', '2026-07-20T10:00:00Z', { input: 7 }) + '\n' + assistant('a2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
   const t = s.make();
   await t.pass();
-  // 10-13 is more than 15 days before 10-29: its hour isn't kept.
+  // 07-20 is more than 92 days before 10-29: its hour isn't kept.
   assert.deepEqual(hoursOf(t, 'claude-a'), [[H('2026-10-29T08:00:00Z'), 3, 0, 0, 0]]);
   assert.deepEqual(t.lifetimeRows(), {
     since: H('2026-10-29T08:00:00Z'),
     models: [{ accountId: 'claude-a', model: 'claude-x', counts: [3, 0, 0, 0] }],
   });
-  s.clock.advance(16 * 24 * HOUR_MS);
+  s.clock.advance(93 * 24 * HOUR_MS);
   await t.pass();
-  assert.deepEqual(t.rows(0), [], 'everything is older than 15 days now');
+  assert.deepEqual(t.rows(0), [], 'everything is older than 92 days now');
   assert.equal(t.lifetimeRows().models[0].counts[0], 3, 'lifetime survives chart pruning');
   await t.flushed();
   const t2 = s.make();
@@ -354,6 +354,35 @@ test('history: UsageStore feeds it, and a draining runner writes nothing', () =>
   assert.deepEqual(history.rows(0)[0].samples.map((s) => s[1]), [70, 60], 'still kept in memory');
 });
 
+test('tally: a token-tally.json kept for 15 days is read again from scratch, so 90 days fill in', async () => {
+  const s = setup();
+  const f = path.join(s.claudeDir, 'projects', 'proj', 'long.jsonl');
+  fs.writeFileSync(f, assistant('l1', '2026-09-20T10:00:00Z', { input: 5 }) + '\n' + assistant('l2', '2026-10-29T08:00:00Z', { input: 3 }) + '\n');
+  const st = fs.statSync(f);
+  // What a runner from before 9 Dec 2026 left: the file read to its end,
+  // the September line left out as older than 15 days, and no keepDays.
+  fs.writeFileSync(path.join(s.data, 'token-tally.json'), JSON.stringify({
+    version: 1,
+    ready: true,
+    hours: { 'claude-a': [[H('2026-10-29T08:00:00Z'), 3, 0, 0, 0]] },
+    files: { [fs.realpathSync(f)]: { account: 'claude-a', size: st.size, mtimeMs: st.mtimeMs, offset: st.size } },
+  }));
+  const t = s.make();
+  assert.equal(t.isReady(), false, 'not ready until the longer read is done');
+  await t.pass();
+  assert.equal(t.isReady(), true);
+  assert.deepEqual(hoursOf(t, 'claude-a'), [
+    [H('2026-09-20T10:00:00Z'), 5, 0, 0, 0],
+    [H('2026-10-29T08:00:00Z'), 3, 0, 0, 0],
+  ]);
+  await t.flushed();
+  // Kept with keepDays now, so the next start doesn't read it all again or count it twice.
+  const t2 = s.make();
+  assert.equal(t2.isReady(), true);
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'claude-a'), hoursOf(t, 'claude-a'));
+});
+
 test('usage.stats: the shape, days filtering both, and bad days', async () => {
   const s = setup();
   fs.writeFileSync(
@@ -380,7 +409,7 @@ test('usage.stats: the shape, days filtering both, and bad days', async () => {
   assert.equal(one.tokens[0].hours.length, 1);
   assert.equal(one.models[0].hours.length, 1);
   assert.deepEqual(one.lifetime, all.lifetime, 'all-time stays independent of chart day filter');
-  for (const days of [0, 15, 2.5, '3']) {
+  for (const days of [0, 93, 2.5, '3']) {
     assert.throws(() => m({ days }), (e: unknown) => e instanceof RpcError && e.code === -32602);
   }
 });
@@ -650,8 +679,8 @@ test('tally: OpenCode v2 db counts tokens and spend, catches streaming completio
   insertV2(db, { id: 'a2', at: '2026-10-29T09:20:00Z', provider: 'opencode', model: 'seaglass-alpha-free', cost: 0, tokens: { input: 40, output: 10 } });
   // Streaming message with no cost or tokens yet.
   insertV2(db, { id: 'a3', at: '2026-10-29T10:05:00Z', provider: 'google', model: 'gemini-4-neon', done: false });
-  // Message older than 15 days is ignored.
-  insertV2(db, { id: 'old', at: '2026-10-10T10:00:00Z', provider: 'google', model: 'gemini-4-neon', cost: 50, tokens: { input: 999 } });
+  // Message older than 92 days is ignored.
+  insertV2(db, { id: 'old', at: '2026-07-10T10:00:00Z', provider: 'google', model: 'gemini-4-neon', cost: 50, tokens: { input: 999 } });
   db.close();
 
   const accounts: TallyAccount[] = [{ id: 'opencode-main', provider: 'opencode', configDir: path.join(home, 'cfg') }];
@@ -716,8 +745,8 @@ test('tally: OpenCode v2 db counts tokens and spend, catches streaming completio
   const stats = usageStatsMethods({ tally: t2, history, clock })['usage.stats']({ days: 1 }) as { spend?: unknown };
   assert.deepEqual(stats.spend, t2.spendRows(NOW - 24 * HOUR_MS));
 
-  // Prunes after 15 days.
-  clock.advance(16 * 24 * HOUR_MS);
+  // Prunes after 92 days.
+  clock.advance(93 * 24 * HOUR_MS);
   await t2.pass();
   assert.deepEqual(t2.spendRows(0), []);
 });
@@ -831,4 +860,133 @@ test('UsageHistory: does not stamp synthetic flat-line points for stale or unpol
     source: 'live',
   });
   assert.equal(history.rows(0)[0]?.samples.length, 2, 'fresh flat-line sample kept');
+});
+
+// A protobuf message: [field, whole number | nested message] pairs.
+function pb(fields: [number, number | Buffer][]): Buffer {
+  const varint = (n: number): number[] => {
+    const out: number[] = [];
+    while (n >= 128) {
+      out.push((n % 128) + 128);
+      n = Math.floor(n / 128);
+    }
+    out.push(n);
+    return out;
+  };
+  const parts: Buffer[] = [];
+  for (const [field, value] of fields) {
+    if (typeof value === 'number') parts.push(Buffer.from([...varint(field * 8), ...varint(value)]));
+    else parts.push(Buffer.from([...varint(field * 8 + 2), ...varint(value.length)]), value);
+  }
+  return Buffer.concat(parts);
+}
+
+// An Antigravity gen_metadata row, as token-tally-acp.ts reads it.
+function agyRow(at: string, u: { input: number; thinking: number; answer: number; read: number; output?: number } | null): Buffer {
+  const when = pb([[4, pb([[1, Math.floor(H(at) / 1000)], [2, 5]])], [10, pb([[1, 1372], [4, 256000]])]]);
+  const call: [number, number | Buffer][] = [[2, pb([[2, 4], [3, Buffer.from('a prompt, never read')]])], [3, 326], [9, when]];
+  if (u) call.push([17, pb([[2, pb([[2, u.input], [3, u.output ?? u.thinking + u.answer], [5, u.read], [9, u.thinking], [10, u.answer]])], [5, 3]])]);
+  return pb([[3, pb([[1, 326]])], [1, pb(call)], [10, 1]]);
+}
+
+test('tally: Grok counts each ended turn once from usage.json, with cached input as cache reads', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const session = path.join(home, '.grok', 'sessions', '%2Ftmp%2Fwork', 's1');
+  fs.mkdirSync(session, { recursive: true });
+  // A session where no turn has ended has no usage.json.
+  fs.mkdirSync(path.join(home, '.grok', 'sessions', '%2Ftmp%2Fwork', 's2'));
+  const turn = (n: number, at: string, input: number, output: number, read: number) => ({ turnNumber: n, endedAt: at, inputTokens: input, outputTokens: output, cachedReadTokens: read, cacheCreationTokens: 0, reasoningTokens: 1, totalTokens: input + output });
+  const file = path.join(session, 'usage.json');
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 's1', turns: [turn(1, '2026-10-29T09:10:00.5+00:00', 1000, 50, 900)] }));
+  const accounts: TallyAccount[] = [{ id: 'grok-main', provider: 'grok', configDir: path.join(home, '.grok') }];
+  const clock = new FakeClock(NOW);
+  const make = () => new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts });
+  const t = make();
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'grok-main'), [[H('2026-10-29T09:00:00Z'), 100, 50, 900, 0]]);
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'grok-main'), [[H('2026-10-29T09:00:00Z'), 100, 50, 900, 0]], 'an unchanged file is not counted again');
+  // Half written: nothing is counted or lost, and the next look reads it.
+  fs.writeFileSync(file, '{"turns": [');
+  await t.pass();
+  fs.writeFileSync(file, JSON.stringify({ sessionId: 's1', turns: [turn(1, '2026-10-29T09:10:00Z', 1000, 50, 900), turn(2, '2026-10-29T10:05:00Z', 300, 20, 0)] }));
+  await t.pass();
+  await t.flushed();
+  const want = [
+    [H('2026-10-29T09:00:00Z'), 100, 50, 900, 0],
+    [H('2026-10-29T10:00:00Z'), 300, 20, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'grok-main'), want);
+  const t2 = make();
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'grok-main'), want, 'a restart counts nothing twice');
+});
+
+test('tally: Antigravity counts each model call once, waits for a call still running, skips what does not add up', async () => {
+  const home = tmpDir();
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const acp = path.join(home, '.gemini', 'antigravity-acp');
+  const cli = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(path.join(acp, 'conversations'), { recursive: true });
+  fs.mkdirSync(cli, { recursive: true });
+  const open = (file: string): DatabaseSync => {
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx));');
+    return db;
+  };
+  const put = (db: DatabaseSync, idx: number, row: Buffer) => db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)').run(idx, row, row.length);
+  const a = path.join(acp, 'conversations', 'a.db');
+  const db = open(a);
+  put(db, 0, agyRow('2026-10-29T09:10:00Z', { input: 100, thinking: 30, answer: 20, read: 900 }));
+  // Output that isn't thinking plus answer: not the layout this knows.
+  put(db, 1, agyRow('2026-10-29T09:20:00Z', { input: 7, thinking: 1, answer: 1, read: 0, output: 99 }));
+  // The last call has no counts yet.
+  put(db, 2, agyRow('2026-10-29T09:30:00Z', null));
+  // `agy`'s own conversations count too; a file that isn't one is left alone.
+  const b = open(path.join(cli, 'b.db'));
+  put(b, 0, agyRow('2026-10-29T10:10:00Z', { input: 5, thinking: 0, answer: 2, read: 0 }));
+  b.close();
+  fs.writeFileSync(path.join(cli, 'junk.db'), 'not sqlite');
+  // Some conversations also log per-model usage in a transcript.
+  const transcript = path.join(acp, 'brain', 'same-call', '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.writeFileSync(transcript, JSON.stringify({
+    type: 'PLANNER_RESPONSE', created_at: '2026-10-29T11:10:00Z',
+    model: 'gemini-example', input_tokens: 8, output_tokens: 3,
+  }) + '\n');
+  const duplicate = open(path.join(acp, 'conversations', 'same-call.db'));
+  put(duplicate, 0, agyRow('2026-10-29T11:10:00Z', { input: 8, thinking: 0, answer: 3, read: 0 }));
+  duplicate.close();
+  const accounts: TallyAccount[] = [{ id: 'antigravity-main', provider: 'antigravity', configDir: acp }];
+  const clock = new FakeClock(NOW);
+  const make = () => new TokenTally({ dataDir, clock, log: nullLogger, accounts: () => accounts });
+  const t = make();
+  await t.pass();
+  const first = [
+    [H('2026-10-29T09:00:00Z'), 100, 50, 900, 0],
+    [H('2026-10-29T10:00:00Z'), 5, 2, 0, 0],
+    [H('2026-10-29T11:00:00Z'), 8, 3, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), first);
+  assert.deepEqual(t.modelRows(0).find((row) => row.model === 'gemini-example')?.hours, [first[2]]);
+  // b.db was closed with nothing in a write-ahead log: reading it left no file beside it.
+  assert.deepEqual(fs.readdirSync(cli).sort(), ['b.db', 'junk.db']);
+  // The running call ends, and another follows it.
+  put(db, 2, agyRow('2026-10-29T09:30:00Z', { input: 10, thinking: 2, answer: 3, read: 40 }));
+  put(db, 3, agyRow('2026-10-29T10:20:00Z', { input: 1, thinking: 0, answer: 1, read: 0 }));
+  await t.pass();
+  await t.flushed();
+  const want = [
+    [H('2026-10-29T09:00:00Z'), 110, 55, 940, 0],
+    [H('2026-10-29T10:00:00Z'), 6, 3, 0, 0],
+    [H('2026-10-29T11:00:00Z'), 8, 3, 0, 0],
+  ];
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), want);
+  db.close();
+  const t2 = make();
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'antigravity-main'), want, 'a restart counts nothing twice');
 });

@@ -1,0 +1,332 @@
+import Foundation
+import Observation
+import ThreadbearKit
+
+/// How the Tasks page lays its tasks out, kept under the Mac's names
+/// (desktop/core/src/task_calendar.rs, `TaskLayout`); the phone calls them
+/// List, Board and Month.
+enum TasksLayout: String, CaseIterable, Identifiable {
+    case list, columns, calendar
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .list: "List"
+        case .columns: "Board"
+        case .calendar: "Month"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .list: "list.bullet"
+        case .columns: "rectangle.split.3x1"
+        case .calendar: "calendar"
+        }
+    }
+
+    /// `-ThreadbearTasksLayout list|board|month` (or the kept names).
+    init?(argument: String) {
+        switch argument {
+        case "list": self = .list
+        case "board", "columns": self = .columns
+        case "month", "calendar": self = .calendar
+        default: return nil
+        }
+    }
+}
+
+/// What the Month lists in place of its days: one of the two buttons under the grid.
+enum MonthPanel: Equatable { case overdueFromBefore, undated }
+
+/// One heading's rows, folds applied.
+struct TaskSectionRows: Identifiable {
+    var section: TaskSection
+    var rows: [TaskViewRow]
+    var id: String { section.key }
+}
+
+/// The Tasks page's tasks and everything drawn from them. The lists are
+/// worked out again only when the tasks, a choice or the day changes, not
+/// on every redraw. A change shows at once (`change`) and is put back with
+/// the reason if the server turns it down.
+@Observable @MainActor
+final class TasksStore {
+    // MARK: What it's given
+
+    private(set) var serverTasks: [PhoneTask]?
+    /// The runner the tasks are from.
+    private(set) var runnerId: String?
+    /// Why the tasks couldn't be read.
+    private(set) var loadNote: String?
+    /// Why the last change was put back. Cleared after a while by the page.
+    var editNote: String?
+
+    var filter: TaskFilter { didSet { save(filter.storageKey, "taskFilter"); recompute() } }
+    var layout: TasksLayout { didSet { save(layout.rawValue, "taskLayout") } }
+    var sort: TaskSort { didSet { save(sort.rawValue, "taskSort"); recompute() } }
+    var group: TaskGroup { didSet { save(group.rawValue, "taskGroup"); recompute() } }
+    var showClosed: Bool { didSet { save(showClosed, "taskShowClosed"); recompute() } }
+    var subtaskRows: Bool { didSet { save(subtaskRows, "taskSubtaskRows"); recompute() } }
+    var agentAdded: Bool { didSet { save(agentAdded, "taskAgentAdded"); recompute() } }
+    var query = "" { didSet { if query != oldValue { recompute() } } }
+    /// Tasks with their subtasks unfolded, and the quiet lines opened.
+    var unfolded: Set<String> = [] { didSet { recomputeRows() } }
+    var today: TaskDay { didSet { if today != oldValue { recompute() } } }
+    /// What each thread is doing, for its tasks' status.
+    var threadLive: [String: TaskThreadLive] = [:] { didSet { if threadLive != oldValue { recompute() } } }
+    /// The runner's projects, by name.
+    var projects: [ProjectName] = [] { didSet { if projects != oldValue { recompute() } } }
+    /// From backend API 155 anything can change; before, only ticking off.
+    var canEdit = false
+
+    // Month
+    /// The first of the month shown.
+    var month: TaskDay { didSet { if month != oldValue { recomputeMonth() } } }
+    var selectedDay: TaskDay
+    var monthPanel: MonthPanel?
+
+    // MARK: What it works out
+
+    private(set) var tasksById: [String: PhoneTask] = [:]
+    private(set) var all: [TaskView.Pair] = []
+    private(set) var counts: [TaskFilter: Int] = [:]
+    private(set) var projectCounts: [String: Int] = [:]
+    private(set) var lines: [TaskLine] = []
+    private(set) var sections: [TaskSectionRows] = []
+    /// Done and dropped ones the switch hides.
+    private(set) var hiddenClosedCount = 0
+    private(set) var columns: [TaskBoardColumn] = []
+    private(set) var monthLayout: TaskMonthLayout?
+
+    struct ProjectName: Equatable, Identifiable {
+        var id: String
+        var title: String
+    }
+
+    private var show: TaskShow { TaskShow(closed: showClosed, subtaskRows: subtaskRows, agentAdded: agentAdded) }
+    var isCustomized: Bool { sort != .added || group != TaskGroup.none || show != TaskShow() }
+    var openCount: Int { counts[filter] ?? 0 }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var ready = false
+    @ObservationIgnored private var everyLines: [TaskLine] = []
+
+    init(defaults: UserDefaults = .standard, now: Date = .now) {
+        self.defaults = defaults
+        filter = TaskFilter(storageKey: defaults.string(forKey: "taskFilter") ?? "all")
+        layout = TasksLayout(rawValue: defaults.string(forKey: "taskLayout") ?? "") ?? .list
+        sort = TaskSort(rawValue: defaults.string(forKey: "taskSort") ?? "") ?? .added
+        group = TaskGroup(rawValue: defaults.string(forKey: "taskGroup") ?? "") ?? TaskGroup.none
+        showClosed = defaults.bool(forKey: "taskShowClosed")
+        subtaskRows = defaults.bool(forKey: "taskSubtaskRows")
+        agentAdded = defaults.object(forKey: "taskAgentAdded") as? Bool ?? true
+        let day = TaskDay(date: now)
+        today = day
+        month = TaskMonth.getMonthStart(day)
+        selectedDay = day
+        ready = true
+    }
+
+    private func save(_ value: Any, _ key: String) { defaults.set(value, forKey: key) }
+
+    func findTask(_ id: String) -> PhoneTask? { tasksById[id] }
+
+    func listSubtasks(of task: PhoneTask) -> [PhoneTask] {
+        let showClosed = showClosed
+        let subtasks: [PhoneTask] = all.map(\.task).filter { (child: PhoneTask) -> Bool in
+            guard child.parentId == task.id, child.projectId == task.projectId else { return false }
+            return showClosed || child.state != .dropped
+        }
+        return subtasks.sorted { (a: PhoneTask, b: PhoneTask) -> Bool in
+            if a.order != b.order { return a.order < b.order }
+            return a.number < b.number
+        }
+    }
+
+    func getStatus(_ task: PhoneTask) -> TaskStatus {
+        ProjectTasks.status(task) { [threadLive] in threadLive[$0] }
+    }
+
+    // MARK: Following the runner
+
+    /// Reads the runner's tasks live until cancelled.
+    func follow(_ backend: any Backend, runnerId: String) async {
+        if self.runnerId != runnerId {
+            self.runnerId = runnerId
+            serverTasks = nil
+            pending = [:]
+            recompute()
+        }
+        loadNote = nil
+        do {
+            for try await list in backend.allTasks(runnerId: runnerId) {
+                guard !Task.isCancelled else { return }
+                serverTasks = list
+                prune()
+                recompute()
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            loadNote = error.localizedDescription
+            if serverTasks == nil { serverTasks = [] }
+            recompute()
+        }
+    }
+
+    // MARK: Changing a task
+
+    private struct PendingEdit {
+        var id = UUID()
+        var edits: [TaskEdit]
+        /// The rev the server answered with; shown until the list has it.
+        var landedRev: Int?
+    }
+
+    @ObservationIgnored private var pending: [String: [PendingEdit]] = [:]
+    /// Each task's changes go one after another, each from the rev the last one made.
+    @ObservationIgnored private var chains: [String: Task<Void, Never>] = [:]
+    /// Ticked off just now: kept in sight a moment, ticked, before going.
+    private var lingering: Set<String> = []
+
+    /// Shows the change at once and sends it.
+    func change(_ task: PhoneTask, _ edits: [TaskEdit], backend: (any Backend)?) {
+        guard let backend, let runnerId, !edits.isEmpty else { return }
+        guard canEdit || edits.allSatisfy(\.isTick) else { return }
+        let entry = PendingEdit(edits: edits)
+        pending[task.id, default: []].append(entry)
+        if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !showClosed {
+            lingering.insert(task.id)
+            Task {
+                try? await Task.sleep(for: .milliseconds(1400))
+                lingering.remove(task.id)
+                recompute()
+            }
+        }
+        recompute()
+        let previous = chains[task.id]
+        let canEdit = canEdit
+        chains[task.id] = Task {
+            await previous?.value
+            await send(entry.id, taskId: task.id, runnerId: runnerId, backend: backend, canEdit: canEdit)
+        }
+    }
+
+    func tick(_ task: PhoneTask, backend: (any Backend)?) {
+        change(task, TaskEdits.listTickEdits(task), backend: backend)
+    }
+
+    private func send(_ entryId: UUID, taskId: String, runnerId: String, backend: any Backend, canEdit: Bool) async {
+        guard let entry = pending[taskId]?.first(where: { $0.id == entryId }) else { return }
+        let server = serverTasks?.first { $0.id == taskId }
+        let rev = max(server?.rev ?? 0, pending[taskId]?.compactMap(\.landedRev).max() ?? 0)
+        do {
+            let answer: Int?
+            if canEdit {
+                answer = try await backend.updateTask(runnerId: runnerId, taskId: taskId, rev: rev, edits: entry.edits)
+            } else {
+                let done = entry.edits.contains { $0 == .state(.done) }
+                answer = try await backend.setTaskState(runnerId: runnerId, taskId: taskId, rev: rev, done: done)
+            }
+            guard let answer else {
+                putBack(taskId, note: "That task changed on another device. Here's how it is now.")
+                return
+            }
+            if let i = pending[taskId]?.firstIndex(where: { $0.id == entryId }) { pending[taskId]?[i].landedRev = answer }
+            prune()
+            recompute()
+        } catch {
+            putBack(taskId, note: error.localizedDescription)
+        }
+    }
+
+    /// Every change to the task still on its way goes: the list shows it as
+    /// the server has it.
+    private func putBack(_ taskId: String, note: String) {
+        pending[taskId] = nil
+        lingering.remove(taskId)
+        editNote = note
+        recompute()
+    }
+
+    /// Drops the changes the list now has.
+    private func prune() {
+        guard let serverTasks else { return }
+        for t in serverTasks {
+            guard var list = pending[t.id] else { continue }
+            list.removeAll { ($0.landedRev ?? .max) <= t.rev }
+            pending[t.id] = list.isEmpty ? nil : list
+        }
+    }
+
+    // MARK: Working it out
+
+    private func recompute() {
+        guard ready else { return }
+        let shown = (serverTasks ?? []).map { t in
+            (pending[t.id] ?? []).reduce(t) { $0.applyingEdits($1.edits) }
+        }
+        var byId: [String: PhoneTask] = [:]
+        for t in shown { byId[t.id] = t }
+        tasksById = byId
+        let live = threadLive
+        let status: (PhoneTask) -> TaskStatus = { t in ProjectTasks.status(t) { live[$0] } }
+        all = shown.map { t in
+            // Just ticked off: still in its place for a moment, ticked.
+            if lingering.contains(t.id), t.isClosed, let was = serverTasks?.first(where: { $0.id == t.id }), !was.isClosed {
+                return (t, status(was))
+            }
+            return (t, status(t))
+        }
+        counts = TaskFilters.countOpenTasks(all, filters: TaskFilter.fixedFilters + (filter.projectId == nil ? [] : [filter]), today: today)
+        var perProject: [String: Int] = [:]
+        for (t, s) in all where s != .done && s != .dropped {
+            for id in TaskView.memberships(t) { perProject[id, default: 0] += 1 }
+        }
+        projectCounts = perProject
+        let today = today
+        let filter = filter
+        let query = query
+        let matching = all.filter { filter.matches($0.task, status: $0.status, today: today) && TaskFilters.matchesSearch($0.task, query: query) }
+        lines = TaskView.lines(matching, all: all, show: show, sort: sort)
+        var every = show
+        every.subtaskRows = true
+        everyLines = TaskView.lines(matching, all: all, show: every, sort: sort)
+        hiddenClosedCount = showClosed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
+        columns = TaskFilters.listBoardColumns(lines)
+        recomputeRows()
+        recomputeMonth()
+    }
+
+    private func recomputeRows() {
+        guard ready else { return }
+        let names = projects.map { (id: $0.id, title: $0.title) }
+        sections = TaskView.sections(lines, group: group, projects: names).map { section in
+            TaskSectionRows(section: section, rows: TaskView.rows(section.lines, all: all, unfolded: unfolded, show: show, now: .now))
+        }
+    }
+
+    private func recomputeMonth() {
+        guard ready else { return }
+        monthLayout = TaskMonth.getLayout(month: month, every: everyLines, lines: lines, today: today)
+    }
+
+    // MARK: Month
+
+    func showMonth(by count: Int) {
+        month = TaskMonth.getShiftedMonth(month, by: count)
+        selectedDay = month == TaskMonth.getMonthStart(today) ? today : month
+        monthPanel = nil
+    }
+
+    func showToday() {
+        month = TaskMonth.getMonthStart(today)
+        selectedDay = today
+        monthPanel = nil
+    }
+
+    func projectTitle(_ id: String) -> String {
+        projects.first { $0.id == id }?.title ?? "Archived project"
+    }
+}

@@ -46,7 +46,7 @@ export const editingPart = {
     const adapter = this.adapters[rec.provider];
     if (!adapter?.rewind) throw new RpcError(ErrorCode.badParams, `${providerName(rec.provider)} threads can't go back to an earlier message.`);
     const account = this.accounts.get(rec.accountId);
-    if (!account) throw new RpcError(ErrorCode.badParams, `Account ${rec.accountId} isn't available on this Mac.`);
+    if (!account) throw new RpcError(ErrorCode.badParams, this.formatLoginNotice(rec.accountId, rec.provider));
     // Going back needs a fresh CLI (it resumes at the cut), and releasing
     // this one stops its background shells and sub-agents, which may have
     // been started turns before the edited message (an upload, 4 Nov). So

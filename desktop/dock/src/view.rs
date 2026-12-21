@@ -57,6 +57,10 @@ pub(crate) const BODY_PRESS: PressKind = PressKind {
 /// cut short, so the × stays on the tab.
 const MAX_TAB_WIDTH: f32 = 200.;
 
+/// The narrowest a crowded bar squeezes a tab to: its icon, a letter or two
+/// and its ×. Only past that does the strip scroll.
+const MIN_TAB_WIDTH: f32 = 72.;
+
 /// Waiting for the hold or the first 5 points of movement; then which of the
 /// three it became. Swift's HoldDrag.Mode.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -539,7 +543,7 @@ impl DockView {
             {
                 // A double-click that didn't move zooms the window (Swift's
                 // HoldDrag.ended).
-                window.zoom_window();
+                platform::toggle_zoom(window, cx);
             }
             _ => {}
         }
@@ -1126,9 +1130,9 @@ impl DockView {
                     .top_0()
                     .bottom_0()
                     .w(px(leading))
-                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                         if e.click_count == 2 {
-                            window.zoom_window();
+                            platform::toggle_zoom(window, cx);
                         } else {
                             window.start_window_move();
                         }
@@ -1170,6 +1174,7 @@ impl DockView {
         } else {
             // Tabs that don't fit scroll, rather than running off the bar's
             // trailing edge where no one could reach them (Ville, 11 Nov 2026).
+            let fresh = !self.tab_scrolls.contains_key(&group.id);
             let (handle, shown) = self
                 .tab_scrolls
                 .entry(group.id.clone())
@@ -1179,8 +1184,16 @@ impl DockView {
                 if let Some(i) = group.panels.iter().position(|p| *p == group.selected) {
                     handle.scroll_to_item(i);
                 }
-                self.tab_scrolls
-                    .insert(group.id.clone(), (handle.clone(), group.selected.clone()));
+                // A new strip's handle doesn't know it scrolls sideways until
+                // it's been drawn once, and spends the request on nothing:
+                // ask again on the next frame, or a tab opened into a narrow
+                // pane could stay with its × out of view (10 Dec 2026).
+                if fresh {
+                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                } else {
+                    self.tab_scrolls
+                        .insert(group.id.clone(), (handle.clone(), group.selected.clone()));
+                }
             }
             let mut strip = h_flex()
                 .id(ElementId::Name(format!("dock-tabs-{}", group.id).into()))
@@ -1194,15 +1207,19 @@ impl DockView {
             // Each tab is capped so a long title is cut short inside it: left
             // at its full length, a file's tab ran past the bar's end and its
             // × with it, closable only from the right-click menu (5 Dec 2026).
+            // And a bar too narrow for them all squeezes them, cutting their
+            // titles shorter, before the strip scrolls: held at full width, a
+            // review's tab beside Highlights in a 900-point window ran under
+            // the review's buttons, × and all (10 Dec 2026).
             for panel in &group.panels {
-                strip = strip.child(div().flex_none().max_w(px(MAX_TAB_WIDTH)).child(self.tab(
-                    panel,
-                    *panel == group.selected,
-                    false,
-                    theme,
-                    window,
-                    cx,
-                )));
+                strip = strip.child(
+                    div()
+                        .flex()
+                        .flex_shrink_1()
+                        .min_w(px(MIN_TAB_WIDTH))
+                        .max_w(px(MAX_TAB_WIDTH))
+                        .child(self.tab(panel, *panel == group.selected, false, theme, window, cx)),
+                );
             }
             bar = bar.child(strip);
         }
@@ -1327,6 +1344,9 @@ impl DockView {
             // its end: a web panel's Reload went under the right-hand rail
             // in a narrow pane with two tabs (11 Nov).
             .when(!single, |d| d.min_w(px(0.)).flex_shrink_1())
+            // Fills the floor its slot in the strip keeps (MIN_TAB_WIDTH), so
+            // a short title's tab has no dead gap after it.
+            .when(!single, |d| d.flex_grow_1())
             .when(selected && !single, |d| d.bg(theme.tab_selected))
             .when(!(selected && !single), |d| {
                 d.hover(|s| s.bg(theme.tab_hover))
@@ -1353,6 +1373,8 @@ impl DockView {
                     theme.secondary
                 })
                 .min_w(px(0.))
+                // Takes a short tab's spare room, keeping its × at the end.
+                .when(!single, |d| d.flex_grow_1())
                 .truncate()
                 .child(title),
         );
@@ -1582,9 +1604,9 @@ impl DockView {
                     .id("dock-corner-window")
                     .flex_1()
                     .h_full()
-                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, _| {
+                    .on_mouse_down(MouseButton::Left, |e: &MouseDownEvent, window, cx| {
                         if e.click_count == 2 {
-                            window.zoom_window();
+                            platform::toggle_zoom(window, cx);
                         } else {
                             window.start_window_move();
                         }

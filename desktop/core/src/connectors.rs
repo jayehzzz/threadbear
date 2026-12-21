@@ -1,7 +1,7 @@
 // Mike's Connectors gateway, as the runner last heard from its /health
 // (docs/protocol/panels.md, "Connectors"): `connectors.status` and
-// `connectors.updated`, and what the Connectors panel and its activity bar
-// icon say about it, a port of Connectors.swift and ConnectorsText.swift.
+// `connectors.updated`, and what Settings > Connectors and the Settings
+// gear's dot say about it, a port of Connectors.swift and ConnectorsText.swift.
 // The accent dot only when a service is signed out, as only Mike can sign it
 // back in; a grey one while the gateway can't be reached or a service is
 // connecting or in error, which usually sorts itself out (as Updates' dots
@@ -71,6 +71,67 @@ impl ConnectorService {
     }
 }
 
+/// One page for all accounts. Names and service IDs can repeat across hosts.
+/// Only suppress a gateway row if the same host also reported that ID via
+/// connectors.shared, where sign-in goes through the runner.
+#[derive(Default)]
+pub struct ConnectorList<'a> {
+    pub gateway: Vec<&'a ConnectorService>,
+    pub active: Vec<ConnectorService>,
+    pub available: Vec<ConnectorService>,
+    pub remote: Option<&'a str>,
+}
+
+impl<'a> ConnectorList<'a> {
+    pub fn new(status: Option<&'a ConnectorsStatus>, shared: Option<&'a Value>) -> Self {
+        let mut page = Self::default();
+        if let Some(shared) = shared {
+            let remote = shared["state"] == "remote";
+            if remote {
+                page.remote = Some(shared["origin"].as_str().unwrap_or_default());
+            }
+            for row in shared["services"].as_array().into_iter().flatten() {
+                if let Some(service) = ConnectorService::decode(row) {
+                    if row["enabled"] == true {
+                        page.active.push(service);
+                    } else if !remote && shared["managed"] != true {
+                        page.available.push(service);
+                    }
+                }
+            }
+        }
+        if let Some(gateway) = status.filter(|s| s.state == "ok") {
+            let same = shared
+                .filter(|s| s["state"] == "running" || s["state"] == "remote")
+                .and_then(|s| s["origin"].as_str())
+                .zip(gateway.url.as_deref())
+                .is_some_and(|(a, b)| {
+                    !a.is_empty()
+                        && a.trim_end_matches('/')
+                            .eq_ignore_ascii_case(b.trim_end_matches('/'))
+                });
+            page.gateway = gateway
+                .services
+                .iter()
+                .filter(|s| !same || !page.active.iter().any(|a| a.id == s.id))
+                .collect();
+        }
+        page
+    }
+
+    pub fn needs_you_line(&self) -> Option<String> {
+        sign_in_line(
+            self.gateway
+                .iter()
+                .copied()
+                .chain(&self.active)
+                .filter(|s| s.state == "signed_out")
+                .map(|s| s.title.as_str())
+                .collect(),
+        )
+    }
+}
+
 /// The services that need Mike to sign in again.
 pub fn signed_out(s: Option<&ConnectorsStatus>) -> Vec<&ConnectorService> {
     s.filter(|s| s.state == "ok").map_or_else(Vec::new, |s| {
@@ -99,26 +160,37 @@ pub fn quiet(s: Option<&ConnectorsStatus>) -> bool {
     }
 }
 
-/// The icon's tooltip: "Connectors", then what needs a look, or that
-/// everything's signed in.
+/// What only Mike can do, in a line: "Gmail needs signing in", "Gmail and
+/// Notion need signing in". None while nothing is signed out. The Settings
+/// gear's tooltip says it under "Settings" while its dot is on (rails.rs).
+pub fn needs_you_line(s: Option<&ConnectorsStatus>) -> Option<String> {
+    sign_in_line(signed_out(s).iter().map(|x| x.title.as_str()).collect())
+}
+
+fn sign_in_line(out: Vec<&str>) -> Option<String> {
+    (!out.is_empty()).then(|| {
+        format!(
+            "{}{}",
+            list(&out),
+            if out.len() == 1 {
+                " needs signing in"
+            } else {
+                " need signing in"
+            }
+        )
+    })
+}
+
+/// How things are in a few lines: "Connectors", then what needs a look, or
+/// that everything's signed in (the `connectors` command's `tip`).
 pub fn tooltip(s: Option<&ConnectorsStatus>) -> String {
     let mut lines = vec!["Connectors".to_owned()];
     match s.map(|s| s.state.as_str()) {
         Some("ok") => {
             #[expect(clippy::expect_used, reason = "this arm is only reached with a status")]
             let all = &s.expect("ok has a status").services;
-            let out: Vec<&str> = signed_out(s).iter().map(|x| x.title.as_str()).collect();
-            if !out.is_empty() {
-                lines.push(format!(
-                    "{}{}",
-                    list(&out),
-                    if out.len() == 1 {
-                        " needs signing in"
-                    } else {
-                        " need signing in"
-                    }
-                ));
-            }
+            let out = needs_you_line(s);
+            lines.extend(out.clone());
             let broken: Vec<&str> = all
                 .iter()
                 .filter(|x| x.state == "error")
@@ -135,7 +207,7 @@ pub fn tooltip(s: Option<&ConnectorsStatus>) -> String {
                     }
                 ));
             }
-            if out.is_empty() && broken.is_empty() {
+            if out.is_none() && broken.is_empty() {
                 lines.push(
                     if all.is_empty() {
                         "No services yet"
@@ -180,7 +252,11 @@ pub fn empty_line(s: Option<&ConnectorsStatus>) -> Option<String> {
 /// The gateway's machine, as its owner calls it: "bruce" for
 /// bruce.example.ts.net.
 pub fn host(s: Option<&ConnectorsStatus>) -> Option<String> {
-    let (_, authority) = web_parts(s?.url.as_deref()?)?;
+    host_name(s?.url.as_deref()?)
+}
+
+pub fn host_name(url: &str) -> Option<String> {
+    let (_, authority) = web_parts(url)?;
     let host = host_of(authority);
     if host.is_empty() {
         return None;
@@ -261,6 +337,7 @@ pub fn state_line(service: &ConnectorService) -> String {
         "connecting" => "Connecting".to_owned(),
         "error" => "Not working".to_owned(),
         "disabled" => "Turned off".to_owned(),
+        "needs_setup" => "Needs setup".to_owned(),
         other => {
             let words = other.replace('_', " ");
             let mut chars = words.chars();
@@ -288,7 +365,7 @@ pub fn about(s: Option<&ConnectorsStatus>) -> [String; 3] {
     let on = host(s).map_or_else(String::new, |h| format!(" on {h}"));
     [
         format!("These are the services your agents get from the Connectors gateway{on}. Connect opens a service's sign-in page in your browser. The arrows open the gateway's own pages, to sign a service out or reconnect it."),
-        "The runner checks every few minutes and when this panel opens. When an agent runs into a service that needs signing in, it asks you with a link to the page.".to_owned(),
+        "The runner checks every few minutes and when you open this section. When an agent runs into a service that needs signing in, it asks you with a link to the page.".to_owned(),
         "claude.ai's own connectors are signed in on claude.ai, for each login.".to_owned(),
     ]
 }
@@ -320,6 +397,40 @@ mod tests {
     }
 
     #[test]
+    fn only_the_same_service_at_the_same_origin_is_one_account() {
+        let gateway = mock();
+        let mut shared = json!({"state":"remote", "origin":"https://mac-mini.example.ts.net:8443/", "services":[
+            {"id":"sentry", "title":"Sentry", "enabled":true, "state":"connected"},
+            {"id":"another", "title":"Sentry", "enabled":true, "state":"signed_out"},
+            {"id":"other", "title":"Unused", "enabled":false},
+        ]});
+        let merged = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(merged.gateway.len(), 2);
+        assert_eq!(merged.active.len(), 2);
+        assert!(merged.available.is_empty());
+        assert_eq!(
+            merged.needs_you_line().as_deref(),
+            Some("Sentry needs signing in")
+        );
+        shared["origin"] = json!("https://mac-mini.example.ts.net:8444");
+        assert_eq!(
+            ConnectorList::new(Some(&gateway), Some(&shared))
+                .gateway
+                .len(),
+            3
+        );
+        shared["state"] = json!("running");
+        let local = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(local.gateway.len(), 3);
+        assert_eq!(local.available.len(), 1);
+        shared["origin"] = json!("https://mac-mini.example.ts.net:8443");
+        let hosted = ConnectorList::new(Some(&gateway), Some(&shared));
+        assert_eq!(hosted.gateway.len(), 2);
+        assert_eq!(hosted.available.len(), 1);
+        assert_eq!(hosted.remote, None);
+    }
+
+    #[test]
     fn a_signed_out_service_wants_mike() {
         let s = mock();
         assert_eq!(s.services.len(), 3);
@@ -327,6 +438,10 @@ mod tests {
         assert!(needs_you(Some(&s)));
         assert!(!quiet(Some(&s)));
         assert_eq!(tooltip(Some(&s)), "Connectors\nSentry needs signing in");
+        assert_eq!(
+            needs_you_line(Some(&s)).as_deref(),
+            Some("Sentry needs signing in")
+        );
         assert_eq!(empty_line(Some(&s)), None);
         assert_eq!(state_line(&s.services[1]), "Signed out");
         assert_eq!(button_title(&s.services[1]), Some("Connect"));
@@ -375,6 +490,7 @@ mod tests {
             ..mock()
         };
         assert_eq!(tooltip(Some(&fine)), "Connectors\nEverything is signed in");
+        assert_eq!(needs_you_line(Some(&fine)), None);
         assert!(!needs_you(Some(&fine)) && !quiet(Some(&fine)));
         let off = ConnectorsStatus::decode(&json!({ "state": "off" }));
         assert_eq!(

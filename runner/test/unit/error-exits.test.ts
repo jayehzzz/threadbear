@@ -103,6 +103,9 @@ test('only a supervised runner restarts; a dev runner exits; anything else carri
   assert.equal(errorMode({ supervised: true, devRunner: true }), 'restart');
   assert.equal(errorMode({ supervised: false, devRunner: true }), 'exit');
   assert.equal(errorMode({ supervised: false, devRunner: false }), 'carry on');
+  assert.equal(errorMode({ supervised: false, devRunner: false, fly: true }), 'fly');
+  assert.equal(errorMode({ supervised: true, devRunner: false, fly: true }), 'restart');
+  assert.equal(errorMode({ supervised: false, devRunner: true, fly: true }), 'exit');
 });
 
 test("the dev runner's and the test hook's variables are taken out of the environment, so CLIs and nested runners don't inherit them", () => {

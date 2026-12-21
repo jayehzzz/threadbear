@@ -6,6 +6,9 @@
 # retry, so each try first finishes whatever a killed one left. A slow mirror
 # stays slow (8 Dec: us-east-1.ec2 trickled for every try), so tries 2 and 3
 # move the runner's mirror list to other mirrors; what already came down is kept.
+# A source the image adds besides Ubuntu's can refuse (11 Dec: packages.microsoft.com
+# answered 403), and that fails apt-get update though Ubuntu's lists came down,
+# so update's own failure doesn't end the try: a missing package fails install.
 set -u
 mirrors=/etc/apt/apt-mirrors.txt
 fallbacks=("http://archive.ubuntu.com/ubuntu/" "http://azure.archive.ubuntu.com/ubuntu/")
@@ -17,8 +20,8 @@ for try in 1 2 3; do
     echo "Switching apt to $next"
     printf '%s\n' "$next" | sudo tee "$mirrors" >/dev/null
   fi
-  if timeout 120 sudo apt-get "${apt_opts[@]}" update -q \
-    && timeout 300 sudo apt-get "${apt_opts[@]}" install -y -q --download-only "$@" \
+  timeout 120 sudo apt-get "${apt_opts[@]}" update -q || echo "apt-get update failed or stalled; trying the install anyway"
+  if timeout 300 sudo apt-get "${apt_opts[@]}" install -y -q --download-only "$@" \
     && sudo apt-get "${apt_opts[@]}" install -y -q "$@"; then
     exit 0
   fi

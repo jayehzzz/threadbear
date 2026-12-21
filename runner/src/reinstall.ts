@@ -28,7 +28,7 @@ import { fileURLToPath } from 'node:url';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 
-export const DEFAULT_LABEL = 'com.mikerosoft.threadbear.runner';
+const DEFAULT_LABEL = 'com.mikerosoft.threadbear.runner';
 // launchAgentBehind's one reason about what's running rather than what's on
 // disk: only launchd starting the job again fixes it, so after staging it's
 // `staged`. Every other reason is about files, and still being behind on
@@ -53,9 +53,9 @@ export function stagedAppPath(app: string): string {
 // would pass any limit.
 export const RUNNING_LIMIT_MS = 30 * 60_000;
 // Right after it's started, launchd may not say it's running yet.
-export const START_GRACE_MS = 15_000;
+const START_GRACE_MS = 15_000;
 // How often a running one's result is looked for.
-export const POLL_MS = 5_000;
+const POLL_MS = 5_000;
 
 // runner.updates' `reinstall` (docs/protocol/updates.md, "Runner updates").
 export type ReinstallStatus = {
@@ -235,7 +235,7 @@ ${env}
 // Starts the job with launchd (or systemd-run on Linux). A job by the same
 // label from an earlier reinstall is booted out first: it has exited, but
 // stays loaded.
-export function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platform): string | undefined {
+function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platform): string | undefined {
   const run = (cmd: string, args: string[]) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 20_000 });
   if (platform === 'linux') {
     const unit = `${job.label}.service`;
@@ -260,7 +260,7 @@ export function spawnJob(job: JobSpec, platform: NodeJS.Platform = process.platf
 
 // Whether the job is still going: launchd's `state = running` (or about to
 // be), systemd's active. Undefined when neither can be asked.
-export function jobAlive(label: string, platform: NodeJS.Platform = process.platform): boolean | undefined {
+function jobAlive(label: string, platform: NodeJS.Platform = process.platform): boolean | undefined {
   if (platform === 'darwin') {
     const r = spawnSync('launchctl', ['print', `gui/${process.getuid?.() ?? 501}/${label}`], { encoding: 'utf8', timeout: 5_000 });
     if (r.error) return undefined;
@@ -278,7 +278,7 @@ export function jobAlive(label: string, platform: NodeJS.Platform = process.plat
 }
 
 // The last lines of the log that say something, for a failure's reason.
-export function lastWords(logFile: string, lines = 3): string | undefined {
+function lastWords(logFile: string, lines = 3): string | undefined {
   let text = '';
   try {
     const fd = fs.openSync(logFile, 'r');

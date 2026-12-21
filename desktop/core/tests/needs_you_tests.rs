@@ -51,7 +51,7 @@ fn ticks(values: &[i64]) -> BTreeSet<i64> {
 }
 
 #[test]
-fn testCoordinatorKeepsItsOpenCardOnABackgroundWake() {
+fn testCarriedAsksKeepTheOpenCardOnABackgroundWake() {
     let asks = json!([{"action": "Which room?", "taskId": "room", "options": ["Blue", "Red"]}]);
     let carried = event_turn(
         6,
@@ -408,6 +408,23 @@ fn testLooseEndsGoOnTheirOwnDoneCard() {
             .as_deref(),
         Some("b")
     );
+    // An unmerged PR's chip, when the runner says it; an odd one is the words.
+    let pr = LooseEnds::decode(&json!({"seq": 1, "ends": [
+        {"kind": "unmerged", "text": "PR #59 in csd isn't merged", "url": "https://github.com/o/csd/pull/59", "label": "csd #59", "after": "isn't merged"},
+        {"kind": "unmerged", "text": "PR #3 in x isn't merged", "url": "https://example.com/pull/3", "label": "x #3"},
+        {"kind": "unmerged", "text": "PR #4 in y isn't merged", "url": 4, "label": "y #4"}
+    ]}))
+    .expect("loose ends");
+    assert_eq!(pr.ends.len(), 3, "each still a line");
+    assert_eq!(
+        pr.ends[0].pr,
+        Some(LooseEndPr {
+            url: "https://github.com/o/csd/pull/59".into(),
+            label: "csd #59".into(),
+            after: "isn't merged".into(),
+        })
+    );
+    assert!(pr.ends[1].pr.is_none() && pr.ends[2].pr.is_none());
 }
 
 /// The thread's background work rides on its done cards, the one that
@@ -452,6 +469,13 @@ fn testLooseEndsComeOnTheSummary() {
         Some(vec![
             "4 commits it made in convex-native-v7 aren't pushed".to_owned()
         ])
+    );
+    // The row's debug text names it under the label the card draws, which
+    // the nightly parity check looks for in the dump (18 Dec: the Mac drew
+    // "Still open" and the dump said "loose ends").
+    assert_eq!(
+        RowDebug::text(model.row("ak:1").unwrap()),
+        "open, nothing needed, Still open: 4 commits it made in convex-native-v7 aren't pushed"
     );
     // A summary without it (a turn running, the experiment off) takes it away.
     let bare: threadbear_core::inbox::ThreadSummary =
@@ -713,6 +737,20 @@ fn a_reviewed_turns_ledger_is_a_row_over_the_reply() {
     assert_eq!(review.findings[0].severity, "high");
     assert_eq!(review.findings[1].severity, "medium", "medium by default");
     assert_eq!(review.heading(), "Reviewed by Codex, 2 rounds: 1 open");
+    let missing = LabReview {
+        unstructured: true,
+        findings: vec![],
+        ..review.clone()
+    };
+    assert_eq!(missing.heading(), "Not reviewed · No verdict received");
+    assert_eq!(
+        LabReview {
+            unstructured: true,
+            ..review.clone()
+        }
+        .heading(),
+        "Review incomplete · Missing verdict · 1 open"
+    );
     let fresh = LabReview {
         independent: false,
         rounds: 1,
@@ -1711,5 +1749,118 @@ fn review_round_fallback_and_handled_limit_fold_cleanly() {
     assert!(
         limit_ids.iter().any(|id| id == "a:m1"),
         "initial reply stays visible: {limit_ids:?}"
+    );
+}
+
+// A council's answer (runner/src/runner/council.ts, councilAnswerTurn): a
+// turn the runner starts and answers itself, with two texts (what the
+// council did, then the answer) and the runner's own card. What it did, the
+// stage notes and the /council command's turn fold into one line of work;
+// the answer is the reply; the card under it is the open Needs you card.
+#[test]
+fn a_councils_answer_folds_what_it_did_into_the_work_and_ends_with_its_card() {
+    let asks = json!([{
+        "action": "What should this thread do with the council's answer?",
+        "options": ["Write the plan", "Test the disputed point"],
+        "optionNotes": ["It writes a plan.", "It runs the first check."]
+    }]);
+    let note = |seq: i64, words: &str, turn: Option<&str>| {
+        event_turn(seq, "system.note", json!({"text": words}), turn)
+    };
+    let mut model = from_events(vec![
+        event_turn(
+            1,
+            "user.message",
+            json!({"text": "/council where should the index live?", "images": []}),
+            Some("t1"),
+        ),
+        event_turn(2, "turn.started", json!({"turnId": "t1"}), Some("t1")),
+        note(
+            3,
+            "Council · round 1: Codex and Grok are working on it alone.",
+            Some("t1"),
+        ),
+        event_turn(
+            4,
+            "turn.completed",
+            json!({"turnId": "t1", "outcome": "completed", "durationMs": 4000}),
+            Some("t1"),
+        ),
+        note(5, "Council · measuring: Codex is running Evidence 1.", None),
+        note(
+            6,
+            "Council · the chair is deciding: Claude is picking one design.",
+            None,
+        ),
+        event_turn(
+            7,
+            "user.message",
+            json!({"text": "What the council did, before its answer.",
+                "images": [], "origin": "runner", "wakeReason": "The council's work"}),
+            Some("t2"),
+        ),
+        event_turn(8, "turn.started", json!({"turnId": "t2"}), Some("t2")),
+        event_turn(
+            9,
+            "assistant.text",
+            json!({"itemId": "did", "text": "### What the council did\n\n**Evidence 1**, script by B, run by A.\n\n```text\nregex_ns_per_call 292.4\none_pass_ns_per_call 191.4\n```", "final": true}),
+            Some("t2"),
+        ),
+        event_turn(
+            10,
+            "turn.completed",
+            json!({"turnId": "t2", "outcome": "completed", "durationMs": 0}),
+            Some("t2"),
+        ),
+        event_turn(
+            11,
+            "user.message",
+            json!({"text": "Council worked for 9 minutes: 2 models, 2 rounds, 1 measurement.",
+                "images": [], "origin": "runner", "wakeReason": "The council answered"}),
+            Some("t3"),
+        ),
+        event_turn(12, "turn.started", json!({"turnId": "t3"}), Some("t3")),
+        event_turn(
+            13,
+            "assistant.text",
+            json!({"itemId": "ans", "text": "## Council's answer\n\n### Decision\nAnswer A is the base.", "final": true, "summary": true}),
+            Some("t3"),
+        ),
+        needs_you(14, "t3", asks),
+    ]);
+    // Outside the line of work: his command, then the answer, then the
+    // card. The longer text of the turn before, what the council did, is
+    // not a second reply over the decision.
+    let top: Vec<String> = model
+        .rows()
+        .iter()
+        .filter(|r| !r.in_group)
+        .map(|r| r.id.clone())
+        .filter(|id| id.starts_with("u:") || id.starts_with("a:") || id.starts_with("ak:"))
+        .collect();
+    assert_eq!(
+        top,
+        ["u:1", "a:ans", "ak:14"],
+        "his command, the answer, the card: {:?}",
+        ids(&model)
+    );
+    let open = card(&model, "ak:14").expect("the runner's card");
+    assert!(open.is_open);
+    assert_eq!(
+        open.asks[0].options,
+        ["Write the plan", "Test the disputed point"]
+    );
+    // What the council did is one click away, inside the work.
+    let group = model
+        .rows()
+        .iter()
+        .find_map(|r| matches!(r.content, RowContent::Group(_)).then(|| r.id.clone()))
+        .expect("a Worked for … group");
+    model.set_expanded(&group, true);
+    let inside = ids(&model);
+    assert!(inside.iter().any(|id| id == "a:did"), "{inside:?}");
+    assert!(
+        model.row("a:did").is_some_and(|r| r.in_group),
+        "what the council did sits inside the work"
     );
 }

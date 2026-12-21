@@ -28,7 +28,7 @@ export type ReviewBackend = {
 };
 
 // Plain words for a runner that hasn't answered in time.
-export function timedOutNote(taken: boolean): string {
+function timedOutNote(taken: boolean): string {
   return taken ? 'The Mac has this but hasn’t said how it went yet.' : 'The Mac hasn’t picked this up. It may be asleep or offline; it runs when the Mac is back.';
 }
 

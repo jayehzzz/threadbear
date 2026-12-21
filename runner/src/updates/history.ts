@@ -83,7 +83,7 @@ export class UpdateHistory {
 }
 
 // The end of a command's output, where its error usually is.
-export function tail(s: string, maxBytes: number): string {
+function tail(s: string, maxBytes: number): string {
   const buf = Buffer.from(s, 'utf8');
   if (buf.length <= maxBytes) return s;
   let start = buf.length - maxBytes;

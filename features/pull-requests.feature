@@ -18,6 +18,16 @@ Feature: Pull requests open beside the thread
     And the PR's checks read "1 of 2 passed" with "Windows failed"
     And the PR's activity includes "Thanks, looking now."
 
+  # desktop/core/src/pr_pictures.rs. Pending: the demo runner has no
+  # GitHub to fetch from; its rules are unit tests there.
+  @pane.prs @gpui-pending
+  Scenario: A PR's screenshots show, and only GitHub's own pictures are fetched
+    Given the PR's description has a table of pictures on GitHub and an <img> tag dropped into a comment
+    And a picture from another site
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the pane shows each GitHub picture in its place
+    And nothing is fetched from the other site
+
   # Settings > General > Panels > Open pull requests in the pane.
   @pane.prs @gpui-pending
   Scenario: With PR tabs off, a PR link opens like any other web link
@@ -27,11 +37,12 @@ Feature: Pull requests open beside the thread
     And the link opens where a web link opens
 
   @pane.prs
-  Scenario: The diff tab lists the changed files
+  Scenario: The diff tab lists the changed files with syntax and word-diff highlights
     When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
     And I press "Diff" in the PR tab
     Then the PR tab is on "Diff"
     And the PR lists the file "runner/src/swift-changes.ts"
+    And the PR diff has syntax and word-diff highlights
 
   @pane.prs
   Scenario: Closing it shows at once, then the PR reads closed
@@ -49,6 +60,38 @@ Feature: Pull requests open beside the thread
     When I press the PR's button "Marks the draft ready for review on GitHub, so it can be merged"
     Then the PR's button "ready" is busy
     And the PR's status reads "Open"
+
+  # The wand of the PR's row in Highlights, where a PR is looked at too
+  # (Mike looked for it there, 11 Dec 2026). One wand: both show the same.
+  # The button says on or off and opens a menu, as Merge's does.
+  @pane.prs @pr-row
+  Scenario: Auto-fix is turned on from the PR's tab, and its Highlights row shows it
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's auto-fix is off
+    When I press the PR's button "Auto-fix is off for this pull request. Click to have this thread fix its conflicts, failing CI and review comments as they come, or to change the default."
+    Then the open menu offers "On for this pull request"
+    When I choose "On for this pull request" from the PR's Auto-fix menu
+    Then the PR's auto-fix is on
+    And the PR's row in Highlights has its wand on
+
+  # The default is the runner's (Settings > Code review > Pull requests),
+  # set from the same menu.
+  @pane.prs @pr-row
+  Scenario: The Auto-fix menu sets whether pull requests a thread opens are fixed
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's auto-fix default is on
+    When I choose "Off unless I turn it on" from the PR's Auto-fix menu
+    Then the PR's auto-fix default is off
+    And the PR's auto-fix is off
+    When I choose "Choose repos…" from the PR's Auto-fix menu
+    Then Settings shows "code-review"
+
+  # Without a row for it in the thread's Highlights there'd be nowhere to
+  # turn the wand off again once the tab is closed.
+  @pane.prs
+  Scenario: A PR the thread's Highlights doesn't list has no auto-fix button
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR has no auto-fix button
 
   @pane.prs
   Scenario: A PR link in a reply shows whether it's open, and keeps up
@@ -88,13 +131,6 @@ Feature: Pull requests open beside the thread
   Scenario: Open in Panel on a PR link opens its tab, not GitHub's page
     When a reply linking "the fix" to "https://github.com/acme/app/pull/72" streams in
     And I choose "Open in Panel" from the menu of the link "the fix"
-    Then the pane shows the PR "Fewer approvals when a fork brings in a release"
-
-  @pane.prs @coordinators
-  Scenario: A PR link in a project coordinator's conversation opens beside it
-    When I open the project "Threadbear"
-    And a reply linking "the fix" to "https://github.com/acme/app/pull/72" streams in
-    And I click the link "the fix"
     Then the pane shows the PR "Fewer approvals when a fork brings in a release"
 
   @pane.prs

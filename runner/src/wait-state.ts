@@ -33,7 +33,7 @@ type StateInfo = { section: Section; description: string };
 
 export const WAIT_STATES: Record<WaitState, StateInfo> = {
   working: { section: 'running', description: 'A turn is running or starting, or a message from the user waits in the runner\'s queue to start one.' },
-  job: { section: 'running', description: 'No turn, but a background job (a shell job, sub-agent or workflow) or a coordinator\'s helper is still going, and the last turn asks nothing of the user that it is not still waiting on.' },
+  job: { section: 'running', description: 'No turn, but a background job (a shell job, sub-agent or workflow) is still going, and the last turn asks nothing of the user that it is not still waiting on.' },
   onThreads: { section: 'running', description: "Its own agent put it away to hear back from other threads (end_turn's waitFor) that haven't finished yet." },
   landing: { section: 'running', description: "Its own agent put it away until something it watches for (a landing, CI going green) while its commits aren't on main yet." },
   appRestart: { section: 'running', description: "Its own agent put it away until the user's app restarts onto what it landed (wait_for_app_restart)." },
@@ -62,13 +62,13 @@ export const WAIT_MOVES: Move[] = [
   { from: ['working', 'card'], to: 'needsYou', on: 'the turn ends asking the user for something, or ends without saying' },
   { from: ['working', 'card'], to: 'done', on: 'the turn ends with needs "nothing", or fails or is stopped' },
   { from: ['working'], to: 'review', on: 'the turn ends with a design review waiting' },
-  { from: ['working', 'card'], to: 'job', on: 'the turn ends (or is stopped at its card) with a background job or a coordinator\'s helper still going' },
-  { from: ['done', 'scheduled', 'needsYou', 'review'], to: 'job', on: 'a coordinator\'s helper starts while it\'s idle, or the user reads it or answers its review while its helper works' },
-  { from: ['working', 'job'], to: 'limit', on: 'the turn hits its login\'s usage limit (or a coordinator out of usage stops waiting on its helper)' },
+  { from: ['working', 'card'], to: 'job', on: 'the turn ends (or is stopped at its card) with a background job still going' },
+  { from: ['done', 'scheduled', 'needsYou', 'review'], to: 'job', on: 'the user reads it or answers its review while a background job works' },
+  { from: ['working', 'job'], to: 'limit', on: 'the turn hits its login\'s usage limit' },
   { from: ['working', 'job', 'done', 'scheduled'], to: 'onThreads', on: 'end_turn waits for other threads, or a lab review starts' },
   { from: ['working', 'job'], to: 'landing', on: 'end_turn hibernates until something it watches for, with commits not on main' },
   { from: ['working', 'job'], to: 'appRestart', on: 'end_turn waits for the app to restart onto what it landed' },
-  { from: ['working', 'job', 'card', 'needsYou', 'done', 'review', 'limit', 'scheduled'], to: 'hibernating', on: 'the user or its agent hibernates it, or a quiet coordinator finishes with nothing for the user' },
+  { from: ['working', 'job', 'card', 'needsYou', 'done', 'review', 'limit', 'scheduled'], to: 'hibernating', on: 'the user or its agent hibernates it' },
   { from: ['working', 'job', 'done'], to: 'scheduled', on: 'a schedule is booked to message it' },
   { from: ['job'], to: 'needsYou', on: 'the job ends and its card asks the user for something' },
   { from: ['job'], to: 'done', on: 'the job ends with nothing for the user' },
@@ -123,19 +123,12 @@ export type WaitInputs = {
 
 // The rule, in order: the first that holds is the state. It is the Mac's
 // `section_of` (desktop/core/src/inbox.rs) as of 23 Nov, moved here.
-// `helpers`: how many of a project coordinator's hidden helpers are still
-// working (runner/src/coordinators.ts). They aren't the CLI's own background
-// work, so they're not in `background`, but the coordinator is waiting on
-// them: a helper finishing wakes it. Without this a coordinator with a
-// schedule booked read as "Moved to Hibernating ... nothing needs you" while
-// its helper built what it had just promised (Omi, 26 Nov 2026). Its asks
-// still go first: a coordinator can ask Mike something while a helper works.
 // `queued`: a message from the user or another thread (not a schedule's or
 // the runner's) waits in the runner's queue and will start a turn by itself
 // (Runner.queueStarts). The thread is starting, so it's
 // under Running, not back in the Inbox with the last turn's "needs you" while
 // a busy Mac takes its time (Mike, 1 Dec 2026). Out of usage it stays `limit`.
-export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; helpers?: number; queued?: boolean; coordinator?: boolean }): WaitState {
+export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; queued?: boolean }): WaitState {
   if (t.archivedAt) return 'archived';
   const snoozed = Boolean(t.snoozedUntilRestart) || (t.snoozedUntil !== undefined && Date.parse(t.snoozedUntil) > opts.now);
   if (snoozed) {
@@ -155,10 +148,9 @@ export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boole
   // Nov 2026, after a review round's turn sat in the Inbox as "Working").
   if (waitingOnMike(t, busy) || (t.needsYou && !busy && !background)) return 'needsYou';
   if (turn) return 'working';
-  if (background || (opts.helpers ?? 0) > 0) return 'job';
+  if (background) return 'job';
   if (t.status === 'idle' && t.needs !== 'you' && !t.waitingForRoom && opts.scheduled) return 'scheduled';
   if (t.waitingForRoom) return 'limit';
-  if (t.status === 'idle' && t.needs !== 'you' && opts.coordinator) return 'hibernating';
   return 'done';
 }
 

@@ -481,9 +481,65 @@ fn peak(bytes: &[u8]) -> u64 {
     }
 }
 
+static SVG_TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
+
+/// Stage a private PNG for the usual media.import. Keep the lease and the
+/// staged file owned even if the composer stops waiting during the draw.
+pub(crate) async fn svg_attachment(
+    path: PathBuf,
+    cx: &mut AsyncApp,
+) -> Result<crate::composer_media::PreparedPictures, String> {
+    // A slow source mustn't hold up unrelated drawings.
+    let max = image_budget::SVG_MAX_BYTES as u64;
+    let room = reader(Reads::Here, max, cx).await;
+    let (bytes, mut room) = cx
+        .background_executor()
+        .spawn(async move {
+            let (file, len) = open_file(&path).ok()?;
+            if len > max {
+                return None;
+            }
+            Some((read_file(file, len).ok()?, room))
+        })
+        .await
+        .ok_or_else(|| {
+            "Can't read this SVG preview. You can still send the file path.".to_owned()
+        })?;
+    room.read(bytes.len() as u64);
+    let room = room.move_to(Reads::Svg).ok_or_else(|| {
+        "Too many SVG previews waiting. You can still send the file path.".to_owned()
+    })?;
+    let turn = SVG_TURN.lock().await;
+    let lease = reserve(crate::svg_worker::held_for(bytes.len() as u64), cx)
+        .await
+        .map_err(|_| "Not enough room for an SVG preview".to_owned())?;
+    drop(room);
+    cx.background_executor()
+        .spawn(async move {
+            let _turn = turn;
+            let _lease = lease;
+            let png = crate::svg_worker::preview(&bytes)?;
+            let staged = crate::composer::stage_private(
+                &crate::composer::paste_base(),
+                "preview.png",
+                &png,
+            )?;
+            Some(crate::composer_media::PreparedPictures {
+                paths: vec![staged],
+            })
+        })
+        .await
+        .ok_or_else(|| {
+            "This SVG preview is unavailable. You can still send the file path.".to_owned()
+        })
+}
+
 /// A raster picture decoded within `image_budget`'s limits, or an SVG
-/// drawn within them.
-fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
+/// drawn within them. With `fit`, a raster one is shrunk to at most that
+/// many pixels a side by averaging, as a small icon is drawn: the GPU
+/// samples a picture without mipmaps, so a 256 px icon drawn at 44 px
+/// skipped most of its pixels and came out jagged.
+fn decode(bytes: &[u8], renderer: &SvgRenderer, fit: Option<u32>) -> Result<Ready, Refused> {
     if image_budget::is_svg(bytes) {
         let (image, cost) = image_budget::render_svg(bytes, renderer)?;
         let size = image.size(0);
@@ -494,7 +550,7 @@ fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
             cost,
         });
     }
-    let decoded = image_budget::decode(bytes, &LIMITS)?;
+    let decoded = image_budget::decode(bytes, &fit_limits(fit))?;
     let cost = decoded.cost();
     Ok(Ready {
         source: decoded.source,
@@ -503,13 +559,29 @@ fn decode(bytes: &[u8], renderer: &SvgRenderer) -> Result<Ready, Refused> {
     })
 }
 
+/// `LIMITS`, kept to `fit` pixels a side when there is one.
+fn fit_limits(fit: Option<u32>) -> DecodeLimits {
+    match fit {
+        Some(side) => {
+            let side = side.clamp(1, LIMITS.max_side);
+            DecodeLimits {
+                max_side: side,
+                shown_pixels: u64::from(side) * u64::from(side),
+                ..LIMITS
+            }
+        }
+        None => LIMITS,
+    }
+}
+
 /// Decodes `bytes` off the main thread within the budget and keeps it
-/// under `key`. `reader` is the room the bytes were read into, given back
+/// under `key`, a raster one shrunk to `fit` pixels a side when given. `reader` is the room the bytes were read into, given back
 /// once they're reserved for.
 pub(crate) async fn decode_kept(
     key: String,
     bytes: Bytes,
     svg: bool,
+    fit: Option<u32>,
     reader: Reader,
     cx: &mut AsyncApp,
 ) -> Result<(), Refused> {
@@ -521,7 +593,6 @@ pub(crate) async fn decode_kept(
     // An SVG is drawn one at a time (svg_worker.rs), so one waits for its
     // turn before it takes the room its drawing needs, not while holding it,
     // and waits in room of its own: none there now, and it's tried later.
-    static SVG_TURN: futures::lock::Mutex<()> = futures::lock::Mutex::new(());
     let (_turn, reader) = if image_budget::is_svg((*bytes).as_ref()) {
         let reader = reader.move_to(Reads::Svg).ok_or(Refused::Busy)?;
         (Some(SVG_TURN.lock().await), reader)
@@ -539,7 +610,7 @@ pub(crate) async fn decode_kept(
     let renderer = cx.update(|cx| cx.svg_renderer());
     let ready = cx
         .background_executor()
-        .spawn(async move { decode((*bytes).as_ref(), &renderer) })
+        .spawn(async move { decode((*bytes).as_ref(), &renderer, fit) })
         .await?;
     cx.update(|cx| {
         let reserved = std::mem::take(&mut lease.bytes);
@@ -555,13 +626,21 @@ pub(crate) async fn decode_kept(
 #[derive(Clone)]
 enum Origin {
     /// A file on this Mac, read under the path guard; an SVG drawn only
-    /// when `svg` (a project's icon, not a transcript's picture).
-    File { path: PathBuf, svg: bool },
+    /// when `svg` (a project's icon, not a transcript's picture); a raster
+    /// one shrunk to `fit` pixels a side when given (an icon's drawn size).
+    File {
+        path: PathBuf,
+        svg: bool,
+        fit: Option<u32>,
+    },
     /// Bytes in hand (the viewer's, the pane's, a patch's); an SVG drawn
     /// only when `svg` (a file the viewer or the pane opened), so a panel
     /// or a thumbnail that changes every few seconds can't keep starting
     /// SVG drawing processes (svg_worker.rs).
     Bytes { image: Arc<Image>, svg: bool },
+    /// A raster picture on GitHub, fetched over the public internet only
+    /// (`web_source`).
+    Web { url: String },
 }
 
 /// Budgeted pictures being read, or refused, by key.
@@ -584,8 +663,186 @@ enum Load {
 /// cheap to read), so a file written again is read again.
 pub(crate) fn file_source(path: PathBuf, stamp: String) -> ImageSource {
     let key = format!("file\n{}\n{stamp}", path.to_string_lossy());
-    let origin = Origin::File { path, svg: false };
+    let origin = Origin::File {
+        path,
+        svg: false,
+        fit: None,
+    };
     ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+}
+
+/// The biggest picture fetched from the web (GitHub's own limit for a
+/// picture dropped into a comment is 10 MB).
+const WEB_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// A raster picture at `url`, fetched once through the public-only resolver
+/// (composer_url.rs, so no redirect can reach this Mac or its network) and
+/// drawn through the books. Only for an address the caller has already
+/// checked is one to fetch (`pr_pictures::picture_url`).
+pub(crate) fn web_source(url: String) -> ImageSource {
+    let key = format!("web\n{url}");
+    let origin = Origin::Web { url };
+    ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+}
+
+fn fetch_picture(url: &str) -> Result<Vec<u8>, Refused> {
+    let unreadable = |e: &dyn std::fmt::Display| Refused::Unreadable(e.to_string());
+    // composer_url's address check is the Mac's (its interface list);
+    // elsewhere every hop is still one of GitHub's hosts (below).
+    #[cfg(target_os = "macos")]
+    let agent = {
+        let resolver: crate::composer_url::PublicResolver = Default::default();
+        crate::composer_url::agent(resolver)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    // Redirects followed here, so each hop is held to GitHub's picture
+    // addresses as the first was (github.com/<repo>/raw goes on to
+    // raw.githubusercontent.com, a dropped-in picture to
+    // private-user-images), not to wherever a hop points.
+    let mut at = url.to_owned();
+    for _ in 0..=5 {
+        let mut response = agent
+            .get(&at)
+            .config()
+            .max_redirects(0)
+            .build()
+            .header("Accept", "image/*")
+            .call()
+            .map_err(|e| match e {
+                // Gone, or private (a private repo's file asked for with no
+                // login): asking again won't change it, so it isn't retried.
+                ureq::Error::StatusCode(code)
+                    if (400..500).contains(&code) && code != 408 && code != 429 =>
+                {
+                    Refused::TooBig
+                }
+                e => unreadable(&e),
+            })?;
+        if response.status().is_redirection() {
+            // A refusal here won't change, so it's never tried again (TooBig).
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or(Refused::TooBig)?;
+            // One on the same host may be a path alone (a renamed repo).
+            let location = match location.strip_prefix('/') {
+                Some(rest) if !rest.starts_with('/') => {
+                    let host = at["https://".len()..].split('/').next().unwrap_or("");
+                    format!("https://{host}/{rest}")
+                }
+                _ => location.to_owned(),
+            };
+            at = threadbear_core::pr_pictures::picture_url(&location).ok_or(Refused::TooBig)?;
+            continue;
+        }
+        // A raster picture by its type before any of it is read: a video
+        // dropped into a comment or an SVG badge (never drawn here) isn't
+        // fetched whole.
+        let kind = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !kind.starts_with("image/") || kind.starts_with("image/svg") {
+            return Err(Refused::TooBig);
+        }
+        return response
+            .body_mut()
+            .with_config()
+            .limit(WEB_MAX_BYTES)
+            .read_to_vec()
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => Refused::TooBig,
+                e => unreadable(&e),
+            });
+    }
+    Err(Refused::TooBig)
+}
+
+/// Web pictures fetched at once, so a PR with hundreds of them asks GitHub
+/// for a few at a time and leaves the read room to this Mac's pictures.
+const WEB_FETCHES_AT_ONCE: usize = 4;
+
+/// The fetches running, and those waiting for one to finish, first come
+/// first served: any free turn goes to the next, so one slow picture holds
+/// up none of the rest while others are free (Opus, third review round).
+struct WebTurns {
+    busy: usize,
+    waiting: std::collections::VecDeque<futures::channel::oneshot::Sender<()>>,
+}
+
+static WEB_TURNS: Mutex<WebTurns> = Mutex::new(WebTurns {
+    busy: 0,
+    waiting: std::collections::VecDeque::new(),
+});
+
+fn web_turns() -> std::sync::MutexGuard<'static, WebTurns> {
+    WEB_TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A fetch's turn, handed to the next waiting one when dropped.
+struct WebTurn;
+
+impl WebTurn {
+    async fn take() -> WebTurn {
+        let rx = {
+            let mut turns = web_turns();
+            if turns.busy < WEB_FETCHES_AT_ONCE {
+                turns.busy += 1;
+                return WebTurn;
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            turns.waiting.push_back(tx);
+            rx
+        };
+        let mut waiting = Waiting(Some(rx));
+        let given = match waiting.0.as_mut() {
+            Some(rx) => rx.await.is_ok(),
+            None => false,
+        };
+        waiting.0 = None;
+        if given {
+            WebTurn
+        } else {
+            // Never happens: a sender is only dropped by sending. Wait as
+            // a newcomer would rather than run beyond the limit.
+            Box::pin(WebTurn::take()).await
+        }
+    }
+}
+
+impl Drop for WebTurn {
+    fn drop(&mut self) {
+        let mut turns = web_turns();
+        while let Some(next) = turns.waiting.pop_front() {
+            if next.send(()).is_ok() {
+                return;
+            }
+        }
+        turns.busy -= 1;
+    }
+}
+
+/// A turn being waited for. Dropped with the wait (its task gone) after a
+/// turn was sent to it, it hands that turn on rather than losing it.
+struct Waiting(Option<futures::channel::oneshot::Receiver<()>>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.0.take() {
+            rx.close();
+            if let Ok(Some(())) = rx.try_recv() {
+                drop(WebTurn);
+            }
+        }
+    }
 }
 
 /// A raster picture's bytes, drawn through the books.
@@ -620,12 +877,31 @@ pub(crate) fn draw_bytes(
 
 /// A project's icon or a recipe's header, a picture file a repo or an
 /// agent can name, a raster one or an SVG: through the books, read under
-/// the path guard, as a thread's pictures are.
-pub(crate) fn icon_source(path: &str) -> ImageSource {
+/// the path guard, as a thread's pictures are. `side` is the size it's
+/// drawn at, in points, when it's known: a raster one is then shrunk to
+/// that many of the window's pixels before the GPU gets it (`decode`).
+pub(crate) fn icon_source(path: &str, side: Option<f32>) -> ImageSource {
     let path = PathBuf::from(path);
-    let key = format!("icon\n{}\n{}", path.to_string_lossy(), stamp_of(&path));
-    let origin = Origin::File { path, svg: true };
-    ImageSource::Custom(Arc::new(move |_window, cx| budgeted(&key, &origin, cx)))
+    // The size ahead of the stamp: a key ending in a newline has none.
+    let rest = format!("{}\n{}", path.to_string_lossy(), stamp_of(&path));
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let fit = side.map(|side| icon_pixels(side, window.scale_factor()));
+        let key = match fit {
+            Some(fit) => format!("icon {fit}\n{rest}"),
+            None => format!("icon\n{rest}"),
+        };
+        let origin = Origin::File {
+            path: path.clone(),
+            svg: true,
+            fit,
+        };
+        budgeted(&key, &origin, cx)
+    }))
+}
+
+/// The pixels an icon `side` points across takes at `scale`.
+pub(crate) fn icon_pixels(side: f32, scale: f32) -> u32 {
+    (side * scale).ceil().clamp(1., LIMITS.max_side as f32) as u32
 }
 
 /// A file's size and time, for its key, looked at most every few seconds
@@ -728,7 +1004,7 @@ fn budgeted(
     );
     cx.spawn(async move |cx| {
         let done = match origin {
-            Origin::File { path, .. } => {
+            Origin::File { path, fit, .. } => {
                 // Its size first, then room for it, and only then is it
                 // opened: one held open while it waited its turn was a
                 // descriptor, and hundreds waiting ran the app out of them
@@ -752,9 +1028,42 @@ fn budgeted(
                                 // Down to what was read, if it's shrunk since.
                                 let mut room = room;
                                 room.read(bytes.len() as u64);
-                                decode_kept(key.clone(), Arc::new(bytes), svg, room, cx).await
+                                decode_kept(key.clone(), Arc::new(bytes), svg, fit, room, cx).await
                             }
                             Err(refused) => Err(refused),
+                        }
+                    }
+                    Err(refused) => Err(refused),
+                }
+            }
+            Origin::Web { url } => {
+                // Room for the most it may be before it's asked for, then
+                // down to what came: a slow server holds no more than that.
+                let turn = WebTurn::take().await;
+                let mut room = reader(Reads::Here, WEB_MAX_BYTES, cx).await;
+                let (tx, rx) = futures::channel::oneshot::channel();
+                // Its own thread: ureq blocks, for up to its 30 s timeout.
+                let spawned = std::thread::Builder::new()
+                    .name("web picture".into())
+                    .spawn(move || {
+                        let _ = tx.send(fetch_picture(&url));
+                    });
+                let fetched = match spawned {
+                    Ok(_) => rx
+                        .await
+                        .unwrap_or_else(|_| Err(Refused::Unreadable("Gone.".into()))),
+                    Err(e) => Err(Refused::Unreadable(e.to_string())),
+                };
+                drop(turn);
+                match fetched {
+                    Ok(bytes) => {
+                        room.read(bytes.len() as u64);
+                        // Bytes that won't decode won't next time either:
+                        // not fetched again (TooBig is never retried).
+                        match decode_kept(key.clone(), Arc::new(bytes), false, None, room, cx).await
+                        {
+                            Err(Refused::Unreadable(_)) => Err(Refused::TooBig),
+                            done => done,
                         }
                     }
                     Err(refused) => Err(refused),
@@ -769,7 +1078,8 @@ fn budgeted(
                 let room = reader(Reads::Here, len, cx).await;
                 match weak.upgrade() {
                     Some(image) => {
-                        decode_kept(key.clone(), Arc::new(Encoded(image)), svg, room, cx).await
+                        decode_kept(key.clone(), Arc::new(Encoded(image)), svg, None, room, cx)
+                            .await
                     }
                     None => Err(Refused::Unreadable("Gone.".into())),
                 }

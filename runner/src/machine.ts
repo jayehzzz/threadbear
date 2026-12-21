@@ -10,7 +10,7 @@ import { execFile } from 'node:child_process';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 
 // Not a Mac (a cloud sandbox, later): a cloud.
-export const NOT_A_MAC_ICON = 'cloud';
+const NOT_A_MAC_ICON = 'cloud';
 export const DEFAULT_MAC_ICON = 'desktopcomputer';
 
 export function iconForMachine(machineName: string | undefined): string {

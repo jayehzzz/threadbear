@@ -98,9 +98,9 @@ function kill(pids, signal) {
 // own code for the end of the log, which is the part check.sh shows.
 function whereStuck(pids) {
   const frames = [];
-  if (process.platform !== 'darwin') return frames;
+  if (process.platform !== 'darwin' || process.env.THREADBEAR_LIMIT_STEP_SAMPLE === 'off') return frames;
   for (const pid of pids.slice(0, 3)) {
-    const run = spawnSync('/usr/bin/sample', [String(pid), '2'], { encoding: 'utf8', timeout: 30_000 });
+    const run = spawnSync('/usr/bin/sample', [String(pid), '2'], { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' });
     const text = run.stdout ?? '';
     const start = text.indexOf('Call graph:');
     const end = text.indexOf('Total number in stack');

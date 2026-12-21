@@ -98,16 +98,150 @@ q() { printf '%q ' "$@"; }
 there() { "${SSH[@]}" "$host" "$env_there; $1"; }
 desk() { "${SSH[@]}" "$host" "~/.local/bin/desk $(q "$env_there; $1")"; }
 devapp() { there "desktop/scripts/dev-app.sh $(q "$@") --id film"; }
+get_film_instance_field() (
+  local field="$1" result errors fallback status=0 unsupported
+  errors="$(mktemp -t film-instance)" || return 1
+  trap 'rm -f -- "$errors"' EXIT
+  unsupported="dev-app: unknown command instance-$field (--help lists them)"
+  result="$(devapp "instance-$field" 2>"$errors")" || status=$?
+  if [ "$status" -eq 0 ]; then
+    cat "$errors" >&2
+    printf '%s\n' "$result"
+  elif [ "$status" -eq 1 ] && grep -Fxq -- "$unsupported" "$errors"; then
+    grep -Fxv -- "$unsupported" "$errors" >&2 || true
+    # An active take can still be running the old checkout. Its dev-app
+    # already exports the helpers for the exact, account-owned state folder.
+    fallback=". runner/scripts/find-node.sh && film_node=\$(threadbear_find_node) &&
+      FILM_INSTANCE_FIELD=$(q "$field") \"\$film_node\" --input-type=module -e $(q '
+        import { join } from "node:path";
+        import { alive, CHECKOUT, readInstance, running, stateRoot } from "./desktop/scripts/dev-app.ts";
+        const instance = readInstance("film");
+        if (!instance || instance.checkout !== CHECKOUT || !running(instance)) process.exit(1);
+        if (process.env.FILM_INSTANCE_FIELD === "dir") {
+          console.log(join(stateRoot(), "film"));
+        } else {
+          if (!alive(instance.app, instance.appSince)) process.exit(1);
+          console.log(instance.app);
+        }
+      ')"
+    there "/bin/bash -c $(q "$fallback")"
+  else
+    cat "$errors" >&2
+    return "$status"
+  fi
+)
+format_film_app_pid_command() {
+  printf 'sed -nE %s %s' "$(q 's/.*"app":([0-9]+).*/\1/p')" "$(q "$1/app.json")"
+}
+clear_failed_film_handoff() {
+  # If --caught was called early, the old window and its armed relaunch
+  # are still usable. Once it quits, these files refer to a dead window.
+  there "if ! kill -0 $(q "$1") 2>/dev/null; then
+    rm -f -- $(q "$base/stage.json" "$base/relaunch.pid" "$base/relaunch.old")
+  fi" || true
+}
 die() { echo "film: $*" >&2; exit 1; }
+lock_film_start() {
+  local status=0 lock_file
+  if [ -n "$state" ]; then
+    lock_file="${state%/*}/film-start.lock"
+  else
+    lock_file="${XDG_CACHE_HOME:-$HOME/.cache}/threadbear/film-start/$key.lock"
+    (umask 077 && mkdir -p "${lock_file%/*}") || die "couldn't make the folder for the start lock"
+  fi
+  # Perl locks the file descriptor inherited from Bash. Bash keeps it open
+  # through the whole start, including any SSH retries. Stop needs no lock.
+  exec 9>>"$lock_file" || die "couldn't open this checkout's start lock"
+  perl -MFcntl=:flock -e '
+    open(my $lock, ">&=9") or die "open inherited start lock: $!\n";
+    exit 0 if flock($lock, LOCK_EX | LOCK_NB);
+    exit 1 if $!{EWOULDBLOCK} || $!{EAGAIN};
+    die "lock this checkout: $!\n";
+  ' || status=$?
+  case "$status" in
+    0) ;;
+    1) die "another start for this checkout is already running" ;;
+    *) die "couldn't lock this checkout for filming" ;;
+  esac
+}
 [ -n "$host" ] || die "set FILM_HOST to an ssh host of yours (a Mac with a screen to film on); tinker-desk is Mike's own"
-read -r last_dir last_how <<<"$(remembered)" || true
-use_dir "${FILM_DIR:-${last_dir:-$default_dir}}"
-# Whether Desk Runner there can make and open a file in a folder, with a time
-# limit: ssh reads it while Desk Runner's every open there can sit forever.
-# Without desk()'s cd into it, which nothing could time out.
-desk_can_open() {
-  "${SSH[@]}" "$host" "mkdir -p $1/bin $1/rec $1/fixtures" &&
-    "${SSH[@]}" "$host" "~/.local/bin/desk $(q "perl -e 'alarm 15; exec @ARGV' /bin/sh -c ': > $1/.desk-probe && rm -f $1/.desk-probe'")" >/dev/null 2>&1
+# Check by opening a file. The SSD can still answer stat while macOS holds
+# opens behind a removable-volume prompt. Test both actors before sourcing
+# anything from the folder, and bound the open in each actor's own process.
+probe_film_dir() {
+  local probe status=0
+  probe="$(q perl -MFile::Path=make_path -MFile::Temp=tempfile -e '
+    $SIG{ALRM} = sub { die "timed out opening the film directory\n" };
+    alarm 15;
+    my ($dir) = @ARGV;
+    make_path(map { "$dir/$_" } qw(bin rec fixtures));
+    my ($file, $temp) = tempfile(".film-probe.XXXXXX", DIR => $dir, UNLINK => 1);
+    close $file or die "close $temp: $!\n";
+    unlink $temp or die "remove $temp: $!\n";
+  ' -- "$1")"
+  if [ "$2" = desk ]; then probe="~/.local/bin/desk $(q "$probe")"; fi
+  # A Perl failure can itself return 255. Normalize the remote exit so SSH
+  # can use 255 exclusively to say it could not run the command.
+  "${SSH[@]}" "$host" "$probe || exit 1" >/dev/null 2>&1 || status=$?
+  [ "$status" -ne 255 ] || die "lost the SSH connection to $host while checking $1"
+  return "$status"
+}
+# Keep an executable already on the home disk if the SSD can't be read.
+# Desk Runner may still be able to read it when SSH's own process can't.
+copy_cached_film_bins() {
+  local copy
+  copy="$(q perl -MFile::Copy=copy -MFile::Temp=tempfile -e '
+    $SIG{ALRM} = sub { die "timed out reading the cached film build\n" };
+    alarm 15;
+    my ($source_dir, $dest_dir) = @ARGV;
+    for my $name (qw(threadbear-gpui threadbear-web-helper)) {
+      my $source = "$source_dir/$name";
+      my $dest = "$dest_dir/$name";
+      my @source = stat $source;
+      unless (@source) {
+        next if $!{ENOENT};
+        die "stat $source: $!\n";
+      }
+      next unless -f _ && -x _;
+      my @dest = stat $dest;
+      next if @dest && -f _ && -x _ && $dest[9] >= $source[9];
+
+      my ($file, $temp) = tempfile("$name.XXXXXX", DIR => $dest_dir, UNLINK => 1);
+      close $file or die "close $temp: $!\n";
+      copy($source, $temp) or die "copy $source: $!\n";
+      chmod($source[2] & 0777, $temp) or die "chmod $temp: $!\n";
+      utime($source[8], $source[9], $temp) or die "utime $temp: $!\n";
+      rename($temp, $dest) or die "replace $dest: $!\n";
+    }
+  ' -- "$1/bin" "$2/bin")"
+  if [ "$3" = desk ]; then copy="~/.local/bin/desk $(q "$copy")"; fi
+  "${SSH[@]}" "$host" "$copy"
+}
+has_cached_film_build() {
+  local binary
+  binary="$(q "$base/bin/threadbear-gpui")"
+  "${SSH[@]}" "$host" "[ -f $binary ] && [ -x $binary ]"
+}
+# Check for a previous take without opening its checkout or its mock.env.
+film_path_pattern() {
+  printf '%s' "$base" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
+}
+active_stage_check() {
+  printf 'pgrep -f %s >/dev/null' "$(q "^$(film_path_pattern)/[s]tage ")"
+}
+active_take_check() {
+  local path_pattern
+  path_pattern="$(film_path_pattern)"
+  printf '%s || pgrep -f %s >/dev/null || pgrep -f %s >/dev/null' \
+    "$(active_stage_check)" \
+    "$(q "^perl desktop/scripts/film/hold[.]pl $path_pattern ")" \
+    "$(q "$path_pattern/checkout/desktop/scripts/[d]ev-app[.]ts supervise film$")"
+}
+has_active_take() {
+  local status=0
+  "${SSH[@]}" "$host" "$(active_take_check)" || status=$?
+  [ "$status" -le 1 ] || die "couldn't check whether the previous take on $host was still running"
+  return "$status"
 }
 # Who has the host's screen: with fast user switching another account's
 # session can be on the console while ours sits behind it, and then the
@@ -131,13 +265,16 @@ console_not_ours() {
 
 cmd="${1:-help}"
 [ $# -eq 0 ] || shift
+if [ "$cmd" = start ]; then lock_film_start; fi
+read -r last_dir last_how <<<"$(remembered)" || true
+use_dir "${FILM_DIR:-${last_dir:-$default_dir}}"
 case "$cmd" in
   start)
     turns="" size=1240x820 appearance=dark build=1 fixtures=() fix_src=() live_page="" mock_env=()
     while [ $# -gt 0 ]; do
       case "$1" in
         --turns) turns="$2"; shift 2 ;;
-        --fixtures) fixtures+=(--fixtures "$base/fixtures/$(basename "$2")"); fix_src+=("$2"); shift 2 ;;
+        --fixtures) fix_src+=("$2"); shift 2 ;;
         --size) size="$2"; shift 2 ;;
         --appearance) appearance="$2"; shift 2 ;;
         --no-build) build=0; shift ;;
@@ -156,13 +293,25 @@ case "$cmd" in
     w="${size%x*}" h="${size#*x}"
     # The display has room round the window, so it's never pushed off an edge.
     stage_size="$(( w + 360 > 1600 ? w + 360 : 1600 ))x$(( h + 180 > 1000 ? h + 180 : 1000 ))"
-    if "${SSH[@]}" "$host" "pgrep -f '[t]hreadbear-film/.*/stage ' >/dev/null && ! pgrep -f '[t]hreadbear-film/$key/stage ' >/dev/null"; then
+    # FILM_DIR selects the new take. Stop the previous take in the directory
+    # recorded by its own start, even when the new one goes somewhere else.
+    use_dir "${last_dir:-$default_dir}"
+    if "${SSH[@]}" "$host" "pgrep -f '/[[:xdigit:]]{10}/[s]tage [0-9]+ /' >/dev/null && ! $(active_stage_check)"; then
       die "another checkout is filming on $host (one at a time, as there's one stage)"
     fi
-    # A previous take's app and stage go first, from wherever it was, and
-    # with them its hold on the lock, which the build below waits for.
-    [ "$("${SSH[@]}" "$host" "[ -d $base/checkout ] && echo yes")" != yes ] || there "desktop/scripts/dev-app.sh stop --id film >/dev/null 2>&1; touch $base/stage.stop; for i in \$(seq 1 20); do pgrep -f '[t]hreadbear-film/$key/stage ' >/dev/null || break; sleep 0.5; done; pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; rm -f $base/stage.stop $base/stage.json $base/locked $base/go"
+    # Stop a live take before taking the lock again. A leftover checkout by
+    # itself never needs stopping, and may no longer be readable.
+    if has_active_take; then
+      probe_film_dir "$base" ssh || die "can't open the folder of the active take on $host: $base"
+      # The stage can take up to a minute to make the display, find the
+      # app's window and move it. Let the holder release the lock itself.
+      "${SSH[@]}" "$host" "cd $base/checkout && export TMPDIR=\$(getconf DARWIN_USER_TEMP_DIR) && touch $base/stage.stop || exit
+        desktop/scripts/dev-app.sh stop --id film >/dev/null 2>&1
+        for i in \$(seq 1 130); do if ! ($(active_take_check)); then exit 0; fi; sleep 0.5; done
+        exit 1" || die "the previous take on $host didn't stop"
+    fi
     last_base="$base"
+    last_active_check="$(active_take_check)"
     # Each take tries the SSD (or FILM_DIR) again, as the prompt may have
     # been answered since.
     use_dir "${FILM_DIR:-$default_dir}"
@@ -173,27 +322,46 @@ case "$cmd" in
     # screen asleep so nobody saw it, and start waited 20 minutes on a
     # hold.pl that never ran (23 Nov: ruby's). Checked first, so it fails in
     # seconds rather than after the build.
-    how=""
-    if ! desk_can_open "$base"; then
+    how="" failed_probe=""
+    if ! probe_film_dir "$base" ssh; then
+      failed_probe=SSH
+    elif ! probe_film_dir "$base" desk; then
+      failed_probe="Desk Runner"
+    fi
+    if [ -n "$failed_probe" ]; then
       ssd_base="$base"
-      why="Desk Runner on $host can't open $base (gave up after 15 seconds). Most likely macOS has an unanswered \"would like to access files on a removable volume\" prompt on its screen, for Desk Runner or any other app, and every later request for that disk waits behind it. See it with ssh $host '~/.local/bin/desk \"screencapture -x /tmp/s.png\"' and copy /tmp/s.png back, then answer it on $host."
+      why="$failed_probe on $host can't open $base (gave up after 15 seconds). Most likely macOS has an unanswered \"would like to access files on a removable volume\" prompt on its screen, for Desk Runner or any other app, and every later request for that disk waits behind it. See it with ssh $host '~/.local/bin/desk \"screencapture -x /tmp/s.png\"' and copy /tmp/s.png back, then answer it on $host."
       [ -z "${FILM_DIR:-}" ] || die "$why Or leave FILM_DIR out, and film.sh films from $host's own disk"
       # Its own disk is small (about 47 GB free on Tinker Desk): only the
       # binaries, the scripts and the takes go there, never cargo's target.
       home="$("${SSH[@]}" "$host" 'printf %s "$HOME"')"
       use_dir "$home/threadbear-film"
-      desk_can_open "$base" || die "$why Its own disk's $base didn't open either"
+      probe_film_dir "$base" ssh && probe_film_dir "$base" desk || die "$why Its own disk's $base didn't open either"
       how=fallback
       if [ "$build" = 0 ]; then
-        "${SSH[@]}" "$host" "for b in threadbear-gpui threadbear-web-helper; do s=$ssd_base/bin/\$b d=$base/bin/\$b; if [ -f \$s ] && { [ ! -f \$d ] || [ \$s -nt \$d ]; }; then cp -p \$s \$d.new && mv \$d.new \$d; fi; done"
+        copy_first=ssh copy_other=desk
+        if [ "$failed_probe" = SSH ]; then copy_first=desk copy_other=ssh; fi
+        if ! copy_cached_film_bins "$ssd_base" "$base" "$copy_first" || ! has_cached_film_build; then
+          copy_cached_film_bins "$ssd_base" "$base" "$copy_other" ||
+            echo "film: couldn't refresh the cached build from $ssd_base, checking for one in $base" >&2
+        fi
       fi
       echo "film: $why Meanwhile it films from $base on $host's own disk, and the other film.sh commands find it there." >&2
-    elif [ "$last_how" = fallback ] && [ "$last_base" != "$base" ]; then
+    elif [ "$last_how" = fallback ] && [ "$base" = "$default_dir/$key" ] && [ "$last_base" != "$base" ]; then
       # Back on the SSD: the copy on the small disk goes.
-      "${SSH[@]}" "$host" "rm -rf $last_base"
+      "${SSH[@]}" "$host" "if ! ($last_active_check); then rm -rf -- $(q "$last_base"); fi"
     fi
+    # A failed earlier start may have left markers even without a checkout.
+    # Only clear them on the selected, tested disk, with one last active check.
+    rc=0
+    "${SSH[@]}" "$host" "if ($(active_take_check)); then exit 10; fi; rm -f -- $(q "$base/stage.stop" "$base/stage.json" "$base/locked" "$base/go")" || rc=$?
+    case "$rc" in
+      0) ;;
+      10) die "another take for this checkout started on $host while checking $base" ;;
+      *) die "couldn't prepare the take's stage files in $base on $host" ;;
+    esac
     remember "${base%/"$key"}" "$how"
-    [ "$build" = 1 ] || "${SSH[@]}" "$host" "[ -x $base/bin/threadbear-gpui ]" || die "no build in $base yet: film.sh start without --no-build"
+    [ "$build" = 1 ] || has_cached_film_build || die "no build in $base yet: film.sh start without --no-build"
     if [ "$build" = 1 ]; then
       echo "Building on $host..." >&2
       log="$(mktemp -t film-build)"
@@ -209,7 +377,11 @@ case "$cmd" in
     "${SSH[@]}" "$host" "rm -f $base/live-page.html"
     if [ ${#mock_env[@]} -gt 0 ]; then printf 'export %q\n' "${mock_env[@]}" | "${SSH[@]}" "$host" "cat > $base/mock.env"; else "${SSH[@]}" "$host" "rm -f $base/mock.env"; fi
     [ -z "$live_page" ] || rsync -c -e "${SSH[*]}" "$live_page" "$host:$base/live-page.html"
-    for f in "${fix_src[@]+"${fix_src[@]}"}"; do rsync -rlpc --delete -e "${SSH[*]}" "${f%/}/" "$host:$base/fixtures/$(basename "$f")/"; done
+    for f in "${fix_src[@]+"${fix_src[@]}"}"; do
+      fixture="$base/fixtures/$(basename "$f")"
+      rsync -rlpc --delete -e "${SSH[*]}" "${f%/}/" "$host:$fixture/"
+      fixtures+=(--fixtures "$fixture")
+    done
     if [ -n "$turns" ]; then scp -q "$turns" "$host:$base/turns.json"; else "${SSH[@]}" "$host" "rm -f $base/turns.json"; fi
     # The pictures a turns file's threads name (a review's options, paths
     # relative to the file), from a mockups folder beside it.
@@ -218,6 +390,7 @@ case "$cmd" in
     fi
     there "[ -d mock-runner/node_modules ] || (. runner/scripts/find-node.sh && n=\"\$(threadbear_find_node)\" && PATH=\"\${n%/*}:\$PATH\" npm ci --silent --prefix mock-runner)
       clang -fobjc-arc -O -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework IOKit desktop/scripts/film/stage.m -o $base/stage"
+    there "rm -f -- $(q "$base/relaunch.old" "$base/relaunch.pid")" || die "couldn't clear the previous relaunch markers"
     # The host's build-and-measurement lock first (film/hold.pl), so the app's
     # window and the stage never land in another thread's --desk run.
     desk "(perl desktop/scripts/film/hold.pl $base $base/stage $stage_size >$base/stage.log 2>&1 </dev/null &)"
@@ -301,8 +474,11 @@ EOF
       there "touch $base/stage.stop"
       die "the app didn't start"
     fi
-    pid="$(there "cat \"\$(find \"\$TMPDIR\" -path '*/film/app.json' 2>/dev/null | head -1)\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
-    [[ "$pid" =~ ^[0-9]+$ ]] || { there "touch $base/stage.stop"; die "couldn't find the app's pid"; }
+    if ! pid="$(get_film_instance_field pid)" || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+      there "touch $(q "$base/stage.stop")" || true
+      devapp stop >/dev/null 2>&1 || true
+      die "couldn't find the app's pid"
+    fi
     # Long enough for all the stage's own waits (making the display 20s, the
     # window on it 30s, moving it 10s), as an error line ends it at once.
     there "echo $pid > $base/go; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; cat $base/stage.log"
@@ -365,42 +541,53 @@ The whole log: $host:$base/stage.log"
     # the app, window_menu.rs): the supervisor starts it again instead of
     # ending the mock with it, and --caught then hands the new window to the
     # stage. Unarmed, a quit takes the mock and the stage down with the app.
-    app_json="\$(find \"\$TMPDIR\" -path '*/film/app.json' 2>/dev/null | head -1)"
     mode="${1:-}"
     if [ "$mode" = "--caught" ]; then
-      old="$(there "cat $base/relaunch.old 2>/dev/null")"
-      [ -n "$old" ] || die "relaunch --arm first"
-      there "for i in \$(seq 1 150); do p=\$(sed -E 's/.*\"app\":([0-9]+).*/\\1/' \"$app_json\"); [ \"\$p\" != $old ] && [ -f \"\$(dirname \"$app_json\")/automation.json\" ] && break; sleep 0.2; done"
+      if ! old="$(there "cat $(q "$base/relaunch.old") 2>/dev/null")" || ! [[ "$old" =~ ^[0-9]+$ ]]; then
+        die "relaunch --arm first"
+      fi
+      trap 'clear_failed_film_handoff "$old"' EXIT
+    fi
+    instance_dir="$(get_film_instance_field dir)" || die "couldn't find the running film instance"
+    if [ "$mode" = "--caught" ]; then
+      read_app_pid="$(format_film_app_pid_command "$instance_dir")"
+      there "for i in \$(seq 1 150); do
+        p=\$($read_app_pid 2>/dev/null)
+        if [ -n \"\$p\" ] && [ \"\$p\" != $old ] && [ -f $(q "$instance_dir/automation.json") ]; then exit 0; fi
+        sleep 0.2
+      done; exit 1" || die "the new app didn't become ready after the quit"
       # The supervisor's relaunch skips what dev-app.sh's start and rebuild
       # do once it's up (ready()): the look and the window size it was given.
-      inst="$(there "cat \"\$(dirname \"$app_json\")/instance.json\"")"
+      inst="$(there "cat $(q "$instance_dir/instance.json")")"
       look="$(sed -nE 's/.*"appearance": *"([a-z]+)".*/\1/p' <<<"$inst")"
       size="$(sed -nE 's/.*"size": *"([0-9]+)x([0-9]+)".*/\1 \2/p' <<<"$inst")"
       devapp do '{"cmd":"waitFor","ready":true,"timeout":30}' >/dev/null
       [ -z "$look" ] || devapp do "{\"cmd\":\"appearance\",\"mode\":\"$look\"}" >/dev/null
       [ -z "$size" ] || devapp do "{\"cmd\":\"resize\",\"w\":${size% *},\"h\":${size#* }}" >/dev/null
-      there "rm -f $base/stage.json"
     else
-      old="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
-      if [ "$mode" != "--arm" ]; then there "rm -f $base/stage.json"; fi
+      if ! old="$(get_film_instance_field pid)" || ! [[ "$old" =~ ^[0-9]+$ ]]; then
+        die "couldn't find the app's pid"
+      fi
       there "echo 0 > $base/relaunch.pid"
       if [ "$mode" = "--arm" ]; then
-        there "echo $old > $base/relaunch.old; touch \"\$(dirname \"$app_json\")/relaunch\""
+        there "echo $old > $base/relaunch.old; touch $(q "$instance_dir/relaunch")"
         exit 0
       fi
+      trap 'clear_failed_film_handoff "$old"' EXIT
       there "desktop/scripts/dev-app.sh rebuild --no-build --id film" || { there "rm -f $base/relaunch.pid"; die "the app didn't start again"; }
     fi
-    there "rm -f $base/relaunch.old"
-    pid="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
-    [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$old" ] || die "couldn't find the new app's pid"
-    there "echo $pid > $base/relaunch.pid; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; tail -2 $base/stage.log"
+    if ! pid="$(get_film_instance_field pid)" || ! [[ "$pid" =~ ^[0-9]+$ ]] || [ "$pid" = "$old" ]; then
+      die "couldn't find the new app's pid"
+    fi
+    there "rm -f -- $(q "$base/relaunch.old" "$base/stage.json") && echo $pid > $base/relaunch.pid || exit; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; tail -2 $base/stage.log"
     there "[ -f $base/stage.json ]" || die "the stage didn't take the new window (film.sh stop, then start again)"
+    trap - EXIT
     devapp do '{"cmd":"focus"}' >/dev/null
     ;;
   stop)
     # The stage goes when the app does, and the lock with it. Also clean up
-    # an orphaned hold.pl still waiting on the lock (which never sees
-    # stage.stop while blocked in flock).
+    # an orphaned holder from an older checkout that cannot see stage.stop
+    # while waiting for the lock.
     there "desktop/scripts/dev-app.sh stop --id film; [ ! -d $base ] || touch $base/stage.stop; for i in \$(seq 1 20); do pgrep -f '[t]hreadbear-film/$key/stage ' >/dev/null || break; sleep 0.5; done; if [ -f $base/locked ]; then for i in \$(seq 1 10); do pgrep -f '^perl desktop/scripts/film/hold.pl $base ' >/dev/null || break; sleep 0.2; done; fi; pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; rm -f $base/stage.stop $base/stage.json $base/locked $base/go; rm -rf $base/rec/*" || true
     ;;
   help|--help|-h) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed -E 's/^# ?//' ;;

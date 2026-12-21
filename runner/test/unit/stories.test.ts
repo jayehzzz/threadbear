@@ -592,3 +592,28 @@ test('nightly.sh --check reports an unreported failure once and stays silent aft
   assert.equal(second.status, 0);
   assert.equal(second.stdout, '');
 });
+
+test('remote iPhone capture uses a ready Xcode when the selected one still needs setup', { skip: process.platform !== 'darwin' }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-xcode-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ready = path.join(root, 'Xcode.app/Contents/Developer');
+  fs.mkdirSync(ready, { recursive: true });
+  fs.mkdirSync(path.join(root, 'ios'));
+  const script = fs.readFileSync(path.join(REPO, 'scripts/stories/ios-sim-runner.sh'), 'utf8')
+    .replaceAll('/Applications/', '"$1"/');
+  // Stop at the first simulator query. Never launch a build or a simulator.
+  const stubs = [
+    'xcodebuild() { [[ "$1" == -checkFirstLaunchStatus && "${DEVELOPER_DIR:-}" == "$READY" ]] }',
+    'xcrun() { print -r -- "${DEVELOPER_DIR:-default}" >&2; return 41 }',
+  ].join('\n');
+  function runCapture(selected: string, available: string) {
+    return spawnSync('/bin/zsh', ['-fc', stubs + '\n' + script, 'capture', root, 'jobs', root, 'demo'], {
+      encoding: 'utf8',
+      env: { PATH: '/usr/bin:/bin', SIM_NAME: 'test', TB_STORIES_REMOTE: '1', DEVELOPER_DIR: selected, READY: available },
+    });
+  }
+  assert.match(runCapture('', ready).stderr, /Xcode\.app\/Contents\/Developer$/m);
+  assert.match(runCapture('', '').stderr, /^default$/m);
+  assert.match(runCapture('/explicit', ready).stderr, /^\/explicit$/m);
+  assert.match(runCapture('', '/missing').stderr, /needs setup/);
+});

@@ -163,6 +163,13 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+pub(crate) struct A11yPrepaintIndex {
+    nodes: usize,
+    parent_children: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
@@ -269,6 +276,45 @@ impl A11y {
         if self.nodes.has_node(node_id) && self.nodes.focus_is_ancestor_of_current() {
             self.nodes.set_active_descendant(node_id);
         }
+    }
+
+    pub(crate) fn prepaint_index(&self) -> A11yPrepaintIndex {
+        A11yPrepaintIndex {
+            nodes: self.nodes.all_nodes.len(),
+            parent_children: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |parent| parent.children().len()),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+        }
+    }
+
+    /// Drops what was added since `index`, for a prepaint that is run again.
+    /// Every node pushed since then must have been popped.
+    pub(crate) fn truncate(&mut self, index: A11yPrepaintIndex) {
+        for (id, _) in self.nodes.all_nodes.drain(index.nodes..) {
+            self.nodes.seen_ids.remove(&id);
+            #[cfg(debug_assertions)]
+            self.nodes.node_info.remove(&id);
+            self.focus_ids.remove(&id);
+            self.node_bounds.remove(&id);
+            self.action_listeners.remove(&id);
+        }
+        if let Some(parent) = self.nodes.nodes_stack.last_mut()
+            && parent.children().len() > index.parent_children
+        {
+            let kept = parent.children()[..index.parent_children].to_vec();
+            parent.set_children(kept);
+        }
+        self.nodes.focus = index.focus;
+        self.nodes.active_descendant = index.active_descendant;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn activate_for_test(&mut self) {
+        self.active_flag.store(true, Ordering::SeqCst);
     }
 
     /// Clear per-frame state and push the root node to start a new frame.

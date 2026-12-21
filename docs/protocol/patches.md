@@ -254,6 +254,26 @@ it in the deployment's settings on the Convex dashboard (the runner notices
 the next time the panel opens and makes another; the panel's "New deploy
 key" button does it at once).
 
+A local deployment (`CONVEX_DEPLOYMENT=local:...`, a project's own
+deployment that `convex dev` runs on this Mac) gets the embedded dashboard
+too, as `Local` in the menu beside the project's Development and
+Production. Before 11 Dec 2026 it got `dashboard.convex.dev` in a plain web
+panel, which asked for a sign-in the panel can't finish: Continue with
+Google went to the browser and failed there. Its key is the admin key the
+Convex CLI keeps beside the deployment's data (the project's
+`.convex/local/default/config.json`), read when the panel asks and never
+copied or renewed, and its address is only ever `http://127.0.0.1:<port>`.
+The project's folder may be a stranger's clone, so only the CLI's own file
+counts: a plain file, not a link or through a linked folder, naming this
+deployment (`local-...`, as the CLI names every one) and this port, with a
+key in the deployment's name. The runner hands the key over only while the
+backend at that address says it's that deployment (`/instance_name`), so
+with `convex dev` stopped, or another project's backend on the port, the
+panel says so and how to start it, and the menu still has the cloud ones.
+Chromium asks before a public page talks to this Mac, so the Mac app
+answers yes for this one page: the embedded dashboard's own origin, a local
+deployment's key, the loopback permission and nothing else.
+
 The runner's Convex CLI is signed in once by setup, but a login can be
 missing (a fresh Mac, another runner) or expire. Then `panels.convexKey`
 fails with `-32040` and the Mac panel offers Sign in to Convex instead of

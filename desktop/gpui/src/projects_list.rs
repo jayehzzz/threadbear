@@ -31,19 +31,6 @@ use threadbear_core::sidebar::RowLook;
 /// Archived threads shown at a time.
 const ARCHIVED_STEP: usize = 5;
 
-/// The groups' keys, once any project has a coordinator.
-pub(crate) const COORDINATED: &str = "projects-coordinated";
-pub(crate) const OTHER: &str = "projects-other";
-
-/// A group's heading and symbol, on the sidebar and the Projects page.
-pub(crate) fn group_look(key: &str) -> (&'static str, &'static str) {
-    if key == COORDINATED {
-        ("Coordinated", "scope")
-    } else {
-        ("Other projects", "square.stack.3d.up")
-    }
-}
-
 /// Data for one project row in the sidebar.
 struct HeadingRow {
     project: Project,
@@ -80,15 +67,8 @@ enum Item {
     /// Breathing room below an expanded project's threads so every heading
     /// keeps a uniform height for `FarRows`.
     SectionGap(String),
-    /// The Coordinated or Other projects heading, as the inbox's sections
-    /// have theirs, while any project has a coordinator.
-    Group {
-        key: &'static str,
-        count: usize,
-        folded: bool,
-    },
     /// A Convoy-style sub-navigation item under an expanded project (Threads,
-    /// Pull Requests, Tasks / Lists, Brief).
+    /// Pull Requests, Tasks / Lists).
     ProjectNav {
         project_id: String,
         project_title: String,
@@ -112,7 +92,6 @@ impl Item {
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
             Item::SectionGap(project) => format!("gap:{project}"),
-            Item::Group { key, .. } => format!("group:{key}"),
             Item::ProjectNav {
                 project_id, label, ..
             } => format!("pnav:{project_id}:{label}"),
@@ -135,30 +114,26 @@ pub(crate) fn under(t: &ThreadSummary, heading: &str) -> ThreadSummary {
 }
 
 impl Threadbear {
+    /// The Projects view's sections, as the sidebar and the Projects page
+    /// both draw them.
+    pub(crate) fn project_sections(&self, now: i64) -> Sections<'_> {
+        Sections::build(
+            &self.projects.list,
+            self.threads.values().map(|t| &**t),
+            now,
+        )
+    }
+
     /// What the list draws, top to bottom.
     fn projects_list_items(
         &self,
         sections: &Sections,
-        coordinated: usize,
         nesting: Option<&Nesting>,
         now: i64,
     ) -> Vec<Item> {
         let mut items = Vec::new();
-        let total = sections.sections.len();
-        let mut folded = false;
-        for (n, section) in sections.sections.iter().enumerate() {
-            let group = match n {
-                0 if coordinated > 0 => Some((COORDINATED, coordinated)),
-                n if n > 0 && n == coordinated => Some((OTHER, total - coordinated)),
-                _ => None,
-            };
-            if let Some((key, count)) = group {
-                folded = self.projects.folded_groups.contains(key);
-                items.push(Item::Group { key, count, folded });
-            }
-            if !folded {
-                self.push_project_section(&mut items, section, nesting, now);
-            }
+        for section in &sections.sections {
+            self.push_project_section(&mut items, section, nesting, now);
         }
         if !sections.unfiled.is_empty() {
             let expanded = self.projects.expanded.contains(UNFILED_ID);
@@ -211,7 +186,7 @@ impl Threadbear {
     }
 
     /// Convoy-style indented sub-tree under an expanded project: Threads, Pull
-    /// Requests, Tasks / Lists, and Brief (when coordinated).
+    /// Requests, Tasks / Lists.
     fn push_project_nav_rows(&self, items: &mut Vec<Item>, section: &Section) {
         let id = section.id().to_owned();
         let title = section.project.title.clone();
@@ -274,17 +249,6 @@ impl Threadbear {
                 list_ring: Some(list_name.clone()),
                 count: (open_in > 0).then_some(open_in),
                 subview: ProjectSubView::Tasks(Some(list_name)),
-            });
-        }
-        if self.coordinator_for_project(&id).is_some() {
-            items.push(Item::ProjectNav {
-                project_id: id,
-                project_title: title,
-                label: "Brief".to_owned(),
-                icon_name: Some("doc.text"),
-                list_ring: None,
-                count: None,
-                subview: ProjectSubView::Brief,
             });
         }
     }
@@ -415,7 +379,7 @@ impl Threadbear {
         // Worked out once for the count and the rows: it sorts every
         // project's threads.
         let items = {
-            let (sections, coordinated) = self.project_sections(now);
+            let sections = self.project_sections(now);
             let nesting = self.nested_threads_on().then(|| {
                 Nesting::build(
                     self.threads.values(),
@@ -425,7 +389,7 @@ impl Threadbear {
             });
             (
                 sections.sections.len(),
-                self.projects_list_items(&sections, coordinated, nesting.as_ref(), now),
+                self.projects_list_items(&sections, nesting.as_ref(), now),
             )
         };
         let (top_count, items) = items;
@@ -494,26 +458,6 @@ impl Threadbear {
                         self.render_archived_more(&project, more, &p, cx)
                     }
                     Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
-                    Item::Group { key, count, folded } => {
-                        let (title, symbol) = group_look(key);
-                        self.section_heading(
-                            key,
-                            title,
-                            symbol,
-                            count,
-                            folded,
-                            true,
-                            None,
-                            &p,
-                            move |this, cx| {
-                                if !this.projects.folded_groups.remove(key) {
-                                    this.projects.folded_groups.insert(key);
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                    }
                     Item::ProjectNav {
                         project_id,
                         project_title,
@@ -677,7 +621,6 @@ impl Threadbear {
             ProjectSubView::PullRequests => format!("Open {project_title}'s Pull Requests"),
             ProjectSubView::Tasks(Some(list)) => format!("Open {project_title}'s {list} tasks"),
             ProjectSubView::Tasks(None) => format!("Open {project_title}'s Tasks"),
-            ProjectSubView::Brief => format!("Open {project_title}'s Brief"),
             ProjectSubView::Home => format!("Open {project_title}"),
         };
         let mark: AnyElement = if let Some(ring_name) = list_ring {
@@ -1084,7 +1027,7 @@ impl Threadbear {
     /// per project (parts too) in the sidebar's order, then Not in a project.
     #[cfg(feature = "automation")]
     pub(crate) fn projects_sidebar_dump(&self) -> Value {
-        let (sections, _) = self.project_sections(now_ms());
+        let sections = self.project_sections(now_ms());
         let thread = |t: &ThreadSummary| {
             let look = RowLook::of(t, None);
             json!({

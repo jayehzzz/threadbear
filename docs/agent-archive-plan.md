@@ -8,6 +8,16 @@ the sync stays a background service of its own, Tinker Desk is out (it has
 no runner), the experiment's check-in asks about the next stage, the two
 repos stay apart until stage 4, and stage 2 comes straight after stage 1.
 
+**11 Dec 2026:** stages 4 and 5 below are superseded. Mike picked keeping
+every thread in Convex as compressed files (docs/convex-archive-plan.md).
+Stages 1 to 3 stand as built.
+
+**18 Dec 2026:** Agent Archive is no longer to be an add-on published by
+itself. Mike asked for its search to be built into Threadbear for
+everyone (docs/archive-search-plan.md). Agent Archive carries on for him
+meanwhile, and keeps what that plan leaves out: sessions run outside
+Threadbear and what he did on his Mac outside agent chats.
+
 Mike wants Agent Archive (`~/dev/me/agent-archive`, private) done through
 Threadbear, so there's one daemon, one search and one place agents ask,
 instead of two systems that each read the same CLI folders on the same

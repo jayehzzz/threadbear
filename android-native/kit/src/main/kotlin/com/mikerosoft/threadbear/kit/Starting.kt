@@ -23,7 +23,18 @@ data class StartingThread(
     val startedAt: Instant,
     /** Why the runner couldn't start it. */
     val failed: String? = null,
+    val delivery: StartDelivery = StartDelivery.Accepted(id),
+    val settings: NewThreadSettings = NewThreadSettings(),
+
 ) {
+    val onPhone get() = delivery is StartDelivery.Local || delivery is StartDelivery.Submitting
+
+    fun target(runners: List<PhoneRunner>): PhoneRunner? =
+        if (runnerId == null) runners.singleOrNull() else runners.firstOrNull { it.runnerId == runnerId }
+
+    fun isQueued(runners: List<PhoneRunner>, now: Instant, connected: Boolean) =
+        failed == null && (onPhone || !connected || target(runners)?.isOnline(now) == false)
+
     /** The first line of what was asked, or the photos. */
     val title: String
         get() {
@@ -74,5 +85,19 @@ data class StartingThread(
             status == null || status.state == CommandState.DONE -> Outcome.Gone
             else -> Outcome.Waiting
         }
+    }
+}
+
+/** Never generate a second key after an ambiguous submission. */
+sealed interface StartDelivery {
+    data object Local : StartDelivery
+    data class Submitting(val key: String) : StartDelivery
+    data class Accepted(val commandId: String) : StartDelivery
+    data class Failed(val note: String) : StartDelivery
+
+    fun beginSubmission(id: String, now: Instant): Submitting? = when (this) {
+        Local -> Submitting("${now.toEpochMilli()}-$id")
+        is Submitting -> this
+        is Accepted, is Failed -> null
     }
 }

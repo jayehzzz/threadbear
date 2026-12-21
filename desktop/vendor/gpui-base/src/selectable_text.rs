@@ -65,6 +65,44 @@ impl SelectableText {
         }
     }
 
+    /// Draws these byte ranges of the text with `HighlightStyle` runs (syntax
+    /// colours, inline word-diff backgrounds). Ranges outside the text or off
+    /// UTF-8 character boundaries are dropped, and overlapping ranges are
+    /// trimmed so `StyledText` always receives sorted, non-overlapping runs.
+    pub fn highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        let text = self.text.clone();
+        let mut raw: Vec<(Range<usize>, HighlightStyle)> = highlights
+            .into_iter()
+            .filter(|(r, _)| {
+                r.start < r.end
+                    && r.end <= text.len()
+                    && text.is_char_boundary(r.start)
+                    && text.is_char_boundary(r.end)
+            })
+            .collect();
+        if raw.is_empty() {
+            return self;
+        }
+        raw.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut spans = Vec::with_capacity(raw.len());
+        let mut cursor = 0usize;
+        for (r, style) in raw {
+            let start = r.start.max(cursor);
+            if start < r.end {
+                spans.push((start..r.end, style));
+                cursor = r.end;
+            }
+        }
+        if spans.is_empty() {
+            return self;
+        }
+        self.styled_text = StyledText::new(text).with_highlights(spans);
+        self
+    }
+
     /// Draws these byte ranges of the text in `color` as links: the pointer
     /// is a hand over them, and a click on one (not a drag that selects)
     /// calls `on_click` with its text. Ranges that don't fall on character
@@ -550,5 +588,34 @@ mod tests {
                 Bounds::from_corners(point(px(10.), px(80.)), point(px(30.), px(100.))),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn highlights_accepts_unsorted_overlapping_and_out_of_bounds_ranges(cx: &mut TestAppContext) {
+        struct HighlightedView;
+        impl Render for HighlightedView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let s = gpui::HighlightStyle {
+                    color: Some(gpui::blue()),
+                    ..Default::default()
+                };
+                div().size_full().child(TextSelectionLayer).child(
+                    div().w(px(240.)).h(px(32.)).child(
+                        SelectableText::new("hi", "const x = \"hé\";").highlights([
+                            (6..10, s),
+                            (0..5, s),
+                            (3..8, s),
+                            // Mid-codepoint and past-end ranges are ignored cleanly.
+                            (12..13, s),
+                            (0..999, s),
+                        ]),
+                    ),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| HighlightedView);
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
     }
 }

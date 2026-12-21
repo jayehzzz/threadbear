@@ -22,8 +22,13 @@ pub enum Kind {
     Patch,
     /// The Convex embedded dashboard: only its own site stays, and the page
     /// answers its credentials request (docs/protocol/patches.md, "The Convex panel")
-    /// with this script, run in it before its own.
-    Convex { credentials_script: String },
+    /// with this script, run in it before its own. `local` when the key is
+    /// a local deployment's, on this Mac: the dashboard may then talk to
+    /// this Mac's own address (`grants`).
+    Convex {
+        credentials_script: String,
+        local: bool,
+    },
     /// A local page previewed in the app (preview_rules.rs): its own page
     /// only, in the sealed context, answered from its site.
     Preview(crate::preview_rules::PreviewSite),
@@ -145,6 +150,22 @@ pub fn popup(url: &str, home: &str, convex: bool, gesture: bool) -> Popup {
     }
 }
 
+/// Chromium's permission for a public page to talk to this Mac's own
+/// address, 127.0.0.1 (CEF_PERMISSION_TYPE_LOOPBACK_NETWORK; mac/panel.rs
+/// checks the two agree).
+pub const LOOPBACK_NETWORK: u32 = 1 << 27;
+
+/// Whether a panel's page gets the permissions it asked Chromium for
+/// (`asked`, CEF's permission bits). Only one ever does: the Convex
+/// dashboard of a local deployment (`local_convex`), on the dashboard's own
+/// site (`home`), asking to reach this Mac's own address and nothing else,
+/// which is where that deployment runs. Unanswered, Chromium refuses, and
+/// the dashboard said it couldn't connect. Every other page and permission
+/// (camera, location, the rest of the local network) stays refused.
+pub fn grants(local_convex: bool, origin: &str, home: &str, asked: u32) -> bool {
+    local_convex && asked == LOOPBACK_NETWORK && site(origin).is_some_and(|from| from == home)
+}
+
 /// How often a panel may send a page to the browser: once a second at most,
 /// however fast its clicks come (each click is a gesture, so a page could
 /// turn every one into a new window).
@@ -186,6 +207,34 @@ impl LeaveGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_local_convex_dashboard_may_reach_this_mac() {
+        let home = "https://dashboard-embedded.convex.dev:443";
+        let page = "https://dashboard-embedded.convex.dev/";
+        assert!(grants(true, page, home, LOOPBACK_NETWORK));
+        // A cloud deployment's dashboard, or a patch's page: never.
+        assert!(!grants(false, page, home, LOOPBACK_NETWORK));
+        // Another site in the page (an iframe, a script's own origin).
+        assert!(!grants(
+            true,
+            "https://evil.example/",
+            home,
+            LOOPBACK_NETWORK
+        ));
+        assert!(!grants(true, "", home, LOOPBACK_NETWORK));
+        // Anything else asked for, alone or with it: the rest of the local
+        // network (1 << 26), the camera, nothing at all.
+        for asked in [
+            0,
+            1 << 26,
+            LOOPBACK_NETWORK | (1 << 26),
+            LOOPBACK_NETWORK | 1,
+            u32::MAX,
+        ] {
+            assert!(!grants(true, page, home, asked), "{asked}");
+        }
+    }
 
     #[test]
     fn what_counts_as_the_same_site() {

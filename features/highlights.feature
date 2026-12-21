@@ -85,15 +85,6 @@ Feature: Highlights, what a thread has made and shared
     When I press the control "Show Threadbear"
     Then the "Threadbear" project brief in Highlights is expanded
 
-  @highlights.projects @coordinators @project-tasks-off
-  Scenario: A coordinated project's inline brief jumps straight to its tasks and coordinator
-    When I open the project "Threadbear"
-    And the coordinator publishes a task board
-    When I open the thread "Rename the Settings tabs"
-    Then the project brief for "Threadbear" lists the open question "Reconfirm pickup with Barry"
-    When I click the project brief item "Reconfirm pickup with Barry"
-    Then the coordinator's "Tasks" tab is open
-
   @highlights.subagents
   Scenario: Sub-agents are listed with the ones still running first
     When I open the thread "Why is the build slow on CI?"

@@ -88,7 +88,7 @@ impl RemoteState {
     }
 
     /// `runners.list` leaves nothing out, so a box's runner that heartbeats
-    /// would show as a machine in Move to, the Runners panel and the
+    /// would show as a machine in Move to, Settings > Runners and the
     /// schedule editor: those go by this list, kept to machines.
     pub(crate) fn keep_machines(&mut self) {
         let boxes: HashSet<String> = self
@@ -254,7 +254,7 @@ impl Threadbear {
         self.remote.index = remote;
         self.remote.keep_machines();
         self.remote.heard = true;
-        // Mike's runner order, for the Runners panel.
+        // Mike's runner order, for Settings > Runners.
         self.receive_runner_order();
         self.apply_remote_index(true, cx);
         self.consider_milestone(cx);

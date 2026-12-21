@@ -19,9 +19,29 @@ pub fn picture_markers(text: &str, image_count: usize) -> Vec<(Range<usize>, usi
     if image_count == 0 || !text.contains(OPEN) {
         return found;
     }
-    let mut placed = vec![false; image_count];
+    let mut placed = std::collections::HashSet::new();
     let mut from = 0;
-    while let Some(at) = text[from..].find(OPEN).map(|n| from + n) {
+    while let Some(at) = text[from..].find(['`', '[']).map(|n| from + n) {
+        from = at + 1;
+        if text.as_bytes()[at] == b'`' {
+            // Skip absolute paths before looking for markers, as in pictures.ts.
+            let rest = &text[from..];
+            let drive = matches!(
+                rest.as_bytes(),
+                [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+            );
+            if drive || rest.starts_with('/') || rest.starts_with("~/") || rest.starts_with(r"\\") {
+                if let Some(end) = rest.find(['`', '\n']) {
+                    if rest.as_bytes()[end] == b'`' {
+                        from += end + 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if !text[at..].starts_with(OPEN) {
+            continue;
+        }
         let digits_at = at + OPEN.len();
         let digits = text[digits_at..]
             .bytes()
@@ -36,10 +56,9 @@ pub fn picture_markers(text: &str, image_count: usize) -> Vec<(Range<usize>, usi
         };
         let end = digits_at + digits + 1;
         from = end;
-        if number == 0 || number > image_count || placed[number - 1] {
+        if number == 0 || number > image_count || !placed.insert(number) {
             continue;
         }
-        placed[number - 1] = true;
         found.push((at..end, number - 1));
     }
     found
@@ -53,10 +72,14 @@ pub enum MentionKind {
     Card,
     /// Another thread, as a `thread:<id>` link, which opens in the app.
     Thread,
+    Task,
     /// A file on the runner's Mac that isn't a picture (a video, a PDF, a
     /// folder), as its full path in backticks: it isn't uploaded, the agent
     /// opens it where it is (`find_files`).
     File,
+    /// A GitHub pull request, as a link to its page: drawn with its live
+    /// state's mark, and a click opens it beside the thread.
+    Pr,
 }
 
 /// A Notion card or another thread mentioned in a message. A message always
@@ -90,7 +113,11 @@ impl Mention {
 /// starts, so notion.so.example.com is no card. Each character is looked at
 /// a few times at most.
 pub fn find_mentions(text: &str) -> Vec<Mention> {
-    if !text.contains("notion.") && !text.contains("](thread:") {
+    if !text.contains("notion.")
+        && !text.contains("](thread:")
+        && !text.contains("](task:")
+        && !text.contains("github.com/")
+    {
         return Vec::new();
     }
     let chars: Vec<char> = text.chars().collect();
@@ -158,6 +185,15 @@ pub fn find_mentions(text: &str) -> Vec<Mention> {
                 let url: String = chars[url].iter().collect();
                 let kind = if url.starts_with("thread:") {
                     MentionKind::Thread
+                } else if url.starts_with("task:") {
+                    MentionKind::Task
+                } else if is_github_url(&url) {
+                    // Only a PR's page on GitHub: its other pages stay links.
+                    if crate::pull_requests::PrRef::parse(&url).is_none() {
+                        i = end + 1;
+                        continue;
+                    }
+                    MentionKind::Pr
                 } else {
                     MentionKind::Card
                 };
@@ -189,8 +225,13 @@ fn destination(u: &[char], at: usize, stop: &[usize]) -> Option<(Range<usize>, u
             .all(|(o, c)| u.get(index + o) == Some(&c))
     };
     let mut k;
-    if has("thread:", begin) {
-        k = begin + "thread:".len();
+    if has("thread:", begin) || has("task:", begin) {
+        k = begin
+            + if has("thread:", begin) {
+                "thread:".len()
+            } else {
+                "task:".len()
+            };
         let id_start = k;
         while k < n && is_id_char(u[k]) {
             k += 1;
@@ -205,7 +246,7 @@ fn destination(u: &[char], at: usize, stop: &[usize]) -> Option<(Range<usize>, u
             k += 1;
         }
         let name: String = u[host..k.min(n)].iter().collect();
-        if k >= n || u[k] != '/' || !is_notion_host(&name) {
+        if k >= n || u[k] != '/' || !(is_notion_host(&name) || is_github_host(&name)) {
             return None;
         }
         k = stop[k];
@@ -230,6 +271,17 @@ fn is_notion_host(host: &str) -> bool {
                 .is_some_and(|l| l.split('.').all(|part| !part.is_empty())),
             None => false,
         })
+}
+
+/// github.com itself, as a PR link's host (`PrRef::parse`).
+fn is_github_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
+}
+
+fn is_github_url(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(is_github_host)
 }
 
 fn is_id_char(c: char) -> bool {
@@ -576,6 +628,79 @@ pub fn message_pieces(text: &str, image_count: usize) -> Vec<Piece> {
     pieces
 }
 
+/// A PR chip's words: the link's own, with the PR's number after them when
+/// they don't already say it ("README images #59"), or "<repo> #<n>" when
+/// the link's words are only its address.
+pub fn pr_chip_label(title: &str, url: &str) -> String {
+    let Some(pr) = crate::pull_requests::PrRef::parse(url) else {
+        return title.to_owned();
+    };
+    let number = format!("#{}", pr.number);
+    let title = title.trim();
+    if title.is_empty() || title.contains("github.com/") {
+        return format!("{} {number}", pr.repo);
+    }
+    let says_it = title.match_indices(&number).any(|(at, _)| {
+        !title[at + number.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    });
+    if says_it {
+        title.to_owned()
+    } else {
+        format!("{title} {number}")
+    }
+}
+
+/// `text` with each Markdown link as its words (`[Fix it](thread:…)` reads
+/// "Fix it", a PR's as its chip, "README images #59"): a follow-up's row
+/// where it isn't drawn with its chips (the picked follow-up over the box,
+/// a tooltip). A picture's link goes the same way.
+pub fn link_words(text: &str) -> String {
+    if !text.contains("](") {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '[' || (c == '!' && chars.get(i + 1) == Some(&'[')) {
+            let start = if c == '!' { i + 2 } else { i + 1 };
+            let mut j = start;
+            while j < chars.len() && chars[j] != ']' && chars[j] != '\n' {
+                if chars[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == ']' && chars.get(j + 1) == Some(&'(') {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] != ')' && !is_space(chars[k]) {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == ')' {
+                    let words: String = chars[start..j].iter().collect();
+                    let words = words.replace("\\[", "[").replace("\\]", "]");
+                    // A PR's as its chip says it, its number on.
+                    let url: String = chars[j + 2..k].iter().collect();
+                    out.push_str(&if is_github_url(&url) {
+                        pr_chip_label(&words, &url)
+                    } else {
+                        words
+                    });
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Whether a message has anything to draw as a chip.
 pub fn has_chips(text: &str, image_count: usize) -> bool {
     message_pieces(text, image_count)
@@ -700,6 +825,21 @@ mod tests {
     }
 
     #[test]
+    fn markers_inside_paths_stay_in_the_filename() {
+        for file in ["/tmp/logo [Picture 1].svg", r"C:\art\logo [Picture 1].svg"] {
+            let text = format!("`{file}` then [Picture 1]");
+            assert_eq!(
+                picture_markers(&text, 1),
+                vec![(text.len() - 11..text.len(), 0)]
+            );
+            assert_eq!(
+                crate::composer::edit_draft(&text, 1).0,
+                format!("`{file}` then \u{FFFC}")
+            );
+        }
+    }
+
+    #[test]
     fn markers_place_the_first_naming_each_picture() {
         let text = "[Picture 2] then [Picture 1], [Picture 2] again, [Picture 9] and [picture 1] [Picture 1234]";
         let found = picture_markers(text, 2);
@@ -761,6 +901,64 @@ mod tests {
         assert_eq!(found[0].url, "thread:0cf430ac-f429");
         assert_eq!(found[0].thread_id(), Some("0cf430ac-f429"));
         assert!(find_mentions("[x](thread:a b) [y](threads:a) ![z](thread:a)").is_empty());
+    }
+
+    #[test]
+    fn pr_links_are_mentions_with_their_number() {
+        let found = find_mentions(
+            "Check [README images](https://github.com/get-convex/csd/pull/59) and [repo](https://github.com/get-convex/csd) and [files](https://github.com/o/r/pull/7/files)",
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|m| (m.kind, m.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (MentionKind::Pr, "README images"),
+                (MentionKind::Pr, "files")
+            ],
+            "a PR's page is a chip; the repo's own page stays a link"
+        );
+        assert!(find_mentions(
+            "[x](https://github.com.evil.com/o/r/pull/1) [y](https://gitlab.com/o/r/pull/1)"
+        )
+        .is_empty());
+        assert_eq!(
+            pr_chip_label("README images", "https://github.com/o/csd/pull/59"),
+            "README images #59"
+        );
+        assert_eq!(
+            pr_chip_label("PR #59", "https://github.com/o/csd/pull/59"),
+            "PR #59"
+        );
+        assert_eq!(
+            pr_chip_label("#590 fix", "https://github.com/o/csd/pull/59"),
+            "#590 fix #59"
+        );
+        assert_eq!(
+            pr_chip_label(
+                "https://github.com/o/csd/pull/59",
+                "https://github.com/o/csd/pull/59"
+            ),
+            "csd #59"
+        );
+        assert_eq!(
+            pr_chip_label(" ", "https://github.com/o/csd/pull/59"),
+            "csd #59"
+        );
+    }
+
+    #[test]
+    fn a_links_words_stand_for_it() {
+        assert_eq!(
+            link_words("Check [README images](https://github.com/o/r/pull/59) with [Fix \\[it\\]](thread:abc), then [go](https://x.dev/a)"),
+            "Check README images #59 with Fix [it], then go"
+        );
+        assert_eq!(
+            link_words("no links [here] (or) here"),
+            "no links [here] (or) here"
+        );
+        assert_eq!(link_words("[a b](x y) stays"), "[a b](x y) stays");
     }
 
     #[test]

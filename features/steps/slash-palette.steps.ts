@@ -177,13 +177,22 @@ async function drawn(world: ThreadbearWorld): Promise<Drawn> {
   });
 }
 
+Then('the palette has drawn in a window {int} points wide', async function (this: ThreadbearWorld, width: number) {
+  await this.until('a palette frame at the new zoom', (dump) => {
+    const palette = (dump as unknown as { palette?: Partial<Drawn> }).palette;
+    return palette?.window && near(palette.window[0], width);
+  });
+});
+
 Then('the palette is inside the window', async function (this: ThreadbearWorld) {
-  // A frame for a resize or a zoom to reach it.
-  await new Promise((r) => setTimeout(r, 400));
-  const { frame: [x, y, w, h], window: [ww, wh] } = await drawn(this);
-  const at = `the palette at ${x},${y} ${w}x${h} in a window ${ww}x${wh}`;
-  assert.ok(x >= -0.5 && y >= -0.5, `${at}: off the window's top or left`);
-  assert.ok(x + w <= ww + 0.5 && y + h <= wh + 0.5, `${at}: off the window's right or bottom`);
+  // The resized window can appear one frame before the palette follows it.
+  await this.until('the palette inside the window after layout', (dump) => {
+    const palette = (dump as unknown as { palette?: Partial<Drawn> }).palette;
+    if (!palette?.frame || !palette.window) return false;
+    const [x, y, w, h] = palette.frame;
+    const [ww, wh] = palette.window;
+    return x >= -0.5 && y >= -0.5 && x + w <= ww + 0.5 && y + h <= wh + 0.5;
+  });
 });
 
 Then('the palette is at least {int} points wide, with {int} for its details', async function (this: ThreadbearWorld, width: number, detail: number) {

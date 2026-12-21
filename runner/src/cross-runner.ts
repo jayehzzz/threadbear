@@ -22,11 +22,13 @@ import { wasNotSent } from './relay.ts';
 // request rather than a tool's approval.
 export const START_CARD = 'threadbear.start_thread';
 // How long the asking agent waits for Mike before the card expires.
-export const REQUEST_WAIT_MIN = 60;
+const REQUEST_WAIT_MIN = 60;
 
 // `askerMode`: the asking thread's mode as its card was shown, for the
 // ceiling of the replies (ceilingFor); never sent on.
-export type StartRequest = RunnerRequestInput & { runner: string; askerMode?: PermissionMode };
+// `nested: false`: create_thread's, the user asking for a thread of his own,
+// which isn't put away once finished there (no `passedBack`).
+export type StartRequest = RunnerRequestInput & { runner: string; askerMode?: PermissionMode; nested?: false };
 
 export type RequestAnswer =
   | { status: 'started'; runnerId: string; runnerName: string; threadId: string }
@@ -49,11 +51,22 @@ export type CrossRunnerDeps = {
   // Every runner the owner key can see, this one first (schedules.ts runners()).
   runners: () => Promise<RunnerRef[]>;
   createHere: (p: RunnerRequestInput & { startedBy?: { kind: 'thread'; label: string; threadId?: string; why?: string } }) => Promise<{ id: string }>;
-  createThere: (runnerId: string, p: RunnerRequestInput) => Promise<{ id: string }>;
+  // `startedBy`: the thread it's for, as relay.ts create reads it, so that
+  // runner knows a thread started it and not the user.
+  // `passedBack`: its replies come back here (far-reports.ts), so it can put
+  // itself away there once it's finished.
+  createThere: (runnerId: string, p: RunnerRequestInput & { startedBy: { threadId: string; passedBack?: true } }) => Promise<{ id: string }>;
   // A thread started there for one here, whose replies come back to it
   // (far-reports.ts).
   // `by`: ceilingFor's answer, taken before the thread was asked for.
-  startedThere?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode }) => void;
+  // `outside`: what held the starter back as it asked (outsideOf).
+  startedThere?: (p: { threadId: string; runnerId: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }) => void;
+  // What holds a thread here back, if outside content does (its source,
+  // runner/outside.ts): read as it asks, before anything is awaited, and
+  // sent with the request, so the thread it starts elsewhere starts held
+  // back as one started here would. Mike lifting the hold while the request
+  // is on its way doesn't count: the brief was written under it.
+  outsideOf?: (threadId: string) => string | undefined;
   // The ceiling for its replies (far-reports.ts, Rec.by), from the starter as
   // it is when it asks and the mode it asks for: read before the request
   // goes, so Mike raising the starter while it's on its way doesn't count.
@@ -194,9 +207,11 @@ export class CrossRunner {
    */
   async start(threadId: string, req: StartRequest): Promise<string | undefined> {
     if (this.isSelf(req.runner)) return undefined;
+    // Never the caller's to say: only this runner's own word for its thread.
+    const outside = this.deps.outsideOf?.(threadId);
     const backend = this.deps.backend();
     if (!backend) throw other("This runner isn't connected to Threadbear's Convex backend, so it can't reach another runner.");
-    const { runner, askerMode, ...request } = req;
+    const { runner, askerMode, outside: _said, nested, ...request } = req;
     if (backend.ownerKey()) {
       const target = await this.resolve(runner);
       if (!target) throw bad(`No runner called ${runner}. Runners: ${(await this.deps.runners()).map((r) => r.name).join(', ')}.`);
@@ -205,8 +220,8 @@ export class CrossRunner {
       // Lowered while the runners were looked up: nothing starts there.
       // One deleted meanwhile counts as Ask.
       if (askerMode && this.deps.savedMode && raises(ceilingMode(askerMode), ceilingMode(this.deps.savedMode(threadId) ?? 'ask'))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
-      const t = await this.deps.createThere(target.id, { ...request, text: startedHeader(threadId, this.deps.self().name) + request.text });
-      this.deps.startedThere?.({ threadId: t.id, runnerId: target.id, runnerName: target.name, starter: threadId, by });
+      const t = await this.deps.createThere(target.id, { ...request, text: startedHeader(threadId, this.deps.self().name) + request.text, startedBy: { threadId, ...(nested === false ? {} : { passedBack: true as const }) }, ...(outside ? { outside } : {}) });
+      this.deps.startedThere?.({ threadId: t.id, runnerId: target.id, runnerName: target.name, starter: threadId, by, ...(outside ? { outside } : {}) });
       return `Started thread ${t.id} on ${target.name}. Each reply it ends a turn with comes back here as a message, so it needn't send_message you. Use read_thread to see how it goes.`;
     }
     const approvalId = crypto.randomUUID();
@@ -215,7 +230,7 @@ export class CrossRunner {
     // the request row has no room for a flag an older one would ignore
     // (Codex review, 7 Nov 2026). Ask is as careful, and works everywhere.
     if (request.permissionMode === 'plan') request.permissionMode = 'ask';
-    await backend.fileRequest({ requestId: approvalId, threadId, target: runner, request });
+    await backend.fileRequest({ requestId: approvalId, threadId, target: runner, request: { ...request, ...(outside ? { outside } : {}) } });
     const input: Record<string, unknown> = { runner, ...request };
     let answer = await this.deps.card(threadId, {
       approvalId,
@@ -340,7 +355,7 @@ export class CrossRunner {
       if (!target) throw bad(`No runner called ${runnerId ?? row.target}. Pick one.`);
       // Said before claiming, so it can be tried again once that Mac is back.
       if (!target.self && target.online === false) throw other(`${target.name} is offline. Try again once it's back.`);
-      const { text, title, model, effort, permissionMode, why } = row;
+      const { text, title, model, effort, permissionMode, why, outside } = row;
       if (target.self && place && 'missing' in place) {
         if (reclaim) {
           await handBack(ours);
@@ -362,7 +377,9 @@ export class CrossRunner {
         throw bad(`${place.missing} isn't a folder on this Mac, so nothing was started. The thread that asked has been told, so it can ask again with one that is.`);
       }
       const cwd = target.self && place && 'folder' in place ? place.folder : row.cwd;
-      const p: RunnerRequestInput = { text: askedHeader(row) + text, ...(title ? { title } : {}), ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(permissionMode ? { permissionMode } : {}) };
+      // `outside`: the thread that asked was held back by outside content as
+      // it asked, so this one starts held back wherever it starts.
+      const p: RunnerRequestInput = { text: askedHeader(row) + text, ...(title ? { title } : {}), ...(cwd ? { cwd } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(permissionMode ? { permissionMode } : {}), ...(outside ? { outside: outside.slice(0, 40) } : {}) };
       // Claimed in the backend before anything starts, so a retry, a second
       // click or this runner restarting midway can't start it twice.
       // Kept only while the claim's own answer is unknown: once it's through,
@@ -405,7 +422,7 @@ export class CrossRunner {
       } else {
         // Another runner may still make it after a slow answer, so the
         // claim stays (never a second one), unless nothing was sent.
-        made = await this.deps.createThere(target.id, p).catch(async (e: unknown) => {
+        made = await this.deps.createThere(target.id, { ...p, startedBy: { threadId: row.threadId } }).catch(async (e: unknown) => {
           if (wasNotSent(e)) {
             await handBack(claim);
             throw e;

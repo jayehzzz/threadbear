@@ -9,16 +9,17 @@
 // Fable, Gemini Neon and the email thread all said the guard has to be in
 // the app, not in the prompt. Each method's `this` is the Runner; runner.ts
 // puts them on its prototype.
-import type { Runner, ThreadState } from '../runner.ts';
+import type { PendingApproval, Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PermissionMode, Provider } from '../protocol.ts';
 import type { QueuedSend, ThreadRecord } from '../store.ts';
 import { HELD_MAIL_MAX } from './mail.ts';
 import { lowerMode, raises } from '../access.ts';
+import { outsideHoldOn } from '../settings.ts';
 
 // The most a marked thread's agent has. On Codex anything below Full runs
 // read-only (codex/adapter.ts, turnPolicy).
-export const OUTSIDE_CAP: PermissionMode = 'auto';
+const OUTSIDE_CAP: PermissionMode = 'auto';
 
 // The mode a thread's agent works on: Mike's pick, held to OUTSIDE_CAP while
 // it's marked.
@@ -48,9 +49,21 @@ export function outsideNote(source: string, provider: Provider, mode: Permission
 
 export const OUTSIDE_LIFTED = "You've written here, so its agent is back to your settings.";
 export const OUTSIDE_LIFTED_BY_MODE = 'You switched to Full access, so the hold is lifted.';
+export const OUTSIDE_LIFTED_BY_SETTING = 'You turned off holding threads after an email, so the hold is lifted.';
+
+const MODE_WORDS: Record<PermissionMode, string> = { full: 'Full access', auto: 'Auto', ask: 'Ask before edits', plan: 'Plan first' };
+
+// For the front of its agent's next message after Mike switches the thread's
+// access (Runner.update, modeNews): lifted to Full after an email, its agent
+// still said it was blocked until he wrote "you are now full access" (10
+// Dec 2026).
+export function modeNewsLine(mode: PermissionMode): string {
+  const more = mode === 'full' ? ' Nothing asks first now, so something blocked or refused before may work now.' : '';
+  return `[Threadbear note: the user switched this thread to ${MODE_WORDS[mode] ?? mode} since your last message.${more}]`;
+}
 
 export function isModeLiftNote(text: string): boolean {
-  return text === OUTSIDE_LIFTED_BY_MODE;
+  return text === OUTSIDE_LIFTED_BY_MODE || text === OUTSIDE_LIFTED_BY_SETTING;
 }
 
 // What one of the notes above says of the hold, as another runner's
@@ -59,7 +72,7 @@ export function isModeLiftNote(text: string): boolean {
 // undefined for any other note. Only the runner writes notes, so an agent
 // can't fake one.
 export function holdOfNote(text: string): string | null | undefined {
-  if (text === OUTSIDE_LIFTED || text === OUTSIDE_LIFTED_BY_MODE) return null;
+  if (text === OUTSIDE_LIFTED || text === OUTSIDE_LIFTED_BY_MODE || text === OUTSIDE_LIFTED_BY_SETTING) return null;
   if (/^(An email|Something from outside) started this, so until you next write here /.test(text)) return text.startsWith('An email') ? 'email' : 'outside';
   return undefined;
 }
@@ -81,7 +94,6 @@ export const outsidePart = {
     const what = first ? `A message (${first})` : 'A message';
     const then = msg.outside ? 'Its agent reads it with your next message.' : 'Send a message here to carry on.';
     this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`);
-    if (msg.helperRunId) this.coordinators?.helperUpdateWithheld(rec.id, msg.helperRunId);
     // The runner's network carry-on: no turn runs for it (net-wait.ts).
     this.netWait(st, { kind: 'withheld', turnId: msg.turnId });
     if (msg.seq !== undefined) rec.withheldSeqs = [...new Set([...(rec.withheldSeqs ?? []), msg.seq])];
@@ -143,6 +155,37 @@ export const outsidePart = {
     return hits.length === 1 ? hits[0].rec.outside?.source : undefined;
   },
 
+  // Whether the hold alone puts the thread below Full: Mike's own pick is
+  // Full, so a card asked for being below it (a threadbear tool's own,
+  // threadbear-mcp.ts "Raising access") is the hold's doing.
+  onlyHoldAsks(this: Runner, rec: ThreadRecord): boolean {
+    return Boolean(rec.outside) && rec.permissionMode === 'full';
+  },
+
+  // One card per call (Mike, 11 Dec 2026: every held schedule change asked
+  // twice, the hold's card then the tool's own, and he clicked both). Mike
+  // allowed a call on a card the hold put up: noted till its result comes.
+  noteHoldPass(this: Runner, st: ThreadState, pending: PendingApproval): void {
+    const turn = st.rt.turn;
+    if (pending.kind !== 'tool' || !pending.holdPass || !pending.itemId || !turn) return;
+    (turn.holdPasses ??= new Map()).set(pending.itemId, pending.holdPass);
+  },
+
+  // The tool's own card for that call, asked only because the hold keeps the
+  // thread below Mike's Full: let through on his Allow before, used up once.
+  // A thread he keeps below Full still gets the tool's card, as that asks
+  // for a raise past his own pick.
+  takeHoldPass(this: Runner, st: ThreadState, name: string): boolean {
+    const passes = st.rt.turn?.holdPasses;
+    if (!passes || !this.onlyHoldAsks(st.rec)) return false;
+    for (const [itemId, tool] of passes) {
+      if (tool !== name) continue;
+      passes.delete(itemId);
+      return true;
+    }
+    return false;
+  },
+
   // What its agent works on now (heldMode), for the session and the checks.
   modeOf(this: Runner, rec: ThreadRecord): PermissionMode {
     return heldMode(rec);
@@ -153,12 +196,25 @@ export const outsidePart = {
   markOutside(this: Runner, st: ThreadState, source: string, turnId?: string): void {
     const { rec } = st;
     const now = this.isoNow();
+    // Holds switched off (Settings > General > Emails, runner.json
+    // `outsideHold: false`): the thread keeps its own access. What it saves
+    // stays an offer (outsideAt, threadTaint), and its agent is still told
+    // the email is information, not instructions (mail.ts, outsideRules).
+    if (!this.outsideHoldOn()) {
+      rec.outsideAt = now;
+      this.markDirty(st);
+      return;
+    }
     const was = rec.outside;
     rec.outside = { source: was?.source ?? source, since: was?.since || now };
     rec.outsideAt = now;
     if (st.rt.turn) st.rt.turn.hadOutside = st.rt.turn.hadOutside ?? rec.outside.source;
     this.markDirty(st);
     if (was) return;
+    // A new hold: a pass from an earlier one never covers it, and a Full
+    // access pick waiting to be told is no longer what its agent has.
+    if (st.rt.turn) delete st.rt.turn.holdPasses;
+    delete rec.modeNews;
     // Lower and detach any live CLI BEFORE writing the note: if emit throws
     // (e.g. ENOSPC) and the queue retries, rec.outside is already set, so the
     // live CLI must already be marked to leave and never read outside content.
@@ -173,9 +229,69 @@ export const outsidePart = {
     const { rec } = st;
     if (!rec.outside) return;
     delete rec.outside;
+    if (st.rt.turn) delete st.rt.turn.holdPasses;
     this.markDirty(st);
     this.emit(st, { type: 'system.note', text: OUTSIDE_LIFTED, outside: true });
     this.applyHeldMode(st);
+  },
+
+  // Whether outside content holds a thread back here (settings.ts,
+  // outsideHoldOn): on unless Mike switched it off.
+  outsideHoldOn(this: Runner): boolean {
+    return outsideHoldOn(this.cfg.home);
+  },
+
+  // Mike switched holds off: every thread held now gets its own access back,
+  // said in each (OUTSIDE_LIFTED_BY_SETTING). Also as the runner starts and
+  // as it adopts a thread, for one held before.
+  dropOutsideHolds(this: Runner): void {
+    if (this.outsideHoldOn()) return;
+    for (const st of [...this.threads.values()]) {
+      // One thread's failure (its log) leaves it held, not the rest.
+      try {
+        this.dropOutsideHold(st);
+      } catch (e) {
+        this.log.warn('kept a hold the setting would drop', { threadId: st.rec.id, error: String(e) });
+      }
+    }
+  },
+
+  // One thread's hold, dropped as Mike's switch says. A thread whose own pick
+  // is Full goes as his Full pick would (Runner.update): the cards only the
+  // hold asked are allowed, and its agent hears it's on Full with his next
+  // message. Below Full it goes as his message would lift it, the cards left
+  // for him. Either way nothing it passes on from now is held
+  // (turn.hadOutside, finished.outside).
+  dropOutsideHold(this: Runner, st: ThreadState): void {
+    const { rec, rt } = st;
+    if (rt.deleted || this.outsideHoldOn()) return;
+    if (rec.outside && rec.permissionMode === 'full') {
+      try {
+        this.update({ threadId: rec.id, permissionMode: 'full', liftOutsideSince: rec.outsideAt || rec.outside.since || '' }, { liftNote: OUTSIDE_LIFTED_BY_SETTING });
+      } catch (e) {
+        // A raise checkRaiseOverCeiling refuses: held till Mike writes
+        // there, or the runner next starts.
+        this.log.warn('kept a hold the setting would drop', { threadId: rec.id, error: String(e) });
+        return;
+      }
+    } else if (rec.outside) {
+      // Below Full the hold changes nothing it may do (heldMode), so no raise.
+      this.emit(st, { type: 'system.note', text: OUTSIDE_LIFTED_BY_SETTING, outside: true }, rt.turn?.turnId);
+      delete rec.outside;
+      if (rt.turn) delete rt.turn.holdPasses;
+      try {
+        this.store.save(rec);
+      } catch {
+        // markDirty below retries on the next save tick.
+      }
+      this.applyHeldMode(st);
+    }
+    if (rec.outside) return;
+    if (rt.turn?.hadOutside) delete rt.turn.hadOutside;
+    if (rec.finished?.outside) {
+      delete rec.finished.outside;
+      this.markDirty(st);
+    }
   },
 
   // A live CLI on the mode the thread works on now, with the send check on

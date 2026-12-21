@@ -10,15 +10,15 @@
 // which his subscription runs anyway, and a key was one more thing for
 // anyone setting Threadbear up.
 import path from 'node:path';
-import type { Clock } from '../clock.ts';
+import type { Clock, TimerHandle } from '../clock.ts';
 import type { Logger } from '../log.ts';
 import type { Account, Pool, Provider } from '../protocol.ts';
 import type { Asker } from './acp-oneshot.ts';
 import { expandHome } from '../config.ts';
 import { pickInPool, poolProviders } from '../pools.ts';
 import { providerInfo } from '../providers.ts';
-import { askCli, cliDir } from './claude-pool.ts';
-import type { AskCli, CliResponse } from './claude-pool.ts';
+import { askCli, cliDir, warmCli } from './claude-pool.ts';
+import type { AskCli, CliResponse, StartWarmCli, WarmCli } from './claude-pool.ts';
 import { Ledger } from './ledger.ts';
 import { outermostBraces } from '../linear-text.ts';
 import type { UsageLine } from './ledger.ts';
@@ -32,7 +32,7 @@ export const HAIKU = 'claude-haiku-5-5';
 export const OPUS = 'claude-opus-5-5';
 const CODEX_SMALL_JOB_MODEL = 'gpt-6-luna';
 
-export const ROUTES: Record<ModelJob, string> = {
+const ROUTES: Record<ModelJob, string> = {
   classify: HAIKU,
   extract: HAIKU,
   summarize: HAIKU,
@@ -58,7 +58,21 @@ export type ClassifyParams = Common & { text: string; labels: string[]; instruct
 export type ExtractParams = Common & { text: string; fields: Record<string, string> };
 export type SummarizeParams = Common & { text: string; maxWords?: number };
 // strong: Opus (ROUTES.decide) rather than Haiku.
-export type GenerateParams = Common & { prompt: string; system?: string; maxTokens?: number; strong?: boolean };
+export type GenerateParams = Common & {
+  prompt: string;
+  system?: string;
+  maxTokens?: number;
+  strong?: boolean;
+  // Someone is waiting on the answer (the Open Anything box's ask): it takes
+  // the CLI warm() started for this system prompt when that's still there,
+  // and doesn't queue behind the background calls for a slot.
+  waiting?: boolean;
+  // Its own time limit, in place of the pool's.
+  timeoutMs?: number;
+};
+// What a call warm() starts a CLI ahead of: the generate's system prompt
+// and model, which are fixed when the CLI starts.
+export type WarmParams = { system: string; strong?: boolean };
 
 // pool: the pool whose logins answer; null for none (no small jobs).
 // providers: custom provider order inside that pool; unset/null is Claude,
@@ -66,7 +80,7 @@ export type GenerateParams = Common & { prompt: string; system?: string; maxToke
 export type ModelSettings = { privateFolders: string[]; pool?: string | null; providers?: Provider[] | null };
 
 // What the Models layer needs of the runner.
-export type PoolHost = {
+type PoolHost = {
   // The pool and its logins this runner can use, with their room as the
   // runner knows it; undefined when there's no pool by that id.
   pool(id: string): { pool: Pool; accounts: Account[] } | undefined;
@@ -88,6 +102,9 @@ export type ModelsOptions = {
   registry?: { add(pid: number, command: string): void; remove(pid: number): void };
   // Stands in for the CLI in tests.
   askCli?: AskCli;
+  // And for one started ahead of its question (warm). With askCli faked and
+  // this not, nothing is started ahead.
+  warmCli?: StartWarmCli;
   // Who answers on a login that isn't Claude's: Codex and ACP agents.
   askers?: Partial<Record<Provider, Asker>>;
   poolTimeoutMs?: number;
@@ -97,7 +114,10 @@ export type ModelsOptions = {
 // process, so only a few at once.
 const POOL_TIMEOUT_MS = 60_000;
 const POOL_MAX_IN_FLIGHT = 2;
-export const DEFAULT_POOL = 'claude';
+const DEFAULT_POOL = 'claude';
+// A CLI started ahead that nobody asks is stopped after this
+// (docs/protocol/threads.md, "Asking for a thread").
+export const WARM_IDLE_MS = 90_000;
 
 // A folder in the list, or anywhere under one.
 export function isPrivate(cwd: string, folders: string[]): boolean {
@@ -118,7 +138,12 @@ type Attempt<T> = {
   maxTokens?: number;
   jsonSchema?: { name: string; schema: Record<string, unknown> };
   read: (text: string) => T | undefined;
+  waiting?: boolean;
+  timeoutMs?: number;
 };
+
+// The one CLI started ahead, and what it was started for.
+type Warmed = { cli: WarmCli; accountId: string; model: string; system: string; idle: TimerHandle };
 
 export class Models {
   private opts: ModelsOptions;
@@ -128,6 +153,7 @@ export class Models {
   // The login the last call ran on, kept while it has room so its prompt
   // cache stays warm.
   private lastLogin?: string;
+  private warmed?: Warmed;
 
   constructor(opts: ModelsOptions) {
     this.opts = opts;
@@ -221,8 +247,81 @@ export class Models {
     return isPrivate(cwd, this.opts.settings().privateFolders);
   }
 
+  /** The folders marked private, as full paths. */
+  privateFolders(): string[] {
+    return this.opts.settings().privateFolders.map((f) => path.resolve(expandHome(f)));
+  }
+
   generate(p: GenerateParams): Promise<ModelResult<string>> {
-    return this.run(p.strong ? 'decide' : 'generate', p, { system: p.system, user: p.prompt, maxTokens: p.maxTokens ?? 500, read: (t) => t.trim() || undefined });
+    return this.run(p.strong ? 'decide' : 'generate', p, { system: p.system, user: p.prompt, maxTokens: p.maxTokens ?? 500, read: (t) => t.trim() || undefined, waiting: p.waiting, timeoutMs: p.timeoutMs });
+  }
+
+  // Starts the CLI for a `waiting` generate with this system prompt before
+  // its prompt is known, on the login that call would pick, so the call
+  // skips the CLI's start-up. Nothing is sent to the model. One at a time:
+  // one already waiting for the same call is left as it is, any other is
+  // replaced, and one nobody asks is stopped after WARM_IDLE_MS. ok with
+  // nothing started when the call would go to another provider's agent, or
+  // no login has room: the call finds that out. Not ok when no call could
+  // go out at all (no pool, no claude).
+  warm(p: WarmParams): { ok: true } | Failure {
+    const found = this.poolToAsk();
+    if ('ok' in found) return found;
+    const { claudePath, registry } = this.opts;
+    const start = this.opts.warmCli ?? (this.opts.askCli ? undefined : warmCli);
+    const picked = this.pickAccount(found, [], new Set());
+    if (!start || !claudePath || !picked || picked.provider !== 'claude') {
+      this.stopWarm();
+      return { ok: true };
+    }
+    const model = ROUTES[p.strong ? 'decide' : 'generate'];
+    const system = p.system.trim();
+    const w = this.warmed;
+    if (w && w.cli.ready() && w.accountId === picked.account.id && w.model === model && w.system === system) return { ok: true };
+    this.stopWarm();
+    const cli = start({ claudePath, account: picked.account, model, system, cwd: cliDir(this.opts.home), registry });
+    const idle = this.opts.clock.setTimeout(() => {
+      if (this.warmed?.cli === cli) this.stopWarm();
+    }, WARM_IDLE_MS);
+    this.warmed = { cli, accountId: picked.account.id, model, system, idle };
+    return { ok: true };
+  }
+
+  // Whether a CLI started ahead is waiting to be asked.
+  isWarm(): boolean {
+    return Boolean(this.warmed?.cli.ready());
+  }
+
+  // Stops the CLI started ahead, if one waits. The runner stopping calls
+  // this; a call under way isn't touched.
+  stopWarm(): void {
+    const w = this.warmed;
+    if (!w) return;
+    this.warmed = undefined;
+    w.idle.cancel();
+    w.cli.stop();
+  }
+
+  // The CLI started ahead, for the call that now owns it: out of the slot,
+  // so nothing else takes or times it out, and stopped by that call.
+  private takeWarm(): Warmed | undefined {
+    const w = this.warmed;
+    if (!w) return undefined;
+    this.warmed = undefined;
+    w.idle.cancel();
+    return w;
+  }
+
+  // The pool's logins a call could go out on, or why none could at all.
+  private poolToAsk(): { pool: Pool; accounts: Account[] } | Failure {
+    const found = this.poolLogins();
+    if (!found) {
+      const id = this.poolId();
+      return { ok: false, reason: 'no-pool', message: id === null ? 'Small jobs are on no pool.' : `No pool called ${id} has a login that can run small jobs.` };
+    }
+    // A pool nothing can answer on says so at once.
+    if (!this.providersToAsk(found).some((provider) => this.askFor(provider))) return { ok: false, reason: 'off', message: 'Pool calls are off in this runner.' };
+    return found;
   }
 
   private async run<T>(job: ModelJob, p: Common, a: Attempt<T>): Promise<ModelResult<T>> {
@@ -237,14 +336,14 @@ export class Models {
   // other small-job providers in the pool in pool order), moving on when one
   // is out of room or a provider fails.
   private async viaPool<T>(job: ModelJob, p: Common, model: string, a: Attempt<T>): Promise<ModelResult<T> | { ok: false; skipped: Failure }> {
-    const initial = this.poolLogins();
-    if (!initial) {
-      const id = this.poolId();
-      return skip('no-pool', id === null ? 'Small jobs are on no pool.' : `No pool called ${id} has a login that can run small jobs.`);
-    }
-    // Before taking a slot: a pool nothing can answer on says so at once.
-    if (!this.providersToAsk(initial).some((provider) => this.askFor(provider))) return skip('off', 'Pool calls are off in this runner.');
-    await this.acquirePool();
+    // Before taking a slot.
+    const initial = this.poolToAsk();
+    if ('ok' in initial) return { ok: false, skipped: initial };
+    // A call someone waits on goes straight out: a third CLI for a couple
+    // of seconds, rather than their wait behind two background ones.
+    if (!a.waiting) await this.acquirePool();
+    // Taken whatever happens next, so it can't outlive this call.
+    const warm = a.waiting ? this.takeWarm() : undefined;
     try {
       const tried: string[] = [];
       const failedProviders = new Set<Provider>();
@@ -257,7 +356,12 @@ export class Models {
         title = found.pool.title;
         const picked = this.pickAccount(found, tried, failedProviders);
         if (!picked) break;
-        const { provider, account, ask } = picked;
+        const { provider, account } = picked;
+        // The CLI started ahead answers when this is the call it was
+        // started for and it's still there; else it's stopped (below) and
+        // the call goes out as any other.
+        const ahead = warm && !tried.length && provider === 'claude' && warm.accountId === account.id && warm.model === model && warm.system === (a.system ?? '').trim() && warm.cli.ready() ? warm.cli : undefined;
+        const ask: Asker = ahead ? (req) => ahead.ask(req.user, req.timeoutMs) : picked.ask;
         tried.push(account.id);
         const started = this.opts.clock.now();
         let selectedModel: string | undefined;
@@ -273,7 +377,7 @@ export class Models {
           user: a.user,
           jsonSchema: a.jsonSchema?.schema,
           cwd: cliDir(this.opts.home),
-          timeoutMs: this.opts.poolTimeoutMs ?? POOL_TIMEOUT_MS,
+          timeoutMs: a.timeoutMs ?? this.opts.poolTimeoutMs ?? POOL_TIMEOUT_MS,
         });
         const usedModel = (res.ok ? res.model : undefined) ?? selectedModel ?? `${provider} default`;
         const value = res.ok ? a.read(res.text) : undefined;
@@ -285,6 +389,7 @@ export class Models {
           started,
           ok: res.ok && !unreadable,
           accountId: account.id,
+          ...(ahead ? { ahead: true as const } : {}),
           ...(res.ok ? { inputTokens: res.inputTokens, outputTokens: res.outputTokens, notionalUsd: res.notionalUsd } : {}),
           ...(!res.ok ? { error: res.message } : unreadable ? { error: unreadable } : {}),
         });
@@ -317,7 +422,8 @@ export class Models {
       if (lastError) return lastError;
       return skip('no-room', `Every login in ${title || 'the pool'} is out of room.`);
     } finally {
-      this.releasePool();
+      warm?.cli.stop();
+      if (!a.waiting) this.releasePool();
     }
   }
 

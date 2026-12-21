@@ -684,16 +684,19 @@ export const worktreesPart = {
     };
   },
 
+  // A thread's chips: its patches', its worktree's Land, and while a
+  // council it asked for runs, that council's two (runner/council.ts).
   actionsOf(this: Runner, st: ThreadState, set: PatchSet): Action[] {
     const land = this.worktreeAction(st.rec);
-    return land ? [...set.actions, land] : set.actions;
+    const council = this.councilChips(st);
+    return land || council.length ? [...set.actions, ...(land ? [land] : []), ...council] : set.actions;
   },
 
   // Commit-pinned landing requested by a thread below Full access (`tb land`
   // -> `threads.land`). Always puts up a human-only Mac approval card
   // (`noReview: true`) naming the exact commit, re-verifies HEAD and a clean
-  // tree after approval, and runs `tb land --expect-commit <commit>` outside
-  // the agent's sandbox as the runner.
+  // tree after approval, and runs `tb land --expect-commit <commit>` as the
+  // runner, outside the agent's shell.
   async requestLand(
     this: Runner,
     threadId: string,
@@ -860,10 +863,10 @@ export const worktreesPart = {
         ...(setup ? { setup } : {}),
         ...(params.full ? { full: true } : {}),
         ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
-        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which runs outside the sandbox during landing.` } : {}),
+        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which Threadbear runs during landing.` } : {}),
         note: check
-          ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout outside the sandbox, then moves main to ${short}.`
-          : `Moves main to ${short} outside the sandbox.`,
+          ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout, then moves main to ${short}.`
+          : `Moves main to ${short}.`,
       };
 
       const ans = await this.requestAgentApproval(threadId, { name: 'tb land', title, input, noReview: true, ...(signal ? { signal } : {}) });
@@ -1195,7 +1198,7 @@ export type WorktreesPart = RunnerPart<typeof worktreesPart>;
 type Stayed = { st: ThreadState; w: WorktreeRecord; reason: string };
 
 // How long a thread is archived before its worktree that stays is asked about.
-export const ASK_AFTER_MS = 2 * 86_400_000;
+const ASK_AFTER_MS = 2 * 86_400_000;
 
 // The daily cleanup: archived threads' worktrees that stayed get another
 // go (sweepArchivedWorktrees). Ten minutes after start, then every day.

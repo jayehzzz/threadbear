@@ -668,6 +668,7 @@ test('clis.* call CliUpdates and return at once; without it they are -32601; cli
   c.onNotification((method, params) => got.push({ method, params }));
   const hello = await c.call('hello', { client: 'test', version: '1' });
   assert.equal(hello.clis[0].installedVersion, '0.164.0');
+  assert.deepEqual(await c.call('accounts.refreshModels'), {});
   assert.deepEqual(await c.call('clis.list'), { clis: status });
   await c.call('clis.check', {});
   await c.call('clis.check', { provider: 'claude' });
@@ -981,7 +982,7 @@ test("files.read for another runner goes to the relay, and without one it's refu
 // goes named as that thread's words, so that runner holds its first message
 // to the new thread's own mode (sync.ts); Mike's own goes as he wrote it.
 test("threads.create for another runner names the thread that asked first, and Mike's goes as written", async () => {
-  const made: { text?: unknown }[] = [];
+  const made: { text?: unknown; outside?: unknown; startedBy?: { threadId?: unknown } }[] = [];
   const relay = {
     owns: () => false,
     call: async () => ({}),
@@ -1000,6 +1001,16 @@ test("threads.create for another runner names the thread that asked first, and M
     await c.call('threads.create', { text: 'My own', runnerId: 'mac-mini' });
     assert.equal(made[0]!.text, '[Sent by the agent in the thread abc123 on the main Mac]\n\nPush the tag');
     assert.equal(made[1]!.text, 'My own');
+    // The relay reads who asked from startedBy (relay.ts create), and
+    // Mike's own names nobody.
+    assert.equal(made[0]!.startedBy?.threadId, 'abc123');
+    assert.equal(made[1]!.startedBy, undefined);
+    assert.equal(made[0]!.outside, undefined);
+    // A thread here that outside content holds back: its hold goes too.
+    const held = withRelay.h.runner.create({ text: 'go', cwd: withRelay.h.cfg.defaults.cwd, accountId: 'claude-3', permissionMode: 'ask' }).thread;
+    withRelay.h.runner.threads.get(held.id)!.rec.outside = { source: 'email' } as never;
+    await c.call('threads.create', { text: 'Pass it on', runnerId: 'mac-mini', permissionMode: 'ask', startedBy: { kind: 'thread', label: 'Agent', threadId: held.id }, creatorMode: 'ask' });
+    assert.equal(made[2]!.outside, 'email');
   } finally { c.close(); await withRelay.server.close(); }
 });
 

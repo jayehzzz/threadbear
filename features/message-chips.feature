@@ -31,3 +31,11 @@ Feature: Chips in my messages
     When I open the thread "Morning brief"
     And I send "Someone opened an issue: https://github.com/mikecann/fluent-convex/issues/8."
     Then my message "Someone opened" shows the link "https://github.com/mikecann/fluent-convex/issues/8"
+
+  @rich.threadchips @transcript.user
+  Scenario: Long Japanese text wraps inside a message with a thread chip
+    When I open the thread "Morning brief"
+    And I paste "確認 [Tidy the imports](thread:demo_tidy_imports) この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。この文章は空白がなくても吹き出しの中で折り返されます。" into the composer
+    And I press Return
+    Then my message "確認" shows the chips "thread: Tidy the imports"
+    And my message "確認" wraps over several lines

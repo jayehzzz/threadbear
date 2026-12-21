@@ -88,6 +88,7 @@ extern "C" {
     fn tb_media_state(view: *mut c_void, out: *mut NativeState);
     fn tb_media_failure(view: *mut c_void, buffer: *mut std::ffi::c_char, capacity: i32) -> bool;
     fn tb_media_play(view: *mut c_void) -> bool;
+    fn tb_media_pause(view: *mut c_void) -> bool;
     #[cfg(feature = "automation")]
     fn tb_media_click_link(view: *mut c_void) -> bool;
 }
@@ -562,8 +563,22 @@ pub(crate) fn slot(
             made?
         }
     };
+    let tour = key.starts_with("tour:");
     Ok(canvas(
-        move |bounds, window, _| drawn.set((frame_of(window.window_handle().window_id()), bounds)),
+        move |bounds, window, _| {
+            // In a short window the card scrolls. Native views don't inherit
+            // its clip, so show the poster while the film is partly outside it.
+            let bounds = if tour
+                && !bounds
+                    .inset(gpui_kit::px(1.))
+                    .is_contained_within(&window.content_mask().bounds)
+            {
+                Bounds::default()
+            } else {
+                bounds
+            };
+            drawn.set((frame_of(window.window_handle().window_id()), bounds));
+        },
         |_, _, _, _| {},
     )
     .size_full()
@@ -597,6 +612,10 @@ pub(crate) fn state_of(key: &str) -> Option<MediaState> {
 /// The play button of `key`'s film or sound (the scripted app's, and the
 /// review board's Play on a sound): false when there's none up by that key.
 pub(crate) fn play(key: &str) -> bool {
+    set_playing(key, true)
+}
+
+pub(crate) fn set_playing(key: &str, playing: bool) -> bool {
     SLOTS.with(|s| {
         s.borrow()
             .iter()
@@ -605,10 +624,16 @@ pub(crate) fn play(key: &str) -> bool {
             .is_some_and(|m| {
                 #[cfg(target_os = "macos")]
                 // SAFETY: a live Media's own view, on the main thread.
-                return unsafe { tb_media_play(m.view) };
+                return unsafe {
+                    if playing {
+                        tb_media_play(m.view)
+                    } else {
+                        tb_media_pause(m.view)
+                    }
+                };
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = m;
+                    let _ = (m, playing);
                     false
                 }
             })
@@ -652,9 +677,17 @@ pub(crate) fn failure_of(key: &str) -> Option<String> {
 pub(crate) struct Cover {
     /// A dialog, a sheet, a popover or the picture viewer: over everything.
     pub everything: bool,
+    /// The release tour covers the pane but has its own clip above it.
+    pub tour: bool,
     /// Where the app's own menus are open: one reaching a view's column
     /// covers it.
     pub menus: Vec<Point<Pixels>>,
+}
+
+impl Cover {
+    fn hides(&self, key: &str) -> bool {
+        self.everything || self.tour != key.starts_with("tour:")
+    }
 }
 
 /// Made as a window's frame starts (its root view's render) and drawn after
@@ -680,8 +713,7 @@ pub(crate) fn sweeper(window: &Window, cover: Cover) -> AnyElement {
 fn sweep(id: WindowId, frame: u64, cover: &Cover, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::WindowExt as _;
     let kit_menu = menu_open(window, cx);
-    let modal =
-        cover.everything || window.has_active_dialog(cx) || window.has_active_sheet(cx) || kit_menu;
+    let modal = window.has_active_dialog(cx) || window.has_active_sheet(cx) || kit_menu;
     if kit_menu
         && SLOTS.with(|s| {
             s.borrow()
@@ -706,6 +738,7 @@ fn sweep(id: WindowId, frame: u64, cover: &Cover, window: &mut Window, cx: &mut 
                 at.x + gpui_kit::px(300.) > b.origin.x && at.x < b.origin.x + b.size.width
             });
             if !modal
+                && !cover.hides(&slot.key)
                 && !menu_over
                 && f32::from(b.size.width) >= 1.
                 && f32::from(b.size.height) >= 1.
@@ -850,6 +883,19 @@ pub(crate) fn dump() -> serde_json::Value {
 mod tests {
     // Not `super::*`: that brings gpui's own `test` macro in over std's.
     use super::{stage_audio, Kind};
+
+    #[test]
+    fn the_tour_covers_other_players_and_a_dialog_covers_both() {
+        let mut cover = super::Cover::default();
+        assert!(!cover.hides("file:movie.mp4"));
+        assert!(cover.hides("tour:movie.mp4"));
+        cover.tour = true;
+        assert!(cover.hides("file:movie.mp4"));
+        assert!(!cover.hides("tour:movie.mp4"));
+        cover.everything = true;
+        assert!(cover.hides("file:movie.mp4"));
+        assert!(cover.hides("tour:movie.mp4"));
+    }
 
     /// A PDF's right-click menu keeps what's safe and sends Open Link to the
     /// open gate (Codex's second review, 12 Nov): PDFKit's own Open Link and

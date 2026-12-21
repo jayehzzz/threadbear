@@ -30,9 +30,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { untrustedGit, untrustedGitEnv, verifiedGitBlob, verifyGitObjects } from './safe-git.ts';
+import { untrustedGit, untrustedGitEnv, verifiedGitBlob, verifyGitObjects, movesMainByHand, NOT_ON_MAIN } from './safe-git.ts';
 
-export const FORMAT_LIST = '.git-blame-ignore-revs';
+const FORMAT_LIST = '.git-blame-ignore-revs';
 
 export type FormatEntry = {
   subject: string;
@@ -112,7 +112,7 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 // Why a release can't be merged here as its id names it, or undefined: the
 // checkout has replacement refs or grafts (scripts/merge-preview.sh says
 // the same).
-export async function substitutes(cwd: string): Promise<string | undefined> {
+async function substitutes(cwd: string): Promise<string | undefined> {
   const listed = await git(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
   const found = await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   // A look that fails can't say there are none (git older than 2.31 has no
@@ -518,14 +518,7 @@ export type Carried =
 // Touches no working tree. A commit made empty is dropped, as rebase drops
 // it, unless it was empty to start with. `tip` must have no merges past
 // `base`.
-export type MergeDriverFlags = { args: readonly string[]; env?: Record<string, string> };
-
-function mergeRun(cwd: string, args: string[], mergeDriver?: MergeDriverFlags): Promise<Run> {
-  if (!mergeDriver) return git(cwd, args);
-  return git(cwd, [...mergeDriver.args, ...args], mergeDriver.env ?? {});
-}
-
-export async function carryAcross(cwd: string, a: { base: string; tip: string; onto: string; formatter: TreeFormatter; mergeDriver?: MergeDriverFlags }): Promise<Carried> {
+export async function carryAcross(cwd: string, a: { base: string; tip: string; onto: string; formatter: TreeFormatter }): Promise<Carried> {
   const notes: string[] = [];
   const list = (await out(cwd, ['rev-list', '--reverse', '--topo-order', `${a.base}..${a.tip}`])).split('\n').filter(Boolean);
   if ((await out(cwd, ['rev-list', '--merges', `${a.base}..${a.tip}`])) !== '') {
@@ -558,7 +551,7 @@ export async function carryAcross(cwd: string, a: { base: string; tip: string; o
     const subject = await out(cwd, ['log', '-1', '--format=%s', c]);
     const formatted = await formatCommit(cwd, a.formatter, c, prev, notes, subject);
     const fc = await asCommit(formatted.tree);
-    const merged = await mergeRun(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${prevCommit}`, tip, fc], a.mergeDriver);
+    const merged = await git(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${prevCommit}`, tip, fc]);
     if (!merged.ok) {
       if (merged.code === 1) {
         const lines = merged.stdout.split('\n');
@@ -705,7 +698,7 @@ export async function formatChanges(cwd: string, base: string, tip: string): Pro
 
 // --------------------------------------------------------------- a branch with one
 
-export type Untrusted = { commit: string; subject: string; command: string; why: 'unlisted' | 'config' };
+type Untrusted = { commit: string; subject: string; command: string; why: 'unlisted' | 'config' };
 
 export type Remade =
   | { ok: true; tip: string; remade: string[]; notes: string[] }
@@ -737,7 +730,7 @@ function recipe(e: FormatEntry): string {
 // other that would have to be run comes back as `untrusted`, before anything
 // has run, for a person to make again by hand. One the branch already made
 // on `onto` as it is now needs no running: it's picked as it is.
-export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { toolsOnly?: boolean; mergeDriver?: MergeDriverFlags } = {}): Promise<Remade | undefined> {
+export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { toolsOnly?: boolean } = {}): Promise<Remade | undefined> {
   const list = await git(cwd, ['show', `${tip}:${FORMAT_LIST}`]);
   if (!list.ok) return undefined;
   // Not one already on `onto` (a later commit reusing its words isn't it),
@@ -803,7 +796,7 @@ export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { 
       }
       remade.push(c);
     } else {
-      const merged = await mergeRun(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${c}^`, cur, c], opts.mergeDriver);
+      const merged = await git(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${c}^`, cur, c]);
       if (!merged.ok) {
         if (merged.code !== 1) return { ok: false, error: `git merge-tree failed on ${short(c)}: ${(merged.stderr || merged.stdout).trim().split('\n')[0]}` };
         const files: string[] = [];
@@ -834,7 +827,7 @@ const IDENT = { GIT_AUTHOR_NAME: 'format', GIT_AUTHOR_EMAIL: 'format@localhost',
 // base (whose parent is the real base), so an ordinary `git rebase --onto
 // <onto> <first>` puts them on `onto` with conflicts a person can sort out
 // as usual. Returns the formatted base and tip.
-export async function formattedChain(cwd: string, base: string, tip: string, formatter: TreeFormatter): Promise<{ first: string; tip: string; notes: string[]; copies: Map<string, string> }> {
+async function formattedChain(cwd: string, base: string, tip: string, formatter: TreeFormatter): Promise<{ first: string; tip: string; notes: string[]; copies: Map<string, string> }> {
   const notes: string[] = [];
   const baseTree = (await formatter.format(await out(cwd, ['rev-parse', `${base}^{tree}`]))).tree;
   const first = await out(cwd, ['commit-tree', baseTree, '-p', base, '-m', `Formatted copy of ${short(base)} (replay-over-format.sh)`]);
@@ -873,7 +866,7 @@ export type Merged = { ok: true; notes: string[] } | { ok: false; conflict: stri
 // both sides have). Then `target` merges as usual, both sides formatted.
 // Runs in the checkout at `cwd`, which must be clean. A conflict is left
 // in place for a person when `leave` is set, and undone otherwise.
-export async function mergeAcross(cwd: string, target: string, opts: { message?: string; leave?: boolean; final?: boolean; mergeDriver?: MergeDriverFlags } = {}): Promise<Merged> {
+export async function mergeAcross(cwd: string, target: string, opts: { message?: string; leave?: boolean; final?: boolean } = {}): Promise<Merged> {
   const notes: string[] = [];
   try { await verifyGitObjects(cwd, ['HEAD', target], true); }
   catch (error) { return { ok: false, error: String(error), notes }; }
@@ -890,7 +883,7 @@ export async function mergeAcross(cwd: string, target: string, opts: { message?:
   const merge = async (what: string, message: string, step: string): Promise<Merged | undefined> => {
     try { await verifyGitObjects(cwd, ['HEAD', what], true); }
     catch (error) { return failWith(String(error)); }
-    const m = await mergeRun(cwd, ['merge', '--no-ff', '-m', message, what], opts.mergeDriver);
+    const m = await git(cwd, ['merge', '--no-ff', '-m', message, what]);
     if (m.ok) {
       try { await verifyGitObjects(cwd); return undefined; }
       catch (error) { return failWith(String(error)); }
@@ -972,6 +965,18 @@ async function cli(argv: string[]): Promise<number> {
   if (!top) {
     say('Not in a git checkout.');
     return 2;
+  }
+  // Both ways end by moving the branch checked out. In an agent's shell
+  // that isn't main (safe-git.ts, movesMainByHand); tb land's own use of
+  // this file is the functions below, not this command.
+  if (movesMainByHand()) {
+    const flag = async (key: string) => (await git(top, ['config', '--type=bool', '--get', key])).stdout.trim() === 'true';
+    const on = (await git(top, ['symbolic-ref', '-q', 'HEAD'])).stdout.trim();
+    // Capitals count where the disk doesn't tell them apart, as for the hooks.
+    if ((on === 'refs/heads/main' || (/^refs\/heads\/main$/i.test(on) && (await flag('core.ignorecase')))) && !(await flag('threadbear.pushMainByHand'))) {
+      say(NOT_ON_MAIN);
+      return 1;
+    }
   }
   const status = await out(top, ['status', '--porcelain', '--untracked-files=no']);
   if (status) {

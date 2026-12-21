@@ -25,9 +25,9 @@ import { defaultHome, expandHome, peekRunnerJson } from './config.ts';
 // under ten minutes. Without taskpolicy (Linux), background is low.
 export const TASKPOLICY = '/usr/sbin/taskpolicy';
 export type JobPriority = 'background' | 'low' | 'normal';
-export const DEFAULT_JOB_PRIORITY: JobPriority = 'low';
+const DEFAULT_JOB_PRIORITY: JobPriority = 'low';
 
-export function jobPriorityOf(v: unknown): JobPriority | undefined {
+function jobPriorityOf(v: unknown): JobPriority | undefined {
   return v === 'background' || v === 'low' || v === 'normal' ? v : undefined;
 }
 

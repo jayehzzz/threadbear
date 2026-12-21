@@ -231,6 +231,14 @@ impl SettingsWindow {
         problem
     }
 
+    fn shows_shortcut(&self, command: ShortcutCommand, cx: &App) -> bool {
+        command != ShortcutCommand::NewTask
+            || self
+                .app
+                .upgrade()
+                .is_some_and(|app| app.read(cx).task_workspace_on())
+    }
+
     /// The whole page (`KeyboardSettings`): the search at the top, the
     /// groups scrolling under it, and the file's line and Reset All at the
     /// foot, which stay put.
@@ -247,7 +255,7 @@ impl SettingsWindow {
             let commands: Vec<ShortcutCommand> = group
                 .commands()
                 .into_iter()
-                .filter(|c| rules::matches(*c, &words, &bindings))
+                .filter(|c| self.shows_shortcut(*c, cx) && rules::matches(*c, &words, &bindings))
                 .collect();
             if commands.is_empty() {
                 continue;
@@ -610,7 +618,7 @@ impl SettingsWindow {
         let rows: Vec<String> = Group::ALL
             .iter()
             .flat_map(|g| g.commands())
-            .filter(|c| rules::matches(*c, &words, &bindings))
+            .filter(|c| self.shows_shortcut(*c, cx) && rules::matches(*c, &words, &bindings))
             .map(|c| rules::line(c, &bindings))
             .collect();
         let recorder = &self.keyboard.recorder;

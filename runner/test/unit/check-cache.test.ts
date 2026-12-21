@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 // @ts-expect-error a plain .mjs script, no types
-import { treeOf, stepKey, testKeys, passed } from '../../../scripts/check-cache.mjs';
+import { treeOf, stepKey, testKeys, passed, sameAsRelease } from '../../../scripts/check-cache.mjs';
 import { copyCheckGitFiles } from '../helpers/check-git-files.ts';
 
 const repo = path.resolve(import.meta.dirname, '../../..');
@@ -105,6 +105,67 @@ test("a step's key changes with what it reads, its command, the check and Node, 
   // Installs and end-to-end runs are never skipped.
   assert.equal(stepKey(tree, 'runner packages', ['npm', 'ci']), '');
   assert.equal(stepKey(tree, 'runner e2e', ['node']), '');
+  // Nor the raised lint counts: the same files pass against one main and
+  // fail against another, and main's copy of the file is no part of the tree.
+  assert.equal(stepKey(tree, 'lint suppressions', ['node', 'scripts/check-suppressions.mjs']), '');
+});
+
+test('guide wording keeps the cached instruction link, but a missing guide or a content reader reruns', (t) => {
+  const root = tmp('guide');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = writer(root);
+  const mcp = 'runner/src/threadbear-mcp.ts';
+  const instructions = [
+    'export function guidePath() {',
+    "  return path.join(release?.checkout ?? sourceRepo, 'docs', 'guide.md');",
+    '}',
+    'export function guideLine(file = guidePath(), exists: (p: string) => boolean = fs.existsSync): string {',
+    "  if (!exists(file)) return '';",
+    '  return `Read ${file}`;',
+    '}',
+    'export function patchesLine(guide = guidePath(), exists: (p: string) => boolean = fs.existsSync): string {',
+    "  const protocol = path.join(path.dirname(guide), 'protocol', 'patches.md');",
+    '  return protocol;',
+    '}',
+  ].join('\n');
+  put(mcp, instructions);
+  const use = "import { guideLine } from '../../src/threadbear-mcp.ts';\nguideLine();\n";
+  put('runner/test/unit/link.test.ts', use);
+  put('runner/test/unit/read.test.ts', use + "readFileSync('docs/guide.md');");
+  put('runner/test/unit/path.test.ts', "import { guidePath } from '../../src/threadbear-mcp.ts';\nreadFileSync(guidePath());");
+  put('docs/guide.md', 'first');
+  const files = ['link', 'read', 'path'].map((n) => `test/unit/${n}.test.ts`);
+  const initial = treeOf(root);
+  const old = testKeys(root, initial, files);
+  function check(expected: boolean[]) {
+    const tree = treeOf(root);
+    const keys = testKeys(root, tree, files, { withFiles: true });
+    assert.deepEqual(files.map((f) => keys.get(f).key === old.get(f)), expected);
+    assert.deepEqual(files.map((f) => sameAsRelease(tree, { tree: initial }, keys.get(f).files)), expected);
+  }
+  put('docs/guide.md', 'second');
+  check([true, false, false]);
+  fs.unlinkSync(path.join(root, 'docs/guide.md'));
+  check([false, false, false]);
+  put('docs/guide.md', 'See docs/detail.md');
+  put('docs/detail.md', 'keep this dependency');
+  put('runner/test/unit/path.test.ts', "guidePath(); readFileSync('docs/guide.md');");
+  const both = testKeys(root, treeOf(root), files, { withFiles: true }).get(files[2]);
+  assert.ok(both.files.includes('docs/detail.md'));
+  // A fork may include the guide text in its instructions.
+  for (const reader of [
+    'fs.readFileSync(`${file}`, "utf8")',
+    'fs.readFileSync(path.join(path.dirname(file), "guide.md"))',
+  ]) {
+    put(mcp, instructions.replace('return `Read ${file}`', 'return ' + reader));
+    put('docs/guide.md', 'first');
+    const fork = treeOf(root);
+    const before = testKeys(root, fork, files).get(files[0]);
+    put('docs/guide.md', 'second');
+    const after = testKeys(root, treeOf(root), files, { withFiles: true }).get(files[0]);
+    assert.notEqual(after.key, before);
+    assert.equal(sameAsRelease(treeOf(root), { tree: fork }, after.files), false);
+  }
 });
 
 test("a test file's key follows its imports and the files it names, and the test helpers change them all", () => {

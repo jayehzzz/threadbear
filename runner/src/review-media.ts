@@ -215,7 +215,7 @@ function ffmpegWaveform(file: string, out: string): string | undefined {
 }
 
 // A PNG of one colour, for the card in place of a still.
-export function solidPng(w: number, h: number, rgb: [number, number, number]): Buffer {
+function solidPng(w: number, h: number, rgb: [number, number, number]): Buffer {
   const table = Array.from({ length: 256 }, (_, n) => {
     let c = n;
     for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;

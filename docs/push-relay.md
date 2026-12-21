@@ -185,17 +185,22 @@ sized well above real use:
   expire.
 - Every call-back is charged to the relay's own budget before it starts
   (Codex Security, 21 Nov 2026), never to a deployment's registrations or
-  the day's new installs. Deployments without an install at least a week
-  old here get at most 15 at once and 600 an hour, relay-wide.
-  Established ones get 10 at once and 1,200 an hour of their own, which
-  made-up names can't use, and past that hour's 1,200 each still gets its
-  first 5, so draining them by naming some backends can't stop one nobody
-  named. Any one deployment gets one at a time, and none for 30 seconds
-  after it says no. Someone who knows a deployment's name can still hold
-  up its registering again (not its sends) by sending a no for it every 30
-  seconds, for as long as they keep it up (to the end of that hour if they
-  drain the 1,200 as well); made-up names can hold up new installs for the
-  hour.
+  the day's new installs, and whatever it answers, nothing is kept about
+  it (12 Dec 2026: until then any no held a deployment off for 30
+  seconds, which someone sending a no for a backend's name could keep up
+  for as long as they liked, and the budget went by the hour, so made-up
+  names using it up held new backends off until the hour turned).
+  Deployments without an install at least a week old here get at most 30
+  call-backs at once and 30 a minute, relay-wide; established ones 20 at
+  once and 60 a minute of their own, which made-up names can't use. Any
+  one deployment gets two at once, so a call-back someone else started to
+  it never stands in the way of its own. What's left: anyone sending
+  `/register` a request every couple of seconds keeps that lane's
+  registrations (never its sends) waiting while they keep it up and for at
+  most a minute after. Telling a first-time backend from a made-up name,
+  or an established one from someone naming it, before calling it back
+  would take something the caller holds (a key from its last
+  registration), which backends don't send yet.
 - Installs under a week old share 600 sends an hour, and all installs
   together get 6,000. Past either, each install still gets the first 10
   sends of its hour, so no pile of installs can stop a real backend's

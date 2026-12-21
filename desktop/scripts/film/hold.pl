@@ -20,7 +20,14 @@ my $home = $ENV{HOME} or die "no HOME\n";
 my $file = "$home/.cache/threadbear-perf.lock";
 mkdir "$home/.cache";
 open(my $lock, '>>', $file) or die "hold: $file: $!\n";
-flock($lock, LOCK_EX) or die "hold: lock: $!\n";
+# A retry can stop this take while another check still holds the lock.
+my $stop = "$dir/stage.stop";
+while (!flock($lock, LOCK_EX | LOCK_NB)) {
+    die "hold: lock: $!\n" unless $!{EWOULDBLOCK} || $!{EAGAIN} || $!{EINTR};
+    exit 0 if -e $stop;
+    select(undef, undef, undef, 0.2);
+}
+exit 0 if -e $stop;
 # The note perf-lock.pl shows whoever is waiting: pid, since, what.
 my $holder = "$file.holder";
 if (open(my $out, '>', "$holder.$$")) {
@@ -31,11 +38,11 @@ if (open(my $out, '>', "$holder.$$")) {
 if (open(my $marker, '>', "$dir/locked")) { close $marker; }
 my $pid;
 for (1 .. 3000) {
-    last if -e "$dir/stage.stop";
+    last if -e $stop;
     if (open(my $in, '<', "$dir/go")) { ($pid) = <$in> =~ /(\d+)/; close $in; last if $pid; }
     select(undef, undef, undef, 0.2);
 }
-system($stage, $pid, $dir, $size) if $pid;
+system($stage, $pid, $dir, $size) if $pid && !-e $stop;
 # The note goes with the lock if it's still ours.
 if (open(my $in, '<', $holder)) {
     my $who = <$in> // '';

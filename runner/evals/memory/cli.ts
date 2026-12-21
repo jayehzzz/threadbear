@@ -11,7 +11,7 @@
 // hooks off and nothing written to its sessions.
 import { spawn } from 'node:child_process';
 
-export type ToolCall = { tool: string; input: unknown };
+type ToolCall = { tool: string; input: unknown };
 
 export type RunResult = {
   provider: 'claude' | 'codex';
@@ -62,7 +62,7 @@ function run(cmd: string, args: string[], opts: { cwd: string; env: NodeJS.Proce
 
 // `base` without the calling thread's Threadbear variables (its thread id
 // and key), so the child is a plain CLI run, plus `extra`.
-export function childEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>): NodeJS.ProcessEnv {
+function childEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) {
     if (/^THREADBEAR_/.test(k)) continue;
@@ -205,7 +205,7 @@ export type CodexOpts = {
   timeoutMs?: number;
 };
 
-export const CODEX_OFF = ['memories', 'apps', 'plugins', 'hooks', 'multi_agent'];
+const CODEX_OFF = ['memories', 'apps', 'plugins', 'hooks', 'multi_agent'];
 
 export async function runCodex(o: CodexOpts): Promise<RunResult> {
   const args = ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--sandbox', 'read-only', '--model', o.model];

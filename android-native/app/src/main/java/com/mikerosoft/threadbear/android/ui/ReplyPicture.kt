@@ -84,12 +84,15 @@ import com.mikerosoft.threadbear.kit.PictureFraming
 import com.mikerosoft.threadbear.kit.PictureLimits
 import com.mikerosoft.threadbear.kit.PictureSource
 import com.mikerosoft.threadbear.kit.PlaybackBudget
+import com.mikerosoft.threadbear.kit.VideoBudget
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -125,11 +128,15 @@ class LoadedPicture(
  * the size it's shown at. The decoded pictures share one budget, least
  * recently used out first, and a row only holds its picture while it's
  * composed, which in the transcript's lazy list is while it's near the
- * screen. Four downloads at once at most.
+ * screen. Four downloads (and their decodes) at once at most, and one
+ * video's poster.
  */
 object PictureLoader {
     private val decoded = CostLRU<String, LoadedPicture>(96 * 1024 * 1024)
     private val downloads = ConcurrencyLimit(4)
+    private val videoDecodes = Mutex()
+
+    private fun isVideo(data: ByteArray) = data.size > 12 && String(data, 4, 4, Charsets.ISO_8859_1) == "ftyp"
 
     /** Only https (http too for a local backend in a debug build). */
     fun allowed(url: String): Boolean =
@@ -141,8 +148,15 @@ object PictureLoader {
         // A moving picture whose file the disk budget let go is fetched again.
         decoded.value(key)?.takeIf { p -> listOfNotNull(p.video, p.file).all { it.exists() } }?.let { return it }
         if (!allowed(url)) throw PictureDownloadError.BadStatus(0)
-        val data = downloads.run { withContext(Dispatchers.IO) { CappedDownload.data(url) } }
-        val picture = withContext(Dispatchers.Default) { decode(context, data, url, maxSide ?: PictureLimits.MAX_FULL_SCREEN_SIDE) }
+        // The permit is held through the decode too, so at most four files are
+        // ever held in memory, a video waiting its turn to make a poster included.
+        val picture = downloads.run {
+            val data = withContext(Dispatchers.IO) { CappedDownload.data(url) }
+            val decodeIt = suspend { withContext(Dispatchers.Default) { decode(context, data, url, maxSide ?: PictureLimits.MAX_FULL_SCREEN_SIDE) } }
+            // One video's poster at a time: four 8K clips at once would hold four
+            // full frames, each within the budget but not together (Codex review).
+            if (isVideo(data)) videoDecodes.withLock { decodeIt() } else decodeIt()
+        }
         // A moving picture's frames come and go one at a time; count two.
         val frame = picture.width.toLong() * picture.height * 4
         decoded.set(picture, key, (if (picture.moving != null) frame * 2 else frame).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
@@ -151,7 +165,7 @@ object PictureLoader {
 
     private fun decode(context: Context, data: ByteArray, url: String, maxSide: Int): LoadedPicture {
         // An MP4 isn't a picture: its first frame, and the file to play.
-        if (data.size > 12 && String(data, 4, 4, Charsets.ISO_8859_1) == "ftyp") return decodeVideo(context, data, url, maxSide)
+        if (isVideo(data)) return decodeVideo(context, data, url, maxSide)
         var animated = false
         var source = 0 to 0
         var shown = 0 to 0
@@ -192,14 +206,20 @@ object PictureLoader {
      * also means it plays with no signal.
      */
     private fun decodeVideo(context: Context, data: ByteArray, url: String, maxSide: Int): LoadedPicture {
+        // The retriever's decoder sizes a frame by what the file says before
+        // it's scaled, and another Mac's runner may not have checked: every
+        // picture track's shown and coded size within budget, from the boxes
+        // first, then as the retriever reads it, which has to say (Daybreak, 11 Dec).
+        if (!VideoBudget.allows(data)) throw PictureDownloadError.TooManyPixels()
         val quickTime = String(data, 8, 4, Charsets.ISO_8859_1) == "qt  "
         val file = saved(context, data, url, if (quickTime) "mov" else "mp4")
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(file.path)
-            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: maxSide
-            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: maxSide
-            val (tw, th) = PictureSource.targetSize(w.coerceAtLeast(1), h.coerceAtLeast(1), maxSide)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            if (!VideoBudget.fits(w, h)) throw PictureDownloadError.TooManyPixels()
+            val (tw, th) = PictureSource.targetSize(w, h, maxSide)
             val poster = retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, tw, th)
                 ?: throw PictureDownloadError.BadStatus(0)
             return LoadedPicture(poster.asImageBitmap(), poster.width, poster.height, video = file)

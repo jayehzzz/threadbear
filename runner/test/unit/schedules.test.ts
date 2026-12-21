@@ -18,8 +18,6 @@ import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } fr
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import { handWrittenScreen, screenUrl } from '../../src/runner-screens.ts';
-import type { ScreenInfo } from '../../src/screen.ts';
 
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -107,6 +105,59 @@ function idleThread(h: ReturnType<typeof makeHarness>) {
   s.result('completed');
   return { thread, s };
 }
+
+test('schedule history keeps distinct outcomes across restarts, separate from the list', async () => {
+  const h = makeHarness();
+  const { sched } = setup(h);
+  const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+  const history = (scheduler: Scheduler) => scheduleMethods(scheduler)['schedules.history']({ scheduleId: sc.id });
+  assert.deepEqual(history(sched), { runs: [] });
+  const first = await sched.runNow(sc.id);
+  h.clock.advance(1000);
+  const second = await sched.runNow(sc.id);
+  await sched.update({ scheduleId: sc.id, paused: true });
+  const expected = { runs: [second.schedule.lastRun, first.schedule.lastRun] };
+  assert.deepEqual(history(sched), expected);
+  assert.ok(!('history' in sched.list()[0]!));
+  sched.stop();
+  const restarted = setup(h).sched;
+  try {
+    assert.deepEqual(history(restarted), expected);
+    await restarted.delete(sc.id);
+    assert.throws(() => history(restarted), /No schedule/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(h.home, 'schedules.json'), 'utf8')).history.length, 0);
+  } finally { restarted.stop(); }
+});
+
+test('schedule history retains the newest 100 observed results, and never follows a reused id', async () => {
+  const h = makeHarness();
+  const backend = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const sched = backendScheduler(h);
+  try {
+    await sched.attach(backend.for('primary', LAPTOP.id));
+    await tick();
+    const sc = await sched.create({ text: 'Check', cron: '@daily', accountId: 'claude-3' });
+    const row = backend.rows.get(sc.id)!;
+    row.runnerId = MINI.id;
+    const start = h.clock.now();
+    for (let i = 0; i < 101; i++) {
+      row.lastRun = { at: iso(start + i * MIN), outcome: i % 2 ? 'skipped' : 'failed', note: 'x'.repeat(1200) };
+      backend.push();
+      await tick();
+    }
+    const runs = sched.listHistory(sc.id);
+    assert.equal(runs.length, 100);
+    assert.equal(runs[0]?.note?.length, 1024);
+    assert.equal(runs[0]?.at, iso(start + 100 * MIN));
+    assert.equal(runs.at(-1)?.at, iso(start + MIN));
+    assert.equal(runs[1]?.outcome, 'skipped');
+    row.createdAt = iso(start + 102 * MIN);
+    delete row.lastRun;
+    backend.push();
+    await tick();
+    assert.deepEqual(sched.listHistory(sc.id), []);
+  } finally { sched.stop(); }
+});
 
 for (const backend of [false, true]) for (const crashed of [false, true]) for (const manual of [false, true]) test(`a lost draining-runner reply is not delivered again after adoption (${backend ? 'backend' : 'local'}, ${crashed ? 'crash' : 'normal'}, ${manual ? 'Run now' : 'due'})`, async () => {
   const old = makeHarness();
@@ -948,6 +999,8 @@ test('only a schedule with a named pool and model can opt in to model fallback',
   assert.equal(row.modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, true);
   assert.equal(toOwnedScheduleDoc(row, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION).modelFallback, false);
+  assert.equal(toOwnedScheduleDoc({ ...row, modelFallback: false }, SCHEDULE_MODEL_FALLBACK_API_VERSION - 1).modelFallback, undefined);
   await sched.update({ scheduleId: row.id, model: null });
   assert.equal(sched.find(row.id).modelFallback, undefined);
   await assert.rejects(sched.update({ scheduleId: row.id, modelFallback: true }), /needs a named pool and model/);
@@ -1160,7 +1213,7 @@ test('agents schedule messages to their own thread by default', async () => {
 
 // The backend's schedules table as convex/sync.ts keeps it: a row per
 // schedule, claims that lapse, and every change sent to each subscriber.
-function fakeBackend(clock: { now(): number }, runners: { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean; screen?: ScreenInfo }[] = []) {
+function fakeBackend(clock: { now(): number }, runners: { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean }[] = []) {
   const rows = new Map<string, StoredSchedule & { claim?: { holder: string; until: number } }>();
   const subs = new Set<(rows: StoredSchedule[]) => void>();
   const calls: string[] = [];
@@ -1293,6 +1346,37 @@ test('two updates at once both land: a rename after a lowering keeps it lowered'
   assert.equal(b.rows.get(sc.id)?.permissionMode, 'ask');
   sched.stop();
 });
+
+for (const field of ['cron', 'timezone'] as const) {
+  test(`a damaged ${field} leaves other schedules running and can be repaired`, async (t) => {
+    const h = makeHarness();
+    const b = fakeBackend(h.clock, [LAPTOP]);
+    const sched = backendScheduler(h);
+    t.after(() => sched.stop());
+    await sched.attach(b.for('laptop', LAPTOP.id));
+    await tick();
+    const first = await sched.create({ text: 'First', cron: '* * * * *', accountId: 'claude-3' });
+    const second = await sched.create({ text: 'Second', cron: '*/2 * * * *', accountId: 'claude-3' });
+    b.rows.get(first.id)![field] = 'unreadable';
+    b.push();
+    await tick();
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(first.id)?.lastRun);
+    assert.equal(b.rows.get(first.id)?.nextRunAt, undefined);
+    h.clock.advance(MIN);
+    await tick();
+    assert.ok(b.rows.get(second.id)?.lastRun);
+    assert.ok(b.rows.get(second.id)?.nextRunAt);
+    await assert.rejects(sched.update({ scheduleId: first.id, cron: 'bad' }), /5 fields/);
+    await assert.rejects(sched.update({ scheduleId: first.id, timezone: 'Mars/Olympus' }), /Unknown time zone/);
+    await sched.update({ scheduleId: first.id, paused: true });
+    await assert.rejects(sched.update({ scheduleId: first.id, paused: false }));
+    assert.equal(b.rows.get(first.id)?.paused, true);
+    await sched.update({ scheduleId: first.id, cron: '@daily', timezone: 'UTC', paused: false });
+    assert.ok(b.rows.get(first.id)?.nextRunAt);
+  });
+}
 
 test('meeting a backend moves schedules.json up once, then the file is only its copy', async () => {
   const h = makeHarness();
@@ -1829,7 +1913,7 @@ test('a backend cron with a check skips running the check while its previous thr
   s.stop();
 });
 
-test('runners.list gives each runner\'s version, start and whether it\'s updating, for the Runners panel', async () => {
+test('runners.list gives each runner\'s version, start and whether it\'s updating, for Settings > Runners', async () => {
   const h = makeHarness();
   const mini = { ...MINI, version: '0.4.0', release: 'r-abc', startedAt: '2026-11-05T01:00:00.000Z', draining: true };
   const b = fakeBackend(h.clock, [LAPTOP, mini]);
@@ -1843,73 +1927,6 @@ test('runners.list gives each runner\'s version, start and whether it\'s updatin
   assert.equal(other!.startedAt, '2026-11-05T01:00:00.000Z');
   assert.equal(other!.draining, true);
   laptop.stop();
-});
-
-// Runner screens, step 2 (screen.ts): each runner's own screen, this Mac's
-// from its manager and another's from its heartbeat (or a fresher answer).
-test("runners.list carries each runner's own screen, only with runnerScreens on", async () => {
-  const h = makeHarness();
-  const mini = { ...MINI, screen: { state: 'needs-permission' as const, needs: ['screen' as const], host: 'mac-mini.example.ts.net' } };
-  const b = fakeBackend(h.clock, [LAPTOP, mini]);
-  const home = path.join(h.home, 'laptop');
-  fs.mkdirSync(home, { recursive: true });
-  const seen: string[] = [];
-  const laptop = new Scheduler({
-    runner: h.runner,
-    home,
-    clock: h.clock,
-    log: nullLogger,
-    zone: () => 'UTC',
-    self: LAPTOP,
-    syncOn: true,
-    screens: {
-      self: () => ({ state: 'on', host: 'laptop.example.ts.net' }),
-      other: (id, sent) => {
-        seen.push(id);
-        return sent;
-      },
-    },
-  });
-  laptop.start();
-  await laptop.attach(b.for('laptop', LAPTOP.id));
-  assert.deepEqual((await laptop.runners()).map((r) => r.screen), [undefined, undefined], 'off: none');
-  assert.deepEqual(seen, []);
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { runnerScreens: true } }));
-  const [self, other] = await laptop.runners();
-  assert.deepEqual(self!.screen, { state: 'on', host: 'laptop.example.ts.net' });
-  assert.deepEqual(other!.screen, { state: 'needs-permission', needs: ['screen'], host: 'mac-mini.example.ts.net' });
-  assert.deepEqual(seen, [MINI.id]);
-  laptop.stop();
-});
-
-test('runners.list gives a runner the screen address runner.json lists for it, only with runnerScreens on', async () => {
-  const h = makeHarness();
-  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
-  const home = path.join(h.home, 'laptop');
-  const laptop = backendScheduler(h, LAPTOP, home);
-  await laptop.attach(b.for('laptop', LAPTOP.id));
-  const screens = { 'MAC-MINI': 'https://mac-mini.example.ts.net:6901/?token=abc', [LAPTOP.id]: 'javascript:alert(1)' };
-  fs.mkdirSync(home, { recursive: true });
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens }));
-  assert.deepEqual((await laptop.runners()).map((r) => r.screenUrl), [undefined, undefined], 'off: nothing passed on');
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ screens, experiments: { runnerScreens: true } }));
-  const [self, other] = await laptop.runners();
-  // Without its sign-in: any thread may read runners.list. screen.open gives it whole.
-  assert.equal(other!.screenUrl, 'https://mac-mini.example.ts.net:6901/', 'by name, any case');
-  assert.equal(self!.screenUrl, undefined, 'only a web address is passed on');
-  assert.equal(handWrittenScreen(home, { id: MINI.id, name: 'mac-mini' }), 'https://mac-mini.example.ts.net:6901/?token=abc');
-  assert.equal(handWrittenScreen(home, { id: 'r-other', name: '' }), undefined);
-  laptop.stop();
-});
-
-test('a runner screen address is https, or http on this Mac only', () => {
-  assert.equal(screenUrl('https://tinker.example.ts.net:6901/'), 'https://tinker.example.ts.net:6901/');
-  assert.equal(screenUrl('http://localhost:6901/?token=1'), 'http://localhost:6901/?token=1');
-  assert.equal(screenUrl('http://127.0.0.1:6901/'), 'http://127.0.0.1:6901/');
-  assert.equal(screenUrl('http://tinker.local:6901/'), undefined);
-  assert.equal(screenUrl('https://user:pw@tinker.example/'), undefined);
-  assert.equal(screenUrl('file:///etc/passwd'), undefined);
-  assert.equal(screenUrl(42), undefined);
 });
 
 test('a schedule made for another runner runs there, with that runner\'s folder', async () => {

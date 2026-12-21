@@ -63,6 +63,7 @@ export const highlightsPart = {
     state.removed = state.removed?.filter((id) => id !== item.id);
     upsertHighlight(state, item);
     this.highlightsChanged(st);
+    if (file && /\.html?$/i.test(file)) this.onPinnedPage?.(threadId, { path: file, ...(target.title ? { title: target.title } : {}) });
     const out: { id: string; shown?: boolean } = { id: item.id };
     if (target.show) {
       const title = state.items.find((h) => h.id === item.id)?.title ?? item.title;

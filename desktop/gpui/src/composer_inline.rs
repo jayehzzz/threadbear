@@ -120,8 +120,10 @@ fn mention_chip_body(title: &str, kind: MentionKind, selected: bool, cx: &App) -
     // A speech bubble for a thread, a card for a Notion card, the file's kind for a file.
     let symbol = match kind {
         MentionKind::Thread => "bubble.left",
+        MentionKind::Task => "checklist",
         MentionKind::Card => "square.text.square",
         MentionKind::File => file_symbol(title),
+        MentionKind::Pr => "arrow.triangle.pull",
     };
     div()
         .flex_none()
@@ -244,6 +246,20 @@ impl Composer {
             || (ctx.token().label().to_string(), MentionKind::Card),
             |c| (c.title.clone(), c.kind),
         );
+        if let Some(task) = chip
+            .and_then(|c| c.url.strip_prefix("task:"))
+            .and_then(|id| crate::task_pills::Pill::find_task_pill(id, cx))
+        {
+            use crate::tips::Tip as _;
+            return task
+                .face(ctx.is_selected(), cx)
+                .id(SharedString::from(format!(
+                    "composer-task-{}",
+                    ctx.token().id()
+                )))
+                .tip(task.label())
+                .into_any_element();
+        }
         let body = div()
             .h_full()
             .flex()
@@ -471,6 +487,19 @@ impl Composer {
         true
     }
 
+    pub(crate) fn take_task_drop(
+        &mut self,
+        task: &crate::task_pills::Pill,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.input.clone();
+        self.caret_to_drop(&target, at, cx);
+        let link = inline::task_reference(&task.id, task.number, &task.title) + " ";
+        self.insert_pieces(inline::draft_pieces(&link, 0), &[], window, cx);
+    }
+
     /// A thread let go over the box, or anywhere on the thread (ThreadDrag):
     /// its chip where the cursor is, and the cursor stays here to carry on.
     pub(crate) fn take_thread_drop(
@@ -502,8 +531,10 @@ impl Composer {
                     Some(chip) => {
                         let kind = match chip.kind {
                             MentionKind::Thread => "thread",
+                            MentionKind::Task => "task",
                             MentionKind::Card => "card",
                             MentionKind::File => "file",
+                            MentionKind::Pr => "pr",
                         };
                         format!("{kind}: {}", chip.title)
                     }

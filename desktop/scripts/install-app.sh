@@ -1,7 +1,8 @@
 #!/bin/bash
-# Installs the GPUI app as ~/Applications/Threadbear GPUI.app, beside the Swift
-# app, talking to the same runner. Mac only for now. The Swift app's "Start
-# using the new app" uses switch-from-swift.sh instead, which builds main.
+# Installs the desktop app as ~/Applications/Threadbear.app (app_place below
+# says when it's still Threadbear GPUI.app), talking to the runner. Mac only
+# for now. Setup and the old Swift app's "Start using the new app" use
+# switch-from-swift.sh instead, which builds main.
 #
 #   desktop/scripts/install-app.sh [--build-on <ssh host>] [--keep-links]
 #
@@ -60,19 +61,33 @@ else
   cp "$root/desktop/target/release/threadbear-gpui" "$root/desktop/target/release/threadbear-web-helper" "$work/"
 fi
 
-bundle="$work/Threadbear GPUI.app"
+bundle="$work/Threadbear.app"
 # The bundle, its icon, signature and build.json (make-bundle.sh), from this
 # checkout, which the installed app then follows.
 THREADBEAR_BUILT_ON="$build_on" "$root/desktop/scripts/make-bundle.sh" "$work" "$bundle" "$root"
 
+# Where the app is installed: ~/Applications/Threadbear.app. Under its old
+# name, Threadbear GPUI.app, while it's still there or the old Swift app has
+# the plain one: the app renames itself as it restarts (app_update.rs,
+# take_plain_name), which a script can't do under an app that's running.
+app_place() {
+  local plain="$HOME/Applications/Threadbear.app" old="$HOME/Applications/Threadbear GPUI.app"
+  if [ -d "$old" ] || { [ -e "$plain" ] && [ ! -e "$plain/Contents/MacOS/threadbear-gpui" ]; }; then
+    echo "$old"
+  else
+    echo "$plain"
+  fi
+}
 mkdir -p "$HOME/Applications"
-target="$HOME/Applications/Threadbear GPUI.app"
+target="$(app_place)"
+# Beside it and named after it, where the app stages its updates.
+beside="$(dirname "$target")/.$(basename "$target")"
 # An update staged by the app that's there now goes too: an older app,
 # still running, would swap it over this one when it quits, and one from
 # before 12 Nov 2026 may have had it built by a check host (Daybreak 108).
 # Stopped if it can't go, rather than installed under it.
-rm -rf "$HOME/Applications/.Threadbear GPUI.app.next" "$HOME/Applications/.Threadbear GPUI.app.next.making" "$HOME/Applications/.Threadbear GPUI.app.swapping"
-[ ! -e "$HOME/Applications/.Threadbear GPUI.app.next" ] || { echo "Couldn't remove the staged update at $HOME/Applications/.Threadbear GPUI.app.next; remove it and run this again." >&2; exit 1; }
+rm -rf "$beside.next" "$beside.next.making" "$beside.swapping"
+[ ! -e "$beside.next" ] || { echo "Couldn't remove the staged update at $beside.next; remove it and run this again." >&2; exit 1; }
 rm -rf "$target"
 # A clone where it can be (the bundle can hold the 300 MB web runtime,
 # make-bundle.sh), a copy where it can't.

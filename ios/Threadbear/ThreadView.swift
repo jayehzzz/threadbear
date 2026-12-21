@@ -62,6 +62,12 @@ struct ThreadView: View {
     /// Follow-ups ticked on the done card, and the reply it's under.
     @State private var nextPicks: Set<Int> = []
     @State private var nextPickedFor: Int?
+    /// Save as task: the follow-up whose sheet is open, what each row of the
+    /// card saved as (for the card's life, under the reply at `seq`), and a
+    /// short "Saved #N to Backlog" after a save.
+    @State private var followUpToSave: FollowUpToSave?
+    @State private var savedFollowUps: (seq: Int?, rows: [Int: String]) = (nil, [:])
+    @State private var savedToast: String?
     /// A card's answer is on its way to the backend: it spins and can't be
     /// pressed again. Uploading first can take a while.
     @State private var sendingCard = false
@@ -138,6 +144,27 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $followUpToSave) { followUp in
+            if let thread = detail?.thread {
+                SaveTaskSheet(thread: thread, followUp: followUp, projects: model.projectList.filter { $0.runnerId == thread.runnerId || $0.runnerId == nil }) { number, project in
+                    markSaved(followUp, number: number, project: project)
+                }
+            }
+        }
+        .overlay(alignment: .top) {
+            if let savedToast {
+                Text(savedToast)
+                    .font(.subheadline)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    // At the top, clear of the card it's about and the composer.
+                    .padding(.top, 8)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .accessibilityAddTraits(.isStaticText)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: savedToast)
         .sheet(item: $projectShown) { target in
             ProjectSheet(target: target) { pushThread($0) }
         }
@@ -206,6 +233,25 @@ struct ThreadView: View {
                 for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
                 model.opensModelPickerAtLaunch = false
                 modelPickerShown = true
+            }
+            // For sim-shots.sh: Save as task on the card's first follow-up,
+            // its sheet open ("savetask"), or saved already ("savedtask").
+            let args = ProcessInfo.processInfo.arguments
+            if model.isFake, args.contains("-ThreadbearSaveTask") || args.contains("-ThreadbearSavedTask") {
+                for _ in 0..<50 where detail == nil { try? await Task.sleep(for: .milliseconds(100)) }
+                // And its messages, which key the card.
+                try? await Task.sleep(for: .seconds(1))
+                if let thread = detail?.thread, let text = thread.next?.first {
+                    let seq = (history.live != nil ? history.messages : detail?.messages ?? []).last?.seq
+                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text)
+                    if args.contains("-ThreadbearSavedTask"), let backend = model.backend,
+                       let made = try? await backend.createTask(runnerId: thread.runnerId, title: FollowUpTask.title(text), projectIds: [],
+                                                                details: FollowUpTask.details(text), threadId: thread.threadId) {
+                        markSaved(followUp, number: made.number, project: nil)
+                    } else {
+                        followUpToSave = followUp
+                    }
+                }
             }
             // For sim-shots.sh: a reply box with something typed in.
             if let text = model.draftText {
@@ -290,8 +336,14 @@ struct ThreadView: View {
                             MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
-                        case let .gap(gap): GapView(gap: gap)
-                        case let .note(note): LoginNoteView(text: note.text)
+                        case let .gap(gap): NoteRow(gap: gap)
+                        case let .note(note):
+                            let pill = NotePill(note: note)
+                            NoteRow(note: note,
+                                    buttons: NoteButton.buttons(for: pill, note: note, in: messages, thread: model.shown(thread),
+                                                                now: model.now, canSayShouldHaveShown: model.canSayShouldHaveShown)) {
+                                model.change(thread.threadId, $0.change)
+                            }
                         }
                     }
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
@@ -324,6 +376,14 @@ struct ThreadView: View {
                             if pickedFor != thread.asksSeq { picks = [:]; askNote = ""; pickedFor = thread.asksSeq }
                         }
                         .transition(Juice.cardGoes)
+                    } else if thread.waitingForRoom != nil, thread.archivedAt == nil, !InboxSections.isSnoozed(thread, now: model.now) {
+                        Label(RowStatus.waitingForRoomBanner(thread, now: model.now), systemImage: "clock")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else if thread.waitingForNetwork != nil {
+                        Label("Waiting for connection. Carries on by itself once it's back.", systemImage: "wifi.slash")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else if thread.status == .error {
                         Label("The last turn failed. Send a message to try again.", systemImage: "exclamationmark.triangle")
                             .font(.subheadline)
@@ -332,11 +392,20 @@ struct ThreadView: View {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
                         // Already archived, its button takes it back to the inbox (26 Nov).
-                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [], openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
+                        DoneCard(next: thread.next ?? [], nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
+                                 tasks: DoneTaskRows(strip: thread.doneTasks, pending: model.doneTaskTick(thread.threadId)),
+                                 tasksBusy: model.doneTaskBusy(thread.threadId), tick: { model.tickDoneTask(thread.threadId, $0) },
+                                 openThread: { pushThread($0) }, picked: $nextPicks, busy: sendingCard, archived: thread.archivedAt != nil) {
                             sendCard(thread, lastSeq: messages.last?.seq)
                         } archive: {
                             if thread.archivedAt != nil { change(.unarchive) } else { archive() }
                         }
+                        // A local struct's trailing closures fill send and archive, so these go by name after.
+                        .savingTasks(model.canSaveFollowUps(thread) ? { index in
+                            let next = thread.next ?? []
+                            guard next.indices.contains(index) else { return }
+                            followUpToSave = FollowUpToSave(index: index, seq: messages.last?.seq, text: next[index])
+                        } : nil, savedAs: savedFollowUps.seq == messages.last?.seq ? savedFollowUps.rows : [:])
                         .onChange(of: messages.last?.seq, initial: true) {
                             // A new reply's card starts with nothing ticked.
                             if nextPickedFor != messages.last?.seq { nextPicks = []; nextPickedFor = messages.last?.seq }
@@ -464,6 +533,20 @@ struct ThreadView: View {
             workLink = hit
         }
         return .handled
+    }
+
+    /// A follow-up saved as a task: its row says so for the card's life, and
+    /// a note at the bottom says so for a moment.
+    private func markSaved(_ followUp: FollowUpToSave, number: Int, project: String?) {
+        var rows = savedFollowUps.seq == followUp.seq ? savedFollowUps.rows : [:]
+        rows[followUp.index] = "Saved as #\(number)" + (project.map { " in \($0)" } ?? "")
+        savedFollowUps = (followUp.seq, rows)
+        let note = "Saved #\(number) to Backlog"
+        savedToast = note
+        Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            if savedToast == note { savedToast = nil }
+        }
     }
 
     /// "Waiting for the Mac" while a command sits in the queue, so a
@@ -947,6 +1030,11 @@ struct MessageView: View {
 
     var body: some View {
         switch message.role {
+        case .user where folds && message.isFromSchedule:
+            // A schedule's: a blue "Scheduled message" pill on a line, like a
+            // note's, that opens into a note's box with the message in it
+            // (Mike, 19 Dec 2026, option A of review 8e97aa7f).
+            NoteRow(scheduled: message)
         case .user where folds && !open:
             FoldedMessageLine(message: message) { open = true }
         case .user where message.agentHeader != nil:
@@ -995,7 +1083,7 @@ struct MessageView: View {
         // Drawn by the thread as an item of its own (ThreadItem.note); here
         // only if one is ever handed a message view.
         case .note:
-            LoginNoteView(text: message.text)
+            NoteRow(note: message)
         }
     }
 
@@ -1156,34 +1244,28 @@ private struct CardTopLine<Content: View>: View {
     }
 }
 
-/// A message from a schedule or another thread's agent, folded to one line
-/// (Mike, 3 Dec 2026, as on the Mac: email doorbell checks and threads
-/// briefing each other each ran a card tall). The clock and the schedule's
-/// name, or the arrow and the sending thread, kept whole up to 40% of the
-/// line; then its gist (what a check found, or the first sentence),
-/// truncating; then a chevron. A tap opens the card, whose top line folds
-/// it again. `PhoneMessage.folds` says which messages fold.
+/// A message from another thread's agent, folded to one line (Mike, 3 Dec
+/// 2026, as on the Mac: threads briefing each other each ran a card tall).
+/// The arrow and the sending thread, kept whole up to 40% of the line; then
+/// its gist (its first sentence), truncating; then a chevron. A tap opens
+/// the card, whose top line folds it again. `PhoneMessage.folds` says which
+/// messages fold; a schedule's folds to a pill instead (NoteRow).
 struct FoldedMessageLine: View {
     var message: PhoneMessage
     var open: () -> Void
 
     var body: some View {
-        let schedule = message.isFromSchedule
         Button(action: open) {
             FoldedLineLayout {
-                Image(systemName: schedule ? "clock" : "arrow.turn.down.right")
+                Image(systemName: "arrow.turn.down.right")
                     .imageScale(.small)
                     .foregroundStyle(.tertiary)
-                if schedule {
-                    Text(scheduleName).lineLimit(1).foregroundStyle(.secondary)
-                } else {
-                    Text(senderName)
-                        .lineLimit(1)
-                        .foregroundStyle(.tint)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                }
+                Text(senderName)
+                    .lineLimit(1)
+                    .foregroundStyle(.tint)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
                 Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
             }
@@ -1194,11 +1276,6 @@ struct FoldedMessageLine: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityHint("Shows the whole message")
-    }
-
-    private var scheduleName: String {
-        guard let header = ScheduledHeader(message.text) else { return "Sent by a schedule" }
-        return header.title.isEmpty ? "Untitled" : header.title
     }
 
     private var senderName: String {

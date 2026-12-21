@@ -1,11 +1,11 @@
 import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { pane } from '../support/pane.ts';
+import { pane, section } from '../support/pane.ts';
 import type { Dump } from '../support/driver.ts';
 
 // A PR open as a dock panel (`prPanels` in the GPUI app's dump).
-type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[] } | string };
-type PrPanelEntry = { id: string; url: string; title?: string | null; tip?: string | null; showing: boolean; floating: boolean; perThread: boolean; pr: PrDump };
+type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[]; diffHighlights?: { syntaxLines: number; wordDiffLines: number } } | string };
+type PrPanelEntry = { id: string; url: string; title?: string | null; tip?: string | null; showing: boolean; floating: boolean; perThread: boolean; pr: PrDump; autoFix?: { on: boolean; pending: boolean; default?: boolean | null } | null };
 const prPanels = (d: Dump): PrPanelEntry[] => ((d as unknown as { prPanels?: PrPanelEntry[] }).prPanels ?? []);
 const pr = (d: Dump): PrDump | undefined => prPanels(d).find((p) => p.showing)?.pr;
 const loaded = (d: Dump) => {
@@ -48,9 +48,49 @@ Then('the PR lists the file {string}', async function (this: ThreadbearWorld, pa
   await this.until(`"${path}" in the PR`, (d) => Boolean(loaded(d)?.files.includes(path)));
 });
 
+Then('the PR diff has syntax and word-diff highlights', async function (this: ThreadbearWorld) {
+  await this.until('syntax and word-diff highlights in the PR diff', (d) => {
+    const h = loaded(d)?.diffHighlights;
+    return Boolean(h && h.syntaxLines >= 4 && h.wordDiffLines >= 2);
+  });
+});
+
 When("I press the PR's button {string}", async function (this: ThreadbearWorld, tip: string) {
   await this.until('the PR read', (d) => Boolean(loaded(d)));
   await this.app.do({ cmd: 'click', tip });
+});
+
+// The tab's Auto-fix button (`autoFix` beside the PR in the dump; none when
+// the thread's Highlights has no row for the PR).
+const autoFix = (d: Dump) => prPanels(d).find((p) => p.showing)?.autoFix;
+
+Then("the PR's auto-fix is {word}", async function (this: ThreadbearWorld, state: string) {
+  await this.until(`the PR's auto-fix ${state}`, (d) => {
+    const a = autoFix(d);
+    return Boolean(loaded(d) && a && !a.pending && a.on === (state === 'on'));
+  });
+});
+
+// The button's menu (`pr-auto-fix`): an item of it chosen, the Default's too.
+When("I choose {string} from the PR's Auto-fix menu", async function (this: ThreadbearWorld, item: string) {
+  await this.until('the PR with its Auto-fix button', (d) => Boolean(loaded(d) && autoFix(d)));
+  await this.app.do({ cmd: 'pr-auto-fix', click: item });
+});
+
+Then("the PR's auto-fix default is {word}", async function (this: ThreadbearWorld, state: string) {
+  await this.until(`the PR's auto-fix default ${state}`, (d) => autoFix(d)?.default === (state === 'on'));
+});
+
+Then('the PR has no auto-fix button', async function (this: ThreadbearWorld) {
+  await this.until('the PR read', (d) => Boolean(loaded(d)));
+  // Long enough for Highlights to have come, had a row been on its way.
+  await new Promise((done) => setTimeout(done, 1000));
+  const d = await this.app.dump();
+  if (autoFix(d)) throw new Error("the PR's tab has an auto-fix button though Highlights has no row for it");
+});
+
+Then("the PR's row in Highlights has its wand on", async function (this: ThreadbearWorld) {
+  await this.until('the PR row watched in Highlights', (d) => Boolean(section(d, 'Pull requests')?.rows.some((r) => (r as unknown as { watched?: boolean }).watched)));
 });
 
 Then("the PR's button {string} is busy", async function (this: ThreadbearWorld, key: string) {

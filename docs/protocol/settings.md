@@ -41,7 +41,13 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
   rule (`acp:edit`, or the exact plain command in the folder it runs in: the
   call's `workdir`, `cwd`, `workingDirectory`, `directory` or `dir`, else the
   thread's, as the disk has it: links followed before any `..`, so a link
-  pointed somewhere new isn't the folder its rule was for). A folder that
+  pointed somewhere new isn't the folder its rule was for), and only while each
+  word of the command, walked on the disk from there, goes through no link
+  but the system's own (root's, as `/tmp` is; one inside the folder counts too,
+  as it can point at `.env` or `.git/hooks`) and ends at
+  no file with a second name, and the program isn't told to follow links inside
+  a folder (`runner/src/command-targets.ts`; Codex's rules the same). After a
+  link the card that asks instead is Mike's alone (`noReview`). A folder that
   isn't there, or that reads differently tidied first (`link/..`), isn't
   covered by a rule either. The card shows the folder resolved, and as the call
   gave it when that differs, and an allow is refused if it resolves somewhere
@@ -144,7 +150,7 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
   the one it had, and a pinned thread's wait shortens with it) or a
   reading with more room in that group than the last real reading had (a
   reading showing it out sets that; a turn's group is the model the agent
-  says its prompt went on), and pools, waits, schedules and coordinators
+  says its prompt went on), and pools, waits and schedules
   judge each login by the group of the model a turn there would run (on
   another provider, the one a move or a new thread gives it; a schedule's
   fallback waits for whichever group is back first). Either group coming
@@ -240,14 +246,26 @@ fields in `Settings.models`. The runner skips `secrets/openrouter-key`.
   - A login that answers that it's out of room counts as run dry, as it
     does for a turn, and the next one is tried. At most 2 calls run at
     once, and each times out after 60 seconds.
+  - A call someone is waiting on (`ask.threads`, threads.md, "Asking for
+    a thread") can have its CLI started before its question exists: the
+    same lock-down with `--output-format stream-json --input-format
+    stream-json --verbose` and stdin left open, on the login the call would
+    pick. The question goes in as one line, `{"type":"user","message":
+    {"role":"user","content":"..."}}`, the answer is the line with
+    `"type":"result"`, and the process is stopped then. One at a time; one
+    nobody asks is stopped after 90 seconds, and one started for another
+    login or system prompt than the call's is stopped unused. Such a call
+    doesn't wait for one of the 2 slots, and has its own time limit (20
+    seconds).
 - **Private folders.** `models.privateFolders` in `runner.json` lists
   folders whose threads are never sent anywhere, for client work and the
   like. A call for a thread in one of them, or anywhere under one,
   doesn't go out.
 - **Usage.** Each call that goes out adds a line to `models/usage.ndjson`
   in the data dir: `{ ts, feature, job, model, ok, ms, inputTokens?,
-  outputTokens?, accountId?, notionalUsd?, error? }`. `notionalUsd` is
-  what the CLI says it would have cost on the API, which isn't spent. No
+  outputTokens?, accountId?, notionalUsd?, ahead?, error? }`. `notionalUsd` is
+  what the CLI says it would have cost on the API, which isn't spent;
+  `ahead: true` is a call a CLI started ahead of it answered. No
   text from the call is kept.
 - **Titles.** A new thread's title is the first line of its first
   message, as before; a few seconds later a small model's title replaces
@@ -334,7 +352,113 @@ when either changes (projects.md, "Habits").
 `sharedMemory` experiment, on each runner that takes part. What Claude Code
 loads before the first message (the global `CLAUDE.md`, and the project's
 memory folder with its `MEMORY.md`) is most of what makes a thread know
-Mike, and it lived on the main Mac alone.
+Mike, and it lived on the main Mac alone. The memory vault's files
+(`vault/...`, the `memoryVault` experiment, API 117) go the same way.
+
+- **Which runners get it** (API 144, `runner/src/memory-access.ts`). The
+  main Mac says, one runner at a time, and the backend keeps it on that
+  runner's row (`runners.memoryAccess`: `on`, `off`, or absent for never
+  chosen, which this calls `unset`). It covers both kinds of memory, the
+  files below and the vault's. A runner's own experiments still decide which
+  kinds it takes, but they no longer get it anything by themselves: before
+  API 144 any live runner key read every row, and on 16 Dec 2026 Mike's cloud
+  server held his whole vault with shared memory left off there.
+  - **In the backend.** `setRunnerMemoryAccess({ runnerId, access: "on" |
+    "off" })` and `listRunnerMemoryAccess()` (each `{ runnerId, name,
+    access: "on" | "off" | "unset" }`) are the owner key's alone, and only
+    for a runner with a live key of its own that has checked in and isn't a
+    box (anything else is `badArgs`; a runner on the main key is the main
+    Mac's own, and a box key reads no memory at all). A runner key can't set
+    its own or another's, and its heartbeat can't carry the field. A new,
+    replaced or revoked key puts its runner back to never chosen, as with
+    shared logins. `memorySince` answers a runner key that isn't `on` with
+    no rows, `seq` 0 and `access` (`"off"` or `"unset"`); one that is gets
+    its rows with `access: "on"`, as the owner key does. `offerMemory` from
+    a runner that isn't `on` is refused (`forbidden`).
+  - **On the runner** (`MemorySync.tick`). `on`: as below. `unset`: nothing
+    is pulled, written, deleted or offered, and what it has from before stays
+    as it is. `off`: it removes its copy (`removeCopy`), in one pass:
+    - The cache (`memory-cache/`) goes, then every file `memory-sync.json`
+      says sync wrote goes by the same rule as a path the main Mac deleted:
+      deleted only if it's still exactly as sync wrote it (a vault file
+      through the vault, which drops its signature, with the vault experiment
+      off there too), while one changed there since, one that already
+      matched before sync wrote it, one sync never wrote, and anything a
+      relinked folder now leads to all stay.
+    - The vault's snapshot views (`memory-vault-views/`) go, every one,
+      those live threads name included, as each holds whole copies of what
+      sessions there were given: a thread pointed at one gets its brief again
+      with its next message, with a view of what is still there.
+    - The vault's git history (`memory-vault/.git`) is dropped and started
+      again from the files still there: a project's mirror commits its whole
+      folder, so the history can hold notes the main Mac sent. What goes
+      with it is at most that runner's own earlier versions. Only where
+      `memory-sync.json` shows the vault there was sent files (`vaultPulled`,
+      a signed cache entry or a written file under `vault/`): a vault that
+      never was keeps its history. And a Mac that has ever been the main Mac
+      keeps its vault history when switched off, sent files since or not:
+      the main Mac's runner records `wasMain` in `memory-sync.json` the first
+      time it runs with the vault taking part, it is never unset, and a
+      removal there counts the history step as nothing to do (its files and
+      views still go, and it still reaches `done`). That history may be the
+      only real one left. Never on the main Mac itself, whose runner removes
+      nothing.
+    - `removal` in `memory-sync.json` says how the pass came out. Anything
+      that wouldn't go (a file that couldn't be read or deleted, a view, the
+      history) leaves it `unfinished`, and the next pass does all of it
+      again, views and history included, since either may have taken a copy
+      of that file meanwhile. A pass where everything went marks it `done`,
+      and from then on an off changes nothing there, so the views sessions
+      are given afterwards (of that runner's own notes) stay. `done` is
+      dropped when the switch says `on` or `unset`, so the next off is
+      carried out afresh; `unfinished` outlasts that, and the next off
+      finishes it. The record is saved once, at the end of the pass, with
+      the cursor back at the start so a later `on` pulls everything again: a
+      runner stopped part way redoes the pass.
+    - Nothing is offered while it isn't `on`. A vault file the main Mac
+      deleted while the vault experiment was off on that runner (shared
+      memory still on) stays on record there, since it couldn't be reached,
+      and goes with the next off, or when the vault is on again.
+  - **A runner with both experiments off** takes nothing, but still asks
+    while it holds a copy (a cursor, a cache entry or the cache folder, a
+    file it wrote, a snapshot view, an unfinished removal), every ten
+    minutes, not every minute, from past the newest `seq` so no file comes
+    with the answer, and only ever acts on `off`. Its removal also forgets
+    the files it kept on purpose, those known to be that computer's own:
+    text that differs from what sync wrote, something there that is no
+    longer a file sync would write (a folder, a file past the size limit),
+    or one that was there first. So one that later goes back to the synced
+    text is never deleted. A file that couldn't be read may still be the
+    synced one: it stays on record and is tried again. Once the removal is
+    `done` it stops asking, whatever views of its own notes it has. With an
+    experiment on, the records of files kept on purpose stay, for a later
+    `on`.
+  - **Old and new.** A backend before API 144 sends no `access`, and a
+    runner takes that as `on`, as before. A runner from before it reads the
+    new answer as nothing new: it keeps what it has, never removes it, and
+    its offers are refused until it's switched on.
+  - **For the app.** `runners.memoryAccess` lists each other runner's switch
+    (`{ runners: { runnerId, access }[], blocked? }`), with `blocked` when
+    this runner has none to show: sync off, a runner key, or a backend before
+    API 144 (the app then shows no switch). With both experiments off here
+    it lists only the runners someone has chosen for (`on` or `off`), so a
+    Mac that never shared memory shows no Memory section, while one that did
+    can still switch a runner off: what it put up before is still in the
+    backend for a runner left `on`. `runners.setMemoryAccess { runnerId, on
+    }` sets one and answers its row; off is always allowed, and on is refused
+    with both experiments off here, as there is no memory to give. The app
+    draws never chosen as off, with Remove its copy beside it, which sends
+    `on: false`: a runner never chosen may hold a copy from before the
+    switch, and switching it on first to switch it off would send it
+    everything new in between.
+  - **Who can switch one.** `runners.setMemoryAccess` is refused to every
+    thread's key, Full access included (rpc-gate.ts): in the app it's Mike's
+    to switch. `tb runner memory [<runnerId> on|off]` on the main Mac lists
+    and sets them straight at the backend with the main key, and like the
+    other `tb runner` commands it works from a Full access thread there (a
+    thread in another mode is refused): that is on purpose, and is how
+    Mike's own runners are switched on after a deploy. It isn't held to the
+    experiments, so it can say `on` with both off.
 
 - **Paths.** `global/CLAUDE.md`, or `memory/~<rest>/<name>.md`, where
   `~<rest>` is Claude Code's project slug with the home folder's slug cut off
@@ -346,7 +470,7 @@ Mike, and it lived on the main Mac alone.
   (`~/.claude`'s first) and `projects/*/memory/*.md` once a minute, masks
   secret values it knows of, and sends what changed or went to `putMemory`.
   Each change takes the next `seq`; a deleted file stays as a `gone` row.
-- **The others** read `memorySince(after)` a page at a time into
+- **The others**, once switched on, read `memorySince(after)` a page at a time into
   `memory-cache/` in the data dir, then each pass make every Claude login (and
   Codex's `AGENTS.md` for the global file, where there's a Codex home) match
   it, so a login added later, or a file deleted by hand, catches up. Only
@@ -433,7 +557,7 @@ type UsageStats = {
   // Per login, hourly estimated USD spend and tokens by upstream provider
   // and model, oldest first: [startMs, provider, model, costUsd, totalTokens].
   // `startMs` is the start of the UTC hour, so the app buckets today and
-  // the last 7 days in its own time zone, as it does for `tokens`.
+  // the last 7, 30 or 90 days in its own time zone, as it does for `tokens`.
   spend?: { accountId: string, hours: [number, string, string, number, number][] }[]
 }
 ```
@@ -444,19 +568,35 @@ type UsageStats = {
   counted once at its biggest, as Claude Code writes a message several
   times while it streams), Codex's `<configDir>/sessions` and
   `archived_sessions` (`token_count` events, the difference between one
-  total and the last). Supported Antigravity transcripts use `PLANNER_RESPONSE`
-  steps under `brain/**/.system_generated/logs/transcript.jsonl`, including in
-  the previous `threadbear-acp` and standalone profiles. OpenCode uses its
-  `$XDG_DATA_HOME/opencode/opencode.db` (by default under `~/.local/share`),
-  opened read-only for assistant usage records. Its tokens feed the account
-  totals and its estimated cost goes under `spend`, by provider and model.
-  Each minute the runner reads new usage metadata only and saves its position
-  and hourly totals in `<data dir>/token-tally.json` for the next restart.
-  It first reads 14 days (`ready: false` until done) and drops hours older
-  than 15 days. Lifetime counts start with the hourly records still cached.
-  The panel estimates API value from reference prices. Dev runners and e2e
-  tests set `THREADBEAR_TOKEN_TALLY=off`, which keeps `tokens` empty and
-  `ready` false.
+  total and the last), and OpenCode's `$XDG_DATA_HOME/opencode/opencode.db`
+  (`~/.local/share/opencode/opencode.db` by default, opened read-only;
+  assistant steps' tokens, provider, model and estimated USD cost from
+  `session_message` on OpenCode 2 or `message` on 1, never credentials or
+  prompt text), Grok's `<configDir>/sessions/*/*/usage.json` (each ended
+  turn's counts and `endedAt`, once; its input less what it read from and
+  wrote to the cache), and Antigravity's conversation files in
+  `<gemini home>/antigravity-acp/conversations` and
+  `antigravity-cli/conversations` (SQLite, one `gen_metadata` row per model
+  call: its time and its input, output and cache-read counts, from a
+  protobuf with no published schema, so a row that doesn't add up as
+  Antigravity 1.4's do is left out; `runner/src/token-tally-acp.ts`). A
+  conversation file is opened as one nobody is changing, which creates
+  nothing beside it, unless rows are still in its write-ahead log; then it
+  is opened read-only the ordinary way, which makes SQLite's `-shm` file
+  if the agent left none. The older `brain/**/.system_generated/logs/transcript.jsonl`
+  files supply `PLANNER_RESPONSE` usage and model names. When both sources
+  cover the same conversation, the runner uses a single source.
+  Cursor's tokens aren't counted: it keeps nothing
+  readable. The runner reads only what's new since its last
+  look, once a minute, and keeps the hourly totals and where it got to in
+  each file in `<data dir>/token-tally.json`, so a restart doesn't read
+  everything again. The first read goes back 91 days and takes a while
+  (`ready: false` until it's done). Hours older than 92 days are dropped.
+  Older upstream caches are rebuilt. This fork carries over existing
+  cumulative counts and file positions, so older hours already pruned
+  from those files can be absent until the longer chart fills in.
+  `THREADBEAR_TOKEN_TALLY=off` turns the reading off (dev runners and the
+  e2e tests set it): `tokens` stays empty and `ready` false.
 - **Limit readings** are whatever `accounts.updated` would show, sampled
   as above into `<data dir>/usage-history.json`, kept for 8 days.
 - A draining runner (Handovers) keeps neither file: both are the new
@@ -522,13 +662,17 @@ thread to another login when the one it's on runs out of room.
   and counts one of the same provider and email as a third source beside
   Token Stats and its own turns: the newest reading wins, window by
   window, and `usage.source` is `"shared"` when another runner's was the
-  newest. A shared reading Token Stats called stale is left out, and one
+  newest. Stale Token Stats windows are left out. A reading
   that says `blocked`, taken after this runner last read the login,
   blocks it here too until a window at its limit resets, or, with none
   at its limit to say, for 30 minutes after it was read (that runner's
-  row can say blocked for good once it's away). Only readings
-  marked `byOwnerKey` (backend API 53) count, the ones the main Mac's key
-  wrote; a runner key's go to nobody, and a runner takes no unmarked one
+  row can say blocked for good once it's away). From API 139, a Claude
+  spend limit carries the absolute retry time in `usage.spendLimitUntil`.
+  It replaces that estimate. The latest such deadline for the login
+  holds even if the plan's windows go stale or a newer reading shows room.
+  Active shared deadlines survive a restart in `usage.json` until the next
+  successful poll replaces them. Only readings marked `byOwnerKey` (backend
+  API 53) count, the ones the main Mac's key wrote; a runner key's go to nobody, and a runner takes no unmarked one
   (all of them, from an older backend). Which logins a runner key's
   runner gets them for is the owner's word (Runner keys, "Shared
   logins").
@@ -571,9 +715,11 @@ thread to another login when the one it's on runs out of room.
   a login in with Year-long token… on its Usage row: the app opens
   Terminal on its own helper (`desktop/core/src/claude_token.py`), which
   runs `claude setup-token` for that login and writes
-  `threadbear-token.json` in the login's folder (0600: `{ token, madeAt }`).
+  a private file under the runner's `secrets/` for that login (0600,
+  `{ token, madeAt }`). The runner moves existing `threadbear-token.json`
+  files there and protects the old paths too.
   Not settings.json's `env`, which Mike's logins share through symlinks.
-  The runner watches each Claude login's folder for that file, so it
+  The runner watches the protected folder and the old login folders, so it
   sees it as soon as it lands (or at its 10-second rescan where a folder
   can't be watched), sets `yearToken`, and passes the token to that login's CLI as
   `CLAUDE_CODE_OAUTH_TOKEN` (cliEnv), where it takes over from the
@@ -583,15 +729,16 @@ thread to another login when the one it's on runs out of room.
   its `loginEndsAt` is `madeAt` plus 365 days, and the usual warning comes
   three days ahead, with New token…. A refused turn holds it out as for
   any login, until a new token. A token only runs models: claude.ai's own
-  connectors and Remote Control don't work on it. Usage readings come from
-  turns as before. Deleting the file goes back to the sign-in. When a
-  login's `yearToken` changes, its CLIs let go of their sessions once
+  connectors and Remote Control don't work on it. Usage still comes from
+  turns and, when available, a matching Claude sign-in on this machine
+  (see below). Deleting the file goes back to the sign-in. When a login's
+  `yearToken` changes, its CLIs let go of their sessions once
   their turns end, so the next turn runs on the new token, and a refusal
   on it is taken back. Each token read, whole and without its prefix, is
   a known value to the secret scrubbing, and the file a secrets file.
 - **Year-long tokens on another runner.** The Usage panel's Terminal
   helper only reaches this Mac's logins. For another runner's (bruce,
-  Tinker Desk, a Windows PC), the Runners panel's details for that runner
+  Tinker Desk, a Windows PC), Settings > Runners' details for that runner
   list its Claude logins with Year-long token… (`accounts.yearToken`
   with its `runnerId`). That runner runs `claude setup-token` for the
   login itself, under a small Python helper in a pseudo-terminal 1000
@@ -605,7 +752,7 @@ thread to another login when the one it's on runs out of room.
   state is the page's. The runner checks the code's shape and state
   again, types it in, then Enter on its own half a second later (sent
   together, setup-token shows the code and never takes it), and the
-  helper writes `threadbear-token.json` (0600) from what setup-token
+  helper writes the protected token file (0600) from what setup-token
   prints, as the Terminal helper does. The runner's watch picks the file
   up as for any token. The token never leaves that machine: not in an
   answer, Convex, the relay, the app or the log. The code is single-use
@@ -615,7 +762,7 @@ thread to another login when the one it's on runs out of room.
   key can't start one. Needs `python3` and a Mac or Linux runner.
 - **This Mac's logins on another runner** (backend API 105,
   `runner/src/login-share.ts`). A token works on any machine, so rather
-  than signing in to each login on each runner, the Runners panel's
+  than signing in to each login on each runner, Settings > Runners'
   details for another runner have a switch, Use this Mac's Claude logins
   (`runners.shareLogins`). Only the main Mac's runner (the owner key)
   does this; the switches are kept in its data folder's
@@ -659,14 +806,14 @@ thread to another login when the one it's on runs out of room.
       `threadbear-shared.json`, `{ email, sharedAt }`): the token file is
       rewritten if it differs (`updated`), else `same`;
     - another Claude login there with that email: if its
-      `threadbear-token.json` holds exactly this token (copied by hand),
+      protected file holds exactly this token (copied by hand),
       it gets the marker and is taken on (`adopted`); otherwise it was
       signed in there by hand and is left alone (`here`);
     - none: a new `claude-<n>` in the data folder's `accounts/` (`n` the
       first number no login folder there or in Token Stats' folder has),
-      made as a hidden temp folder and renamed into place, holding
-      `threadbear-token.json` (0600, the folder made private first on
-      Windows), `.claude.json` (that runner's own claude-main
+      made as a hidden temp folder and renamed into place after the
+      runner saves the token in `secrets/` (0600). The folder holds
+      `.claude.json` (that runner's own claude-main
       `.claude.json` with `oauthAccount` replaced by this Mac's, `{}`
       when it has none; the runner reads the email from it), links named
       `CLAUDE.md`, `settings.json` and `skills` to claude-main's folder
@@ -735,28 +882,33 @@ thread to another login when the one it's on runs out of room.
   login isn't OK, or isn't in its pool any more, it moves first. A thread
   stays on one login as long as it can, since every move costs a cold
   prompt cache.
-- **Where it moves.** A thread whose request chose a specific model moves
-  automatically only to logins of the same provider that list that model.
-  This applies before a turn, after a limit or sign-out, and while waiting
-  for room. A native choice made before its list arrived matches picker
-  ids first, then resolved ids. A thread using the default model takes
-  the pool's pick of its provider (Which login), leaving out the one
-  it's on. If none has room,
-  it uses the first other provider in pool order with a login with room:
-  a cross-provider move, a handoff like any
-  provider change, onto that provider's default model
+- **Where it moves.** A pool thread whose request chose a specific model
+  prefers logins of the same provider that list that model and have room
+  for it (native choices made before a list arrived match picker ids
+  first, then resolved ids). When no login in the pool has room for that
+  model, the thread falls back to the next available model on a login in
+  the pool (first on the same provider — for example Opus when Claude's
+  Weekly Fable quota runs out — then the first other provider in pool
+  order with room, main providers before backups), unless a schedule
+  explicitly opted out with `modelFallback: false`. A cross-provider move
+  hands off like any provider change onto that provider's default model
   (`defaults.models[provider]`, else the account's own) and effort. A
   thread that spilled over stays there; it doesn't move back by itself. If
   nothing in the pool has room before a turn, the turn starts where it is.
 - **A turn that hits the limit.** A pool thread's turn that ends `failed`
   with `errorKind: "usageLimit"` marks its login blocked (until the window
-  at its limit resets, or 30 minutes if no reset is known), moves, and
-  sends a runner-origin message: "Your last login hit its usage limit
-  partway through that turn, so this thread has moved to another one.
-  Carry on from where you left off." If that carry-on turn hits the limit
-  too, it moves on again while another login has room (since 12 Nov 2026;
-  it used to wait after one move). It can't loop: each login that runs dry
-  stays blocked until its window resets.
+  at its limit resets, or 30 minutes if no reset is known) — unless only a
+  model-specific quota ran out (such as Claude's `Weekly Fable` window or
+  one of Antigravity's two quota groups) while the login still has room
+  for other models, in which case only that model window/group is marked
+  exhausted and the login stays usable for other models. It then moves (or
+  switches model on the same login) and sends a runner-origin message:
+  "Your last login hit its usage limit partway through that turn, so this
+  thread has moved to another one. Carry on from where you left off." If
+  that carry-on turn hits the limit too, it moves on again while another
+  login has room (since 12 Nov 2026; it used to wait after one move). It
+  can't loop: each login or model window that runs dry stays out until its
+  window resets.
 - **Signed out** (since 16 Nov 2026; Codex since 1 Dec 2026). From Claude Code 2.1.325 a Claude
   sign-in ends 28 days after it was made, and the CLI can't renew it: every
   turn fails with `errorKind: "auth"` until someone signs in again through
@@ -842,6 +994,15 @@ thread to another login when the one it's on runs out of room.
   still never spends one by itself. The hint changes on its own at the
   moment a reset comes within 3 days of expiring and when it expires, so the
   usage store wakes then and clients get `accounts.updated`.
+- **Claude plan usage.** A minute after startup and every ten minutes,
+  the runner checks Claude logins due for a reading. Opening Usage or
+  pressing Refresh can bring that forward. Claude Code answers `get_usage`
+  without a prompt, with tools and transcript scanning off. A turn already
+  reports usage, so it triggers no extra read. A year-long token can only
+  run models. For usage the CLI uses the folder's regular sign-in, and the
+  runner checks the email before applying a reading to a token login here.
+  A missing or unsupported reply leaves the previous numbers in place.
+  Newer turn readings win, and a model's own week never blocks the login.
 - **Rechecking a login that's out** (since 17 Nov 2026). Every 10 minutes
   (first a minute after start), the runner re-reads logins whose provider
   can read without a turn (`runner/src/limit-recheck.ts`): Codex

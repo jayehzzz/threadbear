@@ -41,6 +41,20 @@ Feature: The window and its panels
     Then the window moves with the pointer each time
     And a click on the title starts renaming the thread
 
+  # AppKit's own zoom asks the window whether it's zoomed, and one that
+  # something has nudged off a bar along the screen's edge (a taskbar app that
+  # keeps windows off its strip, with the menu bar hiding itself) says no, so
+  # a second double-click zoomed it again instead of putting it back (18 Dec).
+  # A real double-click through the window server, which a scripted click
+  # can't make: checked on Tinker Desk's desktop with the dock demo's top-left
+  # corner and its bars (BEARDOCK_BARS_MOVE_WINDOW=1), four times over.
+  @dock.titlebar @manual
+  Scenario: A double-click on the top of the window zooms it, and another puts it back
+    When I double-click an empty part of the bar along the top of the window
+    Then the window fills the screen
+    When I double-click there again
+    Then the window is back where it was
+
   @foundation.zoom
   Scenario: Zooming makes everything bigger, and Actual Size puts it back
     Given I open the thread "Morning brief"

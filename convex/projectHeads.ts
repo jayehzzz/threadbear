@@ -37,7 +37,7 @@ function headOf(p: ProjectFields): ProjectFields {
 
 // updatedAt moves with a change to the notes, goals or state too, which a list
 // doesn't show, so it doesn't count as a change: the row is left as it was.
-export function sameHead(a: ProjectFields, b: ProjectFields): boolean {
+function sameHead(a: ProjectFields, b: ProjectFields): boolean {
   const key = (p: ProjectFields) => {
     const { updatedAt: _u, ...head } = headOf(p);
     return JSON.stringify([head.runnerId, head.id, head.title, head.createdBy, head.archived, head.createdAt, head.threadCount, head.lastActivityAt, head.icon?.symbol, head.icon?.picture, head.icon?.by]);

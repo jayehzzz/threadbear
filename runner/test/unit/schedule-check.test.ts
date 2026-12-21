@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { ownerSaidExtra, readOwnerSaid } from '../../src/owner-said.ts';
 import path from 'node:path';
 import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { sleepCommand } from '../helpers/platform.ts';
@@ -60,6 +62,47 @@ test('scheduleChecks: what the check prints goes into the message', async () => 
   const msg = h.events(t.id).find((e) => e.type === 'user.message').text as string;
   assert.match(msg, /Triage new Sentry issues/);
   assert.match(msg, /Its check found this:[\s\S]*ISSUE-42 TypeError in sync/);
+  sched.stop();
+});
+
+// Said aloud (owner-said.ts): only a schedule the user listed gets a file
+// for the words its check matched, and the signed line under its output;
+// the thread it starts is that schedule's, and its message is one the
+// runner would read the words back from.
+test("scheduleChecks: a listed schedule's check hands on what the user said, and no other's does", async () => {
+  const h = makeHarness();
+  const sign = (t: string) => crypto.createHash('sha256').update(`key${t}`).digest('hex');
+  const listed = new Set<string>();
+  const sched = new Scheduler({
+    runner: h.runner,
+    home: h.home,
+    clock: h.clock,
+    log: nullLogger,
+    zone: () => 'UTC',
+    ownerVoice: { listed: (id) => listed.has(id), line: (id, words, block, at) => ownerSaidExtra(id, words, block, at, sign) },
+    runCheck: async (p) => {
+      asked[p.command] = p.ownerVoice;
+      // A check hands words over whether or not it was given a file for them.
+      return { ok: true, output: '    | Mike: hey Earshot, plant the lettuce', ownerSaid: ['plant the lettuce'] };
+    },
+  });
+  sched.start();
+  const asked: Record<string, boolean | undefined> = {};
+  const plain = await sched.create({ text: 'Someone said Earshot', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'plain-check' });
+  const sc = await sched.create({ text: 'Someone said Earshot', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'earshot-check' });
+  listed.add(sc.id);
+  h.clock.advance(5 * MIN);
+  await tick(8);
+  assert.deepEqual(asked, { 'plain-check': undefined, 'earshot-check': true }, 'only the listed one gets a file for its words');
+  const of = (id: string) => {
+    const t = newThreads(h).find((x) => x.schedule?.id === id)!;
+    const e = h.events(t.id).find((x) => x.type === 'user.message');
+    return { text: e.text as string, said: readOwnerSaid(e.text as string, id, Date.parse(e.ts as string), sign) };
+  };
+  assert.doesNotMatch(of(plain.id).text, /owner-said/);
+  assert.deepEqual(of(plain.id).said, []);
+  assert.match(of(sc.id).text, /```\n\nVoice check: [^\n]*\nowner-said [^\n]*$/);
+  assert.deepEqual(of(sc.id).said, ['plant the lettuce']);
   sched.stop();
 });
 

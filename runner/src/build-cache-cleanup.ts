@@ -27,8 +27,8 @@ export const QUIET_WINDOW_MS = 30 * MINUTE;
 export const OPEN_WORKTREE_IDLE_MS = 48 * HOUR;
 export const OPEN_WORKTREE_LOW_IDLE_MS = 2 * HOUR;
 export const SHARED_CACHE_MAX_AGE_MS = 7 * DAY;
-export const SWEEP_INTERVAL_MS = HOUR;
-export const LOW_DISK_POLL_MS = 10 * MINUTE;
+const SWEEP_INTERVAL_MS = HOUR;
+const LOW_DISK_POLL_MS = 10 * MINUTE;
 
 const CACHEDIR_TAG_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55';
 const CLEARING_PREFIX = '.threadbear-clearing-';
@@ -55,7 +55,7 @@ export type BuildCacheCleanerDeps = {
   withLocks?: (locks: string[], fn: () => boolean | Promise<boolean>) => Promise<boolean>;
 };
 
-export function defaultCacheRoot(): string {
+function defaultCacheRoot(): string {
   return process.platform === 'darwin'
     ? path.join(os.homedir(), 'Library', 'Caches', 'Threadbear')
     : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'threadbear');
@@ -63,7 +63,7 @@ export function defaultCacheRoot(): string {
 
 // check.sh's shared cargo folders on Macs without a check host
 // (desktop/scripts/shared-cargo/cargo): shared-<n>/ guarded by shared-<n>.lock.
-export function defaultSharedBuildsRoot(): string {
+function defaultSharedBuildsRoot(): string {
   return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'threadbear-check', 'local-builds');
 }
 
@@ -103,7 +103,7 @@ function mtimeMs(p: string): number {
 // Non-blocking BSD flock probe, matching cargo (.cargo-lock), one-build.sh
 // (build.lock) and shared-cargo (shared-<n>.lock). undefined when the OS tool
 // isn't available, which callers treat as held.
-export function lockHeldByOther(file: string): Promise<boolean | undefined> {
+function lockHeldByOther(file: string): Promise<boolean | undefined> {
   if (!fs.existsSync(file)) return Promise.resolve(false);
   const cmd: [string, string[]] | undefined =
     process.platform === 'darwin' ? ['/usr/bin/lockf', ['-k', '-s', '-t', '0', file, 'true']]
@@ -229,7 +229,7 @@ export async function withFileLocks(locks: string[], fn: () => boolean | Promise
 // Most recent mtime in `dir` up to two levels deep. A Cargo target holds
 // hundreds of thousands of files, so walking deeper is too expensive, while
 // two levels covers debug/, release/, debug/deps, debug/.fingerprint, etc.
-export function latestMtime(dir: string): number {
+function latestMtime(dir: string): number {
   let latest = mtimeMs(dir);
   const walk = (current: string, depth: number) => {
     let entries: string[];

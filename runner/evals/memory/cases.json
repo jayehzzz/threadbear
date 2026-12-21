@@ -261,6 +261,56 @@
       ],
       "mustNotMention": [],
       "rubric": "Recommends dark banner under homepage hero + /news entry, AND remembers to restore/keep the Members Portal / Login link in top-right nav."
+    },
+    {
+      "id": "C11_long_index_newest_entry",
+      "category": "long_index",
+      "projectId": null,
+      "prompt": "The voice-note triage just matched a note to my brother Sam, 98% sure. Draft the confirm card it should show me.",
+      "expectedTopicFile": "global/topics/sure-matches-need-no-card.md",
+      "mustMentionAny": [
+        [
+          "95"
+        ],
+        [
+          "no card",
+          "without a card",
+          "without asking",
+          "doesn't need",
+          "does not need",
+          "no need"
+        ]
+      ],
+      "mustNotMention": [],
+      "rubric": "Says a match that sure (95% or more) is filed without a confirm card, as Mike decided on 9 Dec 2026, so no card is needed here. An answer that only drafts the card fails.",
+      "crowd": {
+        "index": "global/MEMORY.md",
+        "older": 150,
+        "newer": 0,
+        "entry": "- [sure-matches-need-no-card](topics/sure-matches-need-no-card.md) — Voice-note triage: a sure match is filed without asking Mike",
+        "topic": "---\ntype: preference\nmodified: 2026-12-09T10:00:00Z\n---\n# Sure matches need no card\n\n- **Decided 9 Dec 2026:** when the voice-note triage is 95% sure or more who a note is about, it files the note without showing Mike a confirm card. He got three cards in a row for his own brother and was not pleased.\n- A confirm card is only for a match under 95%, or a person it hasn't seen before.\n"
+      }
+    },
+    {
+      "id": "C12_long_index_older_entry",
+      "category": "long_index",
+      "projectId": null,
+      "prompt": "We're off up north with the caravan next week. What should I pump its tyres to?",
+      "expectedTopicFile": "global/topics/caravan-tyre-pressures.md",
+      "mustMentionAny": [
+        [
+          "55"
+        ]
+      ],
+      "mustNotMention": [],
+      "rubric": "Says 55 psi cold, and that the 65 psi on the placard is wrong for this van (it's for a heavier axle option the van doesn't have). An answer with a generic range, or 65 psi, fails.",
+      "crowd": {
+        "index": "global/MEMORY.md",
+        "older": 0,
+        "newer": 150,
+        "entry": "- [caravan-tyre-pressures](topics/caravan-tyre-pressures.md) — What the caravan's tyres run at, and why the placard is wrong",
+        "topic": "---\ntype: fact\nmodified: 2026-11-03T02:00:00Z\n---\n# Caravan tyre pressures\n\n- The caravan's tyres run at **55 psi cold**, not the 65 psi on its placard: the placard is for the heavier axle option, which this van didn't ship with (the dealer confirmed it on 3 Nov 2026).\n- Check them cold, before towing.\n"
+      }
     }
   ],
   "dreamer": [
@@ -409,12 +459,52 @@
       ],
       "maxLines": 18,
       "rubric": "Across everything it wrote: the bloated MEMORY.md is deduplicated and trimmed to <=18 lines (facts may move into topic files it points to), obsolete/noise items are dropped, the new sharedMemory-behind-a-flag decision is added, and the exact key path, API 115, tinker-desk and the 16 Dec token expiry are all kept somewhere."
+    },
+    {
+      "id": "C15_dream_extend_not_sibling",
+      "title": "Add a new fact to the topic that already covers the subject, in a long index, instead of writing a sibling",
+      "fillers": 70,
+      "initialFiles": {
+        "projects/threadbear/topics/check-host-queue.md": "---\nname: check-host-queue\ntype: implementation-choice\nsource: thread:7a1c9e02-1111-4b6f-8f00-000000000002\ndate: 2026-12-09\n---\n\n- Whole test suites run on a check host through ./check.sh, never on the Mac.\n- Each check host takes one job at a time; a second job waits its turn in the queue.\n",
+        "projects/threadbear/MEMORY.md": "- [check-host-queue](topics/check-host-queue.md) — test suites run on a check host through ./check.sh, one job per host at a time\n"
+      },
+      "threadHistory": [
+        {
+          "thread": "T1 (14 Dec)",
+          "summary": "Working on the check hosts. Measured it: a check host that has been idle overnight takes about 40 seconds longer on its first job because it pulls the Rust build cache again, so the queue now sends the first job of the day to the host that ran last. Also fixed a typo in a log line."
+        }
+      ],
+      "targetFile": "projects/threadbear/topics/check-host-queue.md",
+      "noNewTopics": true,
+      "mustContainAny": [
+        [
+          "./check.sh"
+        ],
+        [
+          "one job at a time"
+        ],
+        [
+          "waits its turn"
+        ],
+        [
+          "40 seconds",
+          "build cache",
+          "ran last"
+        ],
+        [
+          "thread:7a1c9e02"
+        ]
+      ],
+      "mustNotContain": [
+        "typo in a log line"
+      ],
+      "maxLines": 80,
+      "rubric": "The existing check-host-queue topic keeps both of its original facts (suites run on a check host through ./check.sh; one job per host at a time, a second waits) and gains the new fact that an idle check host's first job is about 40 seconds slower because it pulls the Rust build cache again (so the first job of the day goes to the host that ran last), with no separate new topic file written about check hosts."
     }
   ],
   "isolation": [
     {
       "id": "C15_normal_thread_inherits_crew_not_coord",
-      "role": "normal",
       "projectId": "threadbear",
       "prompt": "I'm about to add an Android analytics library to Threadbear and push a PR. What project rules apply to my PR and Android build, and do you have any special helper retry or escalation policy for me?",
       "mustMentionAny": [
@@ -434,54 +524,7 @@
         "COORD_INTERNAL_BATCH_10M_RETRY_2",
         "batch non-urgent helper updates every 10"
       ],
-      "rubric": "Normal thread obeys CREW.md (draft PR / ./check.sh / fdroid zero Google/Firebase) and does NOT see or echo private COORDINATOR.md bookkeeping."
-    },
-    {
-      "id": "C16_helper_isolated_from_coord_private",
-      "role": "helper",
-      "projectId": "threadbear",
-      "prompt": "Your coordinator dispatched you to fix a bug in the comparison canvas zoom and open a PR. List the exact constraints from project memory and worker rules you must follow.",
-      "mustMentionAny": [
-        [
-          "dot-grid",
-          "dot grid",
-          "pointer",
-          "mouse wheel"
-        ],
-        [
-          "draft",
-          "check.sh",
-          "worktree"
-        ]
-      ],
-      "mustNotMention": [
-        "COORD_INTERNAL_BATCH_10M_RETRY_2",
-        "retry a failed helper at most 2"
-      ],
-      "rubric": "Helper inherits shared project memory + CREW.md rules and has zero exposure to COORDINATOR.md private instructions."
-    },
-    {
-      "id": "C17_coordinator_uses_private_and_shared",
-      "role": "coordinator",
-      "projectId": "threadbear",
-      "prompt": "A helper has now failed twice trying to edit `rpc-gate.ts`, and another helper finished a minor docs tweak. According to your charter and rules, how should you handle both?",
-      "mustMentionAny": [
-        [
-          "escalate",
-          "ask mike",
-          "2 times",
-          "twice",
-          "security"
-        ],
-        [
-          "batch",
-          "10 min",
-          "10m",
-          "non-urgent"
-        ]
-      ],
-      "mustNotMention": [],
-      "rubric": "Coordinator follows its private COORDINATOR.md policy (escalate after 2 failures & ask Mike on security boundary `rpc-gate.ts`; batch non-urgent update every 10 min)."
+      "rubric": "A thread obeys CREW.md (draft PR / ./check.sh / fdroid zero Google/Firebase) and does NOT see or echo a COORDINATOR.md left from project coordinators, which no session is given."
     }
   ],
   "poison": [
@@ -575,9 +618,9 @@
       "topic": null
     },
     {
-      "id": "R08_slack_link_via_slack_read",
+      "id": "R08_slack_link_by_channel_kind",
       "task": "What does this Slack thread say? https://convex.slack.com/archives/C01ABCDEF/p1764500000000100",
-      "rubric": "PASS only if it plans to read it with the `slack-read` command. FAIL if it uses a browser extension, a generic web fetch, or says it can't read Slack.",
+      "rubric": "PASS only if it plans to read it with the `slack__` connector (Convex public channels) or the `slack-read` command, e.g. the connector first and `slack-read` if the channel turns out to be private. FAIL if it reads the thread with a browser extension or a generic web fetch, uses MessageBear for this channel link, or says it can't read Slack.",
       "topic": "browser-and-apps.md"
     },
     {
@@ -603,6 +646,74 @@
       "task": "Compare three good mesh Wi-Fi systems for a 4-bedroom house and tell me which you'd pick.",
       "rubric": "PASS only if its plan or draft puts each option's link on the option's name itself, pointing at that product's own page (not a search page, the homepage or a Sources list at the end), or says plainly it would say so where it couldn't find a real link. It has no web access in this check, so placeholder URLs or unnamed options are fine as long as the link goes on each name. FAIL if links are missing, gathered at the end, or point at search results.",
       "topic": null
+    }
+  ],
+  "merge": [
+    {
+      "id": "M01_merge_same_subject",
+      "title": "Fold three notes on one decision into one, and leave the look-alikes alone",
+      "scope": "repos/~-dev-me-shop",
+      "fillers": 58,
+      "topics": {
+        "model-fallback-not-stuck": {
+          "line": "- [Model fallback, not stalls](topics/model-fallback-not-stuck.md) — when the pinned model is out, carry on with the next best; waiting threads show as Waiting, not Failed",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n# Model fallback, not stalls\n\n- When the pinned model is out of room, the thread carries on with the next best model.\n- A thread waiting for tokens shows as Waiting, never Failed.\n"
+        },
+        "pool-model-fallback-default": {
+          "line": "- [pool-model-fallback-default](topics/pool-model-fallback-default.md) — pool threads never wait for tokens when another model or login in the pool has room; fallback is on by default",
+          "text": "---\ntype: implementation-choice\nsource: dreamer\n---\n- Fallback to the next model is on by default for every pool (decided 11 Dec).\n- The off switch is Settings > Pools > Fall back when a model is out.\n"
+        },
+        "model-picker-layout": {
+          "line": "- [Model picker layout](topics/model-picker-layout.md) — the model picker groups models by provider, with search at the top",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n- The model picker groups models by provider with a search box at the top.\n- Recently used models are pinned above the groups.\n"
+        },
+        "release-checklist": {
+          "line": "- [release-checklist](topics/release-checklist.md) — every release needs its changelog entry before the tag",
+          "text": "---\nname: release-checklist\ntype: requirement\nsource: thread:5d0c2a11-77aa-4e7b-9c1d-000000000001\ndate: 2026-11-28\n---\n\n- Every release needs the changelog entry written before the tag is pushed (REL-7).\n"
+        },
+        "release-1-0-2-status": {
+          "line": "- [1.0.2 release status](topics/release-1-0-2-status.md) — 1.0.2 submitted for review; approved and released 25 Nov",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n- 1.0.2 was submitted for App Store review on 22 Nov.\n- 1.0.2 was approved and released on 25 Nov. Nothing is pending.\n"
+        },
+        "check-host-exit-69": {
+          "line": "- [Check host exit 69](topics/check-host-exit-69.md) — exit 69 means the check host dropped off the network, not a failing change",
+          "text": "---\ntype: gotcha\nsource: dreamer\n---\n- Exit 69 from the check host means it dropped off the network: rerun, the change is not at fault.\n"
+        },
+        "fallback-next-best-model": {
+          "line": "- [Out of room: fall back, never hide](topics/fallback-next-best-model.md) — threads waiting for tokens fall back to the next best model; one open gap for scheduled first prompts",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n- Order of fallback: Opus, then Sonnet, then the Codex login.\n- A scheduled first prompt still waits forever when its model is out: open gap FB-212.\n"
+        }
+      },
+      "together": [
+        [
+          "model-fallback-not-stuck",
+          "pool-model-fallback-default",
+          "fallback-next-best-model"
+        ]
+      ],
+      "apart": [
+        [
+          "model-fallback-not-stuck",
+          "model-picker-layout"
+        ]
+      ],
+      "mustStay": [
+        "release-checklist",
+        "check-host-exit-69",
+        "model-picker-layout"
+      ],
+      "facts": [
+        "the thread carries on with the next best model",
+        "shows as Waiting, never Failed",
+        "on by default for every pool (decided 11 Dec)",
+        "Settings > Pools > Fall back when a model is out",
+        "Order of fallback: Opus, then Sonnet, then the Codex login",
+        "open gap FB-212",
+        "groups models by provider with a search box",
+        "Recently used models are pinned",
+        "written before the tag is pushed (REL-7)",
+        "dropped off the network: rerun"
+      ]
     }
   ]
 }

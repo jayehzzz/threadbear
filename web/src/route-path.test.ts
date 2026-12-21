@@ -12,6 +12,7 @@ test('each page from its address', () => {
   // A project's page names its runner (Daybreak 141); the id alone, from before, has none.
   assert.deepEqual(parsePath('/projects/laptop000001/p_1'), { page: 'projects', runnerId: 'laptop000001', id: 'p_1' });
   assert.deepEqual(parsePath('/projects/p_1'), { page: 'projects', id: 'p_1' });
+  assert.deepEqual(parsePath('/tasks'), { page: 'tasks' });
   assert.deepEqual(parsePath('/usage'), { page: 'usage' });
 });
 

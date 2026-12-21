@@ -22,6 +22,18 @@ data class AskAnswer(val action: String, val answer: String) {
             return body
         }
 
+        /**
+         * A follow-up row as its words: each Markdown link as its words (the
+         * Mac draws a PR, thread or task link as a chip), never the raw
+         * `[words](address)`. Escaped brackets in the words come back.
+         */
+        fun linkWords(text: String): String {
+            if (!text.contains("](")) return text
+            return LINK.replace(text) { it.groupValues[1].replace("\\[", "[").replace("\\]", "]") }
+        }
+
+        private val LINK = Regex("""!?\[((?:\\.|[^\]\\\n])*)\]\([^)\s]*\)""")
+
         fun answers(asks: List<PhoneAsk>, picks: Map<Int, Int>): List<Pair<Int, AskAnswer>> =
             asks.withIndex().mapNotNull { (i, ask) ->
                 val n = picks[i] ?: return@mapNotNull null

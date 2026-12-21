@@ -1,0 +1,42 @@
+{
+  "release": "2026-12-11",
+  "highlights": [
+    {
+      "kind": "changed",
+      "title": "Usage over 30 and 90 days",
+      "text": "The menu on the Usage chart now picks Today, 7, 30 or 90 days (90 days goes by the week), and with 30 or 90 days the third number adds up that range.",
+      "media": {
+        "type": "clip",
+        "src": "usage-90-days.mp4",
+        "poster": "usage-90-days.webp",
+        "width": 600,
+        "height": 640,
+        "alt": "The Usage panel's chart steps from Today by the hour to 7 days and 30 days by the day, then 90 days by the week. The third number above it changes from 7 days to 30 days to 90 days."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Section headings stay put",
+      "text": "Scroll down a long sidebar section and its heading stays at the top. Click it to fold the section, or the arrow on it to jump back to the top.",
+      "media": {
+        "type": "clip",
+        "src": "sticky-section-heading.mp4",
+        "poster": "sticky-section-heading.webp",
+        "width": 740,
+        "height": 1000,
+        "alt": "Scrolling down the sidebar past Inbox and Running into a long Archived section. The Archived heading stays pinned at the top with an up arrow beside it. Clicking the arrow jumps back to the top of the list."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "On the Mac, a live page in a reply is now a small bar with its title. Click it and the page runs in the side pane, where you can widen it.",
+    "Shared threads and your threads on the website now look like the Mac app."
+  ],
+  "fixed": [
+    "Project icons look sharp at small sizes rather than jagged.",
+    "A project's icon no longer comes from a demo, sample or template folder inside it.",
+    "Opening an old archived thread no longer fills the Archived section with hundreds of rows, and folding Archived takes it back to the newest 20.",
+    "Security: while one runner handed over to another, a thread held back by something it read in an email could still message other threads, start one or set a schedule. It stays held back now."
+  ]
+}

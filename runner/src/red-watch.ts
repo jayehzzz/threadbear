@@ -84,7 +84,7 @@ const greenText = (w: HeldWorkflow, v: Extract<Verdict, { state: 'green' }>): st
 // The move for one look, and what to do for it. Pure, apart from asking
 // whether the last thread is still there.
 type Act = { kind: 'start'; text: string; why: string; title: string } | { kind: 'send'; thread: string; text: string; why: string };
-export async function step(w: HeldWorkflow, was: Watch | undefined, v: Verdict, threads: Pick<FixThreads, 'state'>, now: string): Promise<{ next?: Watch; act?: Act }> {
+async function step(w: HeldWorkflow, was: Watch | undefined, v: Verdict, threads: Pick<FixThreads, 'state'>, now: string): Promise<{ next?: Watch; act?: Act }> {
   if (v.state === 'unknown' || v.state === 'none') return {};
   if (v.state === 'green') {
     if (was?.state !== 'red') return was ? {} : { next: { state: 'green', since: now } };
@@ -104,7 +104,7 @@ export async function step(w: HeldWorkflow, was: Watch | undefined, v: Verdict, 
   return { act: { kind: 'start', text: redText(w, v, false), why: `${w.file} red on main`, title: `Fix ${named(w)}, red on main` } };
 }
 
-export const redWatch = (thread: string, v: Extract<Verdict, { state: 'red' }>, since: string): Watch => ({
+const redWatch = (thread: string, v: Extract<Verdict, { state: 'red' }>, since: string): Watch => ({
   state: 'red',
   since,
   thread,
@@ -161,7 +161,7 @@ function lock(cacheDir: string, file: string): (() => void) | undefined {
 
 // The checkout a fix thread starts in: the repo's main one, which gets it
 // a worktree of its own.
-export function mainCheckoutOf(root: string): string {
+function mainCheckoutOf(root: string): string {
   const r = untrustedGitRunSync(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   const common = r.ok ? r.stdout.trim() : '';
   return common && path.basename(common) === '.git' ? path.dirname(common) : root;

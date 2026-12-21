@@ -18,6 +18,17 @@ Then('the thread picker\'s threads are {string}', async function (this: Threadbe
   await this.until(`the thread picker listing ${list}`, (d) => titles(d).join(' | ') === list);
 });
 
+// The row Return would put in: the arrows' pick, or the first.
+const pick = (d: Dump) => d.threadPicker?.threads.find((t) => t.id === d.threadPicker?.picked)?.title;
+
+Then('the thread picker\'s pick is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the thread picker's pick "${title}"`, (d) => pick(d) === title);
+});
+
+Then('the thread picker\'s pick isn\'t {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the thread picker's pick moved off "${title}"`, (d) => !!pick(d) && pick(d) !== title);
+});
+
 Then('the thread picker is closed', async function (this: ThreadbearWorld) {
   await this.until('the thread picker closed', (d) => !d.threadPicker);
 });

@@ -12,6 +12,7 @@ import { movingPacked, PACKED_REFUSAL } from '../moves.ts';
 import type { QueuedSend } from '../store.ts';
 import { parkRecord } from '../place.ts';
 import { copyImageInto, extForMediaType, imageRefFor, readImageInfo } from '../media.ts';
+import { experimentOn } from '../experiments.ts';
 import { paths } from '../config.ts';
 import { copyReviewMedia } from '../review-media.ts';
 import fs from 'node:fs';
@@ -25,6 +26,9 @@ export const reviewsPart = {
     const st = this.mustGet(threadId);
     this.checkAccepting();
     const input = reviewInput(raw, st.rec.cwd);
+    if (input.options.some(o => o.question) && !experimentOn(this.cfg.home, 'multiReview')) {
+      throw new RpcError(ErrorCode.badParams, 'Tabbed comparisons need the multiReview experiment.');
+    }
     const id = crypto.randomUUID();
     const dir = path.join(this.store.mediaDir(threadId), 'reviews', id);
     const now = this.isoNow();
@@ -108,7 +112,13 @@ export const reviewsPart = {
     const message: QueuedSend = {turnId, text: reviewReply(review, draft), images: reviewImages(draft), reviewId, reviewResponse: draft, byOwner: true};
     // The answer and outbox live in one atomic thread.json write. Publish
     // the card only after it succeeds, then start the queued reply.
-    this.persistReview(st, next, [...st.rec.queue, message], true);
+    const deferred = draft.later?.length ? createDeferredReview(review, draft.later, this.store.mediaDir(threadId), next.updatedAt) : undefined;
+    try {
+      this.persistReview(st, next, [...st.rec.queue, message], true, deferred);
+    } catch (error) {
+      if (deferred && !st.rec.reviews?.some(r => r.id === deferred.id)) fs.rmSync(path.join(this.store.mediaDir(threadId), 'reviews', deferred.id), {recursive:true, force:true});
+      throw error;
+    }
     this.cli(st, { kind: 'stay' });
     this.markDirty(st);
     this.kickQueue(st);
@@ -131,16 +141,6 @@ export const reviewsPart = {
     };
   },
 
-  // A coordinator decision accepted a message already on its way to the
-  // agent. Save the review's answer without sending a second message.
-  recordReviewReply(this: Runner, threadId: string, reviewId: string, reply: ReviewDraft): void {
-    const st = this.mustGet(threadId);
-    const review = this.mustReview(st, reviewId);
-    if (review.status !== 'pending') return;
-    const draft = reviewDraft(review, reply, true);
-    this.persistReview(st, { ...review, draft, response: draft, status: 'answered', revision: review.revision + 1, updatedAt: this.isoNow() });
-  },
-
   cancelReview(this: Runner, threadId: string, reviewId: string, revision: number): {review: DesignReview} {
     const st = this.mustGet(threadId);
     this.checkAccepting();
@@ -160,7 +160,7 @@ export const reviewsPart = {
   supersedeReviews(this: Runner, st: ThreadState, text: string, opts: SendOptions): void {
     if (!fromMike(text, opts)) return;
     for (const review of st.rec.reviews ?? []) {
-      if (review.status !== 'pending' || this.coordinators?.keepsDesignReview(st.rec.id, review.id)) continue;
+      if (review.status !== 'pending' || review.options.some(o => o.question)) continue;
       this.persistReview(st, {...review, status: 'superseded', revision: review.revision + 1, updatedAt: this.isoNow()});
     }
   },
@@ -275,11 +275,12 @@ export const reviewsPart = {
     if (!Number.isSafeInteger(revision) || review.revision !== revision) throw new RpcError(ErrorCode.badParams, 'This review changed. Reload it before saving or sending your answer.');
   },
 
-  persistReview(this: Runner, st: ThreadState, review: DesignReview, queue = st.rec.queue, wake = false): void {
+  persistReview(this: Runner, st: ThreadState, review: DesignReview, queue = st.rec.queue, wake = false, deferred?: DesignReview): void {
     const previous = st.rec.reviews ?? [];
     const reviews = previous.some(r => r.id === review.id)
       ? previous.map(r => r.id === review.id ? review : r)
       : [...previous, review];
+    if (deferred) reviews.push(deferred);
     const next = {...st.rec, reviews, queue};
     // Mike's answer brings it back from a snooze or the archive (place.ts).
     if (wake) parkRecord(next, {kind: 'reviewAnswered'}, this.clock.now());
@@ -294,6 +295,7 @@ export const reviewsPart = {
     // Preserve the record object used by any in-flight deliver() callback.
     Object.assign(st.rec, next);
     this.emit(st, {type: 'review.updated', review});
+    if (deferred) this.emit(st, {type: 'review.updated', review: deferred});
   },
 
   recoverReviews(this: Runner, st: ThreadState): void {
@@ -371,4 +373,63 @@ function withSavedImages(review: DesignReview, raw: ReviewDraft): ReviewDraft {
   const images = !('images' in raw) && review.draft.images?.length ? {images: review.draft.images} : {};
   const marks = !('marks' in raw) && review.draft.marks?.length ? {marks: review.draft.marks} : {};
   return 'images' in images || 'marks' in marks ? {...raw, ...images, ...marks} : raw;
+}
+
+// A follow-up needs its own id for delivery deduplication, and its own
+// media directory so a move or recovery can verify each picture as usual.
+function createDeferredReview(review: DesignReview, later: string[], media: string, now: string): DesignReview {
+  const id = crypto.randomUUID();
+  const dir = path.join(media, 'reviews', id);
+  const original = path.join(media, 'reviews', review.id);
+  const copies = new Map<string, string>();
+  function copyAsset(ref: ImageRef): ImageRef {
+    const saved = copies.get(ref.path);
+    if (saved) return { ...ref, path: saved };
+    if (!fs.lstatSync(original).isDirectory() || !fs.lstatSync(ref.path).isFile()) throw new Error('Missing review picture.');
+    const parent = path.dirname(ref.path);
+    if (parent !== original) {
+      // HTML pages each have a private folder of relative assets.
+      if (path.dirname(parent) !== original || !fs.lstatSync(parent).isDirectory() || ref.mediaType !== 'text/html')
+        throw new Error('Invalid review folder.');
+      const folder = path.join(dir, path.basename(parent));
+      fs.cpSync(parent, folder, {
+        recursive: true,
+        mode: fs.constants.COPYFILE_FICLONE,
+        filter: (file) => !fs.lstatSync(file).isSymbolicLink(),
+      });
+      return { ...ref, path: path.join(folder, path.basename(ref.path)) };
+    }
+    const dest = path.join(dir, path.basename(ref.path));
+    fs.copyFileSync(ref.path, dest, fs.constants.COPYFILE_FICLONE | fs.constants.COPYFILE_EXCL);
+    copies.set(ref.path, dest);
+    return { ...ref, path: dest };
+  }
+  fs.mkdirSync(dir);
+  try {
+    const options = review.options
+      .filter((o) => o.question && later.includes(o.question))
+      .map((o) => ({
+        ...o,
+        image: copyAsset(o.image),
+        ...(o.shots
+          ? {
+              shots: o.shots.map((s) => ({ ...s, image: copyAsset(s.image), ...(s.media ? { media: copyAsset(s.media) } : {}) })),
+            }
+          : {}),
+      }));
+    return {
+      id,
+      title: review.title,
+      note: review.note,
+      options,
+      draft: { notes: {} },
+      createdAt: now,
+      updatedAt: now,
+      revision: 0,
+      status: 'pending',
+    };
+  } catch (error) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
 }

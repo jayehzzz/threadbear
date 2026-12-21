@@ -235,6 +235,9 @@ mod elsewhere {
         pub fn loads(&self) -> u32 {
             0
         }
+        pub fn reaches_this_mac(&self) -> bool {
+            false
+        }
         pub fn title(&self) -> String {
             String::new()
         }

@@ -3,6 +3,7 @@
 // final option leaves no card.
 import fs from 'node:fs';
 import path from 'node:path';
+import { rewritePictureMarkers } from './pictures.ts';
 import { expandHome } from './config.ts';
 import { readAudioInfo, readImageInfo, readVideoInfo } from './media.ts';
 import type { AgentMark, DesignReview, ImageRef, MarkBox, ReviewDraft, ReviewUserMark } from './protocol.ts';
@@ -16,25 +17,25 @@ import { ErrorCode, RpcError } from './protocol.ts';
 // place of a still, as agents had to hand Mike stills of clips that only
 // made sense moving (6 Nov 2026). A sound (MP3, M4A, AAC, WAV) plays too, as
 // Mike wanted to compare music beds (24 Nov 2026).
-export type ReviewShotKind = 'image' | 'video' | 'audio' | 'page';
+type ReviewShotKind = 'image' | 'video' | 'audio' | 'page';
 // marks: the agent's marks on the picture; an
 // option's own belong to its path shot.
-export type ReviewShotInput = { path: string; title?: string; note?: string; kind?: ReviewShotKind; marks?: AgentMark[] };
-export type ReviewInput = { title: string; note?: string; recommended?: string; options: { id: string; title: string; path?: string; shots?: ReviewShotInput[]; url?: string; note?: string; reference?: boolean; marks?: AgentMark[] }[] };
+type ReviewShotInput = { path: string; title?: string; note?: string; kind?: ReviewShotKind; marks?: AgentMark[] };
+export type ReviewInput = { title: string; note?: string; recommended?: string; options: { id: string; title: string; question?: string; suggested?: boolean; path?: string; shots?: ReviewShotInput[]; url?: string; note?: string; reference?: boolean; marks?: AgentMark[] }[] };
 // What createReview copies: every source file, first shot first.
-export type ReviewOptionSource = { id: string; title: string; note?: string; reference?: boolean; url?: string; shots: ReviewShotInput[] };
-export const maxReviewShots = 8;
+export type ReviewOptionSource = { id: string; title: string; question?: string; suggested?: boolean; note?: string; reference?: boolean; url?: string; shots: ReviewShotInput[] };
+const maxReviewShots = 8;
 /** A shot's own note: a few lines under it, shorter than an option's. */
-export const maxShotNote = 1000;
-export const maxReviewImages = 40;
+const maxShotNote = 1000;
+const maxReviewImages = 40;
 const maxImageBytes = 25 * 1024 * 1024;
 /** As the desktop's DecodeLimits::DEFAULT.source_pixels. */
-export const maxImagePixels = 64 * 1024 * 1024;
+const maxImagePixels = 64 * 1024 * 1024;
 const maxVideoBytes = 200 * 1024 * 1024;
 const maxAudioBytes = 100 * 1024 * 1024;
 const maxPageBytes = 10 * 1024 * 1024;
 // All of a review's videos, sounds and pages together, as each is copied in.
-export const maxReviewMediaBytes = 500 * 1024 * 1024;
+const maxReviewMediaBytes = 500 * 1024 * 1024;
 
 function bad(message: string): never {
   throw new RpcError(ErrorCode.badParams, message);
@@ -87,11 +88,11 @@ function shotFile(raw: unknown, cwd: string): { path: string; kind: ReviewShotKi
 // Mike, 22 Nov 2026, asked for the agent's "little helpful arrows pointing
 // out things visually" on the review's pictures, and tools to circle,
 // highlight or pin a part himself, each a chip in his reply.
-export const maxShotMarks = 6;
-export const maxReviewMarks = 30;
-export const maxMarkNote = 80;
+const maxShotMarks = 6;
+const maxReviewMarks = 30;
+const maxMarkNote = 80;
 export const maxDraftMarks = 20;
-export const maxMarkPoints = 400;
+const maxMarkPoints = 400;
 const MARK_KINDS: readonly string[] = ['circle', 'underline', 'highlight', 'arrow'];
 const MARK_INKS: readonly string[] = ['yellow', 'green', 'rose'];
 const USER_MARK_KINDS: readonly string[] = ['circle', 'highlight', 'pin'];
@@ -177,7 +178,10 @@ export function reviewInput(raw: unknown, cwd: string): { title: string; note?: 
     if (!shots.length) bad(`Option ${id} needs an image, video, sound or page: a path or shots.`);
     if (shots.length > maxReviewShots) bad(`Option ${id} has ${shots.length} images; at most ${maxReviewShots}.`);
     images += shots.length;
-    return { id, title, shots, ...(note ? { note } : {}), ...(o.reference === true ? { reference: true } : {}), ...(url ? { url } : {}) };
+    const question = text(o.question, 'question', 60, o.question !== undefined);
+    if (question && /[\r\n]/.test(question)) bad('Use a single line for a question name.');
+    if (o.suggested !== undefined && (typeof o.suggested !== 'boolean' || (o.suggested && (!question || o.reference)))) bad('Suggest a pickable option with a question.');
+    return { id, title, ...(question ? {question} : {}), ...(o.suggested ? {suggested:true} : {}), shots, ...(note ? { note } : {}), ...(o.reference === true ? { reference: true } : {}), ...(url ? { url } : {}) };
   });
   if (images > maxReviewImages) bad(`A review can have at most ${maxReviewImages} images in all; this has ${images}.`);
   if (marks > maxReviewMarks) bad(`A review can have at most ${maxReviewMarks} marks in all; this has ${marks}. Mark only what needs pointing out.`);
@@ -186,6 +190,15 @@ export function reviewInput(raw: unknown, cwd: string): { title: string; note?: 
   // does (Mike, 7 Nov: agents wrote "I'd pick C" in the middle of the note,
   // where it was hard to find).
   const recommended = text(p.recommended, 'recommended', 200) || undefined;
+  if (options.some(o => o.question)) {
+    if (recommended) bad('Use suggested on one option per question instead of recommended.');
+    for (const question of new Set(options.map(o => o.question))) {
+      if (!question) bad('Every option needs a question name in a tabbed review.');
+      const group = options.filter(o => o.question === question);
+      if (!group.some(o => !o.reference)) bad('Each question needs a pickable option.');
+      if (group.filter(o => o.suggested).length > 1) bad('Suggest at most one option per question.');
+    }
+  }
   if (recommended) {
     const option = options.find(o => o.id === recommended);
     if (!option) bad(`recommended must be one of the option ids: ${recommended}`);
@@ -327,6 +340,8 @@ export function fitReview(raw: unknown, media: MovedMedia, recovering = false): 
     const o = { ...(raw as Record<string, any>) };
     if (typeof o.id !== 'string') return [];
     set(o, 'title', 200);
+    set(o, 'question', 60);
+    if (!o.question || o.suggested !== true || o.reference) delete o.suggested;
     set(o, 'note', 4000);
     set(o, 'url', 2000);
     if (typeof o.note === 'string' && !recovering) o.note = webLinksOnly(o.note);
@@ -406,6 +421,11 @@ export function fitReview(raw: unknown, media: MovedMedia, recovering = false): 
     // Picks of options that didn't come go with them.
     if (Array.isArray(draft.pickedIds)) draft.pickedIds = draft.pickedIds.filter((id: unknown) => typeof id === 'string' && ids.has(id));
     if (draft.pickedId !== undefined && !ids.has(draft.pickedId)) delete draft.pickedId;
+    for (const key of ['noneFor', 'later']) {
+      const names = draft[key];
+      if (Array.isArray(names)) draft[key] = names.slice(0,12).filter(q => typeof q === 'string' && r.options.some((o: ReviewOptionSource) => o.question === q));
+      else delete draft[key];
+    }
     r[key] = draft;
   }
   return r as DesignReview;
@@ -449,6 +469,20 @@ export function reviewDraft(review: DesignReview, raw: unknown, answer = false):
   const picks = review.options.filter(o => wanted.has(o.id)).map(o => o.id);
   const none = d.none === true;
   if (none && picks.length) bad('Pick options or none of them, not both.');
+  const questions = listReviewQuestions(review);
+  const listActions = (value: unknown): string[] => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.length > questions.length || value.some(q => !questions.includes(q))) return bad('Unknown review question.');
+    return questions.filter(q => value.includes(q));
+  };
+  const noneFor = listActions(d.noneFor);
+  const later = listActions(d.later);
+  for (const q of questions) {
+    const choices = review.options.filter(o => o.question === q && wanted.has(o.id)).length + Number(noneFor.includes(q)) + Number(later.includes(q)) + Number(none);
+    if (choices > 1) bad(`Choose only one answer for ${q}.`);
+    if (answer && !choices) bad(`Choose an option for ${q} or decide later on desktop.`);
+  }
+  if (answer && later.length && later.length === questions.length) bad('Answer at least one question before sending.');
   // Avoid prototype setters for option IDs such as __proto__.
   const notes: Record<string, string> = Object.create(null);
   for (const [id, value] of Object.entries(d.notes)) {
@@ -460,8 +494,10 @@ export function reviewDraft(review: DesignReview, raw: unknown, answer = false):
   const reply = text(d.reply, 'reply', 8000);
   const images = replyImages(d.images);
   const marks = userMarks(review, d.marks);
-  if (answer && !picks.length && !none && !reply && !images.length && !marks.length && !Object.keys(notes).length) bad('Pick an option or write a reply.');
+  if (answer && !picks.length && !noneFor.length && !none && !reply && !images.length && !marks.length && !Object.keys(notes).length) bad('Pick an option or write a reply.');
   return {
+    ...(noneFor.length ? {noneFor} : {}),
+    ...(later.length ? {later} : {}),
     // pickedIds only for more than one, so a single pick saves as it always did.
     ...(picks.length ? { pickedId: picks[0] } : {}),
     ...(picks.length > 1 ? { pickedIds: picks } : {}),
@@ -536,7 +572,7 @@ function fitUserMarks(review: DesignReview, raw: unknown): ReviewUserMark[] {
 
 // The reply's pictures as sent: their shape only. Where they may come from,
 // and copying them in with the review, is the runner's (runner/reviews.ts).
-export const maxReplyImages = 20;
+const maxReplyImages = 20;
 function replyImages(raw: unknown): ImageRef[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) return bad('images must be a list of pictures.');
@@ -559,7 +595,7 @@ export function keepPictureMarkers(text: string, keep: boolean[]): string {
   const numbers: (number | undefined)[] = [];
   let next = 0;
   for (const k of keep) numbers.push(k ? ++next : undefined);
-  return text.replace(/\[Picture (\d{1,3})\]/g, (marker, n) => {
+  return rewritePictureMarkers(text, (marker, n) => {
     const i = Number(n) - 1;
     if (i < 0 || i >= keep.length) return marker;
     return numbers[i] ? `[Picture ${numbers[i]}]` : `[Picture ${n} unavailable]`;
@@ -568,6 +604,7 @@ export function keepPictureMarkers(text: string, keep: boolean[]): string {
 
 export function sameDraft(a: ReviewDraft | undefined, b: ReviewDraft): boolean {
   if (!a || a.pickedId !== b.pickedId || (a.pickedIds ?? []).join('\n') !== (b.pickedIds ?? []).join('\n')) return false;
+  for (const key of ['noneFor','later'] as const) if (JSON.stringify(a[key] ?? []) !== JSON.stringify(b[key] ?? [])) return false;
   if ((a.reply ?? '') !== (b.reply ?? '') || !!a.none !== !!b.none) return false;
   if ((a.images ?? []).map(i => i.path).join('\n') !== (b.images ?? []).map(i => i.path).join('\n')) return false;
   const marks = (d: ReviewDraft) => JSON.stringify((d.marks ?? []).map(m => [m.n, m.kind, m.optionId, m.shot, m.box, m.path ?? [], m.image?.path ?? '']));
@@ -580,6 +617,10 @@ export function sameDraft(a: ReviewDraft | undefined, b: ReviewDraft): boolean {
 // look for to leave the line out (ReviewAnswer), so change them with it.
 export const PASSED_OVER_TAIL = "Don't offer one of these later (a next step, a follow-up) as if it were new: say it's one they passed over.";
 
+function listReviewQuestions(review: DesignReview): string[] {
+  return [...new Set(review.options.flatMap(o => o.question ? [o.question] : []))];
+}
+
 // What the agent reads. "Picked A." with one, "Picked A + D." with more, as
 // the window's Send button says. The Mac and the phone read it back
 // (ReviewAnswer) for Mike's bubble, so change them with it.
@@ -591,12 +632,18 @@ export const PASSED_OVER_TAIL = "Don't offer one of these later (a next step, a 
 export function reviewReply(review: DesignReview, draft: ReviewDraft): string {
   const lines = [`Review: ${review.title} (${review.id})`];
   const picks = draft.pickedIds ?? (draft.pickedId ? [draft.pickedId] : []);
-  if (picks.length) lines.push(`Picked ${picks.join(' + ')}. ${picks.map(id => review.options.find(o => o.id === id)!.title).join(' + ')}.`);
+  if (picks.length) lines.push(`Picked ${picks.join(' + ')}. ${picks.map(id => {
+    const o = review.options.find(o => o.id === id)!;
+    return o.question ? `${o.question} · ${o.title}` : o.title;
+  }).join(' + ')}.`);
+  for (const q of draft.noneFor ?? []) lines.push(`${q}: None of these.`);
+  for (const q of draft.later ?? []) lines.push(`${q}: Still open. Leave this decision to the user.`);
   if (draft.none) lines.push('Picked none of them.');
   if (draft.reply) lines.push(draft.reply);
   if (draft.marks?.length) lines.push(draft.marks.map(m => markLine(review, m)).join('\n'));
   for (const o of review.options) if (Object.hasOwn(draft.notes, o.id) && draft.notes[o.id]) lines.push(`Notes on ${o.id} (${o.title}): ${draft.notes[o.id]}`);
-  const passed = picks.length ? review.options.filter(o => !o.reference && !picks.includes(o.id)) : [];
+  const passed = review.options.filter(o => !o.reference && !picks.includes(o.id) &&
+    (o.question ? !draft.later?.includes(o.question) && (draft.none || draft.noneFor?.includes(o.question) || review.options.some(p => p.question === o.question && picks.includes(p.id))) : picks.length > 0));
   if (passed.length) lines.push(`Passed over: ${passed.map(o => `${o.id}. ${o.title}`).join('; ')}. ${PASSED_OVER_TAIL}`);
   return lines.join('\n\n');
 }
@@ -604,7 +651,7 @@ export function reviewReply(review: DesignReview, draft: ReviewDraft): string {
 // One of Mike's marks for the agent, after his reply: `[Mark 1] circle on A.
 // <title>, picture 2 (<shot title>), across 36-50% and down 83-92% of it.`
 // A pin's box is one spot: "across 40% and down 83%".
-export function markLine(review: DesignReview, m: ReviewUserMark): string {
+function markLine(review: DesignReview, m: ReviewUserMark): string {
   const option = review.options.find(o => o.id === m.optionId);
   const shot = option ? shotsOf(option)[m.shot] : undefined;
   const span = (a: number, b: number) => {

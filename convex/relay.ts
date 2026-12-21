@@ -19,7 +19,7 @@ import { docBytes, isThreadId, mayTouch, ownThreadOnly } from './runnerAccess';
 import { queued, request as requestMachine } from './machines';
 import { requestStateFrom } from './requestStates';
 import { steppingFor } from './stepping';
-import { messageButton, usagePool } from './schema';
+import { messageButton, noteCard, usagePool } from './schema';
 import { deleteIfUnused, MAX_COMMAND_FILES, MAX_RUNNER_UPLOAD_BYTES, storageInUse } from './sync';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -54,11 +54,14 @@ const relayRow = v.object({
   // Why the runner sent its own message (API 98), so another Mac heads its
   // note as that runner's own Mac does.
   wakeReason: v.optional(v.string()),
+  // What a note's pill shows (API 149). The desktop reads it from the
+  // words itself; passed on whole for any other reader.
+  noteCard: v.optional(noteCard),
   at: v.string(),
 });
 
 type Button = { id: string; title: string; kind: 'start' | 'send'; target?: string; pressedThreadId?: string; failed?: string };
-type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; at: string };
+type Row = { seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: boolean; plan?: boolean; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: { kind: string; description: string }[]; buttons?: Button[]; pictures?: number; answers?: { action: string; answer: string }[]; wakeReason?: string; noteCard?: Doc<'messages'>['noteCard']; at: string };
 function toRow(m: Row): Row {
   return {
     seq: m.seq,
@@ -78,6 +81,7 @@ function toRow(m: Row): Row {
     ...(m.role === 'user' && Number.isSafeInteger(m.pictures) && m.pictures! >= 1 && m.pictures! <= 999 ? { pictures: m.pictures } : {}),
     ...(m.role === 'user' && m.answers?.length ? { answers: m.answers } : {}),
     ...(m.role === 'user' && m.origin === 'runner' && m.wakeReason ? { wakeReason: m.wakeReason } : {}),
+    ...(m.role === 'note' && m.noteCard ? { noteCard: m.noteCard } : {}),
     at: m.at,
   };
 }
@@ -258,7 +262,7 @@ export const remoteThread = query({
 // The modes a new thread can start on (runner/src/protocol.ts, PERMISSION_MODES).
 const PERMISSION_MODES = ['full', 'ask', 'auto', 'plan'] as const;
 // The effort levels a thread update may set (runner/src/protocol.ts, EFFORT_LEVELS).
-const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 // press and slashCommands (API 68): a reply button and the slash command
 // list, as the phone sends them (phone.ts press, slashCommands).
 // designReviews and respondReview (API 131): design reviews on another runner
@@ -280,13 +284,7 @@ type Kind = (typeof KINDS)[number];
 // this Mac's Claude logins (docs/protocol/settings.md, "This Mac's logins
 // on another runner"): that runner's public sealing key, then each login
 // sealed to it. Only ciphertext is held, and only until it's finished.
-// screen.set and screen.token (API 132) are the Runners panel's Screen
-// switch and its open button for another runner (experiment runnerScreens,
-// docs/protocol/runners.md "A runner's screen"): a switch, and the caller's
-// public sealing key, which the screen's password comes back sealed to.
-export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share', 'screen.set', 'screen.token']);
-// A raw X25519 public key in base64: 32 bytes.
-const SEAL_KEY = /^[A-Za-z0-9+/]{43}=$/;
+export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share']);
 // A logins.share's shape: an email and a sealed box (base64) each.
 const SHARED_LOGINS_MAX = 20;
 const SHARED_BOX_MAX = 2800;
@@ -342,6 +340,18 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         }
         if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
       }
+      // A note from the main Mac's own tools (origin "runner", API 138): that
+      // runner takes it as its own note, with why it woke the thread, not as
+      // Mike's words. Never with answers to a card.
+      if (a.by === 'runner') {
+        out = { text: a.text, by: 'runner' };
+        if (typeof a.wakeReason === 'string' && a.wakeReason) out.wakeReason = a.wakeReason.slice(0, 200);
+        if (a.ceiling !== undefined) {
+          if (!PERMISSION_MODES.includes(a.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+          out.ceiling = a.ceiling;
+        }
+        if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      }
       break;
     case 'respond':
       if (!str(a.approvalId) || !['allow', 'allowAlways', 'deny', 'answered'].includes(String(a.decision))) throw bad('a respond needs approvalId and decision');
@@ -382,9 +392,14 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       if (Object.keys(out).length !== 1) throw bad('an update changes one thing');
       // How it went, with an archive (API 42), as phone:update takes it.
       if (out.archive === true && ['worked', 'didntWork', 'notNeeded'].includes(String(a.verdict))) out.verdict = a.verdict;
+      // And Quiet inbox's "Should've shown me" with an unarchive (API 156).
+      if (out.unarchive === true && a.verdict === 'shouldHaveShown') out.verdict = a.verdict;
       // An agent on the main Mac archived it (its threadbear tools), so that
       // runner says "archived by an agent", not by Mike.
       if (a.by === 'agent') out.by = 'agent';
+      // Why, for the note an archive or unarchive leaves there: which thread
+      // did it and its reason (update_thread, 19 Dec 2026).
+      if ((out.archive === true || out.unarchive === true) && typeof a.why === 'string' && a.why.trim()) out.why = a.why.trim().slice(0, 300);
       break;
     case 'create':
       // Pictures alone will do (API 63), as a new thread from this Mac's own composer.
@@ -403,6 +418,21 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         if (a.plan !== true || a.permissionMode !== 'ask') throw bad('plan: true goes with permissionMode "ask"');
         out.plan = true;
       }
+      // An agent's thread on the main Mac asked for it, not Mike (API 136):
+      // `starter` is that thread, so that runner records the new one as
+      // started by a thread. One that names nobody is refused: it would
+      // start as his own.
+      if (a.by === 'agent') {
+        if (typeof a.starter !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(a.starter)) throw bad("an agent's new thread names the thread that asked for it");
+        out.by = 'agent';
+        out.starter = a.starter;
+        // Its replies come back to that thread (API 138, the main Mac's
+        // far-reports): that runner puts it away once it's finished.
+        if (a.passedBack === true) out.passedBack = true;
+      }
+      // The thread on the main Mac that asked for it is held back by outside
+      // content (API 135): that runner starts this one held back too.
+      if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
       break;
     case 'interrupt':
       out = a.by === 'agent' ? { by: 'agent' } : {};
@@ -428,14 +458,6 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         out = { method: a.method, params: { accountId: p.accountId } };
       } else if (a.method === 'logins.sealKey') {
         out = { method: a.method, params: {} };
-      } else if (a.method === 'screen.set') {
-        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
-        if (typeof p.on !== 'boolean') throw bad('screen.set needs on: true or false');
-        out = { method: a.method, params: { on: p.on } };
-      } else if (a.method === 'screen.token') {
-        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
-        if (typeof p.key !== 'string' || !SEAL_KEY.test(p.key)) throw bad('screen.token needs a raw X25519 key in base64');
-        out = { method: a.method, params: { key: p.key } };
       } else if (a.method === 'logins.share') {
         const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
         if (!Array.isArray(p.logins) || p.logins.length > SHARED_LOGINS_MAX) throw bad(`logins.share takes a list of at most ${SHARED_LOGINS_MAX} logins`);
@@ -763,6 +785,10 @@ const requestFields = {
   effort: v.optional(v.string()),
   permissionMode: v.optional(v.string()),
   why: v.optional(v.string()),
+  // What holds the asking thread back, if outside content does (API 135,
+  // runner/src/runner/outside.ts): said by its runner, and the thread the
+  // main Mac starts for it starts held back too.
+  outside: v.optional(v.string()),
 };
 
 const requestOut = v.object({
@@ -801,6 +827,7 @@ export const fileRequest = mutation({
     for (const f of ['title', 'cwd', 'model', 'effort', 'permissionMode', 'why'] as const) {
       if (request[f] !== undefined && docBytes(request[f]) > REQUEST_FIELD_MAX) throw bad(`${f} is too long`);
     }
+    if (request.outside !== undefined && (!request.outside || request.outside.length > 40)) throw bad('outside is a short source name');
     if (!target.trim() || docBytes(target) > 128) throw bad('name the runner to start it on');
     if (!isThreadId(threadId)) throw bad("that isn't a thread id");
     // Asked from one of its own threads, so the card and its answer are its own.

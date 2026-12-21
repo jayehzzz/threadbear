@@ -8,7 +8,7 @@
 //   projects/<id>/GOALS.md, STATE.md,
 //   projects/<id>/NOTES.md              Tier 2 (mirrored from projects.json; cleared when empty)
 //   projects/<id>/CREW.md               Tier 1 (project worker rules for all threads & helpers)
-//   projects/<id>/COORDINATOR.md        Tier 1 (coordinator-private rules; NEVER shown to workers)
+//   projects/<id>/COORDINATOR.md        Tier 1 (kept from project coordinators, removed 16 Dec 2026: still protected, given to no session)
 //   projects/<id>/MEMORY.md, topics/*   Tier 2 (vault-owned learned decisions & gotchas; never clobbered by projects.json)
 //   repos/<folder>/MEMORY.md, topics/*  Tier 2 (personal per-repo memory across all providers)
 //
@@ -44,39 +44,119 @@ const REPO = '~(?:-[A-Za-z0-9-]*)?';
 // A new global rule topic's name (propose_rule): a lowercase slug, so no two
 // differ only in case (a Mac's disk would take them for one file, Neon,
 // 1 Dec 2026). One approved before keeps the name it has.
-export const RULE_TOPIC_SLUG = /^[a-z0-9][a-z0-9_-]{0,59}$/;
+const RULE_TOPIC_SLUG = /^[a-z0-9][a-z0-9_-]{0,59}$/;
 
-export const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|global/rules/${NAME}|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
-export const VAULT_TIER2_TOPIC_PATH = new RegExp(`^(?:global/topics/${NAME}|projects/${PROJ}/topics/${NAME}|repos/${REPO}/topics/${NAME})$`);
-export const VAULT_TIER2_PATH = new RegExp(
+const VAULT_TIER1_PATH = new RegExp(`^(?:global/RULES\\.md|global/rules/${NAME}|projects/${PROJ}/(?:CREW|COORDINATOR)\\.md)$`);
+const VAULT_TIER2_TOPIC_PATH = new RegExp(`^(?:global/topics/${NAME}|projects/${PROJ}/topics/${NAME}|repos/${REPO}/topics/${NAME})$`);
+const VAULT_TIER2_PATH = new RegExp(
   `^(?:global/MEMORY\\.md|global/topics/${NAME}|projects/${PROJ}/(?:GOALS|STATE|NOTES|MEMORY)\\.md|projects/${PROJ}/topics/${NAME}|repos/${REPO}/MEMORY\\.md|repos/${REPO}/topics/${NAME})$`,
 );
-export const VAULT_PATH = new RegExp(`^(?:${VAULT_TIER1_PATH.source.slice(1, -1)}|${VAULT_TIER2_PATH.source.slice(1, -1)})$`);
-export const MAX_VAULT_PATH = 220;
+const VAULT_PATH = new RegExp(`^(?:${VAULT_TIER1_PATH.source.slice(1, -1)}|${VAULT_TIER2_PATH.source.slice(1, -1)})$`);
+const MAX_VAULT_PATH = 220;
 // The global rules (RULES.md and rule topics) are written out as files CLIs
 // load (vault-rules.ts), with a first line added: room is kept for it under
 // what readers take.
 const GLOBAL_RULES_PATH = /^global\/(?:RULES\.md|rules\/[^/]+)$/;
 export const MAX_RULES_BODY = MAX_MEMORY_FILE - 1024;
-export function isGlobalRulesPath(rel: string): boolean {
+function isGlobalRulesPath(rel: string): boolean {
   return GLOBAL_RULES_PATH.test(rel);
 }
 const PROPOSAL_ID_RE = /^[0-9a-f]{12}-[A-Za-z0-9._-]+\.md$/;
 // An append proposal's id (propose_rule's): a whole-file one's, then this.
 const APPEND_SUFFIX = '.append';
 const APPEND_CONTEXT = 'threadbear-memory-vault-append-v1\n';
+// Why a line can't be replaced from a proposal (replaceLines' 'stale').
+const REPLACE_REFUSED = "Each line to replace must be in the file exactly once, as it is there, and the new rule not there already. A line that's there twice is changed by editing the rules file itself, which becomes a proposal in Librarian > Memory.";
+const REPLACE_STALE = 'A rule it replaces has changed, gone, is there twice or has lines under it since it was proposed, or its new rule is there already, so nothing was changed. Dismiss it; it can be proposed again.';
+// What a rule's line can't hold, as his card shows him the line and he
+// approves what he read: a line break or control character, or one that
+// draws as nothing or reorders what's beside it. That's every format
+// character (zero-width ones, bidi marks, the soft hyphen, the tag block a
+// model reads as hidden ASCII), variation selectors and the blank fillers,
+// and private-use and unassigned ones, which draw as anything or nothing.
+// Also a mark drawn over the letter before it (a combining stroke makes a
+// line look struck through), and three marks stacked, which spill out of
+// its block over the lines beside it.
+const NOT_IN_A_RULE = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\u{e0100}-\u{e01ef}\u0334-\u0338\u20d2\u20d3\u20d8-\u20da\u20e5\u20e6\u20ea\u20eb\u1cd4\u1ce2-\u1ce8\u{10a39}\u{16af0}-\u{16af4}\u{1bc9e}\u{1d167}-\u{1d169}]|\p{M}{3,}/u;
+// A line that changes how the lines round it read, so never one a card
+// swaps or takes out by itself (the card shows that line alone): a heading,
+// a code fence, a rule across the page, or either end of a comment.
+// Looked for after any list or quote markers (`- \`\`\`` opens a fence
+// too), and a line ending in a colon introduces the ones after it.
+const SHAPES_OTHERS = /^(?:#{1,6}(?:\s|$)|```|~~~|[-*_=\s]+$)|<!--|-->|:\s*$/;
+const shapesOthers = (line: string): boolean => SHAPES_OTHERS.test(line.trim().replace(/^(?:(?:[-*+]|\d+[.)]|>)\s+)+/, ''));
+// A line other lines hang off, or that hangs off another: an item with
+// items or wrapped words under it, or a plain line run on from the one
+// above. A card shows the one line, so only one that stands alone is its to change.
+const LIST_ITEM = /^[ \t]*(?:[-*+]|\d+[.)])\s/;
+const HEADING = /^[ \t]*#{1,6}(?:\s|$)/;
+// How far in a line starts, a tab as four spaces.
+const indentOf = (l: string): number => /^[ \t]*/.exec(l)![0].replace(/\t/g, '    ').length;
+function standsAlone(all: string[], i: number, skip: number): boolean {
+  const indent = indentOf;
+  const line = all[i]!;
+  const next = all[i + 1];
+  if (next !== undefined && next.trim() && !HEADING.test(next) && !(LIST_ITEM.test(next) && indent(next) <= indent(line))) return false;
+  // Past blank lines too: words set further in still belong to it.
+  const below = all.slice(i + 1).find((l) => l.trim());
+  if (below !== undefined && indent(below) > indent(line)) return false;
+  if (LIST_ITEM.test(line)) return true;
+  // A plain line with a list straight under it introduces the list.
+  if (next !== undefined && LIST_ITEM.test(next)) return false;
+  const prev = i > skip ? all[i - 1] : undefined;
+  return prev === undefined || !prev.trim() || HEADING.test(prev);
+}
+// Whether taking line `i` out (with the other lines in `out`) leaves the
+// line that introduced it with none of its own: an item's last item under
+// it, or the first line after one ending in a colon. That line would then
+// read as speaking for whatever comes next ("Never do these:" over a rule
+// to always do), which a card showing the one line can't say.
+function leavesIntroBare(all: string[], i: number, skip: number, out: Set<number>): boolean {
+  const kept = (j: number) => !out.has(j) && all[j]!.trim() !== '';
+  let up = i - 1;
+  while (up >= skip && !kept(up)) up--;
+  if (up < skip) return false;
+  let down = i + 1;
+  while (down < all.length && !kept(down)) down++;
+  const above = all[up]!;
+  const below = down < all.length ? all[down]! : undefined;
+  const d = indentOf(all[i]!);
+  const gap = (a: number, b: number) => all.slice(a + 1, b).some((l, k) => !out.has(a + 1 + k) && !l.trim());
+  // A plain line straight over a list introduces it (not the wrapped words of the item before, set further in), as a line ending in a colon or the item it's under does.
+  const intro = indentOf(above) < d || /:\s*$/.test(above) || (!LIST_ITEM.test(above) && !HEADING.test(above) && indentOf(above) <= d && !gap(up, i));
+  if (!intro) return false;
+  const own = below !== undefined && !HEADING.test(below) && (indentOf(below) > indentOf(above) || (!LIST_ITEM.test(above) && LIST_ITEM.test(below) && !gap(i, down)));
+  return !own;
+}
+const TIED_REFUSED = "A line to replace has lines that go with it (items or wrapped words under it, it runs on from the line above, it is the last line under the one that introduces it, or the lines to replace aren't together under one parent), which a card showing those lines alone can't say. That is an edit to the rules file itself, which becomes a proposal in Librarian > Memory.";
+const SHAPE_REFUSED = "A heading, a code fence, a line across the page, either end of a comment or a line ending in a colon changes how the lines round it read, so it isn't replaced, taken out or put in another line's place from a card. That is an edit to the rules file itself, which becomes a proposal in Librarian > Memory.";
+// Why such a line is refused, naming the first character it can't hold.
+function hiddenReason(line: string, replaced: boolean): string {
+  const c = NOT_IN_A_RULE.exec(line)?.[0].codePointAt(0) ?? 0;
+  const which = `U+${c.toString(16).toUpperCase().padStart(4, '0')} here: an invisible mark, or an emoji's joiner or style selector`;
+  if (replaced) return `The line to replace holds a hidden or control character (${which}), which a card can't show the user. That line is changed by editing the rules file itself, which becomes a proposal in Librarian > Memory.`;
+  return `A rule can't hold a hidden or control character (${which}), as the user approves what they can see. Write it without.`;
+}
 
 /**
- * A rule proposal that only ever adds lines (propose_rule's): its file and
- * the exact lines, signed with the runner's token (MemoryVault.proposeLines).
- * Approving it puts those lines on the end of the file as it is then,
- * leaving out any already in it, and can never take anything out. `waiting`
- * is the lines not in the file now: none, and approving it changes nothing.
+ * A rule proposal for one change to a Tier-1 file (propose_rule's): its file
+ * and the exact lines, signed with the runner's token (MemoryVault
+ * .proposeLines). With no `replaces` it only ever adds: approving it puts
+ * its lines on the end of the file as it is then, leaving out any already
+ * in it, and can never take anything out (`waiting`: the lines not in the
+ * file now). With `replaces`, existing lines (also signed), approving it
+ * puts its lines where the first of those is and takes them out, or with
+ * no lines only takes them out, and only while each is in the file exactly
+ * once and none of its lines is there already (replaceLines): nothing else
+ * in the file changes. `pending`: it would change the file now. `stale`:
+ * it can't any more, as a line it replaces has changed, gone or is there
+ * twice. `hidden`: one signed before hidden characters were refused holds
+ * one, so it gets no card (Librarian still lists it).
  */
-export type AppendProposal = { id: string; targetPath: string; lines: string[]; waiting: string[] };
+export type LineProposal = { id: string; targetPath: string; lines: string[]; replaces?: string[]; waiting: string[]; pending: boolean; stale?: true; hidden?: true };
 
 /** `current` with `lines` on its end, leaving out any line it has already. */
-export function appendLines(current: string, lines: string[]): string {
+function appendLines(current: string, lines: string[]): string {
   const have = new Set(current.split('\n').map((l) => l.trim()));
   const add: string[] = [];
   for (const l of lines) {
@@ -88,14 +168,63 @@ export function appendLines(current: string, lines: string[]): string {
   return current.trim() ? `${current.trimEnd()}\n${add.join('\n')}\n` : `${add.join('\n')}\n`;
 }
 
+// How many lines a rule topic's `paths:` frontmatter takes at its top
+// (vault-rules.ts FRONTMATTER): never a rule, so never replaced. RULES.md
+// and CREW.md have none: a leading `---` there is a line like any other.
+function frontmatterLines(rel: string, text: string): number {
+  if (!/^global\/rules\//.test(rel)) return 0;
+  const m = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+  return m ? m[0].split('\n').length - (m[0].endsWith('\n') ? 1 : 0) : 0;
+}
+
+/**
+ * `current` with the lines that are `replaces` (each matched whole, spaces
+ * at its ends aside) taken out and `lines` put where the first of them was,
+ * or nothing put there when there are none. 'done' when those lines are all
+ * gone and every one of `lines` is there: it's been made already. 'stale'
+ * for anything else it can't do exactly: one of them there more than once
+ * or gone while another is still there, one of `lines` in the file
+ * already, or all gone with `lines` still missing. 'tied' when they're each
+ * there once but one doesn't stand alone (standsAlone), shapes the lines
+ * round it (shapesOthers: one signed before those were refused), would
+ * leave the line that introduces it bare (leavesIntroBare), or they aren't
+ * together at one indent under one parent (the new lines go where the
+ * first is, which must be the others' place too). A click on its card then
+ * changes nothing, rather than something other than the card showed.
+ */
+type Replaced = { state: 'apply'; text: string } | { state: 'done' | 'stale' | 'tied' };
+function replaceLines(rel: string, current: string, replaces: string[], lines: string[]): Replaced {
+  const all = current.split('\n');
+  const skip = frontmatterLines(rel, current);
+  const at = replaces.map((r) => all.flatMap((l, i) => (i >= skip && l.trim() === r.trim() ? [i] : [])));
+  const have = new Set(all.slice(skip).map((l) => l.trim()));
+  const here = lines.filter((l) => have.has(l.trim()));
+  if (at.every((a) => !a.length)) return { state: here.length === lines.length ? 'done' : 'stale' };
+  if (at.some((a) => a.length !== 1) || here.length) return { state: 'stale' };
+  const out = new Set(at.map((a) => a[0]!));
+  if ([...replaces, ...lines].some(shapesOthers) || [...out].some((i) => !standsAlone(all, i, skip))) return { state: 'tied' };
+  // Where the first old line is, at its indent: a nested item stays nested.
+  const first = Math.min(...out);
+  const last = Math.max(...out);
+  const indent = /^[ \t]*/.exec(all[first]!)![0];
+  // Several: all at that indent, with no heading or line further out between them.
+  if ([...out].some((i) => /^[ \t]*/.exec(all[i]!)![0] !== indent) || all.slice(first, last + 1).some((l) => l.trim() && (HEADING.test(l) || indentOf(l) < indentOf(all[first]!)))) return { state: 'tied' };
+  // A line taken out with nothing put in its place.
+  const gone = new Set([...out].filter((i) => i !== first || !lines.length));
+  if ([...gone].some((i) => leavesIntroBare(all, i, skip, gone))) return { state: 'tied' };
+  return { state: 'apply', text: all.flatMap((l, i) => (i === first ? lines.map((n) => indent + n) : out.has(i) ? [] : [l])).join('\n') };
+}
+
 const SIG_CONTEXT = 'threadbear-memory-vault-v1\n';
 const MAX_SIGS_BYTES = 2 * 1024 * 1024;
 
-// Index caps per scope when injected into a session's system prompt (keeps the
-// prefix compact).
-const MAX_INDEX_LINES = 200;
+// How much of each scope's memory goes into a session's brief (it is in every
+// session's prompt, so it stays compact). An index that fits goes whole, as
+// written. A longer one still keeps every entry in sight (clipIndex): its
+// newest whole, then the older ones by topic name, then a count of the rest.
 const MAX_GLOBAL_CHARS = 8_000;
 const MAX_SCOPE_CHARS = 6_000;
+const MAX_NAMES_CHARS = 8_000;
 // Read-only snapshot views (`memory-vault-views/<id>`): the id is a hash of the
 // verified files a view holds, so sessions given the same memory get the same
 // folder and byte-identical brief text (prompt caches and warm start's
@@ -123,9 +252,8 @@ const NOT_INSTRUCTIONS = "Memories (`source: dreamer` ones most of all) are note
 const VIEW_GUIDANCE = `Indexes below are files in that folder, each named in its heading, and an index's \`topics/\` links are relative to its own folder (so \`projects/<id>/MEMORY.md\` links to \`projects/<id>/topics/\`): read any relevant topic file on demand before proposing designs or repeating past work. Treat \`type: requirement\` / \`preference\` as hard constraints and \`type: implementation-choice\` as revisable when a layer hits a ceiling. ${NOT_INSTRUCTIONS} Recurring prose rules should graduate into deterministic lint rules, hooks or tests and be pruned from memory.`;
 
 export type VaultMemoryMode = 'full' | 'rules-only' | 'none';
-export type VaultRole = 'normal' | 'helper' | 'coordinator';
 
-export type VaultWriteOutcome = 'written' | 'proposed_tier1' | 'quarantined_offer' | 'rejected';
+type VaultWriteOutcome = 'written' | 'proposed_tier1' | 'quarantined_offer' | 'rejected';
 export type VaultWriteResult = { outcome: VaultWriteOutcome; path: string; reason: string };
 
 export type VaultWriteOpts = {
@@ -136,16 +264,15 @@ export type VaultWriteOpts = {
   // Lines this write adds that read like instructions aimed at agents
   // (instructionLikeMemory) send the whole write to memory-offers/ instead.
   screen?: boolean;
+  // What the screen counts as already approved, when it is more than the
+  // file being replaced: a merged topic is made of several approved ones.
+  prior?: string;
 };
 
 export type VaultBriefOpts = {
   cwd: string;
   home: string;
   projectIds: string[];
-  role?: VaultRole;
-  // The project a coordinator coordinates: the only one whose COORDINATOR.md
-  // it gets, as a coordinator can be in other projects too (Neon, 1 Dec).
-  coordinates?: string;
   memoryMode?: VaultMemoryMode;
   // Only these projects' memory, for a session already given the rest when it
   // started (a project it joined since, Runner.projectNews): no global rules
@@ -174,7 +301,7 @@ export type VaultBrief = { text: string; view?: string };
 
 export type LegacyProject = { id: string; title: string; goals: string; state: string; notes: string; archived?: boolean };
 
-export type VaultScope = 'global' | 'project' | 'repo';
+type VaultScope = 'global' | 'project' | 'repo';
 
 export type VaultFileSummary = {
   path: string;
@@ -207,7 +334,7 @@ export type VaultDreamerStatus = {
   pendingThreads: number;
 };
 
-export type MemoryVaultStatus = {
+type MemoryVaultStatus = {
   enabled: boolean;
   files: VaultFileSummary[];
   proposals: VaultProposalSummary[];
@@ -402,19 +529,75 @@ export function newInstructionLike(prior: string, next: string): string | undefi
   return undefined;
 }
 
+const FRONTMATTER = /^---\n(?:([\s\S]*?)\n)?---(?:\n|$)/;
+const metaKey = (line: string) => /^\s*([A-Za-z][\w-]*)\s*:/.exec(line)?.[1]?.toLowerCase();
+// How many thread ids a topic's `threads:` keeps: the latest, as the Dreamer adds to it on each pass.
+const MAX_TOPIC_THREADS = 12;
+
 /**
  * Marks a Dreamer-written topic as distilled by the Dreamer from these
  * threads (`source: dreamer`, `threads: <id8>, ...`) in its frontmatter,
- * replacing any `source:` or `threads:` the model wrote itself.
+ * replacing any `source:` or `threads:` the model wrote itself. With
+ * `prior`, the topic as it was before this write: its other frontmatter
+ * lines are kept unless the new text gives its own (its `type` always, so a
+ * rewrite can't turn a requirement into a fact), its threads are added to,
+ * and a topic that wasn't the Dreamer's keeps whose it was and gains
+ * `revised: dreamer`: one a thread saved with remember keeps its `source`,
+ * an imported or hand-written one stays without. Only a topic the Dreamer
+ * made is ever `source: dreamer`, which is what its own tidying may prune.
  */
-export function withDreamerSource(text: string, threadIds: readonly string[]): string {
-  const body = text.replace(/\r\n/g, '\n');
-  const ids = [...new Set(threadIds.map((id) => id.slice(0, 8)).filter((id) => /^[A-Za-z0-9_-]+$/.test(id)))];
-  const meta = ['source: dreamer', ...(ids.length ? [`threads: ${ids.join(', ')}`] : [])];
-  const m = /^---\n(?:([\s\S]*?)\n)?---(?:\n|$)/.exec(body);
-  if (!m) return `---\n${meta.join('\n')}\n---\n${body}`;
-  const kept = (m[1] ?? '').split('\n').filter((l) => l.trim() && !/^\s*(?:source|threads)\s*:/i.test(l));
-  return `---\n${[...kept, ...meta].join('\n')}\n---\n${body.slice(m[0].length)}`;
+export function withDreamerSource(text: string, threadIds: readonly string[], prior?: string): string {
+  // Frontmatter after a blank line is still frontmatter, not a second block under ours.
+  const body = text.replace(/\r\n/g, '\n').replace(/^\s+(?=---\n)/, '');
+  const computed = new Set(['source', 'threads', 'revised']);
+  const m = FRONTMATTER.exec(body);
+  const own = m ? (m[1] ?? '').split('\n').filter((l) => l.trim() && !computed.has(metaKey(l) ?? '')) : [];
+  const was = prior === undefined ? [] : (FRONTMATTER.exec(prior.replace(/\r\n/g, '\n'))?.[1] ?? '').split('\n').filter((l) => l.trim());
+  const valueOf = (lines: string[], key: string) => lines.find((l) => metaKey(l) === key)?.replace(/^[^:]*:/, '').trim();
+  const ownKeys = new Set(own.map(metaKey));
+  const kept = [
+    ...was.filter((l) => !computed.has(metaKey(l) ?? '') && (metaKey(l) === 'type' || !ownKeys.has(metaKey(l)))),
+    ...own.filter((l) => !(metaKey(l) === 'type' && valueOf(was, 'type'))),
+  ];
+  const before = (valueOf(was, 'threads') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  const ids = [...new Set([...before, ...threadIds].map((id) => id.slice(0, 8)).filter((id) => /^[A-Za-z0-9_-]+$/.test(id)))].slice(-MAX_TOPIC_THREADS);
+  const source = valueOf(was, 'source');
+  const whose = prior === undefined || source === 'dreamer' ? ['source: dreamer'] : [...(source ? [`source: ${source}`] : []), 'revised: dreamer'];
+  const meta = [...whose, ...(ids.length ? [`threads: ${ids.join(', ')}`] : [])];
+  return `---\n${[...kept, ...meta].join('\n')}\n---\n${m ? body.slice(m[0].length) : body}`;
+}
+
+// The most the Dreamer adds to one topic in one pass, and the longest it
+// lets a topic get by adding to it or by merging others into it
+// (dream-merge.ts): past that a topic is too long to be shown whole to
+// anything that would tidy it.
+const MAX_TOPIC_APPEND = 1500;
+export const MAX_DREAMER_TOPIC = 10_000;
+
+/**
+ * `existing` (a topic) with the Dreamer's `addition` on its end: nothing in
+ * it is changed or lost, lines it has already are left out, and so are any
+ * frontmatter and top heading the addition came with (a whole topic sent
+ * for one the Dreamer wasn't shown is added, not swapped in), and any
+ * `---` line, which under a topic that opens with one would turn its text
+ * into frontmatter. Undefined when that adds nothing, or the topic is
+ * already as long as the Dreamer lets one get (MAX_DREAMER_TOPIC).
+ */
+export function appendToTopic(existing: string, addition: string, threadIds: readonly string[]): string | undefined {
+  const was = existing.replace(/\r\n/g, '\n');
+  const add = addition.replace(/\r\n/g, '\n').trimStart().replace(FRONTMATTER, '');
+  const lines: string[] = [];
+  // Less what stamping whose it is can add to its frontmatter.
+  const room = Math.min(MAX_TOPIC_APPEND, MAX_DREAMER_TOPIC - 200 - was.length);
+  let size = 0;
+  for (const line of add.split('\n')) {
+    if (!line.trim() || /^#\s/.test(line) || /^\s*-{3,}\s*$/.test(line)) continue;
+    if (size + line.length + 1 > room) break;
+    size += line.length + 1;
+    lines.push(line.trimEnd());
+  }
+  const next = appendLines(was, lines);
+  return next === was ? undefined : withDreamerSource(next, threadIds, was);
 }
 
 // Topic names a MEMORY.md line points at (`topics/<name>.md`).
@@ -447,7 +630,7 @@ export function mergeIndexLines(base: string, extra: string): string {
 }
 
 /** Replaces the MEMORY.md line pointing at `topics/<slug>.md`, or adds `line` at the end. */
-export function upsertIndexLine(index: string, slug: string, line: string): string {
+function upsertIndexLine(index: string, slug: string, line: string): string {
   const lines = index.replace(/\r\n/g, '\n').trimEnd().split('\n');
   const at = lines.findIndex((l) => indexTargets(l).includes(`${slug}.md`));
   if (at >= 0) lines[at] = line;
@@ -522,7 +705,7 @@ function dirForSlug(slug: string, home: string): string | undefined {
  * named as Threadbear makes them (<repo>-threads/slot-<n> or /<id8>), goes
  * to <repo>; anything else keeps its own.
  */
-export function canonicalFolder(slug: string, folder: string, home: string): string {
+function canonicalFolder(slug: string, folder: string, home: string): string {
   const dir = dirForSlug(slug, home);
   if (dir) return repoFolderForCwd(dir, home) ?? folder;
   return /^(~-.+)-threads-(?:slot-\d+|[0-9a-f]{8})$/.exec(folder)?.[1] ?? folder;
@@ -643,11 +826,127 @@ function safeTarget(root: string, rel: string): string | undefined {
   return dest;
 }
 
-function clipIndex(text: string, maxChars: number): string {
-  const lines = text.trim().split('\n');
-  const trimmedLines = lines.length > MAX_INDEX_LINES ? [...lines.slice(0, MAX_INDEX_LINES), '… (truncated at 200 lines; read the file for more)'] : lines;
-  const joined = trimmedLines.join('\n');
-  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1).trimEnd()}…` : joined;
+/**
+ * Prose for a brief (CREW.md, NOTES.md), cut at a line end
+ * when it's over `maxChars`, saying so and where the rest is: `rel`, when
+ * the session has a snapshot to read it in.
+ */
+export function clipProse(text: string, maxChars: number, rel?: string): string {
+  const body = text.trim();
+  if (body.length <= maxChars) return body;
+  const at = body.lastIndexOf('\n', maxChars);
+  // One long line (a rule that is a paragraph): most of it beats none of it.
+  if (at < maxChars / 2) return `${cutAt(body, maxChars)}…\n(Cut here for length${rel ? `: the rest is in ${rel}` : ''}.)`;
+  const left = body
+    .slice(at + 1)
+    .split('\n')
+    .filter((l) => l.trim()).length;
+  return `${body.slice(0, at).trimEnd()}\n(Cut here for length: ${left} more line${left === 1 ? '' : 's'}${rel ? ` in ${rel}` : ', not shown'}.)`;
+}
+
+// The first `n` characters, never half of a pair.
+function cutAt(text: string, n: number): string {
+  const end = n > 0 && /[\uD800-\uDBFF]/.test(text[n - 1] ?? '') ? n - 1 : n;
+  return text.slice(0, end).trimEnd();
+}
+
+// What an index entry is called when only its names are shown: for each file
+// it links to, a topic's name without `.md`, or any other file as written. A
+// link that isn't a plain path gives none (the names go in one line), and
+// an entry with no link is named by a `topics/<name>.md` it mentions.
+function entryNames(entry: string): string[] {
+  const out: string[] = [];
+  for (const m of entry.matchAll(/\]\(([^)\s]+)\)/g)) {
+    const target = m[1]!.replace(/^\.\//, '');
+    const topic = /^topics\/([A-Za-z0-9][A-Za-z0-9._-]*)\.md$/.exec(target)?.[1];
+    if (topic) out.push(topic);
+    else if (/^[A-Za-z0-9.~][A-Za-z0-9._~/-]*\.md$/.test(target) && !target.includes('//')) out.push(target);
+  }
+  // No link at all: a topic it names in plain words, but not the tail of some other path.
+  if (!entry.includes('](')) for (const m of entry.matchAll(/(?:^|[\s(`'"])topics\/([A-Za-z0-9][A-Za-z0-9._-]*)\.md(?![A-Za-z0-9/])/g)) out.push(m[1]!);
+  return [...new Set(out)];
+}
+
+// An index entry is a line; one longer than this is shown cut, so a single
+// runaway entry can't take the room of all the others.
+const MAX_ENTRY_CHARS = 600;
+
+/**
+ * A MEMORY.md index for a brief. One that fits `maxChars` goes whole. A
+ * longer one is never cut at a size: new entries are added at the end, so a
+ * cut hid exactly the newest memories, with nothing to say there were more
+ * (until 10 Dec 2026 `~/dev/me/misc` showed 43 of its 253, and no session
+ * read the rest). Instead its newest entries go whole, newest first, as many
+ * as fit; the older ones by the names of their files, up to `namesChars`;
+ * and any left are counted, with where the whole list is (`rel`, when the
+ * session has a snapshot to read it in). The same text always gives the
+ * same brief.
+ */
+export function clipIndex(text: string, maxChars: number, rel?: string, namesChars = MAX_NAMES_CHARS): string {
+  // Not trim(): a list indented from its first line keeps that indent, which says how deep its own bullets are.
+  const body = text.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
+  if (body.length <= maxChars) return body;
+  const lines = body.split('\n').map((l) => l.replace(/\r$/, ''));
+  const bullet = /^(\s*)[-*+]\s/;
+  const first = lines.findIndex((l) => bullet.test(l));
+  const head = first > 0 ? lines.slice(0, first).join('\n').trimEnd() : '';
+  // Not one flat list (prose, headed sections, a long preamble): putting the
+  // newest first would scramble it.
+  if (first < 0 || head.length > maxChars / 2 || lines.slice(first).some((l) => /^\s{0,3}#{1,6}\s/.test(l))) return clipProse(body, maxChars, rel);
+  // The list's own bullets are those indented no deeper than its first; a
+  // deeper line belongs to the entry above it, and a paragraph after a blank
+  // line is an item of its own.
+  const depth = bullet.exec(lines[first]!)![1]!.length;
+  const outer = (l: string): boolean => /^\s*/.exec(l)![0].length <= depth;
+  const entries: string[] = [];
+  let gap = false;
+  for (const l of lines.slice(first)) {
+    if (!l.trim()) {
+      gap = true;
+      continue;
+    }
+    if (outer(l) && (gap || bullet.test(l))) entries.push(l);
+    else entries[entries.length - 1] += `\n${l}`;
+    gap = false;
+  }
+  const shown = (e: string): string => (e.length <= MAX_ENTRY_CHARS ? e : `${cutAt(e, MAX_ENTRY_CHARS)}… (cut for length${rel ? `: the rest is in ${rel}` : ''})`);
+  const headPart = head ? [head, ''] : [];
+  // Only its blank lines or one runaway entry put it over.
+  const plain = [...headPart, ...entries.map(shown)].join('\n');
+  if (plain.length <= maxChars) return plain;
+  const newestFirst = entries.reverse();
+  const where = rel ? ` The full list is ${rel}.` : '';
+  const note = (whole: number): string => `(Too long to show whole: ${newestFirst.length} entries.${whole ? ` The newest ${whole} are below, newest first.` : ''}${where})`;
+  let room = maxChars - head.length - note(newestFirst.length).length - 2;
+  const wholeLines: string[] = [];
+  for (const entry of newestFirst) {
+    const line = shown(entry);
+    if (line.length + 1 > room) break;
+    room -= line.length + 1;
+    wholeLines.push(line);
+  }
+  const whole = wholeLines.length;
+  // Then names, newest first, until one doesn't fit: the rest are counted.
+  const names: string[] = [];
+  let nameRoom = namesChars;
+  let uncounted = 0;
+  for (const entry of newestFirst.slice(whole)) {
+    const own = entryNames(entry).join(', ');
+    if (own && nameRoom >= own.length + 2) {
+      names.push(own);
+      nameRoom -= own.length + 2;
+    } else {
+      uncounted++;
+      if (own) nameRoom = 0;
+    }
+  }
+  const out = [...headPart, note(whole), ...wholeLines];
+  if (names.length) {
+    const how = rel ? `a plain name is topics/<name>.md beside this index, one ending .md a path from it; ${rel} says what each is about` : 'their files could not be made available';
+    out.push(`${whole ? 'Older entries' : 'Entries, newest first'}, by name only (${how}): ${names.join(', ')}`);
+  }
+  if (uncounted) out.push(`(${uncounted} more ${uncounted === 1 ? 'entry is' : 'entries are'} ${rel ? `only in ${rel}` : 'not shown'}.)`);
+  return out.join('\n');
 }
 
 const VAULT_GIT_IDENT: Record<string, string> = {
@@ -804,7 +1103,7 @@ export class MemoryVault {
     const clean = text.replace(/\r\n/g, '\n');
     // A remote runner id that isn't a plain id still quarantines, under a
     // fixed name, never falls through to a trusted write.
-    const screened = opts.screen ? newInstructionLike(this.read(rel) ?? '', clean) : undefined;
+    const screened = opts.screen ? newInstructionLike(opts.prior ?? this.read(rel) ?? '', clean) : undefined;
     const untrustedSource = opts.remoteRunner
       ? /^[A-Za-z0-9_-]{1,64}$/.test(opts.remoteRunner) ? opts.remoteRunner : 'remote-runner'
       : opts.externalContext
@@ -843,36 +1142,57 @@ export class MemoryVault {
     return crypto.createHmac('sha256', this.token).update('threadbear-rule-card-v1\n').update(text, 'utf8').digest('hex');
   }
 
-  private appendMac(rel: string, lines: string[]): string {
-    return crypto.createHmac('sha256', this.token).update(APPEND_CONTEXT).update(`${rel}\n${lines.join('\n')}`, 'utf8').digest('hex');
+  // The lines it replaces follow a NUL, which no line has, so they can't be read as lines it adds.
+  private appendMac(rel: string, lines: string[], replaces: string[] = []): string {
+    const tail = replaces.length ? `\n\u0000replaces\n${replaces.join('\n')}` : '';
+    return crypto.createHmac('sha256', this.token).update(APPEND_CONTEXT).update(`${rel}\n${lines.join('\n')}${tail}`, 'utf8').digest('hex');
   }
 
   /**
-   * A rule proposal that only adds `lines` to a Tier-1 file (propose_rule's),
-   * signed with the runner's token and named by what it adds, so nothing on
-   * disk can change what approving it does (AppendProposal). Each line is one
-   * line; from an untrusted session it's an offer, as write's are.
+   * A rule proposal for one change to a Tier-1 file (propose_rule's): `lines`
+   * added, or put in place of the lines `replaces` (which are only taken
+   * out, with no lines). Signed with the runner's token and named by what it changes, so
+   * nothing on disk can change what approving it does (LineProposal). Each
+   * line is one line; from an untrusted session it's an offer, as write's are.
    */
-  proposeLines(relPath: string, rawLines: string[], opts: VaultWriteOpts = {}): VaultWriteResult {
+  proposeLines(relPath: string, rawLines: string[], opts: VaultWriteOpts = {}, rawReplaces: string[] = []): VaultWriteResult {
     this.ensureInit();
     const rel = normalizeVaultPath(relPath);
     if (!rel || !isTier1VaultPath(rel)) return { outcome: 'rejected', path: relPath, reason: 'Not a Tier-1 rule path.' };
     const lines = rawLines.map((l) => (opts.scrub ? opts.scrub(l) : l).trim());
-    if (!lines.length || lines.some((l) => !l || /[\u0000-\u001f\u007f\u2028\u2029]/.test(l))) return { outcome: 'rejected', path: rel, reason: 'Each rule is one line of text.' };
-    const after = appendLines(this.read(rel) ?? '', lines);
+    // The lines as the file has them, so never scrubbed: they're in the rules already.
+    const replaces = [...new Set(rawReplaces.map((l) => l.trim()))];
+    const swap = replaces.length > 0;
+    if ((!lines.length && !swap) || lines.some((l) => !l) || replaces.some((l) => !l)) return { outcome: 'rejected', path: rel, reason: 'Each rule is one line of text.' };
+    if (lines.some((l) => replaces.includes(l))) return { outcome: 'rejected', path: rel, reason: 'A rule can not replace itself.' };
+    const hidden = lines.find((l) => NOT_IN_A_RULE.test(l));
+    if (hidden !== undefined) return { outcome: 'rejected', path: rel, reason: hiddenReason(hidden, false) };
+    const hiddenOld = replaces.find((l) => NOT_IN_A_RULE.test(l));
+    if (hiddenOld !== undefined) return { outcome: 'rejected', path: rel, reason: hiddenReason(hiddenOld, true) };
+    // An added line goes on the end, as before; one in another's place, or the place itself, can't be one that shapes the rest.
+    if (swap && [...replaces, ...lines].some(shapesOthers)) return { outcome: 'rejected', path: rel, reason: SHAPE_REFUSED };
+    // A line is replaced in the rules as approved, never in a file that can't be read as that.
+    const approved = swap ? this.approvedText(rel) : undefined;
+    if (swap && approved === undefined) return { outcome: 'rejected', path: rel, reason: "The rules it changes can't be read as approved." };
+    const current = approved ?? this.read(rel) ?? '';
+    const made = swap ? replaceLines(rel, current, replaces, lines) : undefined;
+    if (made?.state === 'done') return { outcome: 'rejected', path: rel, reason: 'The file has that change already.' };
+    if (made?.state === 'stale') return { outcome: 'rejected', path: rel, reason: REPLACE_REFUSED };
+    if (made?.state === 'tied') return { outcome: 'rejected', path: rel, reason: TIED_REFUSED };
+    const after = made?.state === 'apply' ? made.text : appendLines(current, lines);
     const limit = isGlobalRulesPath(rel) ? MAX_RULES_BODY : MAX_MEMORY_FILE;
     if (Buffer.byteLength(after, 'utf8') > limit) return { outcome: 'rejected', path: rel, reason: `File exceeds the ${limit}-byte limit.` };
     const source = opts.remoteRunner ? (/^[A-Za-z0-9_-]{1,64}$/.test(opts.remoteRunner) ? opts.remoteRunner : 'remote-runner') : opts.externalContext ? 'external-context' : undefined;
     if (source) return { outcome: 'quarantined_offer', path: this.offer(source, rel, after), reason: `Blocked Tier-1 write from ${source}; saved as untrusted offer.` };
-    const mac = this.appendMac(rel, lines);
+    const mac = this.appendMac(rel, lines, replaces);
     const dest = path.join(this.proposalsDir, `${mac.slice(0, 12)}-${rel.replace(/\//g, '__')}${APPEND_SUFFIX}`);
-    atomicWriteFileSync(dest, `${JSON.stringify({ target: rel, lines, mac })}\n`, 0o600);
+    atomicWriteFileSync(dest, `${JSON.stringify({ target: rel, lines, ...(swap ? { replaces } : {}), mac })}\n`, 0o600);
     return { outcome: 'proposed_tier1', path: dest, reason: 'Tier-1 rule requires user approval; saved in memory-vault-proposals/.' };
   }
 
-  // An append proposal read and checked: its signature over its file and
-  // lines, and its id naming both. Anything else is no proposal.
-  private readAppend(id: string): { targetPath: string; lines: string[] } | undefined {
+  // A line proposal read and checked: its signature over its file, its lines
+  // and any it replaces, and its id naming them. Anything else is no proposal.
+  private readAppend(id: string): { targetPath: string; lines: string[]; replaces?: string[] } | undefined {
     const targetPath = isAppendId(id) ? decodeProposalTarget(id) : undefined;
     if (!targetPath) return undefined;
     let dir: string;
@@ -884,18 +1204,24 @@ export class MemoryVault {
       return undefined;
     }
     const raw = readPlainFile(path.join(dir, id));
-    let p: { target?: unknown; lines?: unknown; mac?: unknown };
+    let p: { target?: unknown; lines?: unknown; replaces?: unknown; mac?: unknown };
     try {
       p = JSON.parse(raw ?? '') as typeof p;
     } catch {
       return undefined;
     }
-    if (p.target !== targetPath || !Array.isArray(p.lines) || !p.lines.length || !p.lines.every((l) => typeof l === 'string' && l && !/[\r\n]/.test(l)) || typeof p.mac !== 'string') return undefined;
-    const lines = p.lines as string[];
-    const want = Buffer.from(this.appendMac(targetPath, lines), 'utf8');
+    const oneLine = (l: unknown): l is string => typeof l === 'string' && !!l.trim() && !/[\r\n\u0000]/.test(l);
+    const lineList = (v: unknown): v is string[] => Array.isArray(v) && v.every(oneLine);
+    if (p.target !== targetPath || !lineList(p.lines) || typeof p.mac !== 'string') return undefined;
+    // Lines to add, or lines to replace (with none to add, they're only taken out).
+    const olds = p.replaces;
+    if (olds === undefined ? !p.lines.length : !lineList(olds) || !olds.length) return undefined;
+    const lines = p.lines;
+    const replaces = lineList(olds) ? olds : undefined;
+    const want = Buffer.from(this.appendMac(targetPath, lines, replaces), 'utf8');
     const got = Buffer.from(p.mac, 'utf8');
     if (got.length !== want.length || !crypto.timingSafeEqual(got, want) || id.slice(0, 12) !== p.mac.slice(0, 12)) return undefined;
-    return { targetPath, lines };
+    return { targetPath, lines, ...(replaces ? { replaces } : {}) };
   }
 
   // A Tier-1 file's approved text, '' for one never written (or removed
@@ -908,12 +1234,37 @@ export class MemoryVault {
     return rel in this.sigs ? undefined : '';
   }
 
-  /** A pending append proposal as approving it would go now (the "Add this rule" card, rule-cards.ts), or undefined: gone, a whole-file one, or one whose signature doesn't hold. */
-  appendProposal(id: string): AppendProposal | undefined {
+  /** A pending line proposal as approving it would go now (the rule card, rule-cards.ts), or undefined: gone, a whole-file one, or one whose signature doesn't hold. */
+  lineProposal(id: string): LineProposal | undefined {
     const p = this.readAppend(id);
     if (!p) return undefined;
-    const have = new Set((this.read(p.targetPath) ?? '').split('\n').map((l) => l.trim()));
-    return { id, ...p, waiting: p.lines.filter((l) => !have.has(l.trim())) };
+    const read = this.read(p.targetPath);
+    const have = new Set((read ?? '').split('\n').map((l) => l.trim()));
+    const waiting = p.lines.filter((l) => !have.has(l.trim()));
+    // Signed before hidden characters were refused: Librarian's, never a card's.
+    const hidden = [...p.lines, ...(p.replaces ?? [])].some((l) => NOT_IN_A_RULE.test(l)) ? { hidden: true as const } : {};
+    if (!p.replaces) return { id, ...p, waiting, pending: waiting.length > 0, ...hidden };
+    // Against the rules as approved, as approving it goes. A file that's
+    // there but can't be read as that is no empty file: the proposal waits
+    // (approving it is refused) rather than reading as made or impossible.
+    const current = read ?? this.approvedText(p.targetPath);
+    if (current === undefined) return { id, ...p, waiting, pending: true, ...hidden };
+    const { state } = replaceLines(p.targetPath, current, p.replaces, p.lines);
+    return { id, ...p, waiting, pending: state === 'apply', ...(state === 'stale' || state === 'tied' ? { stale: true as const } : {}), ...hidden };
+  }
+
+  /** A Tier-1 file's rules as approved (healed from git when it can be), '' for none, undefined when what's there can't be read as approved. */
+  readApproved(relPath: string): string | undefined {
+    const rel = normalizeVaultPath(relPath);
+    return rel && isTier1VaultPath(rel) ? this.approvedText(rel) : undefined;
+  }
+
+  /** Whether a line change is in the approved rules now (its lines there, the lines it replaces not; a topic's frontmatter aside), or undefined when they can't be read. */
+  lineChangeMade(relPath: string, lines: string[], replaces: string[] = []): boolean | undefined {
+    const current = this.readApproved(relPath);
+    if (current === undefined) return undefined;
+    const have = new Set(current.split('\n').slice(frontmatterLines(relPath, current)).map((l) => l.trim()));
+    return lines.every((l) => have.has(l.trim())) && !replaces.some((l) => have.has(l.trim()));
   }
 
   /** Explicit user-approved write for Tier-1 files (e.g. from Settings or UI approval). */
@@ -941,13 +1292,13 @@ export class MemoryVault {
    * pattern) and fast-forward merges back into the vault, keeping active turns unblocked.
    * Tier-1 paths still route to `proposals/` and are never overwritten directly.
    */
-  applyInWorktree(updates: Record<string, string>, opts: { branch?: string; author?: string; scrub?: (text: string) => string; screen?: boolean } = {}): { ok: boolean; committed: boolean; results: VaultWriteResult[] } {
+  applyInWorktree(updates: Record<string, string>, opts: { branch?: string; author?: string; scrub?: (text: string) => string; screen?: boolean; priorFor?: (rel: string) => string | undefined } = {}): { ok: boolean; committed: boolean; results: VaultWriteResult[] } {
     this.ensureInit();
     const results: VaultWriteResult[] = [];
     if (!this.gitEnabled || !isDirectory(path.join(this.dir, '.git'))) {
       let committed = false;
       for (const [rel, body] of Object.entries(updates)) {
-        const res = this.write(rel, body, { author: opts.author ?? 'dreamer', scrub: opts.scrub, screen: opts.screen });
+        const res = this.write(rel, body, { author: opts.author ?? 'dreamer', scrub: opts.scrub, screen: opts.screen, ...(opts.priorFor?.(rel) !== undefined ? { prior: opts.priorFor(rel) } : {}) });
         results.push(res);
         if (res.outcome === 'written') committed = true;
       }
@@ -980,7 +1331,7 @@ export class MemoryVault {
           results.push({ outcome: 'rejected', path: rel, reason: `File exceeds the ${limit}-byte limit.` });
           continue;
         }
-        const screened = opts.screen ? newInstructionLike(this.read(rel) ?? '', text) : undefined;
+        const screened = opts.screen ? newInstructionLike(opts.priorFor?.(rel) ?? this.read(rel) ?? '', text) : undefined;
         if (screened) {
           const dest = this.offer('instruction-like', rel, text);
           results.push({ outcome: 'quarantined_offer', path: dest, reason: `Held for review in memory-offers/: it ${screened}.` });
@@ -1004,7 +1355,19 @@ export class MemoryVault {
           ok = false;
           this.log?.warn('memory vault: worktree merge failed', { error: merge.stderr.trim() });
         } else {
-          for (const [rel, text] of toSign) this.recordSig(rel, text);
+          // Only what is really in the vault now: a commit that failed in
+          // the worktree merges as nothing, and signing its text would
+          // leave the file that is there unreadable.
+          // (As it reads back from disk: text that isn't valid UTF-16 is
+          // written with a replacement character. The last write of a path.)
+          for (const [rel, text] of new Map(toSign)) {
+            const target = safeTarget(this.dir, rel);
+            if (target && readPlainFile(target) === Buffer.from(text, 'utf8').toString('utf8')) this.recordSig(rel, text);
+            else {
+              ok = false;
+              this.log?.warn('memory vault: a worktree write did not land', { path: rel });
+            }
+          }
           this.saveSigs();
         }
       }
@@ -1124,9 +1487,6 @@ export class MemoryVault {
    *
    * - `memoryMode: "none"` returns undefined (clean-room subagents free of anchoring).
    * - `memoryMode: "rules-only"` injects only global RULES.md + active projects' CREW.md.
-   * - `role: "coordinator"` additionally receives the private `COORDINATOR.md` of
-   *   the project it `coordinates`, and no other; normal threads and helpers
-   *   NEVER see `COORDINATOR.md`.
    */
   briefFor(opts: VaultBriefOpts): string | undefined {
     return this.sessionBrief(opts)?.text;
@@ -1144,7 +1504,6 @@ export class MemoryVault {
       return blocks.length ? { text: `[Threadbear Memory Vault] The vault can't be read right now; these are the last approved global rules.\n\n${blocks.join('\n\n')}` } : undefined;
     }
 
-    const role = opts.role ?? 'normal';
     const projectsOnly = opts.projectsOnly === true;
     const uniqueProjects = [...new Set(opts.projectIds)].filter((id) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id));
     if (projectsOnly && !uniqueProjects.length) return undefined;
@@ -1152,43 +1511,46 @@ export class MemoryVault {
     // Verify and heal every file in the active scopes (never following symlinked
     // directories) and capture all HMAC-verified files for this session's
     // immutable read-only view so concurrent disk edits cannot poison Read calls.
-    const verifiedFiles = this.healAndCollectScopes(uniqueProjects, folder, mode, role === 'coordinator' ? opts.coordinates : undefined, projectsOnly);
+    const verifiedFiles = this.healAndCollectScopes(uniqueProjects, folder, mode, projectsOnly);
 
-    const blocks: string[] = [];
+    // `readable`: the session has a snapshot, so a cut index can say where the rest is.
+    const build = (readable: boolean): string[] => {
+      const blocks: string[] = [];
+      const at = (rel: string): string | undefined => (readable ? rel : undefined);
 
-    const rules = opts.rulesLoadedNatively || projectsOnly ? undefined : (verifiedFiles.get('global/RULES.md') ?? opts.rulesFallback)?.trim();
-    // Whole: a CLI not loading CLAUDE.md has no other copy of them.
-    if (rules) blocks.push(`## Global Rules\n${rules}`);
-    if (!projectsOnly) blocks.push(...ruleTopicBlocks(opts.ruleTopics));
+      const rules = opts.rulesLoadedNatively || projectsOnly ? undefined : (verifiedFiles.get('global/RULES.md') ?? opts.rulesFallback)?.trim();
+      // Whole: a CLI not loading CLAUDE.md has no other copy of them.
+      if (rules) blocks.push(`## Global Rules\n${rules}`);
+      if (!projectsOnly) blocks.push(...ruleTopicBlocks(opts.ruleTopics));
 
-    if (mode === 'full') {
-      const globalMem = verifiedFiles.get('global/MEMORY.md')?.trim();
-      if (globalMem) blocks.push(`## Global Memory Index (global/MEMORY.md)\n${clipIndex(globalMem, MAX_GLOBAL_CHARS)}`);
-    }
-
-    for (const id of uniqueProjects) {
-      const crew = verifiedFiles.get(`projects/${id}/CREW.md`)?.trim();
-      if (crew) blocks.push(`## Project Worker Rules (${id})\n${clipIndex(crew, MAX_SCOPE_CHARS)}`);
       if (mode === 'full') {
-        const mem = verifiedFiles.get(`projects/${id}/MEMORY.md`)?.trim();
-        if (mem) blocks.push(`## Project Memory (${id}: projects/${id}/MEMORY.md)\n${clipIndex(mem, MAX_SCOPE_CHARS)}`);
-        const notes = verifiedFiles.get(`projects/${id}/NOTES.md`)?.trim();
-        if (notes) blocks.push(`## Project Notes (${id})\n${clipIndex(notes, MAX_SCOPE_CHARS)}`);
+        const globalMem = verifiedFiles.get('global/MEMORY.md');
+        if (globalMem?.trim()) blocks.push(`## Global Memory Index (global/MEMORY.md)\n${clipIndex(globalMem, MAX_GLOBAL_CHARS, at('global/MEMORY.md'))}`);
       }
-      if (role === 'coordinator' && id === opts.coordinates) {
-        const coord = verifiedFiles.get(`projects/${id}/COORDINATOR.md`)?.trim();
-        if (coord) blocks.push(`## Coordinator Private Notes (${id})\n${clipIndex(coord, MAX_SCOPE_CHARS)}`);
+
+      for (const id of uniqueProjects) {
+        const crew = verifiedFiles.get(`projects/${id}/CREW.md`)?.trim();
+        if (crew) blocks.push(`## Project Worker Rules (${id})\n${clipProse(crew, MAX_SCOPE_CHARS, at(`projects/${id}/CREW.md`))}`);
+        if (mode === 'full') {
+          const mem = verifiedFiles.get(`projects/${id}/MEMORY.md`);
+          if (mem?.trim()) blocks.push(`## Project Memory (${id}: projects/${id}/MEMORY.md)\n${clipIndex(mem, MAX_SCOPE_CHARS, at(`projects/${id}/MEMORY.md`))}`);
+          const notes = verifiedFiles.get(`projects/${id}/NOTES.md`)?.trim();
+          if (notes) blocks.push(`## Project Notes (${id})\n${clipProse(notes, MAX_SCOPE_CHARS, at(`projects/${id}/NOTES.md`))}`);
+        }
       }
-    }
 
-    if (mode === 'full' && folder) {
-      const repoMem = verifiedFiles.get(`repos/${folder}/MEMORY.md`)?.trim();
-      if (repoMem) blocks.push(`## Repo Memory (${folder}: repos/${folder}/MEMORY.md)\n${clipIndex(repoMem, MAX_SCOPE_CHARS)}`);
-    }
+      if (mode === 'full' && folder) {
+        const repoMem = verifiedFiles.get(`repos/${folder}/MEMORY.md`);
+        if (repoMem?.trim()) blocks.push(`## Repo Memory (${folder}: repos/${folder}/MEMORY.md)\n${clipIndex(repoMem, MAX_SCOPE_CHARS, at(`repos/${folder}/MEMORY.md`))}`);
+      }
 
-    if (!blocks.length) return undefined;
+      return blocks;
+    };
 
+    const hoped = build(mode === 'full');
+    if (!hoped.length) return undefined;
     const view = mode === 'full' ? this.writeSessionView(verifiedFiles) : undefined;
+    const blocks = mode === 'full' && !view ? build(false) : hoped;
 
     let lead: string;
     if (mode !== 'full') {
@@ -1291,6 +1653,91 @@ export class MemoryVault {
     atomicWriteFileSync(target, text, 0o600);
     this.recordSig(rel, text);
     this.saveSigs();
+    return true;
+  }
+
+  /**
+   * Whether any snapshot view, or a leftover of one, may be on disk
+   * (memory-sync.ts hasCopy): anything at all in the views folder, the folder
+   * itself when it can't be listed, or something there that isn't a folder.
+   */
+  hasViews(): boolean {
+    try {
+      return !fs.lstatSync(this.viewsDir).isDirectory() || fs.readdirSync(this.viewsDir).length > 0;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }
+
+  /**
+   * Removes every snapshot view on this runner, ones live threads name
+   * included: the main Mac has switched this computer's memory off
+   * (memory-sync.ts removeCopy), and a view holds whole copies of what it was
+   * sent. A session pointed at one gets its brief again, with a new view of
+   * what's still here, at its next message (Runner.vaultNews's gone check).
+   * True only once none is left: a folder that can't be listed may still
+   * hold them, so that's false, to be tried again.
+   */
+  removeViews(): boolean {
+    let names: string[];
+    try {
+      if (!fs.lstatSync(this.viewsDir).isDirectory()) {
+        // A link, or a file, where the folder goes: taken away itself, never
+        // followed, as what it points at isn't ours to clear.
+        fs.unlinkSync(this.viewsDir);
+        return true;
+      }
+      names = fs.readdirSync(this.viewsDir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      this.log?.warn('memory vault could not look for snapshot views to remove', { error: String(e) });
+      return false;
+    }
+    let left = 0;
+    for (const name of names) {
+      try {
+        fs.rmSync(path.join(this.viewsDir, name), { recursive: true, force: true });
+      } catch {
+        left++;
+      }
+    }
+    if (left) this.log?.warn('memory vault could not remove every snapshot view', { left });
+    return left === 0;
+  }
+
+  /**
+   * Drops the vault's git history and starts a new one from the files still
+   * here, for a follower the main Mac has switched off (memory-sync.ts
+   * removeCopy, after the synced files have gone): a project's mirror commits
+   * its whole folder (syncProject), so the history can hold notes the main
+   * Mac sent, which deleting the files leaves in it. What goes with it is at
+   * most this runner's own earlier versions; the main Mac keeps the real
+   * history. Everything still here is committed afresh, so a worktree write
+   * (applyInWorktree) and a restore from HEAD (heal) work as before. True
+   * once none of the old history is left; a vault with none has nothing to
+   * drop. Never called on the main Mac's runner, nor for a vault that has
+   * ever been the main Mac's (memory-sync.ts `wasMain`).
+   */
+  dropHistory(): boolean {
+    const git = path.join(this.dir, '.git');
+    try {
+      fs.lstatSync(git);
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT';
+    }
+    try {
+      fs.rmSync(git, { recursive: true, force: true });
+    } catch (e) {
+      this.log?.warn('memory vault could not drop its git history', { error: String(e) });
+      return false;
+    }
+    // A new repository, made as a new vault's is.
+    this.initialized = false;
+    this.ensureInit();
+    if (this.gitEnabled && isDirectory(git)) {
+      gitRun(this.dir, ['add', '-A']);
+      gitRun(this.dir, ['commit', '-q', '-m', 'Start the memory vault history again']);
+    }
     return true;
   }
 
@@ -1404,7 +1851,7 @@ export class MemoryVault {
   // Verifies and heals every file on disk under the active brief's scopes
   // without ever traversing symlinked parent directories, returning the map of
   // verified file contents to materialize into this session's immutable view.
-  private healAndCollectScopes(projectIds: string[], repoFolder: string | undefined, mode: VaultMemoryMode, coordinates: string | undefined, projectsOnly = false): Map<string, string> {
+  private healAndCollectScopes(projectIds: string[], repoFolder: string | undefined, mode: VaultMemoryMode, projectsOnly = false): Map<string, string> {
     const rels = new Set<string>(projectsOnly ? [] : ['global/RULES.md']);
     const addTopics = (dirRel: string) => {
       const safeAbs = this.ensureRealVaultDir(dirRel);
@@ -1428,7 +1875,6 @@ export class MemoryVault {
     }
     for (const id of projectIds) {
       rels.add(`projects/${id}/CREW.md`);
-      if (id === coordinates) rels.add(`projects/${id}/COORDINATOR.md`);
       if (mode === 'full') {
         rels.add(`projects/${id}/GOALS.md`);
         rels.add(`projects/${id}/STATE.md`);
@@ -2334,6 +2780,28 @@ export class MemoryVault {
     return true;
   }
 
+  /** Every scope with a verified `MEMORY.md`: `global`, `projects/<id>` and `repos/<folder>`. */
+  listScopes(): string[] {
+    const out: string[] = [];
+    if (this.read('global/MEMORY.md') !== undefined) out.push('global');
+    for (const kind of ['projects', 'repos']) {
+      const abs = this.ensureRealVaultDir(kind);
+      if (!abs) continue;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(abs, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name.startsWith('.')) continue;
+        const scope = `${kind}/${e.name}`;
+        if (normalizeVaultPath(`${scope}/MEMORY.md`) && this.read(`${scope}/MEMORY.md`) !== undefined) out.push(scope);
+      }
+    }
+    return out.sort();
+  }
+
   /** Verified topic paths under a scope prefix (e.g. `global`, `projects/p_1`, `repos/~-dev-me-app`). */
   listTopicFiles(scopePrefix: string): string[] {
     const dirRel = `${scopePrefix}/topics`;
@@ -2441,9 +2909,17 @@ export class MemoryVault {
           continue;
         }
         if (!p || at.isSymbolicLink() || !at.isFile()) continue;
-        const currentText = this.read(targetPath) ?? '';
-        const proposedText = appendLines(currentText, p.lines);
-        out.push({ id: e.name, targetPath, bytes: Buffer.byteLength(proposedText, 'utf8'), createdAt: at.mtime.toISOString(), preview: p.lines[0]!.slice(0, 160), currentText, proposedText });
+        // A line change shows against the rules as approved, as approving it goes; rules that can't be read as that show no change, saying so.
+        const approved = p.replaces ? this.approvedText(targetPath) : undefined;
+        const currentText = approved ?? this.read(targetPath) ?? '';
+        const unread = p.replaces !== undefined && approved === undefined;
+        // One that can't be made any more shows as no change: approving it is refused, and it can be dismissed.
+        const made = !p.replaces || unread ? undefined : replaceLines(targetPath, currentText, p.replaces, p.lines);
+        const proposedText = unread ? currentText : !made ? appendLines(currentText, p.lines) : made.state === 'apply' ? made.text : currentText;
+        const note = unread ? "Its rules can't be read as approved right now: " : made?.state === 'stale' || made?.state === 'tied' ? "Can't be made any more, so dismiss it: " : '';
+        const olds = (p.replaces ?? []).map((l) => `"${l}"`).join(' and ');
+        const what = !p.replaces ? p.lines[0]! : p.lines.length ? `Replace ${olds} with: ${p.lines[0]}` : `Remove: ${olds}`;
+        out.push({ id: e.name, targetPath, bytes: Buffer.byteLength(proposedText, 'utf8'), createdAt: at.mtime.toISOString(), preview: `${note}${what}`.slice(0, 160), currentText, proposedText });
         continue;
       }
       const abs = path.join(realDir, e.name);
@@ -2492,13 +2968,16 @@ export class MemoryVault {
     const abs = path.join(realDir, id);
     if (!abs.startsWith(realDir + path.sep)) return { ok: false, error: 'Invalid proposal path.' };
     if (isAppendId(id)) {
-      // Its signed lines on the end of the file as it is now: nothing taken out.
+      // Its signed lines on the end of the file as it is now, nothing taken
+      // out; or in place of the signed lines it replaces, nothing else.
       if (!fs.existsSync(abs)) return { ok: false, error: 'Proposal not found.' };
       const p = this.readAppend(id);
       if (!p) return { ok: false, error: "Proposal's signature doesn't match: it was changed on disk." };
       const current = this.approvedText(targetPath);
-      if (current === undefined) return { ok: false, error: "The rules it adds to can't be read as approved, so nothing was changed." };
-      const after = appendLines(current, p.lines);
+      if (current === undefined) return { ok: false, error: "The rules it changes can't be read as approved, so nothing was changed." };
+      const made = p.replaces ? replaceLines(targetPath, current, p.replaces, p.lines) : undefined;
+      if (made?.state === 'stale' || made?.state === 'tied') return { ok: false, error: REPLACE_STALE };
+      const after = !made ? appendLines(current, p.lines) : made.state === 'apply' ? made.text : current;
       if (after !== current) {
         const res = this.writeUserRule(targetPath, after);
         if (res.outcome !== 'written') return { ok: false, error: res.reason };
@@ -2569,8 +3048,7 @@ export type VaultThread = { cwd: string; provider?: string; accountId?: string }
 /**
  * The Runner's vault hooks (RunnerDeps.memoryBrief and memoryViewInUse) as
  * main.ts gives them, and the tests too, so every field of a request reaches
- * the vault: a coordinator's `coordinates` once didn't (Codex and Neon, 1 Dec
- * 2026). `prepare` runs before each brief (the one-time import).
+ * the vault. `prepare` runs before each brief (the one-time import).
  */
 export function runnerVaultHooks(
   vault: MemoryVault,
@@ -2609,6 +3087,7 @@ export function memoryVaultMethods(deps: {
   ensureImported: () => void;
   dreamStatus?: () => VaultDreamerStatus;
   dreamNow?: () => Promise<void>;
+  onDreamError?: (e: unknown) => void;
   publish: () => void;
 }): Record<string, (p: Record<string, unknown>) => unknown> {
   const status = (): MemoryVaultStatus => {
@@ -2646,9 +3125,12 @@ export function memoryVaultMethods(deps: {
       deps.publish();
       return { memoryVault: status() };
     },
-    'memoryVault.dream': async () => {
+    // A Dreamer pass is a model call that can outlast the app's 120 s RPC wait:
+    // kick it off and return the running status immediately; memoryVault.updated
+    // refreshes the panel once the pass finishes.
+    'memoryVault.dream': () => {
       if (!deps.on()) throw new RpcError(ErrorCode.badParams, 'Memory vault experiment is not enabled.');
-      if (deps.dreamNow) await deps.dreamNow();
+      deps.dreamNow?.().catch((e: unknown) => deps.onDreamError?.(e));
       return { memoryVault: status() };
     },
   };
@@ -2657,7 +3139,7 @@ export function memoryVaultMethods(deps: {
 // ---- the remember and propose_rule tools (threadbear-mcp.ts)
 
 export const MEMORY_TYPES = ['requirement', 'preference', 'implementation-choice', 'fact', 'gotcha'] as const;
-export type MemoryType = (typeof MEMORY_TYPES)[number];
+type MemoryType = (typeof MEMORY_TYPES)[number];
 
 /** The calling thread, as the tools see it (its ThreadSummary, and threadTaint of it). */
 export type MemoryThread = {
@@ -2666,8 +3148,9 @@ export type MemoryThread = {
   projects: { id: string; title: string }[];
   taint?: ThreadTaint;
 };
-export type RememberArgs = { scope: VaultScope; project?: string; topic: string; type: MemoryType; hook: string; text: string };
-export type ProposeRuleArgs = { scope: 'global' | 'project'; project?: string; topic?: string; rule: string };
+type RememberArgs = { scope: VaultScope; project?: string; topic: string; type: MemoryType; hook: string; text: string };
+// `replaces`: the existing lines the rule goes in place of; with no rule, those lines are taken out.
+type ProposeRuleArgs = { scope: 'global' | 'project'; project?: string; topic?: string; rule?: string; replaces?: string | string[] };
 
 // A rule a thread's agent proposed with propose_rule, for the card its turn
 // ends with (rule-cards.ts): the proposal's id, and the project whose crew
@@ -2761,6 +3244,31 @@ function checkRuleTopicName(vault: MemoryVault, topic: string): void {
   if (other) throw new Error(`A rule topic named ${other.slice(0, -3)} exists already; give that name to add to it.`);
 }
 
+/**
+ * The lines of `current` a rule replaces (propose_rule's `replaces`), each
+ * named by its exact text or a part only it has, as they are in the file.
+ * One that names no line, or several, is refused.
+ */
+function replacedLines(current: string, raw: string | string[] | undefined, where: string): string[] {
+  const asked = (typeof raw === 'string' ? [raw] : (raw ?? [])).map((q) => q.trim());
+  const rows = current.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (asked.length > 5) throw new Error('replaces names at most 5 lines, so nothing was proposed.');
+  if (asked.some((q) => !q)) throw new Error('replaces has an empty entry, so nothing was proposed: name each old line.');
+  const out: string[] = [];
+  for (const q of asked) {
+    if (/[\r\n\u2028\u2029]/.test(q)) throw new Error('Each of replaces must be one line, so nothing was proposed.');
+    // Exact first, then without its list marker, then a part; a line in the file twice counts twice.
+    const bare = q.replace(/^[-*+]\s+/, '');
+    const exact = rows.filter((l) => l === q);
+    const unmarked = exact.length ? exact : rows.filter((l) => l.replace(/^[-*+]\s+/, '') === bare);
+    const hits = unmarked.length ? unmarked : rows.filter((l) => l.includes(q));
+    if (!hits.length) throw new Error(`replaces "${oneLine(q, 80)}" matches no line in ${where}, so nothing was proposed. Give the old line's exact text, or a part only it has.`);
+    if (hits.length > 1) throw new Error(`replaces "${oneLine(q, 80)}" matches ${hits.length} lines in ${where} (${hits.slice(0, 3).map((l) => `"${oneLine(l, 60)}"`).join(', ')}), so nothing was proposed. Give more of the one you mean.`);
+    if (!out.includes(hits[0]!)) out.push(hits[0]!);
+  }
+  return out;
+}
+
 /** A topic name as a file slug: `Deploy flags` is `deploy-flags`. */
 export function topicSlug(raw: string): string | undefined {
   const s = raw
@@ -2780,8 +3288,7 @@ export function topicSlug(raw: string): string | undefined {
  * the vault's gate decides: a thread on a runner other than the main Mac's
  * (`remoteRunner`) or started from outside (`externalContext`) is kept in
  * memory-offers/, as is a memory whose new lines read like instructions to
- * agents; rules are only ever proposals. Coordinators and helpers never get
- * the tools (coordinator-policy.ts), and outside Full access each call is a
+ * agents; rules are only ever proposals. Outside Full access each call is a
  * card first, as for any tool that changes something.
  */
 export function memoryToolControl(deps: {
@@ -2882,8 +3389,9 @@ export function memoryToolControl(deps: {
     },
     proposeRule(t, a) {
       mustBeOn();
-      const rule = a.rule.trim();
-      if (!rule) throw new Error('rule is empty, so nothing was proposed.');
+      const rule = (a.rule ?? '').trim();
+      const swap = [a.replaces ?? []].flat().length > 0;
+      if (!rule && !swap) throw new Error('rule is empty, so nothing was proposed.');
       if (/[\r\n\u2028\u2029]/.test(rule)) throw new Error('rule must be one line, so nothing was proposed: propose each rule on its own.');
       const project = a.scope === 'project' ? projectOf(t, a.project) : undefined;
       // A global rule topic (global/rules/<topic>.md), read when the rules point there.
@@ -2893,25 +3401,42 @@ export function memoryToolControl(deps: {
       // Topics are written out only once the vault has the global rules (vault-rules.ts).
       if (topic && vault.read('global/RULES.md') === undefined) throw new Error('No global rules (RULES.md) are approved yet, so a rule topic would reach no thread. Propose the rule without topic instead.');
       const rel = project ? `projects/${project.id}/CREW.md` : topic ? `global/rules/${topic}.md` : 'global/RULES.md';
-      const where = project ? `the "${project.title}" project's crew rules (CREW.md)` : topic ? `the global rule topic ${topic} (global/rules/${topic}.md)` : 'the global rules (RULES.md)';
-      const current = vault.read(rel) ?? '';
-      const line = /^[-*+]\s/.test(rule) ? rule : `- ${rule}`;
-      if (current.split('\n').some((l) => l.trim() === line.trim())) return `That rule is in ${where} already, so nothing was proposed.`;
+      let where = project ? `the "${project.title}" project's crew rules (CREW.md)` : topic ? `the global rule topic ${topic} (global/rules/${topic}.md)` : 'the global rules (RULES.md)';
+      // A line is replaced in the rules as approved; one added goes on what's read now.
+      const approved = swap ? vault.readApproved(rel) : undefined;
+      if (swap && approved === undefined) throw new Error(`Not proposed: ${where} can't be read as approved right now (changed outside Threadbear), so no line of it can be replaced.`);
+      const current = approved ?? vault.read(rel) ?? '';
+      const have = current.split('\n').map((l) => l.trim());
+      // The lines to replace as the file has them, never one of a topic's frontmatter.
+      const body = have.slice(frontmatterLines(rel, current));
+      const olds = replacedLines(body.join('\n'), a.replaces, where);
+      // A rule is a list item, as the lines it replaces are (plain lines' stays as given, and a numbered item's keeps the number of the first it replaces).
+      const numbered = /^\d+[.)]\s+/.exec(body.find((l) => olds.includes(l)) ?? '')?.[0];
+      const line = !rule ? undefined : /^[-*+]\s/.test(rule) || (swap && (/^\d+[.)]\s/.test(rule) || olds.every((l) => !LIST_ITEM.test(l)))) ? rule : `${numbered ?? '- '}${rule}`;
+      if (line !== undefined && olds.includes(line.trim())) throw new Error('rule is the same as the line it replaces, so nothing was proposed.');
+      if (line !== undefined && (swap ? body : have).includes(line.trim())) return swap ? `That rule is in ${where} already, so nothing was proposed. To take the old line out, give replaces with no rule.` : `That rule is in ${where} already, so nothing was proposed.`;
       // Rules are instructions by nature and the user reads each before it
       // applies, so they aren't screened like memories; untrusted callers
-      // still only reach memory-offers/. Only ever an append, signed: what
-      // approving it does can't change on disk (AppendProposal).
+      // still only reach memory-offers/. One signed change: lines on the
+      // end, or in place of lines of the file, and what approving it
+      // does can't change on disk (LineProposal).
       const opts = trust(t);
-      const r = vault.proposeLines(rel, [line], opts);
+      const r = vault.proposeLines(rel, line === undefined ? [] : [line], opts, olds);
       if (r.outcome === 'rejected') throw new Error(`Not proposed: ${r.reason}`);
       deps.onChange?.();
       if (r.outcome !== 'proposed_tier1') return held(r, opts);
+      const button = !swap ? 'an Add' : line === undefined ? 'a Remove' : 'a Replace';
       // Only a thread that could have written it itself gets the card: never
       // one started from outside or at another runner's request (taint), or
       // on another runner (which only reaches memory-offers/ above anyway).
-      const carded = !t.taint && !deps.remoteRunner?.() && deps.proposed?.(t.id, { id: path.basename(r.path), ...(project ? { project } : {}) });
+      // Nor one whose old line reads as holding a secret: a card's words
+      // go to his other devices, and that line is in no proposal's scrubbing.
+      const scrub = opts.scrub;
+      const secret = scrub !== undefined && olds.some((l) => scrub(l) !== l);
+      const carded = !secret && !t.taint && !deps.remoteRunner?.() && deps.proposed?.(t.id, { id: path.basename(r.path), ...(project ? { project } : {}) });
+      if (swap) where += line === undefined ? `, taking out ${olds.map((l) => `"${oneLine(l, 80)}"`).join(' and ')}` : `, in place of ${olds.map((l) => `"${oneLine(l, 80)}"`).join(' and ')}`;
       return carded
-        ? `Proposed for ${where}. The user gets an Add or Skip card for it under your reply, so don't ask about it in your own end_turn asks.`
+        ? `Proposed for ${where}. The user gets ${button} or Skip card for it under your reply, so don't ask about it in your own end_turn asks.`
         : `Proposed for ${where}. Nothing changes until the user approves it in the Memory panel.`;
     },
   };

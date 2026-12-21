@@ -150,7 +150,7 @@ function read(file: string): FileState | null {
 
 // The file before one change, from the file after it. Null when the
 // change's new lines aren't where they should be (or anywhere).
-export function reverse(state: FileState, hunks: Hunk[]): FileState | null {
+function reverse(state: FileState, hunks: Hunk[]): FileState | null {
   const olds = hunks.map((h) => h.lines.filter((l) => !l.startsWith('+')).map((l) => l.slice(1)));
   const news = hunks.map((h) => h.lines.filter((l) => !l.startsWith('-')).map((l) => l.slice(1)));
   const created = hunks.length > 0 && hunks.every((h, i) => h.oldLines === 0 && olds[i].length === 0);

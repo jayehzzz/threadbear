@@ -77,6 +77,7 @@ export function readReleases(dir, people = readPeople(dir)) {
       const at = `${where} highlight ${i + 1}`;
       if (!KINDS.includes(h.kind)) throw new Error(`${at}: kind should be added, changed or fixed`);
       if (!h.title?.trim() || !h.text?.trim()) throw new Error(`${at}: needs a title and a text`);
+      if (h.audience !== undefined && !isPublicHighlight(h)) throw new Error(`${at}: only a reviewed public change can go in the tour`);
       const m = h.media;
       // A card is for something you can see (Mike, 11 Nov: "More videos and screenshots please",
       // about a card that had none). If it can't be filmed, it's a plain line instead.
@@ -101,6 +102,13 @@ export function readReleases(dir, people = readPeople(dir)) {
   });
 }
 
+// Opt in one card at a time, after reviewing the tagged build (docs/changelog.md).
+// Old entries and unreviewed cards stay on the page only.
+function isPublicHighlight(h) {
+  return h.audience === "public" && !("experiment" in h) && !("experimental" in h)
+    && !("flag" in h) && !("featureFlag" in h) && !/experiment/i.test(`${h.title} ${h.text}`);
+}
+
 /**
  * /changelog.json: the newest releases' cards and how many plain lines each has, for a fork's
  * Updates panel (the runner reads it, runner/src/changelog.ts, and the app shows the cards of
@@ -113,6 +121,7 @@ export function changelogFeed(releases, max = 20) {
       release: r.release,
       highlights: r.highlights.map((h) => ({
         kind: h.kind,
+        ...(isPublicHighlight(h) ? { audience: "public" } : {}),
         title: h.title,
         text: h.text,
         media: h.media.type === "clip" ? { type: "clip", src: h.media.src, poster: h.media.poster } : { type: "image", src: h.media.src },

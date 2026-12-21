@@ -85,6 +85,11 @@ impl SettingsWindow {
             {
                 titles.push(SettingsSection::Sleep.title().to_owned());
             }
+            if s.outside_hold.is_some()
+                && rules::matches_section(SettingsSection::Emails, query, &[])
+            {
+                titles.push(SettingsSection::Emails.title().to_owned());
+            }
         }
         if rules::matches_section(SettingsSection::Quitting, query, &[]) {
             titles.push(SettingsSection::Quitting.title().to_owned());
@@ -131,6 +136,11 @@ impl SettingsWindow {
             if s.lab_review_supported && self.code_review_matches(query, s) {
                 titles.push(SettingsSection::CodeReview.title().to_owned());
             }
+            if s.pr_auto_fix.is_some()
+                && rules::matches_section(SettingsSection::PullRequests, query, &[])
+            {
+                titles.push(SettingsSection::PullRequests.title().to_owned());
+            }
             if s.pool_supported && rules::matches_section(SettingsSection::SmallJobs, query, &[]) {
                 titles.push(SettingsSection::SmallJobs.title().to_owned());
             }
@@ -143,6 +153,9 @@ impl SettingsWindow {
         }
         if self.plugins_matches(query) {
             titles.push(SettingsSection::Plugins.title().to_owned());
+        }
+        if self.connectors_matches(query, cx) {
+            titles.push(SettingsSection::Connectors.title().to_owned());
         }
         if self.runners_matches(query, cx) {
             titles.push(SettingsSection::Runners.title().to_owned());
@@ -224,6 +237,11 @@ impl SettingsWindow {
                     out.push(sec);
                 }
             }
+            if rules::matches_section(SettingsSection::Emails, query, &[]) {
+                if let Some(sec) = self.emails_section(s, Some(self.crumb(Tab::General, cx)), cx) {
+                    out.push(sec);
+                }
+            }
         }
         if rules::matches_section(SettingsSection::Quitting, query, &[]) {
             out.push(self.quitting_section(Some(self.crumb(Tab::General, cx)), cx));
@@ -301,6 +319,13 @@ impl SettingsWindow {
                     out.push(sec);
                 }
             }
+            if rules::matches_section(SettingsSection::PullRequests, query, &[]) {
+                if let Some(sec) =
+                    self.pull_requests_section(s, Some(self.crumb(Tab::CodeReview, cx)), cx)
+                {
+                    out.push(sec);
+                }
+            }
             if s.pool_supported && rules::matches_section(SettingsSection::SmallJobs, query, &[]) {
                 if let Some(sec) = self.small_jobs_section(s, Some(self.crumb(Tab::Models, cx)), cx)
                 {
@@ -329,6 +354,10 @@ impl SettingsWindow {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
+        if self.connectors_matches(query, cx) {
+            let sections = self.render_connectors(cx);
+            out.push(self.search_tab_group(Tab::Connectors, sections, cx));
+        }
         if self.runners_matches(query, cx) {
             let sections = self.render_runners(window, cx);
             out.push(self.search_tab_group(Tab::Runners, sections, cx));

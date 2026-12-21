@@ -264,6 +264,12 @@ async fn run(
     if cmd["cmd"] == "swipe" {
         return crate::row_swipe::swipe_command(&weak, window, cmd, cx).await;
     }
+    // A smooth scroll at a point, as a trackpad's: `dy` points over `steps`
+    // a sixtieth of a second apart, for a clip that has to scroll down a
+    // page (`point`'s scrollY jumps there in one go).
+    if cmd["cmd"] == "wheel" {
+        return wheel_command(window, cmd, cx).await;
+    }
     if cmd["cmd"] == "row-drag" {
         return crate::row_swipe::row_drag_command(&weak, window, cmd, cx).await;
     }
@@ -538,6 +544,50 @@ pub(crate) fn whole_point(drawn: Bounds<Pixels>) -> Option<(i32, i32)> {
     ))
 }
 
+/// Where a click by title lands on `target`: the middle of what's drawn of
+/// it, unless a control of its own sits there, then the clear point nearest
+/// the middle. In a narrow Highlights pane a brief row's title shrinks to a
+/// few letters and its hover-only ✓ fills the middle, so a click there to
+/// open the row resolved the question (13 Dec nightly, slow+narrow).
+pub(crate) fn clear_point(
+    window: &Window,
+    target: &gpui_kit::base::test_support::ElementSnapshot,
+) -> Point<Pixels> {
+    let drawn = target.visible_bounds();
+    let middle = drawn.center();
+    let path = target.path();
+    // Its own controls, shown or not: a hover-only one shows once the
+    // pointer is over it, before the press.
+    let controls: Vec<Bounds<Pixels>> = window
+        .elements()
+        .into_iter()
+        .filter(|e| e.path().len() > path.len() && e.path().starts_with(path))
+        .map(|e| e.bounds())
+        .collect();
+    let clear = |at: Point<Pixels>| !controls.iter().any(|b| b.contains(&at));
+    if clear(middle) {
+        return middle;
+    }
+    let (left, top) = (f32::from(drawn.left()), f32::from(drawn.top()));
+    let (right, bottom) = (f32::from(drawn.right()), f32::from(drawn.bottom()));
+    let mut best: Option<(f32, Point<Pixels>)> = None;
+    let mut y = top.ceil();
+    while y < bottom {
+        let mut x = left.ceil();
+        while x < right {
+            let at = point(px(x), px(y));
+            let off = (at.x - middle.x).abs() + (at.y - middle.y).abs();
+            let off = f32::from(off);
+            if best.is_none_or(|(b, _)| off < b) && clear(at) {
+                best = Some((off, at));
+            }
+            x += 2.;
+        }
+        y += 2.;
+    }
+    best.map_or(middle, |(_, at)| at)
+}
+
 /// Draws the main window until nothing in it is moving (the dock's panels,
 /// a thread's flight, an opening), for 3 seconds at most. What's moving says
 /// so for 40 ms after each frame it draws, so a frame comes first each time.
@@ -570,8 +620,9 @@ fn step(
     cx: &mut App,
 ) -> Result<Value, String> {
     match text(cmd, "cmd") {
-        "point" | "window" | "room" | "account-ids" | "streaming" | "debug-info"
-        | "runners-front" => crate::automation_compat::step(app, cmd, window, cx),
+        "point" | "window" | "room" | "account-ids" | "streaming" | "debug-info" => {
+            crate::automation_compat::step(app, cmd, window, cx)
+        }
         "size" => shell_step(app, cmd, window, cx),
         // Whether anything's on its way across the window (the panels
         // gliding, an archive flight), which the spec driver asks before
@@ -658,13 +709,7 @@ fn step(
         // `"close": true` closes it.
         "settings" => {
             if cmd["close"].as_bool() == Some(true) {
-                let open = app.update(cx, |t, _| t.settings_window.take());
-                if let Some((handle, _)) = open {
-                    crate::thread::set_looking(handle.window_id().as_u64(), false);
-                    handle
-                        .update(cx, |_, window, _| window.remove_window())
-                        .ok();
-                }
+                app.update(cx, |t, cx| t.close_settings(cx));
                 return Ok(json!("ok closed"));
             }
             let tab = match cmd["tab"].as_str() {
@@ -707,9 +752,8 @@ fn step(
         // The sidebar's commands (sidebar.rs). Guarded ones only take the forms
         // that name a section, a row or a tip; the others fall through below.
         "hover" | "sort" | "archive-more" | "should-have-shown" | "star" | "unstar"
-        | "unarchive" | "realMenu" | "menu-popover" | "group" | "inbox-group" => {
-            crate::sidebar::automation(app, cmd, window, cx)
-        }
+        | "unarchive" | "realMenu" | "menu-popover" | "group" | "inbox-group"
+        | "sidebar-scroll" => crate::sidebar::automation(app, cmd, window, cx),
         "new" | "options" => crate::new_thread::automation(app, cmd, window, cx),
         // A threadbear:// link handed over as macOS hands one (deep_links.rs).
         "open-url" => crate::deep_links::automation(app, cmd, window.window_handle(), cx),
@@ -734,19 +778,37 @@ fn step(
             }
             Ok(json!(offers))
         }
-        // The keys beside the buttons as if ⌘ were held (key_hints.rs).
+        // The Auto-fix menu of the PR tab on show: what it offers, and with
+        // `click`, one of its items chosen (pr_view.rs).
+        "pr-auto-fix" => {
+            let side = app.read(cx).side.clone();
+            let click = cmd["click"].as_str().map(str::to_owned);
+            let said = side.update(cx, |side, cx| {
+                side.auto_fix_command(click.as_deref(), window, cx)
+            })?;
+            window.render_frame(cx);
+            Ok(json!(said))
+        }
+        // Send the modifier through the focused view. Forcing the hints on
+        // would miss a dialog that never hears Command.
         "hints" => {
             let on = cmd["on"].as_bool().unwrap_or(true);
-            app.update(cx, |t, cx| t.hints_command(on, cx));
+            // A scripted shortcut sends only the keystroke. Release its
+            // modifiers first so this is a fresh press even after a shortcut.
+            window.change_modifiers(Modifiers::default(), cx);
+            if on {
+                window.change_modifiers(Modifiers::secondary_key(cx), cx);
+            }
             Ok(json!(format!("ok {}", crate::key_hints::showing())))
         }
         // The activity bar's panels, as the Swift app's commands of these names.
-        "runners" => crate::runners_panel::automation(app, cmd, window, cx),
+        "runners" => crate::runners_panel::automation(app, cmd, cx),
         "updates" => crate::updates_panel::automation(app, cmd, window, cx),
         "connectors" => crate::connectors_panel::automation(app, cmd, cx),
         "usage" => crate::usage::automation(app, cmd, cx),
         "move" => crate::move_sheet::automation(app, cmd, window, cx),
         "anything" => crate::open_anything::automation(app, cmd, window, cx),
+        "live-pages" => crate::live_pages_list::automation(app, cmd, window, cx),
         "terminal" => crate::terminal::automation(app, cmd, window, cx),
         // As the Swift app's: the window in front and key, for pictures on a
         // desktop of what only draws there (its Terminal's text).
@@ -868,20 +930,63 @@ fn step(
         // what it could press, without guessing labels from a picture.
         "labels" => {
             window.render_frame(cx);
+            // `all`: also what's scrolled out of its viewport, for a count
+            // that mustn't depend on how tall the test machine's screen is.
+            let all = cmd["all"].as_bool() == Some(true);
             let mut seen = std::collections::HashSet::new();
             let list: Vec<Value> = window
                 .elements()
                 .into_iter()
-                .filter(|e| e.visible())
+                .filter(|e| all || e.visible())
                 .filter_map(|e| {
                     let label = e.label()?.trim().to_owned();
-                    let (x, y) = whole_point(e.visible_bounds())?;
+                    let drawn = if e.visible() { e.visible_bounds() } else { e.bounds() };
+                    let (x, y) = whole_point(drawn)?;
                     if label.is_empty() || !seen.insert((label.clone(), x, y)) { return None; }
                     let short: String = label.chars().take(80).collect();
                     Some(json!({ "label": short, "role": e.role().map(|r| format!("{r:?}")), "x": x, "y": y, "disabled": e.disabled() }))
                 })
                 .collect();
             Ok(json!(list))
+        }
+        "task-capture-layout" => {
+            window.render_frame(cx);
+            let row = window.try_find("task-save-row").ok_or("no Save row")?;
+            let save = window
+                .find_all("task-capture-save")
+                .into_iter()
+                .find(|button| button.path().starts_with(row.path()))
+                .ok_or("no Save button")?;
+            let dialog = window
+                .find_all("surface")
+                .into_iter()
+                .find(|surface| row.path().starts_with(surface.path()))
+                .ok_or("no dialog")?;
+            let painted = gpui_kit::base::test_support::texts(window);
+            let keys: Vec<_> = painted
+                .iter()
+                .filter(|t| t.visible() && t.path().starts_with(dialog.path()))
+                .map(|t| t.text())
+                .filter(|text| text.starts_with("⌘⇧"))
+                .collect();
+            // The divider and the dialog border are both one point.
+            Ok(json!({
+                "above": f32::from(save.bounds().top() - row.bounds().top()) - 1.,
+                "below": f32::from(dialog.bounds().bottom() - save.bounds().bottom()) - 1.,
+                "keys": keys,
+            }))
+        }
+        "new-thread-chart-gap" => {
+            window.render_frame(cx);
+            let pools = window
+                .try_find("new-thread-room-groups")
+                .ok_or("no login cards")?;
+            let chart = window
+                .try_find("new-thread-stats-horizon")
+                .ok_or("no expanded chart")?;
+            Ok(json!(f32::from(
+                chart.bounds().top() - pools.bounds().bottom()
+            )))
         }
         "tile-point" => crate::remote_pictures::tile_point_command(app, cmd, window, cx),
         // A picture tile of the transcript, as a click on it (`viewer` says what opened).
@@ -1429,7 +1534,7 @@ fn step(
             let Some(target) = target else {
                 return Err(format!("no button called {title:?}"));
             };
-            let at = target.visible_bounds().center();
+            let at = clear_point(window, &target);
             let before = dialogs_up(window);
             window.pointer_move(at, None, cx);
             window.pointer_down(at, MouseButton::Left, cx);
@@ -1460,6 +1565,14 @@ fn step(
                 MouseButton::Left
             };
             let count = cmd["count"].as_u64().unwrap_or(1).clamp(1, 3) as usize;
+            // A menu floating over the window (filming's popup panel) takes
+            // the click where it covers the point, as it would a person's.
+            #[cfg(target_os = "macos")]
+            if button == MouseButton::Left && count == 1 {
+                if let Some(said) = crate::popup_host::click_at_main(window, at, cx) {
+                    return Ok(json!(said));
+                }
+            }
             let before = dialogs_up(window);
             click_at(window, at, button, count, cx);
             Ok(json!(clicked("click-at ok", &before, window, cx)))
@@ -1475,6 +1588,60 @@ fn step(
             window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
             window.refresh();
             Ok(json!("pointer-move ok"))
+        }
+        // A trackpad pinch at a point, in `steps` steps of `delta` each
+        // (0.1 is 10% closer): the pictures that zoom (zoom_picture.rs).
+        "pinch-at" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            let delta = cmd["delta"].as_f64().unwrap_or(0.1) as f32;
+            let at = point(px(x as f32), px(y as f32));
+            window.pointer_move(at, None, cx);
+            for _ in 0..cmd["steps"].as_u64().unwrap_or(1).clamp(1, 100) {
+                let modifiers = window.modifiers();
+                window.dispatch_event(
+                    PinchEvent {
+                        position: at,
+                        delta,
+                        modifiers,
+                        phase: TouchPhase::Moved,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            }
+            Ok(json!("pinch-at ok"))
+        }
+        // A two-finger scroll at a point, `command` with ⌘ held: `dx` and
+        // `dy` in points, as a trackpad's.
+        "scroll-at" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            let at = point(px(x as f32), px(y as f32));
+            let (dx, dy) = (
+                cmd["dx"].as_f64().unwrap_or(0.) as f32,
+                cmd["dy"].as_f64().unwrap_or(0.) as f32,
+            );
+            let modifiers = Modifiers {
+                platform: cmd["command"].as_bool() == Some(true),
+                ..Modifiers::default()
+            };
+            window.pointer_move(at, None, cx);
+            window.dispatch_event(
+                ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    modifiers,
+                    ..ScrollEvent::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            Ok(json!("scroll-at ok"))
         }
         "expand" | "collapse" => {
             let open = text(cmd, "cmd") == "expand";
@@ -1825,6 +1992,14 @@ fn shell_step(
                 "projects" => shell::SidebarMode::Projects,
                 "librarian" => shell::SidebarMode::Librarian,
                 "recipes" => shell::SidebarMode::Recipes,
+                // Through its command, as its rail button and ⌘6 go: nothing
+                // while the runner keeps no list.
+                "livepages" => {
+                    app.update(cx, |t, cx| {
+                        t.run_command(shell::Command::ShowLivePages, window, cx)
+                    });
+                    return Ok(json!("ok"));
+                }
                 "archive" => {
                     app.update(cx, |t, cx| {
                         t.run_command(shell::Command::ShowArchived, window, cx)
@@ -1899,19 +2074,23 @@ fn shell_step(
             });
             Ok(json!("ok"))
         }
+        // The mouse's side button, pressed through the window's hit testing
+        // as a real one is: over the main panel, or at `x` and `y`. A page
+        // that kept the press from the window's own listener would fail
+        // here as it does for Mike; calling Back straight never could.
         "mouse-button" => {
-            let back = match cmd["button"].as_str() {
-                Some("back") => true,
-                Some("forward") => false,
+            let direction = match cmd["button"].as_str() {
+                Some("back") => NavigationDirection::Back,
+                Some("forward") => NavigationDirection::Forward,
                 _ => return Err("button is back or forward".into()),
             };
-            app.update(cx, |t, cx| {
-                if back {
-                    t.go_back(window, cx)
-                } else {
-                    t.go_forward(window, cx)
-                }
-            });
+            window.render_frame(cx);
+            let size = window.viewport_size();
+            let at = match (cmd["x"].as_f64(), cmd["y"].as_f64()) {
+                (Some(x), Some(y)) => point(px(x as f32), px(y as f32)),
+                _ => point(size.width * 0.65, size.height * 0.5),
+            };
+            click_at(window, at, MouseButton::Navigate(direction), 1, cx);
             let t = app.read(cx);
             Ok(json!(format!(
                 "ok {} {} back={} forward={}",
@@ -2213,6 +2392,48 @@ fn clicked(ok: &str, before: &[String], window: &mut Window, cx: &mut App) -> St
 
 /// `click-at`'s presses: the pointer moved there, then each press with its
 /// count, as a real double-click's second carries 2.
+/// `wheel`: {"cmd":"wheel","x":..,"y":..,"dy":-600,"steps":30}, negative
+/// `dy` to go down the page.
+async fn wheel_command(
+    window: AnyWindowHandle,
+    cmd: &Value,
+    cx: &mut AsyncApp,
+) -> Result<Value, String> {
+    let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+        return Err("needs x and y".into());
+    };
+    let dy = cmd["dy"].as_f64().ok_or("needs dy")?;
+    let steps = cmd["steps"].as_u64().unwrap_or(30).clamp(1, 600);
+    let at = point(px(x as f32), px(y as f32));
+    for n in 0..steps {
+        // Eased in and out, so it starts and stops as a finger's would.
+        let (a, b) = (n as f64 / steps as f64, (n + 1) as f64 / steps as f64);
+        let ease = |t: f64| 0.5 - 0.5 * (std::f64::consts::PI * t).cos();
+        let step = dy * (ease(b) - ease(a));
+        cx.update_window(window, |_, window, cx| {
+            crate::thread::scripted_input(|| {
+                if n == 0 {
+                    window.pointer_move(at, None, cx);
+                }
+                let event = ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(step as f32))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+                window.render_frame(cx);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(16))
+            .await;
+    }
+    Ok(json!(format!("wheel ok {dy}")))
+}
+
 fn click_at(
     window: &mut Window,
     at: Point<Pixels>,
@@ -2306,6 +2527,106 @@ mod menu_key_tests {
         assert_eq!(chord(&["control", "shift"], "a").unwrap(), "ctrl-shift-a");
         assert_eq!(chord(&[], "return").unwrap(), "enter");
         assert!(chord(&["hyper"], "a").unwrap_err().contains("hyper"));
+    }
+}
+
+/// A click by title on a row whose hover-only ✓ fills its middle, as a
+/// Highlights brief row's does in a narrow pane: it opens the row, not the ✓.
+#[cfg(test)]
+mod clear_point_tests {
+    use super::clear_point;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        div, px, size, Bounds, MouseButton, Point, TestAppContext, TestSupportExt as _, Window,
+        WindowBounds, WindowOptions,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Row {
+        opened: Rc<Cell<u32>>,
+        resolved: Rc<Cell<u32>>,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (opened, resolved) = (self.opened.clone(), self.resolved.clone());
+            div().size_full().child(
+                div()
+                    .id("row")
+                    .test_support()
+                    .aria_label("Pick a sidebar layout")
+                    .group("row")
+                    .flex()
+                    .flex_row()
+                    .w(px(140.))
+                    .h(px(30.))
+                    .child(div().w(px(55.)).h_full())
+                    .child(
+                        div()
+                            .id("ok")
+                            .test_support()
+                            .aria_label("Mark resolved")
+                            .w(px(30.))
+                            .h_full()
+                            .invisible()
+                            .group_hover("row", |d| d.visible())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                resolved.set(resolved.get() + 1);
+                            }),
+                    )
+                    .on_click(move |_, _, _| opened.set(opened.get() + 1)),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_by_title_misses_the_rows_own_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (opened, resolved) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (o, r) = (opened.clone(), resolved.clone());
+        let window = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(300.), px(100.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |_, cx| {
+                cx.new(|_| Row {
+                    opened: o,
+                    resolved: r,
+                })
+            })
+            .expect("a test window")
+            .0
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let row = window
+                .find_all_by_label("Pick a sidebar layout")
+                .into_iter()
+                .next()
+                .expect("the row");
+            let at = clear_point(window, &row);
+            assert!(
+                !(px(55.)..px(85.)).contains(&at.x),
+                "{at:?} is on the row's ✓"
+            );
+            window.pointer_move(at, None, cx);
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+            assert_eq!(
+                (opened.get(), resolved.get()),
+                (1, 0),
+                "the click by title resolved the row instead of opening it"
+            );
+        })
+        .expect("the test window");
     }
 }
 

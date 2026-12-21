@@ -75,7 +75,7 @@ export function parseExperiment(text: string, file = 'experiment'): Experiment {
   };
 }
 
-export function readExperiments(dir = EXPERIMENTS_DIR): Experiment[] {
+function readExperiments(dir = EXPERIMENTS_DIR): Experiment[] {
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.md')).sort() : [];
   return files.map((f) => parseExperiment(fs.readFileSync(path.join(dir, f), 'utf8'), f))
     .sort((a, b) => a.added.localeCompare(b.added) || a.id.localeCompare(b.id));
@@ -93,4 +93,24 @@ export function experimentOn(home: string, id: ExperimentId, list: readonly Expe
   const said = peekRunnerJson(home).experiments?.[id];
   if (typeof said === 'boolean') return said;
   return list.find((x) => x.id === id)?.on ?? false;
+}
+
+// Experiments made standard whose apps from before still check hello's
+// `experiments` for them: listed as on for everyone, so updating the runner
+// before the app doesn't take the feature away. Take one out once those
+// apps have updated (a few days).
+export const STANDARD_NOW: readonly ExperimentId[] = [
+  'askBox', // 15 Dec 2026: sentence search in ⌘K
+];
+
+// Experiments taken out with their feature. An app from before may still
+// send its switch and runner.json may still hold its key: neither is an
+// error, and neither does anything.
+export const REMOVED_EXPERIMENTS: readonly ExperimentId[] = [
+  'coordinators', // 16 Dec 2026: project coordinators
+];
+
+// hello's `experiments`: the ones on here, then the ones made standard.
+export function helloExperiments(home: string, list: readonly Experiment[] = EXPERIMENTS): ExperimentId[] {
+  return [...list.filter((x) => experimentOn(home, x.id, list)).map((x) => x.id), ...STANDARD_NOW];
 }

@@ -8,6 +8,8 @@
  * @module
  */
 
+import type * as archive from "../archive.js";
+import type * as archiveFiles from "../archiveFiles.js";
 import type * as artifactAccessRequestMachine from "../artifactAccessRequestMachine.js";
 import type * as artifactAccessRequestStates from "../artifactAccessRequestStates.js";
 import type * as artifactPage from "../artifactPage.js";
@@ -24,15 +26,20 @@ import type * as boxTokenGrantStates from "../boxTokenGrantStates.js";
 import type * as boxes from "../boxes.js";
 import type * as clearMachine from "../clearMachine.js";
 import type * as clearStates from "../clearStates.js";
+import type * as cloudControl from "../cloudControl.js";
+import type * as cloudRunner from "../cloudRunner.js";
 import type * as cloudTokenMachine from "../cloudTokenMachine.js";
 import type * as cloudTokenStates from "../cloudTokenStates.js";
 import type * as commandMachine from "../commandMachine.js";
+import type * as commandSender from "../commandSender.js";
 import type * as commandStates from "../commandStates.js";
 import type * as crons from "../crons.js";
 import type * as devices from "../devices.js";
+import type * as drawPreview from "../drawPreview.js";
 import type * as http from "../http.js";
 import type * as httpJson from "../httpJson.js";
 import type * as lib from "../lib.js";
+import type * as livePagePreview from "../livePagePreview.js";
 import type * as machines from "../machines.js";
 import type * as memorySync from "../memorySync.js";
 import type * as migrations from "../migrations.js";
@@ -53,6 +60,7 @@ import type * as relay from "../relay.js";
 import type * as relayInstallMachine from "../relayInstallMachine.js";
 import type * as relayInstallStates from "../relayInstallStates.js";
 import type * as relayResponse from "../relayResponse.js";
+import type * as renderPreview from "../renderPreview.js";
 import type * as requestMachine from "../requestMachine.js";
 import type * as requestStates from "../requestStates.js";
 import type * as reviewResult from "../reviewResult.js";
@@ -77,6 +85,8 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  archive: typeof archive;
+  archiveFiles: typeof archiveFiles;
   artifactAccessRequestMachine: typeof artifactAccessRequestMachine;
   artifactAccessRequestStates: typeof artifactAccessRequestStates;
   artifactPage: typeof artifactPage;
@@ -93,15 +103,20 @@ declare const fullApi: ApiFromModules<{
   boxes: typeof boxes;
   clearMachine: typeof clearMachine;
   clearStates: typeof clearStates;
+  cloudControl: typeof cloudControl;
+  cloudRunner: typeof cloudRunner;
   cloudTokenMachine: typeof cloudTokenMachine;
   cloudTokenStates: typeof cloudTokenStates;
   commandMachine: typeof commandMachine;
+  commandSender: typeof commandSender;
   commandStates: typeof commandStates;
   crons: typeof crons;
   devices: typeof devices;
+  drawPreview: typeof drawPreview;
   http: typeof http;
   httpJson: typeof httpJson;
   lib: typeof lib;
+  livePagePreview: typeof livePagePreview;
   machines: typeof machines;
   memorySync: typeof memorySync;
   migrations: typeof migrations;
@@ -122,6 +137,7 @@ declare const fullApi: ApiFromModules<{
   relayInstallMachine: typeof relayInstallMachine;
   relayInstallStates: typeof relayInstallStates;
   relayResponse: typeof relayResponse;
+  renderPreview: typeof renderPreview;
   requestMachine: typeof requestMachine;
   requestStates: typeof requestStates;
   reviewResult: typeof reviewResult;

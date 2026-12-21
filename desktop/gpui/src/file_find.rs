@@ -56,7 +56,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) struct FindBar {
     pub(crate) input: Entity<InputState>,
     /// The drawn page's matches; the code editor keeps its own.
-    finder: Finder,
+    pub(crate) finder: Finder,
     /// The page's text when it was last searched: a page that changes (its
     /// parse landing, a reload) is searched again, and the highlights set
     /// here, which tell the page to draw again, aren't taken for a change.
@@ -68,8 +68,19 @@ pub(crate) struct FindBar {
 /// drawn page.
 #[derive(Clone)]
 enum Target {
+    Patch(Rc<crate::file_patch::PatchPreview>),
     Editor(Entity<EditorState>),
     Page(Entity<TextViewState>),
+}
+
+impl FindBar {
+    fn step_match(&mut self, back: bool) {
+        if back {
+            self.finder.previous_match();
+        } else {
+            self.finder.next_match();
+        }
+    }
 }
 
 fn target(open: &OpenFile) -> Option<Target> {
@@ -82,6 +93,9 @@ fn target(open: &OpenFile) -> Option<Target> {
             ..
         } => Some(Target::Editor(editor.clone())),
         FileBody::Markdown { doc, .. } => Some(Target::Page(doc.clone())),
+        FileBody::Text {
+            patch: Some(patch), ..
+        } => Some(Target::Patch(patch.clone())),
         _ => None,
     }
 }
@@ -161,6 +175,11 @@ impl SidePane {
                     s.set_search_query(query, true, cx);
                 }
             }),
+            Target::Patch(patch) => {
+                let from = bar.finder.current_range().map_or(0, |r| r.start);
+                bar.finder.search(&patch.text, &query, from);
+                patch.reveal_match(&bar.finder, cx);
+            }
             Target::Page(doc) => {
                 let from = bar.finder.current_range().map_or(0, |r| r.start);
                 let rendered = doc.read(cx).rendered_text();
@@ -191,13 +210,12 @@ impl SidePane {
                 }
             }),
             Target::Page(doc) => {
-                if back {
-                    bar.finder.previous_match();
-                } else {
-                    bar.finder.next_match();
-                }
-                let finder = bar.finder.clone();
-                mark_page(&doc, &finder, cx);
+                bar.step_match(back);
+                mark_page(&doc, &bar.finder, cx);
+            }
+            Target::Patch(patch) => {
+                bar.step_match(back);
+                patch.reveal_match(&bar.finder, cx);
             }
         }
         cx.notify();
@@ -248,9 +266,11 @@ impl SidePane {
                 s.focus(window, cx);
                 crate::web_panels::keyboard_to_app(window);
             }),
-            Some(Target::Page(doc)) => {
-                doc.update(cx, |s, cx| s.clear_range_highlights(cx));
-                self.refresh_file_review_marks(thread_id, cx);
+            Some(Target::Page(_) | Target::Patch(_)) => {
+                if let Some(Target::Page(doc)) = searched {
+                    doc.update(cx, |s, cx| s.clear_range_highlights(cx));
+                    self.refresh_file_review_marks(thread_id, cx);
+                }
                 if let Some(focus) = self
                     .files
                     .open
@@ -301,7 +321,9 @@ impl SidePane {
                 (query, current, total)
             }
             Target::Editor(_) => (query, None, 0),
-            Target::Page(_) => (query, bar.finder.current, bar.finder.matches.len()),
+            Target::Page(_) | Target::Patch(_) => {
+                (query, bar.finder.current, bar.finder.matches.len())
+            }
         })
     }
 

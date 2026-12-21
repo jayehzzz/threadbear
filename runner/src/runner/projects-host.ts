@@ -144,6 +144,20 @@ export const projectsHostPart = {
     return { seq, at: last.ts, from: first, said, ...(before ? { before } : {}), ...(after ? { after } : {}) };
   },
 
+  // Only the last words from this turn, never a report from before
+  // a retry or a deleted message. No tools or other agents' notes.
+  latestTaskReport(this: Runner, threadId: string): { seq: number; at: string; said: string } | undefined {
+    const st = this.mustGet(threadId);
+    const log = this.store.log(threadId);
+    for (const e of log.read(Math.max(1, log.lastSeq - 79), log.lastSeq).reverse()) {
+      if (e.type === 'turn.started' || e.type === 'user.message') return undefined;
+      if (e.type === 'assistant.text' && !cutOut(st.rec, e.seq) && e.text.trim()) {
+        return { seq: e.seq, at: e.ts, said: e.text.slice(-2000) };
+      }
+    }
+    return undefined;
+  },
+
   // What a thread has said after `seq` that a wait on it for something in
   // particular goes by (workSaid): the last `n` of it, oldest first, each
   // cut to `chars`; with `agent`, only its agent's words. A wait has nothing

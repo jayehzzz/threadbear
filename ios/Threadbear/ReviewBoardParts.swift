@@ -71,11 +71,38 @@ actor ReviewMedia {
         if let file = files[url], FileManager.default.fileExists(atPath: file.path) { return file }
         let data = try await CappedDownload.data(from: url, session: .shared)
         guard let ext = Self.fileExtension(data) else { throw URLError(.cannotDecodeContentData) }
+        // An MPEG-4 clip or sound is held to a reply video's budget before
+        // AVPlayer decodes it, by its boxes and then as AVFoundation reads it:
+        // another Mac's runner may not have checked (Daybreak, 11 Dec). A
+        // sound may have no picture track.
+        let mpeg4 = ["mp4", "mov", "m4a"].contains(ext)
+        if mpeg4 { try VideoBudget.check(data, needsPicture: false) }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Review media", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
         let file = folder.appendingPathComponent(name).appendingPathExtension(ext)
-        try data.write(to: file, options: .atomic)
+        // Checked under a name of its own, as a second tap's call can run
+        // while this one waits on AVFoundation, then put in place.
+        let staged = folder.appendingPathComponent("\(name)-\(UUID().uuidString)").appendingPathExtension(ext)
+        try data.write(to: staged, options: .atomic)
+        do {
+            if mpeg4 { try await VideoTracks.check(AVURLAsset(url: staged), needsPicture: false) }
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
+        // Whatever was at the name goes (one left from an earlier run wasn't
+        // checked); another call for the same address that puts its checked
+        // copy there between the two lines wins.
+        try? FileManager.default.removeItem(at: file)
+        do {
+            try FileManager.default.moveItem(at: staged, to: file)
+        } catch where FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.removeItem(at: staged)
+        } catch {
+            try? FileManager.default.removeItem(at: staged)
+            throw error
+        }
         files[url] = file
         return file
     }

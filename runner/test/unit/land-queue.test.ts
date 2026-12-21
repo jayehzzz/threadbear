@@ -44,6 +44,47 @@ async function queuedBehindA(root: string, main: string, others: LandTarget[], a
   return { first: await first, codes: await Promise.all(rest), caps };
 }
 
+test('Threadbear checks for unused exports before joining the queue and still checks the combined tree', async () => {
+  const { root, main } = makeRepo();
+  commit(main, {
+    'scripts/unused-exports-allow.txt': '',
+    'scripts/unused-exports.mjs': "export * from '../runner/src/unused-exports.mjs'; throw Error('use the shipped scanner');",
+    'runner/src/unused-exports.mjs': fs.readFileSync(path.resolve(import.meta.dirname, '../../src/unused-exports.mjs'), 'utf8'),
+    'runner/src/helper.ts': 'export const helper = 1;',
+    'runner/bin/tb': "#!/usr/bin/env node\nimport { helper } from '../src/helper.ts'; console.log(helper);",
+    'check.sh': `#!/bin/sh
+echo checked >> '${root}/checks'
+`,
+  }, 'Install the quick check');
+  sh(main, 'git update-index --chmod=+x check.sh && git commit -qm executable');
+  const t = makeBranch(main);
+  const opts = capture();
+  const queued = () => land(t, { ...opts.opts, readCheck: async () => './check.sh --quick' });
+  commit(t.path, { 'runner/bin/tb': '#!/usr/bin/env node\nconsole.log(1);' }, 'Remove the last import');
+  // The local checkout can have ignored files that the remote check never sees.
+  fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '\nrunner/src/local.ts\n');
+  write(t.path, { 'runner/src/local.ts': "import { helper } from './helper.ts';" });
+  assert.equal(await queued(), 1);
+  assert.match(opts.err.join('\n'), /runner\/src\/helper.ts:1 +helper/);
+  assert.equal(fs.existsSync(path.join(main, '.git', 'threadbear-land.lock')), false);
+  assert.equal(fs.existsSync(path.join(main, '.git', 'threadbear-land-queue')), false);
+  assert.equal(fs.existsSync(path.join(root, 'checks')), false);
+  const common = path.join(main, '.git');
+  const old = joinQueue(common, { branch: t.branch, path: t.path, base: sh(main, 'git rev-parse main'), commit: sh(t.path, 'git rev-parse HEAD') });
+  writeEntry(common, { ...old, pid: 2 ** 22 + 12345, inCheckAt: Date.now() });
+  setRunning(common, { branches: [t.branch], startedAt: Date.now(), entries: [old.id] });
+  try {
+    assert.equal(await queued(), 1);
+  } finally {
+    setRunning(common, undefined);
+  }
+  assert.equal(readEntry(common, old.id), undefined, 'a stopped tb cannot keep submitting the rejected change');
+  write(t.path, { 'runner/src/local.ts': 'broken syntax !' });
+  commit(t.path, { 'runner/src/helper.ts': '' }, 'Remove the unused helper');
+  assert.equal(await queued(), 0, opts.err.join('\n'));
+  assert.equal(fs.readFileSync(path.join(root, 'checks'), 'utf8').trim(), 'checked');
+});
+
 test('everyone waiting lands in one check, each branch moved to what landed', async () => {
   const { root, main } = makeRepo();
   const [a, b, c, d] = branches(main, ['a', 'b', 'c', 'd']);

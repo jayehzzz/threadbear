@@ -15,11 +15,21 @@ const RUNNER_DIR = path.join(import.meta.dirname, '..', '..');
 
 // A detached process (its own group). With ignoreTerm, SIGTERM does nothing.
 // Windows has no groups and no SIGTERM to ignore (it ends the process
-// outright), so a node child that waits stands in there.
-function group(ignoreTerm = false): ChildProcess {
-  const script = ignoreTerm ? 'trap "" TERM; sleep 60' : 'sleep 60';
-  const c = IS_WINDOWS ? spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }) : spawn('/bin/bash', ['-c', script], { detached: true, stdio: 'ignore' });
+// outright), so a node child that waits stands in there. It resolves once the
+// child says it's ready, so its trap is set: a fixed 200 ms wasn't always
+// enough on a loaded box, and a SIGTERM before the trap ends it at once. Its
+// sleep outlasts any test (they kill it), so a slow run never sees it end
+// by itself (a fork at load ~386 took minutes over these).
+async function group(ignoreTerm = false): Promise<ChildProcess> {
+  // exec, not a fork: a group killed just after "ready" could miss a sleep
+  // bash was still forking, which then ran on by itself.
+  const script = `${ignoreTerm ? 'trap "" TERM; ' : ''}echo ready; exec sleep 3600`;
+  const c = IS_WINDOWS
+    ? spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000)"], { stdio: ['ignore', 'pipe', 'ignore'] })
+    : spawn('/bin/bash', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
   c.unref();
+  await new Promise((r) => c.stdout!.once('data', r));
+  c.stdout!.destroy();
   return c;
 }
 
@@ -141,9 +151,8 @@ test("an older runner's lock written in another time zone still holds, for a run
 
 test('the startup sweep waits until old groups are gone, and leaves a recycled pid alone', async () => {
   const run = tmpDir();
-  const stubborn = group(true);
-  const other = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const stubborn = await group(true);
+  const other = await group();
   try {
     const entries = [
       { pid: stubborn.pid, command: '/bin/bash', startedAt: new Date().toISOString(), lstart: processInfo(stubborn.pid!)!.lstart, groups: [] },
@@ -170,7 +179,7 @@ test("a CLI that dies hard has its tool commands' process groups stopped too", N
   const spawnCli = groupSpawner(reg, nullLogger, () => {});
   // A stand-in CLI that runs a "tool command" in a group of its own, as
   // Claude Code's Bash tool does.
-  const script = `const c = require('node:child_process').spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);`;
+  const script = `const c = require('node:child_process').spawn('/bin/sleep', ['3600'], { detached: true, stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);`;
   const cli = spawnCli({ command: process.execPath, args: ['-e', script], cwd: run, env: process.env, signal: new AbortController().signal } as any) as unknown as ChildProcess;
   const toolPid = await new Promise<number>((resolve) => cli.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
   try {
@@ -329,9 +338,8 @@ test('a runner that could not read its start time still leaves one in the lock',
 
 test("a CLI added while PowerShell can't be run is recorded with a start time, and the next runner's sweep still stops it and leaves a reused pid alone", READS_START_TIMES, async () => {
   const run = tmpDir();
-  const cli = group();
-  const bystander = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const cli = await group();
+  const bystander = await group();
   const was = process.env.PATH;
   try {
     // PowerShell can't be run for the duration of the add only.
@@ -363,8 +371,7 @@ test("a CLI added while PowerShell can't be run is recorded with a start time, a
 });
 
 test('the SIGKILL that follows a SIGTERM is skipped on Windows once the process has exited, and sent on a Mac whatever its exit', async () => {
-  const live = group();
-  await new Promise((r) => setTimeout(r, 200));
+  const live = await group();
   try {
     assert.equal(followUpKillDue(live.pid!, false), true, 'a group that is there and not seen to exit is killed');
     // On a Mac the group is what counts: a CLI that exited with a code after SIGTERM can
@@ -377,7 +384,7 @@ test('the SIGKILL that follows a SIGTERM is skipped on Windows once the process 
     killGroup(live.pid!, 'SIGKILL');
   }
   // A killed process is a zombie until node reaps it, and a zombie still counts as a group.
-  assert.ok(await until(() => !groupAlive(live.pid!), 5000), 'the group is gone');
+  assert.ok(await until(() => !groupAlive(live.pid!)), 'the group is gone');
   assert.equal(followUpKillDue(live.pid!, false), false, 'nothing there, nothing to kill');
 });
 
@@ -387,7 +394,7 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
   // A stand-in CLI that exits with a code on SIGTERM, with a program in its group that ignores it.
   // The pid is printed only once the program has said its trap is set (echo ready): a SIGTERM
   // that arrives before the trap would end it, which a slow macOS runner showed.
-  const script = `const c = require('node:child_process').spawn('/bin/sh', ['-c', 'trap "" TERM; echo ready; sleep 60'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => console.log(c.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);`;
+  const script = `const c = require('node:child_process').spawn('/bin/sh', ['-c', 'trap "" TERM; echo ready; exec sleep 3600'], { stdio: ['ignore', 'pipe', 'ignore'] }); c.stdout.once('data', () => console.log(c.pid)); process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);`;
   const abort = new AbortController();
   const cli = spawnCli({ command: process.execPath, args: ['-e', script], cwd: run, env: process.env, signal: abort.signal } as any) as unknown as ChildProcess;
   const straggler = await new Promise<number>((resolve) => cli.stdout!.once('data', (d) => resolve(Number(String(d).trim()))));
@@ -396,7 +403,8 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
     await new Promise((r) => cli.once('exit', r));
     assert.equal(cli.exitCode, 0, 'the CLI went on SIGTERM, with a code');
     assert.equal(groupAlive(cli.pid!), true, 'the straggler holds the group');
-    assert.ok(await until(() => !groupAlive(cli.pid!), 8000), 'the SIGKILL 3 s on reached it');
+    // Waits on the group, not a fixed 8 s: the 3 s timer and the reap both run late under load.
+    assert.ok(await until(() => !groupAlive(cli.pid!)), 'the SIGKILL 3 s on reached it');
   } finally {
     killGroup(cli.pid!, 'SIGKILL');
     try {
@@ -480,8 +488,10 @@ test('etimeSeconds reads ps etime in every width', () => {
 test('descendantStartedSince sees a command started since below the agent or in its noted groups, not an older one', { skip: process.platform === 'win32' }, async () => {
   // A stand-in agent whose only child is a sleep, and a worker in a group of
   // its own that isn't below it (as a shell's worker left to launchd is).
-  const agent = spawn('/bin/sh', ['-c', 'sleep 30 & wait'], { detached: true, stdio: 'ignore' });
-  const worker = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
+  // Their sleeps outlast the test (killed below): at 30 s, a loaded box's
+  // slow ps calls let them end first, and the checks then saw nothing.
+  const agent = spawn('/bin/sh', ['-c', 'sleep 3600 & wait'], { detached: true, stdio: 'ignore' });
+  const worker = spawn('/bin/sleep', ['3600'], { detached: true, stdio: 'ignore' });
   try {
     const since = Date.now() - 60_000;
     const deadline = Date.now() + PATIENCE_MS;

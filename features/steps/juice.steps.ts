@@ -66,7 +66,7 @@ Then('confetti was thrown from {string}\'s Usage row', async function (this: Thr
   await confetti(this, `confetti from ${account}'s token line`, (d) => d.juice?.confetti?.anchor === `token:${account}`);
 });
 
-// The small motions of 18 Nov: the answer's fill, the pasted picture's drop
+// The small motions of 18 Nov: the answer's tick, the pasted picture's drop
 // and the reply's fade (composer_card.rs, composer.rs, rows/markdown.rs).
 
 When('I pick the first answer on the card', async function (this: ThreadbearWorld) {
@@ -75,18 +75,18 @@ When('I pick the first answer on the card', async function (this: ThreadbearWorl
 });
 
 // With Reduce Motion on (the stress run's motion condition) none of the three
-// moves: the answer is ticked without filling (composer_card.rs, pick_answer),
+// moves: the answer is ticked without animation (composer_card.rs, pick_answer),
 // the picture is in the box without dropping (composer.rs, add_pictures) and
 // the reply's words are there at once (the kit's stream fade). So those check
 // the end state is right and that nothing moved.
 
-Then('the answer\'s button filled', async function (this: ThreadbearWorld) {
+Then('the answer\'s tick animated', async function (this: ThreadbearWorld) {
   if ((await this.app.dump()).reduceMotion) {
     const d = await this.until('the first answer ticked', (d) => ((d.composer.card ?? []).some((l) => /^\[x\] 1\./.test(l)) ? d : undefined));
-    if (d.juice?.answerFilled) throw new Error(`An answer filled with Reduce Motion on: ${d.juice.answerFilled}`);
+    if (d.juice?.answerFilled) throw new Error(`An answer animated with Reduce Motion on: ${d.juice.answerFilled}`);
     return;
   }
-  await this.until('the first answer filling', (d) => d.juice?.answerFilled === '0:0');
+  await this.until('the first answer animating', (d) => d.juice?.answerFilled === '0:0');
 });
 
 When('I paste a picture into the box', async function (this: ThreadbearWorld) {

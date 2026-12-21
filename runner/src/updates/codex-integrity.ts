@@ -27,8 +27,24 @@ function inventory(folder: string, prefix = ''): string[] {
   return result.sort();
 }
 
-export function identityOf(stat: fs.BigIntStats): string {
+function identityOf(stat: fs.BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+// A file changed close to when its read began can change again without its
+// identity moving: Linux stamps times from a coarse clock (a few ms a tick,
+// a second or two on some filesystems), so a same-size rewrite in that tick
+// keeps size, mtime and ctime. Such a digest is good for the check that
+// read it, never reused (git's "racily clean"). `started` is the wall
+// clock before the read opened the file, so a slow read or a stall before
+// it's kept can't make it look settled.
+const RACY_NS = 2_000_000_000n;
+function readStart(): bigint {
+  return BigInt(Date.now()) * 1_000_000n;
+}
+function racy(stat: fs.BigIntStats, started: bigint): boolean {
+  const changed = stat.ctimeNs > stat.mtimeNs ? stat.ctimeNs : stat.mtimeNs;
+  return changed >= started - RACY_NS;
 }
 
 // How a file is opened to be hashed: never through a link, and never
@@ -45,11 +61,12 @@ function loneFile(stat: fs.BigIntStats, maxSize?: bigint): string {
   return identityOf(stat);
 }
 
-export type FileDigest = { identity: string; hash: string };
+type FileDigest = { identity: string; hash: string; racy?: boolean };
 
 // A file's SHA-256, a megabyte at a time, with the identity of what was read:
 // the same before and after, or it changed while being read.
 function digest(file: string): FileDigest {
+  const started = readStart();
   const fd = fs.openSync(file, OPEN_FLAGS);
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
@@ -64,13 +81,14 @@ function digest(file: string): FileDigest {
       left -= length;
     }
     if (loneFile(fs.fstatSync(fd, { bigint: true }), MAX_FILE_BYTES) !== identity) throw new Error('A file changed while it was read');
-    return { identity, hash: hash.digest('hex') };
+    return { identity, hash: hash.digest('hex'), racy: racy(stat, started) };
   } finally { fs.closeSync(fd); }
 }
 
 // The same without holding this thread: one megabyte, then whatever else
 // is waiting. `stopped` ends it early (it then throws).
 async function digestAsync(file: string, stopped: () => boolean = () => false): Promise<FileDigest> {
+  const started = readStart();
   const fh = await fs.promises.open(file, OPEN_FLAGS);
   try {
     const stat = await fh.stat({ bigint: true });
@@ -86,7 +104,7 @@ async function digestAsync(file: string, stopped: () => boolean = () => false): 
       left -= bytesRead;
     }
     if (loneFile(await fh.stat({ bigint: true }), MAX_FILE_BYTES) !== identity) throw new Error('A file changed while it was read');
-    return { identity, hash: hash.digest('hex') };
+    return { identity, hash: hash.digest('hex'), racy: racy(stat, started) };
   } finally { await fh.close(); }
 }
 
@@ -237,15 +255,21 @@ export function archiveFileDigests(gz: Buffer): Map<string, string> {
   return tar.end();
 }
 
-export type ArchiveDigests = { identity: string; hash: string; files: Map<string, string> };
+export type ArchiveDigests = { identity: string; hash: string; files: Map<string, string>; racy?: boolean };
 
-// An archive file's own SHA-256 and its files', read a megabyte at a time
+export function archiveAlgorithm(pin: string): 'sha256' | 'sha512' {
+  return pin.length === 128 ? 'sha512' : 'sha256';
+}
+
+// An archive file's own digest and its files', read a megabyte at a time
 // through one descriptor, with that descriptor's identity.
-export async function digestArchive(file: string): Promise<ArchiveDigests> {
+export async function digestArchive(file: string, algorithm: 'sha256' | 'sha512' = 'sha256'): Promise<ArchiveDigests> {
+  const started = readStart();
   const fh = await fs.promises.open(file, OPEN_FLAGS);
   try {
-    const identity = loneFile(await fh.stat({ bigint: true }), MAX_ARCHIVE_BYTES);
-    const hash = crypto.createHash('sha256');
+    const stat = await fh.stat({ bigint: true });
+    const identity = loneFile(stat, MAX_ARCHIVE_BYTES);
+    const hash = crypto.createHash(algorithm);
     const tar = new TarDigests();
     await pipeline(
       fh.createReadStream({ highWaterMark: CHUNK, autoClose: false, start: 0 }),
@@ -254,7 +278,7 @@ export async function digestArchive(file: string): Promise<ArchiveDigests> {
       new Writable({ write(chunk: Buffer, _enc, cb) { try { tar.push(chunk); cb(); } catch (e) { cb(e as Error); } } }),
     );
     if (loneFile(await fh.stat({ bigint: true }), MAX_ARCHIVE_BYTES) !== identity) throw new Error('A Codex archive changed while it was read');
-    return { identity, hash: hash.digest('hex'), files: tar.end() };
+    return { identity, hash: hash.digest('hex'), files: tar.end(), racy: racy(stat, started) };
   } finally { await fh.close(); }
 }
 
@@ -278,7 +302,7 @@ export async function lookAtCopy(folder: string, pins: Record<string, string>, s
     const file = path.join(folder, ARCHIVES, `${target}.tgz`);
     let a: ArchiveDigests;
     try {
-      a = await digestArchive(file);
+      a = await digestArchive(file, archiveAlgorithm(pin));
     } catch {
       pinned = false;
       continue;
@@ -359,13 +383,13 @@ export function startJob(folder: string, pins: Record<string, string>): Job {
   job.done.catch(() => {});
   return job;
 }
-export type WorkerReply = { ok: true; look: { archives: [string, { identity: string; hash: string; files: [string, string][] }][]; files: [string, FileDigest][] } } | { ok: false; error: string };
+export type WorkerReply = { ok: true; look: { archives: [string, { identity: string; hash: string; files: [string, string][]; racy?: boolean }][]; files: [string, FileDigest][] } } | { ok: false; error: string };
 export function toReply(look: CopyLook): WorkerReply {
-  return { ok: true, look: { archives: look.archives.map(([f, a]) => [f, { identity: a.identity, hash: a.hash, files: [...a.files] }]), files: look.files } };
+  return { ok: true, look: { archives: look.archives.map(([f, a]) => [f, { identity: a.identity, hash: a.hash, files: [...a.files], racy: a.racy }]), files: look.files } };
 }
 function fromReply(m: WorkerReply): CopyLook | Error {
   if (!m.ok) return new Error(m.error);
-  return { archives: m.look.archives.map(([f, a]) => [f, { identity: a.identity, hash: a.hash, files: new Map(a.files) }]), files: m.look.files };
+  return { archives: m.look.archives.map(([f, a]) => [f, { identity: a.identity, hash: a.hash, files: new Map(a.files), racy: a.racy }]), files: m.look.files };
 }
 const TIMED_OUT = 'Looking at a Codex copy took too long';
 function waitForJob(job: Job): CopyLook {
@@ -451,35 +475,48 @@ export class CodexIntegrity {
   private archive(folder: string, pins: Record<string, string>, file: string): ArchiveDigests {
     const identity = this.archiveStat(file);
     const known = this.archives.get(file);
-    if (known?.identity === identity) return known;
-    if (spawnGateInstalled()) return this.readHere(file, identity);
+    if (known?.identity === identity && !known.racy) return known;
+    if (spawnGateInstalled()) return this.readHere(file, identity, pins[path.basename(file, '.tgz')]);
     const key = this.copyKey(folder, pins);
-    const job = this.job(key, folder, pins);
-    try {
-      this.take(waitForJob(job));
-    } catch (e) {
-      if ((e as Error).message === TIMED_OUT) this.gaveUp(key, job);
-      throw e;
-    } finally {
-      // Answered: the next look at this copy reads it again.
-      if (this.jobs.get(key) === job) this.jobs.delete(key);
+    // A look already under way (prepare's) may have read the archive before
+    // this check began: a racy read from it gets one look of this check's own.
+    for (let attempt = 0; ; attempt++) {
+      const running = this.jobs.get(key);
+      const job = this.job(key, folder, pins);
+      const joined = job === running;
+      let look: CopyLook;
+      try {
+        look = waitForJob(job);
+        this.take(look);
+      } catch (e) {
+        if ((e as Error).message === TIMED_OUT) this.gaveUp(key, job);
+        throw e;
+      } finally {
+        // Answered: the next look at this copy reads it again.
+        if (this.jobs.get(key) === job) this.jobs.delete(key);
+      }
+      // From this look only: an archive it couldn't read isn't answered by
+      // an older (racy) read of it.
+      const read = look.archives.find(([name]) => name === file)?.[1];
+      if (read?.identity !== identity) throw new Error('A Codex archive changed while it was read');
+      if (read.racy && joined && attempt === 0) continue;
+      return read;
     }
-    const read = this.archives.get(file);
-    if (read?.identity !== identity) throw new Error('A Codex archive changed while it was read');
-    return read;
   }
 
   // Box mode, where no worker runs: the archive read whole here, as before
   // the worker (a few hundred MB for a moment), only when the read-ahead
   // hasn't read it (a copy just installed).
-  private readHere(file: string, identity: string): ArchiveDigests {
+  private readHere(file: string, identity: string, pin: string): ArchiveDigests {
+    const started = readStart();
     const fd = fs.openSync(file, OPEN_FLAGS);
     let read: ArchiveDigests;
     try {
-      const at = loneFile(fs.fstatSync(fd, { bigint: true }), MAX_ARCHIVE_BYTES);
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const at = loneFile(stat, MAX_ARCHIVE_BYTES);
       const gz = fs.readFileSync(fd);
       if (loneFile(fs.fstatSync(fd, { bigint: true }), MAX_ARCHIVE_BYTES) !== at) throw new Error('A Codex archive changed while it was read');
-      read = { identity: at, hash: crypto.createHash('sha256').update(gz).digest('hex'), files: archiveFileDigests(gz) };
+      read = { identity: at, hash: crypto.createHash(archiveAlgorithm(pin)).update(gz).digest('hex'), files: archiveFileDigests(gz), racy: racy(stat, started) };
     } finally { fs.closeSync(fd); }
     this.archives.set(file, read);
     if (read.identity !== identity) throw new Error('A Codex archive changed while it was read');
@@ -544,7 +581,7 @@ export class CodexIntegrity {
         if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return false;
         const identity = identityOf(stat);
         let known = this.measured.get(name);
-        if (known?.identity !== identity) {
+        if (known?.identity !== identity || known.racy) {
           known = digest(name);
           this.measured.set(name, known);
           if (known.identity !== identity) return false;

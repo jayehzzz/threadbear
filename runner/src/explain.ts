@@ -21,12 +21,12 @@ export type ExplainInput = {
 
 // Long enough for a selection out of a long reply; a whole page of code
 // selected is cut, the start is what it's about.
-export const SELECTION_CHARS = 2_000;
-export const MESSAGE_CHARS = 6_000;
+const SELECTION_CHARS = 2_000;
+const MESSAGE_CHARS = 6_000;
 export const RECENT_MESSAGES = 8;
 export const RECENT_CHARS = 1_500;
 // Follow-ups kept: the last few are enough for "and what about…".
-export const EARLIER_KEPT = 6;
+const EARLIER_KEPT = 6;
 
 export const EXPLAIN_SYSTEM = [
   "You explain things in a conversation between the user and their coding agent. The user has selected some words in it that they don't follow and wants them explained.",

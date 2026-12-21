@@ -1,6 +1,7 @@
 // scripts/check-remote.sh against fake hosts (helpers/check-remote-harness.ts
 // says how, and why it's several files): losing the race for a host, what gets copied, the copy lock and the shared ssh connection.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setup, shortHome, test } from '../helpers/check-remote-harness.ts';
@@ -45,6 +46,24 @@ test('losing three times in a row waits in line rather than trying forever', () 
   assert.deepEqual(r.copies, ['h1']);
 });
 
+test('isolating a failure sends the changed checkout and all its lists in two transfers', () => {
+  const s = setup({ h1: { state: 'free' } });
+  const flags = ['--only', 'runner unit tests=test/unit/example.test.ts', '--fresh'];
+  const run = () => s.run('h1', 3600, 'cat a.txt; cat .check-changed; cat .check-left-out; test ! -e old.txt && echo gone; ls -l .check-changed .check-left-out | cut -c1-10', {}, flags);
+  fs.writeFileSync(path.join(s.repo, 'old.txt'), 'old');
+  const first = run();
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  fs.unlinkSync(path.join(s.repo, 'old.txt'));
+  fs.writeFileSync(path.join(s.repo, 'a.txt'), 'new version\n');
+  fs.mkdirSync(path.join(s.repo, 'docs'));
+  fs.writeFileSync(path.join(s.repo, 'docs', 'new.png'), 'image');
+  const second = run();
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.match(second.peek, /^new version\na\.txt\ndocs\/new.png\ndocs\/new.png\ngone/m);
+  assert.match(second.peek, /-rw-------\n-rw-------/);
+  assert.equal(second.transfers.length - first.transfers.length, 2, second.transfers.join('\n'));
+});
+
 test('the copy carries the checkout, untracked files included, and .check-changed', () => {
   const s = setup({ h1: { state: 'free' } });
   fs.writeFileSync(path.join(s.repo, 'untracked.txt'), 'u\n');
@@ -67,6 +86,81 @@ test('the copy carries the checkout, untracked files included, and .check-change
   }
   assert.ok(!listed.includes('ignored.log'), listed.join(','));
   assert.ok(!listed.includes('docs/shot.png'), listed.join(','));
+});
+
+// check.sh's "lint suppressions" step holds the counts a change raised
+// against main's copy of the file, and the copy has no history to read
+// that from (scripts/check-suppressions.mjs).
+test("main's eslint-suppressions.json goes with the copy when the checkout changes the file, and only then", () => {
+  const s = setup({ h1: { state: 'free' } });
+  const git = (...args: string[]) => execFileSync('git', ['-C', s.repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { stdio: 'ignore' });
+  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'scripts', 'check-suppressions.mjs'), path.join(s.repo, 'scripts', 'check-suppressions.mjs'));
+  const mains = '{\n  "a.ts": {\n    "no-var": {\n      "count": 1\n    }\n  }\n}';
+  fs.writeFileSync(path.join(s.repo, 'eslint-suppressions.json'), mains);
+  git('add', '-A');
+  git('commit', '-qm', 'suppressions');
+  const peek = 'if [ -e .check-suppressions-base ]; then echo "base:"; cat .check-suppressions-base; else echo "no base"; fi';
+  const same = s.run('h1', 3600, peek);
+  assert.equal(same.status, 0, same.stdout + same.stderr);
+  assert.match(same.peek, /^no base$/m);
+  fs.writeFileSync(path.join(s.repo, 'eslint-suppressions.json'), mains.replace('"count": 1', '"count": 2'));
+  const raised = s.run('h1', 3600, peek);
+  assert.equal(raised.status, 0, raised.stdout + raised.stderr);
+  assert.ok(raised.peek.includes(`base:\n${mains}`), raised.peek);
+});
+
+// Codex's review, 10 Dec 2026: the base was sent only when there was one to
+// send, so a file of that name the branch had committed was what the host's
+// step held the counts against, a base of the branch's own choosing.
+test("a .check-suppressions-base the checkout has of its own is never the host's base", () => {
+  const s = setup({ h1: { state: 'free' } });
+  const git = (...args: string[]) => execFileSync('git', ['-C', s.repo, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { stdio: 'ignore' });
+  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'scripts', 'check-suppressions.mjs'), path.join(s.repo, 'scripts', 'check-suppressions.mjs'));
+  const mains = '{\n  "a.ts": {\n    "no-var": {\n      "count": 1\n    }\n  }\n}';
+  const own = mains.replace('"count": 1', '"count": 99');
+  fs.writeFileSync(path.join(s.repo, 'eslint-suppressions.json'), mains);
+  fs.writeFileSync(path.join(s.repo, '.check-suppressions-base'), own);
+  git('add', '-A');
+  git('commit', '-qm', 'a base of its own');
+  const peek = 'if [ -e .check-suppressions-base ] || [ -L .check-suppressions-base ]; then echo "base:"; cat .check-suppressions-base; else echo "no base"; fi';
+  // The file unchanged: none is sent, and the checkout's own doesn't stand in.
+  const same = s.run('h1', 3600, peek);
+  assert.equal(same.status, 0, same.stdout + same.stderr);
+  assert.match(same.peek, /^no base$/m);
+  // Changed: main's, not the checkout's.
+  fs.writeFileSync(path.join(s.repo, 'eslint-suppressions.json'), mains.replace('"count": 1', '"count": 2'));
+  const raised = s.run('h1', 3600, peek);
+  assert.equal(raised.status, 0, raised.stdout + raised.stderr);
+  assert.ok(raised.peek.includes(`base:\n${mains}`), raised.peek);
+  assert.doesNotMatch(raised.peek, /99/);
+  // As a link, or a folder: gone the same way, and nothing written through.
+  const victim = path.join(s.fake, 'victim');
+  fs.writeFileSync(victim, 'untouched\n');
+  for (const make of [(p: string) => fs.symlinkSync(victim, p), (p: string) => { fs.mkdirSync(p); fs.writeFileSync(path.join(p, 'x'), own); }]) {
+    fs.rmSync(path.join(s.repo, '.check-suppressions-base'), { recursive: true, force: true });
+    make(path.join(s.repo, '.check-suppressions-base'));
+    const r = s.run('h1', 3600, `[ -L .check-suppressions-base ] && echo "is a link"; [ -d .check-suppressions-base ] && echo "is a folder"; ${peek}`);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(r.peek.includes(`base:\n${mains}`), r.peek);
+    assert.doesNotMatch(r.peek, /is a link|is a folder/);
+    assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched\n');
+  }
+});
+
+// A changed file with no base to send used to go on, the host's step left
+// to whatever it found. Now it stops here, before any host is asked.
+test("a changed eslint-suppressions.json whose base can't be read here stops the check, with the reason", () => {
+  const s = setup({ h1: { state: 'free' } });
+  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'scripts', 'check-suppressions.mjs'), path.join(s.repo, 'scripts', 'check-suppressions.mjs'));
+  // No main branch to measure from; the file is new here (untracked).
+  execFileSync('git', ['-C', s.repo, 'branch', '-m', 'main', 'trunk'], { stdio: 'ignore' });
+  fs.writeFileSync(path.join(s.repo, 'eslint-suppressions.json'), '{}');
+  const r = s.run('h1', 3600);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /Not checked: eslint-suppressions\.json changed, and main's copy of it/);
+  assert.match(r.stderr, /this checkout has no main branch/);
+  assert.deepEqual(r.copies, []);
+  assert.deepEqual(fs.readdirSync(s.tmpdir), [], 'nothing left in the temp folder');
 });
 
 test('a .check-changed in the checkout never has the real one written through it, and modes are kept', () => {

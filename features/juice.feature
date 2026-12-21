@@ -34,13 +34,11 @@ Feature: The small motions
     When I archive every thread in the Inbox
     Then confetti popped from the empty inbox
 
-  # Mike picked these from clips on 18 Nov: picking an answer is the button
-  # he presses most, and it only changed colour.
   @juice.pickfill
-  Scenario: An answer I pick fills its button
+  Scenario: An answer I pick animates its tick
     Given I open the thread "Ship the beta to TestFlight"
     When I pick the first answer on the card
-    Then the answer's button filled
+    Then the answer's tick animated
 
   @juice.picturedrop
   Scenario: A picture I paste drops into the box

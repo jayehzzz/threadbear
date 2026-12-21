@@ -78,12 +78,7 @@ base=".cache/threadbear-check/gpui"
 # Mac's own id, so two Macs sharing a host never build in each other's
 # folders (Codex's review, 12 Nov). stage-update.sh works out the same key.
 key="$(printf '%s%s' "$root" "${THREADBEAR_REMOTE_KEY:+@$THREADBEAR_REMOTE_KEY}" | shasum | cut -c1-10)"
-src="$base/src-$key"
 tag="$key-$$-$RANDOM$RANDOM"
-target="$base/target-$key"
-# Performance work shares a warm target, under the whole-run host lock. Keep
-# updater/dev targets per checkout: their post-run scp reads those binaries.
-[ "$perf" = 0 ] || target="$base/perf-target"
 
 # The turn is a lock on a file this script holds open (fd 9), so it goes when
 # the script does, however it ends. Not lockf or flock running this script as
@@ -194,7 +189,38 @@ fi
 # Cache eviction can remove GB, so it gets a turn too. Bootstrap the small
 # guard files first: the worktree copy may not exist yet, or be queued for
 # eviction. No build or capture starts until the final whole-command turn.
-boot="$base/run-$tag-tools"
+# A host can answer ssh keep-alives while macOS holds mkdir for permission
+# to use a removable disk. Bound the short setup calls, including uploads
+# (keep their stdin). Never put a build or its queue wait on this timer.
+setup_secs="${THREADBEAR_REMOTE_SETUP_SECONDS:-60}"
+[[ "$setup_secs" =~ ^[1-9][0-9]{0,3}$ ]] || setup_secs=60
+setup_timed_out=0
+setup_timer='
+  my $seconds = shift;
+  # Keep ssh in the foreground so it can prompt on a first connection.
+  my $group = $ARGV[0] ne "ssh";
+  my $pid = fork // die "fork: $!";
+  if (!$pid) {
+    die "setpgrp: $!" if $group && !setpgrp(0, 0);
+    exec @ARGV; die "exec: $!";
+  }
+  $SIG{HUP} = $SIG{TERM} = $SIG{INT} = $SIG{ALRM} = sub { kill "KILL", ($group ? -$pid : $pid); exit 124 };
+  alarm $seconds;
+  waitpid $pid, 0;
+  my $status = $?;
+  alarm 0;
+  exit(($status & 127) ? 255 : $status >> 8);
+'
+setup_ssh() {
+  local rc=0
+  perl -e "$setup_timer" "$setup_secs" "${SSH[@]}" "$host" "$@" || rc=$?
+  if [ "$rc" = 124 ]; then
+    setup_timed_out=1
+    echo "remote.sh: setting up $base on $host timed out after ${setup_secs}s. Check access to the build disk." >&2
+    return 255
+  fi
+  return "$rc"
+}
 phase "making the tools folder on $host"
 # The helpers are written here and then run, so every folder down to them must
 # be this account's own and closed to others, or the run stops: a group with
@@ -206,12 +232,39 @@ phase "making the tools folder on $host"
 own_folders="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$root/scripts/own-folders.sh")" && [ -n "$own_folders" ] \
   || { echo "remote.sh: couldn't read scripts/own-folders.sh" >&2; exit 1; }
 own_folders="bash -c $(single_quoted "$own_folders") own-folders"
-"${SSH[@]}" "$host" "umask 077 && mkdir -p $base && $own_folders $(single_quoted "$host") .cache ${base%/*} $base && rm -rf $boot && mkdir -m 700 $boot"
+prepare_folder() {
+  boot="$base/run-$tag-tools"
+  # Stop the whole remote setup even if the client disconnects while the
+  # initial mkdir or the ownership check is waiting for disk access.
+  local line="umask 077 && mkdir -p $base && $own_folders $(single_quoted "$host") .cache ${base%/*} $base && $1 mkdir -m 700 $boot"
+  if [ "$host" = local ]; then
+    setup_ssh "$line"
+  else
+    setup_ssh "perl -e $(single_quoted "$setup_timer") $((setup_secs + 5)) bash -c $(single_quoted "$line")"
+  fi
+}
+rc=0
+prepare_folder "" || rc=$?
+if [ "$setup_timed_out" = 1 ] && [ -n "${THREADBEAR_REMOTE_TRY:-}" ]; then
+  # Older updaters set only TRY. Use the same trusted Mac and require
+  # extra space for a new cache. Normal warm/cold limits still apply.
+  echo "Trying a separate app build folder on $host." >&2
+  base=".cache/threadbear-check/gpui-update"
+  prepare_folder "([ -s $base/target-$key/release/threadbear-gpui ] || df -Pk $base | awk 'END {exit !(\$4+0 >= 20971520)}' || { echo 'Too little free space for a separate app build.' >&2; exit 3; }) &&" \
+    || { [ "$?" = 3 ] && exit 3; exit 255; }
+elif [ "$rc" != 0 ]; then
+  exit "$rc"
+fi
+src="$base/src-$key"
+# Performance work shares a warm target, under the whole-run host lock. Keep
+# updater/dev targets per checkout: their post-run scp reads those binaries.
+target="$base/target-$key"
+[ "$perf" = 0 ] || target="$base/perf-target"
 phase "copying the helpers to $host"
 for helper in perf-lock.pl perf-children.pl hangup-guard.sh; do
-  "${SSH[@]}" "$host" "cat > $boot/$helper" <"$root/scripts/$helper"
+  setup_ssh "cat > $boot/$helper" <"$root/scripts/$helper"
 done
-"${SSH[@]}" "$host" "cat > $boot/trim-remote-cache.sh" <"$root/desktop/scripts/trim-remote-cache.sh"
+setup_ssh "cat > $boot/trim-remote-cache.sh" <"$root/desktop/scripts/trim-remote-cache.sh"
 # The age limit goes by the folder's own time, which a long run inside it
 # doesn't move: one with anything changed inside in the last 15 minutes (a
 # run's .in-use marker, perf-lock.pl's heartbeat) stays, as the trim's do
@@ -242,7 +295,7 @@ fi
 if [ "$rc" != 0 ]; then
   # A deferred attempt has only uploaded its own helpers. Give those back
   # now rather than accumulate a tools folder at every five-minute retry.
-  [ "$rc" != 75 ] || "${SSH[@]}" "$host" "rm -rf $boot" </dev/null || true
+  [ "$rc" != 75 ] || setup_ssh "rm -rf $boot" </dev/null || true
   exit "$rc"
 fi
 # Named by hand, not read from .gitignore: rsync takes those rules from the
@@ -262,10 +315,16 @@ fi
 phase "copying the checkout to $host"
 links=()
 while IFS= read -r l; do links+=("$l"); done < <(bash "$root/scripts/fix-link-kinds.sh" --links "$root")
-"${SSH[@]}" "$host" "bash -c $(printf '%q' "$(cat "$root/scripts/fix-link-kinds.sh")") _ $(printf '%q ' "$src" ${links[@]+"${links[@]}"})" </dev/null
-rsync -rlpDcz -e "${SSH[*]}" --delete --exclude .git --exclude node_modules --exclude .build --exclude target --exclude reports \
+setup_ssh "bash -c $(printf '%q' "$(cat "$root/scripts/fix-link-kinds.sh")") _ $(printf '%q ' "$src" ${links[@]+"${links[@]}"})" </dev/null
+rsync -rlpDcz --timeout=180 -e "${SSH[*]}" --delete --exclude .git --exclude node_modules --exclude .build --exclude target --exclude reports \
   --exclude .fixtures --exclude .swiftpm --exclude dist --exclude DerivedData --exclude .DS_Store \
-  "$root/" "$host:$src/"
+  "$root/" "$host:$src/" || {
+    rc=$?
+    # macOS openrsync reports even a timeout as exit 1. A failed copy
+    # means the app never built, so let the updater try another host.
+    [ -z "${THREADBEAR_REMOTE_TRY:-}" ] || exit 255
+    exit "$rc"
+  }
 
 printf -v cmd '%q ' "$@"
 # The run's first argument, with --desk, is its pidfile (hangup-guard.sh):
@@ -376,7 +435,7 @@ $postlude"
 # guard's comment says why) until the clear-out above, half a day on.
 script="$base/run-$tag.sh"
 phase "sending the run"
-"${SSH[@]}" "$host" "cat > $script" <<<"$run"
+setup_ssh "cat > $script" <<<"$run"
 alive_stdin 7
 # What a run waiting for the host's perf lock is told the holder is running
 # (perf-lock.pl's holder note): the checkout's folder, which names the thread's

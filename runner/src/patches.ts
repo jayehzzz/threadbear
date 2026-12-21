@@ -72,7 +72,7 @@ export const CONVEX_DASHBOARD = 'https://dashboard.convex.dev';
 // `npx convex dev` on an anonymous (no account) deployment serves the
 // dashboard itself, from this port unless it's taken.
 export const CONVEX_LOCAL_DASHBOARD = 'http://127.0.0.1:6790';
-export const PATCH_DIR = path.join('.threadbear', 'patches');
+const PATCH_DIR = path.join('.threadbear', 'patches');
 export const PATCH_EXTENSIONS = ['.ts', '.js', '.mjs'];
 
 // Everything the folder's patches give a thread.
@@ -100,7 +100,7 @@ type LoadedPatch = { info: PatchInfo; panels: Panel[]; actions: Action[]; hooks:
 // branch landed by a squashed PR never counts as merged here.
 // `setupRun` and `teardownRun` are `setup` and `teardown` as they run, for
 // a patch trusted by its hash (bindAutomatic); absent, they run as written.
-export type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string; heldSetup?: string };
+type WorktreeConfig = { setup?: string; check?: string; teardown?: string; keep?: string[]; setupRun?: string; teardownRun?: string; heldSetup?: string };
 
 // A folder of one of the thread's projects.
 export type ProjectFolder = { folder: string; projectId: string };
@@ -406,7 +406,7 @@ export function isolatePatchCode(on = true): void {
 const CHILD = path.join(import.meta.dirname, 'patch-child.ts');
 const CHILD_TIMEOUT_MS = 30_000;
 
-export type ChildLoad = {
+type ChildLoad = {
   id: string;
   source: 'home' | 'project';
   file: string;
@@ -936,7 +936,7 @@ export function hookApplies(hook: Hook, editedPaths: Iterable<string>, cwd: stri
 // shows. Gives { icon } or { iconFile } (the absolute path), undefined for
 // none, or a string saying what's wrong (after "icon ").
 const ICON_EXTENSIONS = ['.png', '.svg', '.icns', '.pdf', '.jpg', '.jpeg', '.app'];
-export function readIcon(raw: unknown, patchFile: string): { icon: string } | { iconFile: string } | undefined | string {
+function readIcon(raw: unknown, patchFile: string): { icon: string } | { iconFile: string } | undefined | string {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string' || !raw.trim()) return 'should be an SF Symbol name like "film", or a path to a picture or an app.';
   const value = raw.trim();
@@ -978,10 +978,13 @@ export function projectPanels(cwd: string, home: string = os.homedir(), projectF
 // `convex dev` writes) wins over `.env`.
 function convexPanel(dir: string, dirs: FolderCache): Panel {
   const deployment = readEnvValue(dir, 'CONVEX_DEPLOYMENT', dirs);
-  const { url, note } = convexSelfHostedDashboard(readEnvValue(dir, 'CONVEX_SELF_HOSTED_URL', dirs)) ?? convexDashboardUrl(deployment);
+  const selfHostedUrl = readEnvValue(dir, 'CONVEX_SELF_HOSTED_URL', dirs);
+  const { url, note } = convexSelfHostedDashboard(selfHostedUrl) ?? convexDashboardUrl(deployment);
   const panel: Panel = { id: 'convex.dashboard', title: 'Convex', kind: 'url', url, icon: 'cylinder.split.1x2', patch: 'convex' };
   if (note) panel.note = note;
-  const embed = convexEmbed(deployment, readEnvWhere(dir, (name) => /(^|_)CONVEX_URL$/.test(name), dirs));
+  // A project on a self-hosted backend, whatever its port, isn't on a
+  // deployment left in an env file from before the move to it.
+  const embed = selfHostedUrl ? undefined : convexEmbed(deployment, readEnvWhere(dir, (name) => /(^|_)CONVEX_URL$/.test(name), dirs));
   if (embed) panel.convex = { ...embed, ...convexProjectOf(dir, dirs) };
   return panel;
 }
@@ -989,7 +992,7 @@ function convexPanel(dir: string, dirs: FolderCache): Panel {
 // The team and project `convex dev` notes after CONVEX_DEPLOYMENT
 // ("dev:happy-otter-123 # team: mike, project: walkies"), so the panel can
 // say which project a deployment belongs to: its name alone doesn't.
-export function convexProjectOf(dir: string, dirs: FolderCache = new FolderCache()): { team?: string; project?: string } {
+function convexProjectOf(dir: string, dirs: FolderCache = new FolderCache()): { team?: string; project?: string } {
   for (const file of ENV_FILES) {
     const text = dirs.text(path.join(dir, file));
     if (text === undefined) continue;
@@ -1002,14 +1005,36 @@ export function convexProjectOf(dir: string, dirs: FolderCache = new FolderCache
 }
 
 // What the Mac app needs to show Convex's embedded dashboard, which takes a
-// deploy key instead of a login (docs/protocol/patches.md, "The Convex panel"). Only
-// a cloud deployment: the embedded dashboard is https, and a local one's
-// http://127.0.0.1 address would be blocked there as mixed content.
-export function convexEmbed(deployment: string | undefined, deploymentUrl: string | undefined): Panel['convex'] {
+// deploy key instead of a login (docs/protocol/patches.md, "The Convex panel"). A
+// cloud deployment at its own convex.cloud address, or a local one
+// (`local:`, a project's deployment that `convex dev` runs on this Mac) at
+// its loopback address. Before 11 Dec 2026 a local one got Convex's own
+// dashboard instead, whose sign-in can't finish in the panel: its Continue
+// with Google went to the browser and failed there. An anonymous one has
+// the dashboard `convex dev` serves.
+function convexEmbed(deployment: string | undefined, deploymentUrl: string | undefined): Panel['convex'] {
   const name = convexDeploymentName(deployment);
   if (!name || deployment!.startsWith('anonymous:') || !deploymentUrl) return undefined;
-  const url = convexCloudUrl(name, deploymentUrl);
+  // The CLI names every local deployment local-<team>-<project>, which no
+  // cloud one is called: a local one under a cloud one's name could
+  // otherwise share that one's page in the app, and its place in the menu.
+  const url = !deployment!.startsWith('local:') ? convexCloudUrl(name, deploymentUrl)
+    : name.startsWith('local-') ? convexLocalUrl(deploymentUrl) : undefined;
   return url ? { deployment: name, deploymentUrl: url } : undefined;
+}
+
+// A local deployment's address as the Convex CLI writes it,
+// `http://127.0.0.1:<port>`, or nothing. Only this Mac's own loopback
+// address: the panel hands it the deployment's admin key, and the URL comes
+// from a project's env file, which a cloned repo writes.
+export function convexLocalUrl(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    const own = u.protocol === 'http:' && u.hostname === '127.0.0.1' && !!u.port && !u.username && !u.password;
+    return own ? u.origin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // The deployment's own Convex cloud address (`<name>.convex.cloud`, or with
@@ -1031,9 +1056,11 @@ export function convexCloudUrl(deployment: string, url: string): string | undefi
 
 // The name in a CONVEX_DEPLOYMENT ("dev:happy-otter-123"), if it looks like
 // one. It ends up in a command line and a file name, so nothing else passes.
+// A local one has an underscore where its team's or project's name has a
+// hyphen ("local-alex-my_app").
 export function convexDeploymentName(deployment: string | undefined): string | undefined {
   const name = deployment?.slice(deployment.indexOf(':') + 1);
-  return name && /^[a-z0-9]+(-[a-z0-9]+)*$/.test(name) ? name : undefined;
+  return name && /^[a-z0-9_]+(-[a-z0-9_]+)*$/.test(name) ? name : undefined;
 }
 
 // Mirrors the CLI's own `convex dashboard`: every deployment type is a
@@ -1107,7 +1134,7 @@ export function readEnvValue(dir: string, name: string, dirs: FolderCache = new 
 
 // The first value whose name passes `test`: CONVEX_URL is VITE_CONVEX_URL,
 // NEXT_PUBLIC_CONVEX_URL and so on, depending on the framework.
-export function readEnvWhere(dir: string, test: (name: string) => boolean, dirs: FolderCache = new FolderCache()): string | undefined {
+function readEnvWhere(dir: string, test: (name: string) => boolean, dirs: FolderCache = new FolderCache()): string | undefined {
   for (const file of ENV_FILES) {
     const text = dirs.text(path.join(dir, file));
     if (text === undefined) continue;
@@ -1267,7 +1294,7 @@ function callThenClose(call: () => unknown, shIn: LiveSh): unknown {
 // in a folder many threads share can show in only some of them
 // (`when: ({ thread }) => thread.projects.some(...)`).
 export type PatchThread = { title: string; projects: { id: string; title: string }[] };
-export type ItemsContext = { cwd: string; threadId: string; thread: PatchThread; matched: string[]; sh: (command: string) => Promise<string> };
+type ItemsContext = { cwd: string; threadId: string; thread: PatchThread; matched: string[]; sh: (command: string) => Promise<string> };
 const NO_THREAD: PatchThread = { title: '', projects: [] };
 type ItemsFunction = (ctx: ItemsContext) => unknown;
 
@@ -1284,8 +1311,8 @@ const listKey = (file: string, suffix: string) => `${file}\u0000${suffix}`;
 type ToggleFunction = (ctx: ItemsContext & { id: string; on: boolean }) => unknown;
 const toggleFunctions = new Map<string, ToggleFunction>();
 
-export const LIST_ITEMS_KEPT = 200;
-export const LIST_TIMEOUT_MS = 20_000;
+const LIST_ITEMS_KEPT = 200;
+const LIST_TIMEOUT_MS = 20_000;
 
 // Fills a list panel by calling its patch's function. A throw, a timeout
 // or something that isn't a list of rows is a note instead.
@@ -1368,7 +1395,7 @@ type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFu
 // keyed like listFunctions. Kept off the items, which go over the wire.
 const liveFunctions = new Map<string, LiveFunctions>();
 
-export const LIVE_TIMEOUT_MS = 10_000;
+const LIVE_TIMEOUT_MS = 10_000;
 
 function liveFor(set: PatchSet, item: { id: string; patch: string }): LiveFunctions | undefined {
   const file = set.patches.find((p) => p.id === item.patch)?.file;
@@ -1484,7 +1511,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
 
 // A summary function's answer as the card's text: a string, or a list of
 // lines (empty ones dropped), at most SUMMARY_LINES lines of 120 characters.
-export const SUMMARY_LINES = 4;
+const SUMMARY_LINES = 4;
 function summaryText(v: unknown): string | undefined {
   const lines = (Array.isArray(v) ? v : typeof v === 'string' ? v.split('\n') : [])
     .filter((l): l is string => typeof l === 'string')
@@ -1572,10 +1599,10 @@ export type CommandOutcome = { ok: boolean; exitCode?: number; text: string; tru
 
 // How long a command action may run. Long enough for a test suite, short
 // enough that a dev server started by mistake doesn't hold on for ever.
-export const ACTION_TIMEOUT_MS = 10 * 60_000;
+const ACTION_TIMEOUT_MS = 10 * 60_000;
 // How long what a live command left running gets after SIGTERM before
 // SIGKILL (runCommand's `killGroup`).
-export const KILL_GRACE_MS = 2000;
+const KILL_GRACE_MS = 2000;
 
 // Runs a command action's command in the thread's folder through a login
 // shell (so Mike's PATH, nvm and the like apply, as in a terminal), with the

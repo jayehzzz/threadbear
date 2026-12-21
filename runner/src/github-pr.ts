@@ -16,11 +16,11 @@ import type { Hunk } from './protocol.ts';
 
 export type PrRef = { owner: string; repo: string; number: number };
 export type PrState = 'open' | 'draft' | 'merged' | 'closed';
-export type CheckState = 'passed' | 'failed' | 'running' | 'pending' | 'skipped';
-export type MergeMethod = 'rebase' | 'squash' | 'merge';
+type CheckState = 'passed' | 'failed' | 'running' | 'pending' | 'skipped';
+type MergeMethod = 'rebase' | 'squash' | 'merge';
 export type PrFile = { path: string; from?: string; additions: number; deletions: number; hunks: Hunk[]; binary?: boolean };
-export type PrCheck = { name: string; state: CheckState; url?: string; seconds?: number };
-export type PrActivity = { kind: 'comment' | 'review'; author: string; body: string; at: string; review?: 'approved' | 'changes' | 'commented' | 'dismissed' };
+type PrCheck = { name: string; state: CheckState; url?: string; seconds?: number };
+type PrActivity = { kind: 'comment' | 'review'; author: string; body: string; at: string; review?: 'approved' | 'changes' | 'commented' | 'dismissed' };
 export type PrView = {
   url: string;
   owner: string;
@@ -348,7 +348,7 @@ export function forgetStates(ref: PrRef): void {
 // still open. One `gh api graphql` call asks for every PR at once, and an
 // answer is kept 30 seconds, so the app can ask each time Highlights draws.
 
-export type PrCi = 'passed' | 'failed' | 'pending' | '';
+type PrCi = 'passed' | 'failed' | 'pending' | '';
 /** A pull request as `gh api graphql` gives it (PR_FIELDS here, pr-watch.ts's
  *  FIELDS): GitHub can leave any field out. */
 type GhAuthor = { login?: string; __typename?: string } | null;
@@ -361,9 +361,10 @@ export type GhGraphPr = {
   updatedAt?: string;
   headRefOid?: string;
   commits?: { nodes?: ({ commit?: { statusCheckRollup?: { state?: string } | null } } | null)[] };
-  reviewThreads?: { nodes?: ({ id?: string; isResolved?: boolean } | null)[] };
-  reviews?: { nodes?: ({ id?: string; state?: string; body?: string; author?: GhAuthor } | null)[] };
-  comments?: { nodes?: ({ id?: string; author?: GhAuthor } | null)[] };
+  // `comments` and each `authorAssociation` only where pr-watch.ts asks.
+  reviewThreads?: { nodes?: ({ id?: string; isResolved?: boolean; comments?: { nodes?: ({ author?: GhAuthor; authorAssociation?: string } | null)[] } } | null)[] };
+  reviews?: { nodes?: ({ id?: string; state?: string; body?: string; author?: GhAuthor; authorAssociation?: string } | null)[] };
+  comments?: { nodes?: ({ id?: string; author?: GhAuthor; authorAssociation?: string } | null)[] };
 };
 /** `gh api graphql`'s data, with the PRs asked for as `p<i>` parts. */
 export type GhGraphData = { viewer?: { login?: string }; [part: string]: { pullRequest?: GhGraphPr | null } | { login?: string } | null | undefined };
@@ -391,7 +392,7 @@ const PR_FIELDS = 'title state isDraft mergeable reviewDecision updatedAt commit
 
 const CI: Record<string, PrCi> = { SUCCESS: 'passed', FAILURE: 'failed', ERROR: 'failed', PENDING: 'pending', EXPECTED: 'pending' };
 
-export function prStatusOf(v: GhGraphPr | null | undefined): PrStatus {
+function prStatusOf(v: GhGraphPr | null | undefined): PrStatus {
   const threads = Array.isArray(v?.reviewThreads?.nodes) ? v.reviewThreads.nodes : [];
   return {
     title: String(v?.title ?? ''),

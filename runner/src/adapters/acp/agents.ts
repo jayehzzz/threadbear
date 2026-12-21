@@ -26,7 +26,7 @@ type AcpLimits = Extract<AdapterOutput, { kind: 'limits' }>;
 // trusted: the folder was one the agent trusts when this process started.
 // binary: the program about to be started, for an agent whose flags depend
 // on its version (OpenCode).
-export type AgentRun = { dataDir?: string; noTools?: boolean; trusted?: boolean; binary?: string };
+type AgentRun = { dataDir?: string; noTools?: boolean; trusted?: boolean; binary?: string };
 
 export type AcpAgent = {
   provider: AcpProvider;
@@ -313,7 +313,7 @@ export function opencodeMajor(binary: string | undefined): number | undefined {
 // only when macOS says Google signed it, remembered per file while it's the
 // same file: same inode and change time, which a replacement can't keep
 // (Codex's review, 20 Nov 2026: size and mtime can be). Elsewhere there's no such check to make, only that it's there.
-export const GOOGLE_TEAM_ID = 'EQHXZ8M8AV';
+const GOOGLE_TEAM_ID = 'EQHXZ8M8AV';
 const signed = new Map<string, { key: string; ok: boolean }>();
 export function isGoogleSigned(file: string, platform: NodeJS.Platform = process.platform): boolean {
   let key: string;

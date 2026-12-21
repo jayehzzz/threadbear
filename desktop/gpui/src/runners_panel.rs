@@ -1,26 +1,29 @@
-// The Runners panel, a port of the Swift app's RunnersPanel.swift: each
-// machine the threads run on, whether it's up and for how long, the build it
-// runs, and the threads running there, which open on a click; its CPU, memory
-// and disk behind its name. The cards drag into Mike's order, the one the
-// phone and Settings › Runners use. The words are threadbear_core::runners.
+// The runners' cards, as Settings › Runners shows them (settings_window/
+// runners.rs), from the Swift app's RunnersPanel.swift: each machine the
+// threads run on, whether it's up and for how long, the build it runs, and
+// the threads running there, which open on a click; its CPU, memory and disk
+// behind its name. The cards drag into Mike's order, the one the phone uses.
+// The words are threadbear_core::runners.
 //
-// `runners.list` is only asked at hello otherwise, so the panel asks again
-// every 30 s while it's on show: who's online goes stale in a few minutes.
+// They were a panel under the threads with a rack on the activity bar until
+// 11 Dec 2026, when Mike moved them into Settings as he rarely opened it.
+//
+// `runners.list` is only asked at hello otherwise, so the cards ask again
+// every 30 s while they're on show: who's online goes stale in a few minutes.
 // The figures (`runners.stats`) only while some runner's details are open and
 // the window can be seen: asking has every runner report every 10 s, a write
-// each in the backend, and the panel stays docked all day (the Convex I/O
-// work, 5 Nov).
+// each in the backend (the Convex I/O work, 5 Nov).
 use crate::a11y::A11yRole as _;
 use crate::activity_panels::{
-    about_button, button_row, dot, icon_button, panel_column, push_button, small_heading,
-    system_green, system_orange, text_button, text_line,
+    button_row, dot, icon_button, push_button, small_heading, system_green, system_orange,
+    text_button, text_line,
 };
 use crate::app::Threadbear;
 use crate::highlights::{tipped, tipped_as};
 use crate::mac_switch::MacSwitch;
 use crate::spinner::Spinner;
 use crate::tips::Tip as _;
-use crate::{call, icons, now_ms, shell, style};
+use crate::{call, icons, now_ms, style};
 use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
@@ -32,19 +35,18 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use threadbear_core::inbox::{self, ThreadSummary};
 use threadbear_core::login_share::{self as share, Share};
+use threadbear_core::memory_access::{self as memory, Access};
 use threadbear_core::remote::{self, RunnerInfo};
 use threadbear_core::remote_tokens::{self as tokens, Step};
 use threadbear_core::runners::{self as rules, MachineStats, State};
 
-/// Past this many a runner's running threads are a count: the panel is a
+/// Past this many a runner's running threads are a count: the card is a
 /// glance, and the sidebar's Running section has them all.
 const SHOWN_THREADS: usize = 6;
 
-/// The Runners panel's state in the app (`Threadbear::runners_panel`).
+/// The runners' cards' state in the app (`Threadbear::runners_panel`).
 #[derive(Default)]
 pub(crate) struct RunnersPanelState {
-    /// The view the dock shows it in, made the first time it's drawn.
-    pub(crate) view: Option<Entity<crate::activity_panels::PanelView>>,
     /// `runners.stats`: each runner's latest figures, by its id.
     pub(crate) stats: HashMap<String, MachineStats>,
     /// The runner has answered `runners.stats` at least once.
@@ -57,7 +59,7 @@ pub(crate) struct RunnersPanelState {
     /// A drop still being saved (`pendingRunnerOrder`): the backend's own
     /// order doesn't replace it until it's the same, or a moment has passed.
     pending_order: Option<Vec<String>>,
-    /// The panel is on show, and its timer is going.
+    /// The cards are on show, and their timer is going.
     showing: bool,
     ticking: bool,
     /// The window it's drawn in, for whether it can be seen.
@@ -78,14 +80,19 @@ pub(crate) struct RunnersPanelState {
     /// A click on its way, and which way: the switch shows it at once and
     /// takes no more clicks until it lands.
     pub(crate) share_going: HashMap<String, bool>,
-    /// Share its screen (experiment runnerScreens): a click on its way, and
-    /// which way, by runner id. Shown at once, rolled back if refused.
-    pub(crate) screen_going: HashMap<String, bool>,
-    /// Turn on permission on its way, by runner id.
-    screen_approving: HashSet<String>,
-    /// A screen's address being asked for (`screen.open`), by runner id:
-    /// its icon spins and takes no more clicks.
-    screen_opening: HashSet<String>,
+    /// Get this Mac's memory (memory_access.rs): each runner's switch as
+    /// this Mac's runner last said, by runner id. A runner not in it (this
+    /// one, a box, one with no key of its own) has no switch.
+    pub(crate) memory_access: HashMap<String, Access>,
+    /// This Mac's runner has memory switches to show (it answered, and
+    /// isn't blocked): until then there are none.
+    pub(crate) memory_known: bool,
+    /// A click on its way, and which way: shown at once, taking no more
+    /// clicks until it lands, and rolled back if refused.
+    pub(crate) memory_going: HashMap<String, bool>,
+    /// Bumped by each click and again as it lands, so a list asked for
+    /// before either isn't drawn over the click's own answer.
+    pub(crate) memory_clicks: u64,
 }
 
 /// A runner's card being dragged, and what it's called on the way.
@@ -204,8 +211,9 @@ impl Threadbear {
         self.runners_panel.stats_asked = true;
     }
 
-    /// The panel came on show or went: while it's on show, the runners every
-    /// 30 s and the figures every 10 s (the Swift view's two `.task`s).
+    /// Settings › Runners came on show or went: while it's on show, the
+    /// runners every 30 s and the figures every 10 s (the Swift view's two
+    /// `.task`s).
     pub(crate) fn runners_panel_shown(&mut self, showing: bool, cx: &mut Context<Self>) {
         self.runners_panel.showing = showing;
         if !showing {
@@ -233,15 +241,20 @@ impl Threadbear {
                     .read_with(cx, |t, _| t.runners_panel.window)
                     .ok()
                     .flatten();
-                // Some window of the app can be seen: not minimised, covered,
-                // or the screen asleep. A scripted window often isn't, so the
+                // Its window can be seen: not minimised, covered, or the
+                // screen asleep. A scripted window often isn't, so the
                 // automation's `runners {"stats": true}` asks for itself.
-                let visible = window.is_some_and(|w| {
-                    cx.update_window(w, |_, window, _| window.is_visible())
-                        .unwrap_or(false)
-                });
+                // None once the window has gone, however it was closed, which
+                // stops the asking.
+                let visible = window
+                    .and_then(|w| cx.update_window(w, |_, window, _| window.is_visible()).ok());
                 let go = this
-                    .update(cx, |t, cx| t.runners_tick(tick, visible, cx))
+                    .update(cx, |t, cx| {
+                        if visible.is_none() {
+                            t.runners_panel.showing = false;
+                        }
+                        t.runners_tick(tick, visible == Some(true), cx)
+                    })
                     .unwrap_or(false);
                 if !go {
                     break;
@@ -280,6 +293,7 @@ impl Threadbear {
             .collect();
         if !ids.is_empty() {
             self.load_login_shares(cx);
+            self.load_memory_access(cx);
         }
         for id in ids {
             self.load_remote_logins(id, cx);
@@ -355,37 +369,28 @@ impl Threadbear {
         .detach();
     }
 
-    // Share its screen (experiment runnerScreens, docs/protocol/types.md
-    // `RunnerInfo.screen`).
-
-    /// The switch: flipped at once, nothing more taken until the runner
-    /// answers with the new state; refused, it flips back and says why.
-    pub(crate) fn set_runner_screen(&mut self, runner: String, on: bool, cx: &mut Context<Self>) {
-        if self.runners_panel.screen_going.contains_key(&runner) {
-            return;
-        }
-        self.runners_panel.screen_going.insert(runner.clone(), on);
-        cx.notify();
+    /// `runners.memoryAccess`: each other runner's Get this Mac's memory. A
+    /// runner older than it, or one with no switches to show, shows none.
+    pub(crate) fn load_memory_access(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let clicks = self.runners_panel.memory_clicks;
         cx.spawn(async move |this, cx| {
-            let res = call(
-                client,
-                "screen.set",
-                json!({ "runnerId": runner, "on": on }),
-            )
-            .await;
+            let res = call(client, "runners.memoryAccess", json!({})).await;
             this.update(cx, |t, cx| {
-                t.runners_panel.screen_going.remove(&runner);
+                // Asked before a click that has since been made or landed:
+                // what it says may be from before, and the click's own
+                // answer is the newer word.
+                if t.runners_panel.memory_clicks != clicks {
+                    return;
+                }
                 match res {
                     Ok(v) => {
-                        let screen = remote::RunnerScreen::decode(&v["screen"]);
-                        if let Some(r) = t.remote.all_runners.iter_mut().find(|r| r.id == runner) {
-                            if screen.is_some() {
-                                r.screen = screen;
-                            }
-                        }
+                        let got = memory::decode(&v);
+                        t.runners_panel.memory_known = got.blocked.is_none();
+                        t.runners_panel.memory_access = got.rows.into_iter().collect();
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) if e.code == -32601 => t.runners_panel.memory_known = false,
+                    Err(_) => return,
                 }
                 cx.notify();
             })
@@ -394,25 +399,43 @@ impl Threadbear {
         .detach();
     }
 
-    /// Turn on permission: on this Mac the runner opens System Settings;
-    /// for another, it starts a thread that turns it on, which opens here.
-    pub(crate) fn approve_runner_screen(&mut self, runner: String, cx: &mut Context<Self>) {
-        if !self.runners_panel.screen_approving.insert(runner.clone()) {
+    /// The switch: shown flipped at once, and nothing more taken until this
+    /// Mac's runner says the backend has it. Refused, it flips back and says
+    /// why.
+    pub(crate) fn set_memory_access(&mut self, runner: String, on: bool, cx: &mut Context<Self>) {
+        if self.runners_panel.memory_going.contains_key(&runner) {
             return;
         }
+        self.runners_panel.memory_going.insert(runner.clone(), on);
+        self.runners_panel.memory_clicks += 1;
         cx.notify();
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
-            let res = call(client, "screen.approve", json!({ "runnerId": runner })).await;
+            let res = call(
+                client,
+                "runners.setMemoryAccess",
+                json!({ "runnerId": runner, "on": on }),
+            )
+            .await;
             this.update(cx, |t, cx| {
-                t.runners_panel.screen_approving.remove(&runner);
+                t.runners_panel.memory_going.remove(&runner);
+                t.runners_panel.memory_clicks += 1;
                 match res {
                     Ok(v) => {
-                        if let Some(id) = v["threadId"].as_str().filter(|s| !s.is_empty()) {
-                            t.open_started_thread(id.to_owned(), cx);
-                        }
+                        // Its own word for it, else what was asked for.
+                        let access = memory::decode_row(&v)
+                            .filter(|(id, _)| *id == runner)
+                            .map_or(Access::of(on), |(_, access)| access);
+                        t.runners_panel.memory_access.insert(runner.clone(), access);
                     }
-                    Err(e) => t.show_error(e.message, cx),
+                    Err(e) => {
+                        t.show_error(e.message, cx);
+                        // Refused, so what's drawn may be out of date (a
+                        // runner whose key has since been revoked has no
+                        // switch any more), and a list asked for meanwhile
+                        // was just set aside: ask again.
+                        t.load_memory_access(cx);
+                    }
                 }
                 cx.notify();
             })
@@ -428,6 +451,7 @@ impl Threadbear {
         cx.defer(move |cx| {
             window
                 .update(cx, |_, window, cx| {
+                    window.activate_window();
                     me.update(cx, |t, cx| {
                         t.reveal_thread(&id, cx);
                         t.open(id, window, cx);
@@ -436,41 +460,6 @@ impl Threadbear {
                 })
                 .ok();
         });
-    }
-
-    /// A runner's screen in the browser, from its icon or ⌘K, signed in,
-    /// from `screen.open`: a hand-written address too, as `runners.list`
-    /// gives it without its sign-in. One ask at a time.
-    pub(crate) fn open_runner_screen(&mut self, runner: &str, cx: &mut Context<Self>) {
-        if !self.remote.all_runners.iter().any(|r| r.id == runner) {
-            return;
-        }
-        if !self.runners_panel.screen_opening.insert(runner.to_owned()) {
-            return;
-        }
-        cx.notify();
-        let client = self.client.clone();
-        let runner = runner.to_owned();
-        cx.spawn(async move |this, cx| {
-            let res = call(client, "screen.open", json!({ "runnerId": runner })).await;
-            this.update(cx, |t, cx| {
-                t.runners_panel.screen_opening.remove(&runner);
-                match res {
-                    Ok(v) => match v["url"].as_str().filter(|s| !s.is_empty()) {
-                        Some(url) => {
-                            crate::open_gate::open_web(url, cx);
-                        }
-                        None => {
-                            t.show_error("The runner didn't say where the screen is.".into(), cx)
-                        }
-                    },
-                    Err(e) => t.show_error(e.message, cx),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// The runners whose details are open, kept across launches
@@ -509,6 +498,7 @@ impl Threadbear {
                 .any(|r| r.id == id && !r.is_self)
             {
                 self.load_login_shares(cx);
+                self.load_memory_access(cx);
                 self.load_remote_logins(id.to_owned(), cx);
             }
         }
@@ -529,7 +519,7 @@ impl Threadbear {
     /// The order can be changed once the backend has one and this Mac's own
     /// runner is known: without it a drop would save an order that leaves
     /// this Mac out (`canOrderRunners`).
-    fn can_order_runners(&self) -> bool {
+    pub(crate) fn can_order_runners(&self) -> bool {
         self.runners_panel.order.is_some()
             && !self.remote.machines().is_empty()
             && self.remote.all_runners.iter().any(|r| r.is_self)
@@ -634,50 +624,40 @@ impl Threadbear {
     }
 
     /// `RunnersPanel`: how many are up, then a card for each runner.
-    pub(crate) fn render_runners_panel(
+    /// Settings › Runners' group: how they all are with the refresh button,
+    /// then a card each, in Mike's order.
+    pub(crate) fn runner_cards(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement, Vec<AnyElement>) {
         self.runners_panel.window = Some(window.window_handle());
         let runners = self.ordered_runners();
         let open = self.runners_open();
         let running = self.running_threads();
         let movable = self.can_order_runners();
         let now = now_ms();
-        let header = h_flex()
-            .gap(px(6.))
-            .items_center()
-            .child(small_heading(rules::summary(&self.remote.all_runners), cx))
-            .child(div().flex_1())
-            .child(icon_button(
-                "runners-refresh",
-                "arrow.clockwise",
-                "Check the runners again now",
-                self.runners_panel.refreshing,
-                cx,
-                |t, _, cx| t.load_runners_list(true, cx),
-            ))
-            .child(about_button(
-                "runners-about",
-                rules::ABOUT.iter().map(|p| p.to_string()).collect(),
-                None,
-                cx,
-            ));
-        let mut children = vec![header.into_any_element()];
+        let summary = text_line(
+            rules::summary(&self.remote.all_runners),
+            13.,
+            style::secondary_text(cx),
+        )
+        .into_any_element();
+        let refresh = icon_button(
+            "runners-refresh",
+            "arrow.clockwise",
+            "Check the runners again now",
+            self.runners_panel.refreshing,
+            cx,
+            |t, _, cx| t.load_runners_list(true, cx),
+        );
+        let mut cards = Vec::new();
         for r in &runners {
             let on_it: Vec<ThreadSummary> =
                 rules::running(r, &running).into_iter().cloned().collect();
-            children.push(self.render_runner_card(
-                r,
-                &on_it,
-                open.contains(&r.id),
-                movable,
-                now,
-                cx,
-            ));
+            cards.push(self.render_runner_card(r, &on_it, open.contains(&r.id), movable, now, cx));
         }
-        panel_column("runners-panel", 14., children)
+        (summary, refresh, cards)
     }
 
     /// `RunnerCard`: its icon, then the name, star, build and a chevron, its
@@ -720,10 +700,10 @@ impl Threadbear {
                     .pb(px(2.))
                     .child(self.render_runner_details(r, now, cx)),
             );
-            if r.screen.is_some() {
-                column = column.child(self.render_runner_screen(r, cx));
-            }
             if !r.is_self {
+                if let Some(access) = self.memory_access_of(r) {
+                    column = column.child(self.render_memory_access(r, access, cx));
+                }
                 column = column.child(self.render_runner_logins(r, now, cx));
             }
         }
@@ -790,6 +770,8 @@ impl Threadbear {
             .child(column);
         let shell = div()
             .id(SharedString::from(format!("runner-card-{}", r.id)))
+            // Found by a script's drag (settings_window/runners.rs).
+            .test_support()
             .w_full()
             .rounded(px(8.));
         if !movable {
@@ -857,9 +839,6 @@ impl Threadbear {
             );
         }
         name_line = name_line.child(div().flex_1().min_w(px(6.)));
-        if rules::has_screen(r) {
-            name_line = name_line.child(self.render_screen_button(r, cx));
-        }
         if let Some(build) = rules::build(r) {
             name_line = name_line.child(
                 text_line(build, 10., tertiary)
@@ -899,68 +878,40 @@ impl Threadbear {
         v_flex().gap(px(3.)).child(name_line).child(state_line)
     }
 
-    /// The screen icon (experiment runnerScreens): the runner's screen in
-    /// the browser. Its own click, not the header's, so it doesn't open or
-    /// close the details too. A spinner while its address is asked for.
-    fn render_screen_button(&self, r: &RunnerInfo, cx: &mut Context<Self>) -> AnyElement {
-        let (tertiary, fg) = (style::tertiary_label(cx), style::label_text(cx));
-        let opening = self.runners_panel.screen_opening.contains(&r.id);
-        let runner = r.id.clone();
-        let el = tipped(
-            div()
-                .id(SharedString::from(format!("runner-screen-{}", r.id)))
-                .flex_none()
-                .px(px(2.))
-                .rounded(px(4.))
-                .text_color(tertiary),
-            format!("Open {}'s screen in your browser", r.name),
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if opening {
-            return el
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div().size(px(12.)).child(
-                        Spinner::new()
-                            .icon(gpui_kit::assets::IconName::LoaderCircle)
-                            .color(tertiary)
-                            .with_size(px(11.)),
-                    ),
-                )
-                .a11y_disabled(true)
-                .into_any_element();
+    /// A runner's memory switch as this Mac's runner last said, or None when
+    /// it has no switch: this Mac's runner has none to show, or lists none
+    /// for it.
+    fn memory_access_of(&self, r: &RunnerInfo) -> Option<Access> {
+        if !self.runners_panel.memory_known {
+            return None;
         }
-        el.cursor_pointer()
-            .hover(move |s| s.text_color(fg))
-            .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                t.open_runner_screen(&runner, cx);
-            }))
-            .child(icons::symbol("display").with_size(px(12.)))
-            .into_any_element()
+        self.runners_panel.memory_access.get(&r.id).copied()
     }
 
-    /// Screen: Share its screen, then where it's got to, and Turn on
-    /// permission while macOS holds something back.
-    fn render_runner_screen(&self, r: &RunnerInfo, cx: &mut Context<Self>) -> AnyElement {
-        let Some(screen) = r.screen.as_ref() else {
-            return div().into_any_element();
-        };
+    /// Memory: Get this Mac's memory, a spinner while a click is on its way,
+    /// then what that runner gets, and Remove its copy for one never chosen.
+    fn render_memory_access(
+        &self,
+        r: &RunnerInfo,
+        access: Access,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (fg, tertiary) = (style::label_text(cx), style::tertiary_label(cx));
-        let going = self.runners_panel.screen_going.get(&r.id).copied();
-        let on = rules::screen_shown_on(screen, going);
+        let going = self.runners_panel.memory_going.get(&r.id).copied();
+        let on = memory::shown_on(access, going);
         let busy = going.is_some();
-        let tip = rules::screen_switch_tip(on, r);
+        let removing = memory::removing(access, going);
+        let tip = memory::tip(&r.name);
         let runner = r.id.clone();
         let switch = div()
-            .id(SharedString::from(format!("runner-screen-share-{}", r.id)))
+            .id(SharedString::from(format!("runner-memory-{}", r.id)))
             .test_support()
             .a11y_role(Role::GenericContainer)
             .aria_label(tip.clone())
             .tip(tip)
             .child(
                 MacSwitch::new(
-                    SharedString::from(format!("runner-screen-switch-{}", r.id)),
+                    SharedString::from(format!("runner-memory-switch-{}", r.id)),
                     on,
                 )
                 .disabled(busy)
@@ -968,19 +919,20 @@ impl Threadbear {
                     let me = cx.entity().downgrade();
                     move |next, _, cx| {
                         let runner = runner.clone();
-                        me.update(cx, |t, cx| t.set_runner_screen(runner, next, cx))
+                        me.update(cx, |t, cx| t.set_memory_access(runner, next, cx))
                             .ok();
                     }
                 }),
             )
             .a11y_disabled(busy);
         let mut head = h_flex().gap(px(8.)).items_center().child(
-            text_line(rules::SCREEN_SWITCH, 11., fg)
+            text_line(memory::SWITCH, 11., fg)
                 .flex_1()
                 .min_w_0()
                 .truncate(),
         );
-        if busy {
+        // Remove its copy shows its own spinner.
+        if busy && !removing {
             head = head.child(
                 div().flex_none().size(px(11.)).child(
                     Spinner::new()
@@ -994,27 +946,24 @@ impl Threadbear {
         let mut section = v_flex()
             .pt(px(8.))
             .gap(px(6.))
-            .child(small_heading(rules::SCREEN_HEADING, cx))
-            .child(head);
-        if let Some(line) = rules::screen_line(screen, going) {
-            let color = if screen.state == remote::ScreenState::Failed && going.is_none() {
-                system_orange(cx)
-            } else {
-                tertiary
-            };
-            section = section.child(text_line(line, 10.5, color).line_clamp(3));
-        }
-        if rules::screen_can_approve(screen, going) {
+            .child(small_heading(memory::HEADING, cx))
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(head)
+                    .child(text_line(memory::line(access, going), 10.5, tertiary).line_clamp(3)),
+            );
+        if memory::offers_remove(access, going) {
             let runner = r.id.clone();
             section = section.child(button_row(
                 vec![push_button(
-                    SharedString::from(format!("runner-screen-approve-{}", r.id)),
-                    rules::SCREEN_APPROVE,
-                    rules::screen_approve_tip(r),
+                    SharedString::from(format!("runner-memory-remove-{}", r.id)),
+                    memory::REMOVE,
+                    memory::remove_tip(&r.name),
                     true,
-                    self.runners_panel.screen_approving.contains(&r.id),
+                    removing,
                     cx,
-                    move |t, _, cx| t.approve_runner_screen(runner.clone(), cx),
+                    move |t, _, cx| t.set_memory_access(runner.clone(), false, cx),
                 )],
                 false,
                 cx,
@@ -1023,25 +972,36 @@ impl Threadbear {
         section.into_any_element()
     }
 
-    /// The Screen section's lines for the dump.
-    fn runner_screen_lines(&self, r: &RunnerInfo) -> Vec<String> {
-        let Some(screen) = r.screen.as_ref() else {
+    /// The Memory section's lines for the dump: the switch, its line, then
+    /// Remove its copy where it's offered.
+    fn memory_access_lines(&self, r: &RunnerInfo) -> Vec<String> {
+        let Some(access) = self.memory_access_of(r) else {
             return Vec::new();
         };
-        let going = self.runners_panel.screen_going.get(&r.id).copied();
-        let mut lines = vec![format!(
-            "{}: {}{}",
-            rules::SCREEN_SWITCH,
-            if rules::screen_shown_on(screen, going) {
-                "on"
-            } else {
-                "off"
-            },
-            if going.is_some() { " (busy)" } else { "" }
-        )];
-        lines.extend(rules::screen_line(screen, going).map(|l| format!("  {l}")));
-        if rules::screen_can_approve(screen, going) {
-            lines.push(format!("  [{}]", rules::SCREEN_APPROVE));
+        let going = self.runners_panel.memory_going.get(&r.id).copied();
+        let mut lines = vec![
+            format!(
+                "{}: {}{}",
+                memory::SWITCH,
+                if memory::shown_on(access, going) {
+                    "on"
+                } else {
+                    "off"
+                },
+                if going.is_some() { " (busy)" } else { "" }
+            ),
+            format!("  {}", memory::line(access, going)),
+        ];
+        if memory::offers_remove(access, going) {
+            lines.push(format!(
+                "  {}{}",
+                memory::REMOVE,
+                if memory::removing(access, going) {
+                    " (busy)"
+                } else {
+                    ""
+                }
+            ));
         }
         lines
     }
@@ -1113,9 +1073,9 @@ impl Threadbear {
                 .hover(move |s| s.bg(hover).text_color(fg)),
             tip,
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.reveal_thread(&id, cx);
-            this.open(id.clone(), window, cx);
+        // In the main window, brought forward: the click is in Settings'.
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.open_started_thread(id.clone(), cx);
         }))
         .child(
             div().flex_none().size(px(11.)).child(
@@ -1479,7 +1439,7 @@ impl Threadbear {
 
     // For scripts and the specs.
 
-    /// What the panel says, a line each, in the Swift app's dump shape.
+    /// What the cards say, a line each, in the Swift app's dump shape.
     pub(crate) fn runners_dump(&self, cx: &App) -> Value {
         let open = self.runners_open();
         let running = self.running_threads();
@@ -1516,12 +1476,12 @@ impl Threadbear {
                         rules::empty_line(&r, self.runners_panel.stats_asked)
                     )),
                 }
-                lines.extend(
-                    self.runner_screen_lines(&r)
-                        .into_iter()
-                        .map(|l| format!("  {l}")),
-                );
                 if !r.is_self {
+                    lines.extend(
+                        self.memory_access_lines(&r)
+                            .into_iter()
+                            .map(|l| format!("  {l}")),
+                    );
                     lines.extend(
                         self.runner_login_lines(&r, now)
                             .into_iter()
@@ -1545,8 +1505,7 @@ impl Threadbear {
             }
         }
         json!({
-            "shown": self.activity_panel_showing(shell::RUNNERS, cx),
-            "docked": self.dock.read(cx).layout().contains(shell::RUNNERS),
+            "shown": self.settings_showing(crate::settings_window::Tab::Runners, cx),
             "lines": lines
         })
     }
@@ -1613,62 +1572,21 @@ fn gauge_row(g: rules::Gauge, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The automation's `runners` (the Swift app's): `show` opens or closes the
-/// panel, `open` a runner's details by its id or name; with neither, the
-/// icon's tooltip and each runner's line. `drag` with `onto` (names) is this
-/// app's own: a drag of one card onto another's place, through real pointer
-/// events and hit testing, as a person's goes.
+/// The automation's `runners` (the Swift app's): `show` opens Settings on
+/// Runners, or closes Settings; `open` a runner's details by its id or name;
+/// with neither, how they all are and each runner's line. A drag of one card
+/// onto another's place is the `settings` command's (settings_window/runners.rs).
 #[cfg(feature = "automation")]
 pub(crate) fn automation(
     app: &Entity<Threadbear>,
     cmd: &Value,
-    window: &mut Window,
     cx: &mut App,
 ) -> Result<Value, String> {
-    if let (Some(from), Some(onto)) = (cmd["drag"].as_str(), cmd["onto"].as_str()) {
-        use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-        window.render_frame(cx);
-        // A card by its name and state, whose tip says what a click there does.
-        let center = |name: &str, window: &mut Window| -> Result<Point<Pixels>, String> {
-            let tips = [
-                format!("Show {name}'s CPU, memory and disk"),
-                format!("Hide {name}'s details"),
-            ];
-            let found = window
-                .elements()
-                .into_iter()
-                .filter(|e| e.visible() && e.label().is_some_and(|l| tips.contains(&l.to_string())))
-                .next_back();
-            found
-                .map(|e| e.visible_bounds().center())
-                .ok_or_else(|| format!("no card for {name} on screen"))
-        };
-        let (a, b) = (center(from, window)?, center(onto, window)?);
-        window.pointer_move(a, None, cx);
-        window.pointer_down(a, MouseButton::Left, cx);
-        for step in 1..=8 {
-            let t = step as f32 / 8.;
-            window.pointer_move(
-                point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
-                Some(MouseButton::Left),
-                cx,
-            );
-        }
-        window.pointer_up(b, MouseButton::Left, cx);
-        return Ok(json!("ok"));
-    }
     if let Some(show) = cmd["show"].as_bool() {
-        let shown = app.update(cx, |t, cx| {
-            if t.activity_panel_showing(shell::RUNNERS, cx) != show {
-                t.toggle_under_threads(shell::RUNNERS, cx);
-            }
-            t.activity_panel_showing(shell::RUNNERS, cx)
+        app.update(cx, |t, cx| {
+            t.show_settings_section(crate::settings_window::Tab::Runners, show, cx)
         });
-        return match (show, shown) {
-            (false, _) => Ok(json!("ok closed")),
-            (true, true) => Ok(json!("ok shown")),
-            (true, false) => Err("the panel didn't open".into()),
-        };
+        return Ok(json!(if show { "ok shown" } else { "ok closed" }));
     }
     if let Some(which) = cmd["open"].as_str() {
         let id = app

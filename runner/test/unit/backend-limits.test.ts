@@ -1046,44 +1046,21 @@ test('a runner key\'s updateFailed is cut to fit, read by the main key only, and
   assert.equal(after.find((r) => r.runnerId === MINI)?.updateFailed, undefined);
 });
 
-// API 132: a runner's own screen (runner/src/screen.ts) is kept as the app
-// reads it, cut to fit, never refused, and read by the main key.
-test("a runner's screen is kept in the app's shape, cut to fit, and gone once it stops sending it", async () => {
+// The runner screens experiment (API 132, 133) is taken out: an older
+// runner's heartbeat with a screen still lands, but it isn't kept or listed,
+// and another runner's screen can't be asked for.
+test("an older runner's screen in its heartbeat is taken and dropped, and screen calls are refused", async () => {
   const s = await setup();
   const runner = { runnerId: MINI, name: 'mac-mini', version: 'v', startedAt: '2026-11-19T00:00:00Z', draining: false, threadCount: 1 };
-  const others = async () => ((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: LAPTOP })) as { runnerId: string; screen?: unknown }[]).find((r) => r.runnerId === MINI)?.screen;
-  const listed = async () => ((await call(s.ctx, sync.runnersList, { key: OWNER })) as { runnerId: string; screen?: unknown }[]).find((r) => r.runnerId === MINI)?.screen;
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'needs-permission', needs: ['screen', 'input', 'everything', 'input'], host: 'mac-mini.example.ts.net', message: 'x'.repeat(5000) } } });
-  const kept = { state: 'needs-permission', needs: ['screen', 'input'], host: 'mac-mini.example.ts.net', message: 'x'.repeat(200) };
-  assert.deepEqual(await others(), kept);
-  assert.deepEqual(await listed(), kept);
-  // Not a host: left out; a state it doesn't know: the whole screen.
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'evil host/../' + 'a'.repeat(300), port: 70000 } } });
-  assert.deepEqual(await others(), { state: 'on' });
-  // API 133: the port it's served on.
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'mac-mini.example.ts.net', port: 6901 } } });
-  assert.deepEqual(await others(), { state: 'on', host: 'mac-mini.example.ts.net', port: 6901 });
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'sideways' } } });
-  assert.equal(await others(), undefined);
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'mac-mini.example.ts.net' } } });
-  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner });
-  assert.equal(await others(), undefined);
-});
-
-test("screen.set and screen.token go to another runner only from the owner key, with nothing but a switch or a key", async () => {
-  const s = await setup();
+  assert.equal(await outcome(call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'mac-mini.example.ts.net', port: 6901 } } })), 'ok');
+  const others = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: LAPTOP })) as { runnerId: string; screen?: unknown }[];
+  const listed = (await call(s.ctx, sync.runnersList, { key: OWNER })) as { runnerId: string; screen?: unknown }[];
+  assert.ok(others.some((r) => r.runnerId === MINI) && listed.some((r) => r.runnerId === MINI));
+  assert.equal(others.find((r) => r.runnerId === MINI)?.screen, undefined);
+  assert.equal(listed.find((r) => r.runnerId === MINI)?.screen, undefined);
+  assert.equal((s.rows('runners') as unknown as { runnerId: string; screen?: unknown }[]).find((r) => r.runnerId === MINI)?.screen, undefined);
   const { commandArgs } = relay as { commandArgs: (kind: string, a: unknown) => Record<string, unknown> };
-  const KEY = Buffer.alloc(32, 9).toString('base64');
-  assert.deepEqual(commandArgs('call', { method: 'screen.set', params: { on: true, password: 'x' } }), { method: 'screen.set', params: { on: true } });
-  assert.deepEqual(commandArgs('call', { method: 'screen.token', params: { key: KEY, other: 1 } }), { method: 'screen.token', params: { key: KEY } });
-  assert.throws(() => commandArgs('call', { method: 'screen.set', params: { on: 'yes' } }), /on: true or false/);
-  for (const key of ['', 'x', Buffer.alloc(31).toString('base64'), Buffer.alloc(33).toString('base64'), `${KEY.slice(0, -1)}!`]) {
-    assert.throws(() => commandArgs('call', { method: 'screen.token', params: { key } }), /X25519/, key);
-  }
-  assert.notEqual(await outcome(call(s.ctx, relay.queueCommand, { key: MINI_KEY, runnerId: LAPTOP, kind: 'call', args: { method: 'screen.set', params: { on: true } } })), 'ok');
-  const id = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, kind: 'call', args: { method: 'screen.token', params: { key: KEY } } });
-  const row = (s.rows('commands') as unknown as { _id: unknown; args: Record<string, unknown> }[]).find((c) => c._id === id)!;
-  assert.deepEqual(row.args, { method: 'screen.token', params: { key: KEY }, from: 'mac' });
+  for (const method of ['screen.set', 'screen.token']) assert.throws(() => commandArgs('call', { method, params: {} }), /can be asked of another runner/, method);
 });
 
 test('an F-Droid phone registers its UnifiedPush endpoint and keys (API 93), and only a public https one', async () => {
@@ -1311,6 +1288,27 @@ test('Daybreak 231: a runner key can keep only so many project tasks, in rows an
   assert.equal(await outcome(put([{ task: task(tid(0), { title: 'X' }), baseRev: 2 }, { task: task('bad id') }])), 'badArgs');
   assert.equal(s.rows('projectTasks').length, before);
   assert.equal(s.rows('projectTasks').find((t) => t.id === tid(0))!.title, 'Renamed');
+});
+
+test('deleteProjectTasks removes tasks for good with their activity, keeps the counts right, and only for its own runner', async () => {
+  const s = await setup();
+  const note = (taskId: string, n: number) => ({ id: `a_${taskId}_${n}`, taskId, kind: 'comment', body: 'A note', by: 'you', createdAt: new Date().toISOString() });
+  const ids = [tid(1), tid(2), tid(3)];
+  await call(s.ctx, sync.putProjectTasks, { key: MINI_KEY, runnerId: MINI, tasks: ids.map((id) => ({ task: task(id), activity: [note(id, 1), note(id, 2)] })) });
+  assert.equal(s.rows('taskActivity').length, 6);
+  const activityBefore = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!.taskActivityBytes as number;
+  // Another runner's key can't reach them.
+  assert.notEqual(await outcome(call(s.ctx, sync.deleteProjectTasks, { key: MINI_KEY, runnerId: LAPTOP, ids: [tid(1)] })), 'ok');
+  // One it never had counts as gone too, so a retry ends the same way.
+  const gone = await call(s.ctx, sync.deleteProjectTasks, { key: MINI_KEY, runnerId: MINI, ids: [tid(1), tid(2), tid(99)] });
+  assert.deepEqual(gone, [tid(1), tid(2), tid(99)]);
+  assert.deepEqual(s.rows('projectTasks').filter((t) => t.runnerId === MINI).map((t) => t.id), [tid(3)]);
+  assert.deepEqual(s.rows('taskActivity').map((a) => a.taskId), [tid(3), tid(3)]);
+  assert.deepEqual(taskCounts(s), { rows: 1, bytes: storedTaskBytes(s) });
+  const activityAfter = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!.taskActivityBytes as number;
+  assert.ok(activityAfter < activityBefore && activityAfter > 0, `${activityBefore} -> ${activityAfter}`);
+  await call(s.ctx, sync.deleteProjectTasks, { key: MINI_KEY, runnerId: MINI, ids: [tid(1)] });
+  assert.deepEqual(taskCounts(s), { rows: 1, bytes: storedTaskBytes(s) });
 });
 
 test('Daybreak 231: bytes are capped too, and growing, shrinking and the phone keep the count right', async () => {
@@ -2234,6 +2232,137 @@ test('247 follow-up: a missing, foreign or empty parent, refused before the proj
   assert.equal(flat.order, top.order + 1);
 });
 
+// POST /tasks/add (taskCapture.ts): a shortcut's key adds unfiled tasks to
+// the one runner the deployment names, and does nothing else.
+const taskCapture = load('taskCapture') as {
+  captureRunner: (auth: string | null, env: Record<string, string | undefined>) => Promise<{ runnerId: string; keyId: string } | null>;
+  takeCapture: (ctx: { runMutation: (fn: unknown, args: Record<string, unknown>) => Promise<unknown> }, request: Request, env: Record<string, string | undefined>) => Promise<Response>;
+};
+const CAPTURE_KEY = 'shortcut-key-0123456789';
+async function captureEnv() {
+  return { TASK_CAPTURE_RUNNER: MINI, TASK_CAPTURE_KEY_SHA256: await sha256(CAPTURE_KEY) };
+}
+const captureCtx = (s: S) => ({ runMutation: (fn: unknown, args: Record<string, unknown>) => (assert.match(String(fn), /captureTask$/), call(s.ctx, phone.captureTask, args)) });
+const captureRequest = (body: unknown, key: string | null = CAPTURE_KEY) =>
+  new Request('https://site.example/tasks/add', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+
+test('a shortcut key: off without both settings, and only its own key gets in', async () => {
+  const env = await captureEnv();
+  const keyId = env.TASK_CAPTURE_KEY_SHA256.slice(0, 16);
+  assert.deepEqual(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}`, env), { runnerId: MINI, keyId });
+  assert.deepEqual(await taskCapture.captureRunner(`bearer   ${CAPTURE_KEY}  `, env), { runnerId: MINI, keyId });
+  assert.equal(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}x`, env), null);
+  assert.equal(await taskCapture.captureRunner(`Bearer ${env.TASK_CAPTURE_KEY_SHA256}`, env), null, 'the hash is not the key');
+  assert.equal(await taskCapture.captureRunner(CAPTURE_KEY, env), null);
+  assert.equal(await taskCapture.captureRunner(null, env), null);
+  assert.equal(await taskCapture.captureRunner('Bearer ', env), null);
+  assert.equal(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}`, { TASK_CAPTURE_KEY_SHA256: env.TASK_CAPTURE_KEY_SHA256 }), null);
+  assert.equal(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}`, { TASK_CAPTURE_RUNNER: MINI }), null);
+  assert.equal(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}`, { TASK_CAPTURE_RUNNER: MINI, TASK_CAPTURE_KEY_SHA256: 'abc' }), null);
+  assert.deepEqual(await taskCapture.captureRunner(`Bearer ${CAPTURE_KEY}`, { ...env, TASK_CAPTURE_KEY_SHA256: env.TASK_CAPTURE_KEY_SHA256.toUpperCase() }), { runnerId: MINI, keyId });
+});
+
+test('a shortcut key adds an unfiled task to Backlog as Mike\'s, and a refusal writes nothing', async () => {
+  const s = await taskSetup();
+  const env = await captureEnv();
+  // Tasks off on the runner: refused.
+  const off = await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'Buy milk' }), env);
+  assert.equal(off.status, 400);
+  assert.match(((await off.json()) as { error: string }).error, /Tasks is off/);
+  assert.equal(s.rows('projectTasks').length, 0);
+  await s.ctx.db.insert('taskWorkspaces', { runnerId: MINI });
+
+  const res = await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: '  Buy   milk. ', details: 'semi-skimmed' }), env);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { number: 1, title: 'Buy milk', text: 'Added #1: Buy milk' });
+  const [row] = s.rows('projectTasks') as Record<string, unknown>[];
+  assert.equal(row!.runnerId, MINI);
+  assert.equal(row!.projectId, 'unfiled');
+  assert.deepEqual(row!.projectIds, []);
+  assert.equal(row!.list, 'Backlog');
+  assert.equal(row!.by, 'you');
+  assert.equal(row!.state, 'todo');
+  assert.equal(row!.details, 'semi-skimmed');
+  // The runner's model fills in the rest, but never a project, and a
+  // short title is kept as said.
+  assert.deepEqual(row!.autoFill, ['list', 'priority', 'tags', 'due', 'kind']);
+
+  // Wrong key, no title, a body too big, a title too long: nothing written.
+  const before = snapshot(s);
+  for (const [request, status] of [
+    [captureRequest({ title: 'x' }, 'wrong'), 401],
+    [captureRequest({ title: 'x' }, null), 401],
+    [captureRequest({ name: 'x' }), 400],
+    [captureRequest('not json'), 400],
+    [captureRequest({ title: 'x', details: 'y'.repeat(9000) }), 413],
+    [captureRequest({ title: 'x'.repeat(2500) }), 400],
+    [captureRequest({ title: '   ' }), 400],
+    [captureRequest({ title: 7 }), 400],
+    [captureRequest({ title: 'x', details: ['a', 'b'] }), 400],
+    [captureRequest({ title: 'x', details: 12 }), 400],
+    [captureRequest({ title: 'x', details: 'y'.repeat(2500) }), 400],
+  ] as const) {
+    const r = await taskCapture.takeCapture(captureCtx(s), request, env);
+    assert.equal(r.status, status, await r.clone().text());
+    assert.equal(r.headers.get('cache-control'), 'no-store');
+  }
+  assert.equal(snapshot(s), before);
+  // A dictated title too long for one: the start of it, all of it in the details.
+  const said = 'I need to remember to book the van for the market stall on Saturday so we can carry the tables, and check the weekend rate';
+  const long = await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: said }), env);
+  assert.equal(long.status, 200);
+  const longTitle = ((await long.json()) as { title: string }).title;
+  assert.ok(longTitle.length <= 80, longTitle);
+  assert.equal(longTitle, 'I need to remember to book the van for the market stall on Saturday so we can…');
+  const longRow = (s.rows('projectTasks') as Record<string, unknown>[]).find((t) => t.title === longTitle)!;
+  assert.equal(longRow.details, said);
+  assert.deepEqual(longRow.autoFill, ['title', 'list', 'priority', 'tags', 'due', 'kind'], 'a title cut short gets a new one');
+  const both = phone.fitTitle as (t: string, d?: string) => { title: string; details?: string };
+  assert.deepEqual(both('x'.repeat(100), ' notes '), { title: 'x'.repeat(79) + '…', details: 'x'.repeat(100) + '\n\nnotes' });
+  assert.deepEqual(both('Short one', 'notes'), { title: 'Short one', details: 'notes' });
+  assert.deepEqual(both('Short one', undefined), { title: 'Short one' });
+  // Only the title and details are taken: the rest of the body is ignored.
+  const extra = await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'Mine', details: null, runnerId: 'other', projectId: 'p1', projectIds: ['p1'], tags: ['x'], parentId: 'nope', type: 'question' }), env);
+  assert.equal(extra.status, 200);
+  const mine = (s.rows('projectTasks') as Record<string, unknown>[]).find((t) => t.title === 'Mine')!;
+  assert.equal(mine.runnerId, MINI);
+  assert.equal(mine.projectId, 'unfiled');
+  assert.deepEqual(mine.projectIds, []);
+  assert.deepEqual(mine.tags, []);
+  assert.equal(mine.type, 'task');
+  assert.equal(mine.parentId, undefined);
+  assert.equal(mine.details, undefined);
+  // Anything unexpected is a plain 500, saying nothing more.
+  const broken = await taskCapture.takeCapture({ runMutation: () => Promise.reject(new Error('db exploded at row 7')) }, captureRequest({ title: 'x' }), env);
+  assert.equal(broken.status, 500);
+  assert.doesNotMatch(await broken.text(), /exploded/);
+  const before2 = snapshot(s);
+  // Capture off: the right key does nothing.
+  assert.equal((await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'x' }), {})).status, 401);
+  assert.equal(snapshot(s), before2);
+});
+
+test('a shortcut key gets a sign-in\'s limits of its own, beside the phones\'', async () => {
+  const s = await taskSetup();
+  await s.ctx.db.insert('taskWorkspaces', { runnerId: MINI });
+  const env = await captureEnv();
+  const perTen = TASK_ADD_LIMITS.signIn[0]!.max;
+  for (let i = 0; i < perTen; i++) {
+    assert.equal((await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: `T${i}` }), env)).status, 200);
+    await runTaskJobs(s);
+  }
+  const before = snapshot(s);
+  const over = await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'one more' }), env);
+  assert.equal(over.status, 429);
+  assert.match(((await over.json()) as { error: string }).error, /Too many tasks added for now/);
+  assert.equal(snapshot(s), before);
+  // A phone still adds its own, and a new key starts afresh.
+  assert.equal(await outcome(addTask(s)), 'ok');
+  const fresh = { ...env, TASK_CAPTURE_KEY_SHA256: await sha256('a-new-key') };
+  assert.equal((await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'new key' }, 'a-new-key'), fresh)).status, 200);
+  assert.equal((await taskCapture.takeCapture(captureCtx(s), captureRequest({ title: 'old key' }), fresh)).status, 401);
+});
+
 // What a phone or browser sends a runner (Daybreak 247's follow-up): every
 // command queue() makes counts against SEND_LIMITS.
 const { SEND_LIMITS, UPLOAD_LIMITS_EVERYONE } = phone as { SEND_LIMITS: { signIn: { max: number; windowMs: number }[]; everyone: { max: number; windowMs: number }[] }; UPLOAD_LIMITS_EVERYONE: { max: number; windowMs: number }[] };
@@ -2413,4 +2542,21 @@ test('247 follow-up: a device\'s viewing note holds a thread id, nothing bigger'
   await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(1), environment: 'production' });
   assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'x'.repeat(100_000), open: true })), 'badArgs');
   assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'T', open: true })), 'ok');
+});
+
+test("a runner key's row too big with its Tasks strip drops the strip before the follow-ups", async () => {
+  const s = await setup();
+  const closes = Array.from({ length: 40 }, (_, i) => ({ taskId: `t_${i}`, number: i + 1, title: 'x'.repeat(250), on: true }));
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...thread('B', MINI), next: ['Rename the helper file'], doneTasks: { closes } }] });
+  const row = s.rows('threads').find((r) => r.threadId === 'B') as { next?: string[]; doneTasks?: unknown };
+  assert.deepEqual(row.next, ['Rename the helper file']);
+  assert.equal(row.doneTasks, undefined);
+});
+
+test("an older runner's task offers are left off its Tasks strip, which keeps its closes", async () => {
+  const s = await setup();
+  const closes = [{ taskId: 't_1', number: 1, title: 'Relay keys', on: true }];
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...thread('B', MINI), next: ['Track: Tidy the rail'], doneTasks: { closes, offers: [{ text: 'Track: Tidy the rail' }] } }] });
+  const row = s.rows('threads').find((r) => r.threadId === 'B') as { doneTasks?: unknown };
+  assert.deepEqual(row.doneTasks, { closes });
 });

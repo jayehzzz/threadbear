@@ -5,6 +5,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import fs from 'node:fs';
+import { makePng } from '../helpers/png.ts';
+import { checkWatchSource, isWatchSourceValid } from '../../src/watch-sources.ts';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
@@ -391,6 +394,18 @@ test('waitForRuns: runs still going when watching stops after two hours, or a ru
   assert.equal(gone.pending, false);
   if (gone.pending) return;
   assert.match(waitMessage(gone).text, /gh couldn't find run 9 in o\/r/);
+
+  // gh failing for another reason (no network after sleep) isn't a missing run.
+  const asleep = emptyCiRuns();
+  const ak = waitKeys(asleep, { runs: [{ id: 9, repo: 'o/r' }] }, T0);
+  for (let i = 0; i < 5; i++) await check(asleep, async () => { throw new Error('error connecting to api.github.com'); }, async () => undefined, T0 + i * 15_000);
+  assert.equal(waitResult(asleep, ak).pending, true);
+  await check(asleep, async () => JSON.stringify(ghRun(9, 'CI', 'completed', 'success')), async () => undefined, T0 + 5 * 60_000);
+  await check(asleep, async () => JSON.stringify(ghRun(9, 'CI', 'completed', 'success')), async () => undefined, T0 + 6 * 60_000);
+  const woke = waitResult(asleep, ak);
+  assert.equal(woke.pending, false);
+  if (woke.pending) return;
+  assert.doesNotMatch(waitMessage(woke).text, /couldn't find/);
 });
 
 const END_TURN = 'mcp__threadbear__end_turn';
@@ -448,4 +463,137 @@ test('waitForRuns: a named run on another repo is watched by id, and a restart l
   assert.deepEqual(h.runner.threads.get(id)!.rec.waitingOnRuns, ['run:fork/r:77']);
   h.clock.advance(5_000);
   await until(() => commands.some((c) => c.startsWith("gh 'run' 'view' '77' '-R' 'fork/r'")), 'the run asked about');
+});
+
+const slackSource = {
+  kind: 'slack', slackUserId: 'U012ABC',
+  url: 'https://example.slack.com/archives/C123/p1700000000123456?thread_ts=1700000000.001100&cid=C123',
+};
+const since = '2023-11-14T22:13:21.000Z';
+const reply = { channel: 'C123', thread_ts: '1700000000.001100', user: 'U012ABC', ts: '1700000001.000001' };
+
+test('event watches: only a newer Slack reply from this person in this conversation counts', async () => {
+  const home = tmpDir();
+  const look = (body: unknown) => checkWatchSource(slackSource, since, home, { readSlack: async (q) => {
+    assert.match(q, /1700000000\.001100/);
+    assert.match(q, /U012ABC/);
+    return JSON.stringify(body);
+  } });
+  assert.equal((await look(reply)).matched, true);
+  assert.equal((await look({ ...reply, ts: null })).matched, false);
+  for (const patch of [{ user: 'U456' }, { channel: 'C456' }, { thread_ts: '1700000000.123456' }, { ts: '1700000001.000000' }, { ts: '1700000000.999999' }]) {
+    assert.equal((await look({ ...reply, ...patch })).matched, false);
+  }
+  assert.match((await look('No results')).status, /unable/i);
+  assert.equal(isWatchSourceValid({ ...slackSource, slackUserId: 'someone' }), false);
+  for (const url of [slackSource.url.replace('C123', 'C456'), slackSource.url.replace('.com/', '.com.bad/'), slackSource.url + '&other=words', 'file:///tmp/s']) {
+    assert.equal(isWatchSourceValid({ ...slackSource, url }), false);
+  }
+});
+
+test('event watches: Slack caches only a bounded avatar from the Slack CDN, independent of the reply', async () => {
+  const home = tmpDir();
+  const url = 'https://avatars.slack-edge.com/2023-01-17/2345_abc123_72.png';
+  let calls = 0;
+  const look = (photo: string, data: Buffer) => checkWatchSource(slackSource, since, home, {
+    readSlack: async () => JSON.stringify({ ...reply, photo }),
+    fetchPhoto: async (input, opts) => {
+      calls++;
+      assert.equal(input, url);
+      assert.equal(opts?.redirect, 'error');
+      return new Response(new Uint8Array(data));
+    },
+  });
+  const png = makePng(32, 32);
+  for (const photo of [url.replace('.com/', '.com.invalid/'), url.replace('https:', 'http:'), url + '?redirect=x', url.replace('/2345', '/../2345')]) {
+    const result = await look(photo, png);
+    assert.ok(result.matched && !result.photo);
+  }
+  assert.equal(calls, 0);
+  for (const data of [Buffer.alloc(1024 * 1024), Buffer.from('text')]) assert.equal((await look(url, data)).photo, undefined);
+  const saved = (await look(url, png)).photo!;
+  assert.equal(path.dirname(saved), path.join(home, 'watch-photos'));
+  assert.ok(fs.existsSync(saved));
+  assert.equal((await look(url, png)).photo, saved);
+  assert.equal(calls, 3, 'no second fetch for the same photo');
+});
+
+test('event watches: a supplied Slack photo works even when the reader is absent', async () => {
+  const home = tmpDir();
+  const slackPhotoUrl = 'https://avatars.slack-edge.com/2023-01-17/2345_abc123_original.png';
+  const result = await checkWatchSource({ ...slackSource, slackPhotoUrl }, since, home, {
+    readSlack: async () => { throw Object.assign(new Error(), { code: 'ENOENT' }); },
+    fetchPhoto: async (input) => {
+      assert.equal(input, slackPhotoUrl.replace('_original', '_72'));
+      return new Response(new Uint8Array(makePng(72, 72)));
+    },
+  });
+  assert.ok(!result.matched && result.photo && fs.existsSync(result.photo));
+  assert.match(result.status, /unavailable/i);
+});
+
+test('event watches: at most two simultaneous Slack lookups across threads', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const look = () => checkWatchSource(slackSource, since, tmpDir(), {
+    readSlack: async () => {
+      if (++calls <= 2) await gate;
+      return JSON.stringify(reply);
+    },
+  });
+  const pending = [look(), look()];
+  try {
+    const skipped = await look();
+    assert.match(skipped.status, /busy/i);
+    assert.equal(skipped.matched, false);
+    assert.equal(calls, 2);
+  } finally {
+    release();
+    await Promise.all(pending);
+  }
+  assert.equal((await look()).matched, true);
+});
+
+test('event watches: GitHub completion matches the named run and a failed lookup never finishes it', async () => {
+  const source = { kind: 'github', url: 'https://github.com/o/r/actions/runs/42' };
+  const home = tmpDir();
+  const look = (status: string, id = 42) => checkWatchSource(source, since, home, {
+    runGh: async (args) => {
+      assert.deepEqual(args.slice(0, 5), ['run', 'view', '42', '-R', 'o/r']);
+      return { ok: !!status, stdout: JSON.stringify(ghRun(id, 'CI', status, 'failure')), stderr: '' };
+    },
+  });
+  assert.equal((await look('in_progress')).matched, false);
+  assert.deepEqual(await look('completed'), { matched: true, status: 'failed' });
+  assert.equal((await look('completed', 41)).matched, false);
+  assert.match((await look('')).status, /unable/i);
+  assert.ok(!isWatchSourceValid({ ...source, url: '42' }));
+});
+
+test('event watches: a self-DM accepts only a fresh top-level message by the watched member', async () => {
+  const dm = { ...slackSource, url: 'https://example.slack.com/archives/D0123' };
+  assert.ok(isWatchSourceValid(dm));
+  for (const url of ['https://example.slack.com/archives/C0123', 'https://example.slack.com/archives/G0123', dm.url + '?thread_ts=1700000000.000000', dm.url + '/anything']) {
+    assert.equal(isWatchSourceValid({ ...dm, url }), false);
+  }
+  const answer = { channel: 'D0123', user: dm.slackUserId, thread_ts: null, ts: '1700000001.000001' };
+  const look = (patch: Record<string, unknown>) => checkWatchSource(dm, since, tmpDir(), {
+    readSlack: async q => {
+      assert.match(q, /slack_read_channel/);
+      assert.match(q, /D0123/);
+      assert.match(q, /top-level/);
+      assert.match(q, /1700000001\.000000/);
+      return JSON.stringify({ ...answer, ...patch });
+    },
+  });
+  assert.deepEqual(await look({}), { matched: true, status: 'Message received' });
+  assert.deepEqual(await look({ ts: null }), { matched: false, status: 'Waiting for a message' });
+  for (const patch of [{ user: 'U999' }, { channel: 'D999' }, { thread_ts: '1700000000.000001' },
+    { thread_ts: undefined }, { ts: '1700000001.000000' }, { ts: '1700000000.999999' }]) {
+    assert.equal((await look(patch)).matched, false);
+  }
+  const link = { ...dm, url: dm.url + '/p1700000000001100' };
+  const thread = await checkWatchSource(link, since, tmpDir(), { readSlack: async () => JSON.stringify(answer) });
+  assert.equal(thread.matched, false, 'an existing message permalink still watches replies only');
 });

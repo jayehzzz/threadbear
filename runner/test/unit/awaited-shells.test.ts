@@ -7,6 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
+import { latestMessages } from '../../src/runner/card-review.ts';
+import { SILENT_WAKE_GAVE_UP_NOTE, SILENT_WAKE_MESSAGE, SILENT_WAKE_REASON } from '../../src/runner/carry-on.ts';
 
 const END_TURN = 'mcp__threadbear__end_turn';
 const SHELL = { id: 'sh_1', type: 'local_bash', kind: 'shell' as const, description: 'npm test' };
@@ -121,13 +123,14 @@ test("an adapter's own wake grace (OpenCode's slow first words) holds the thread
   await tick();
   assert.equal(h.runner.get(id).needsYou, false, 'still in its grace');
   assert.equal(s.sent.length, before, 'no nudge yet');
-  // The wake turn comes at last: no nudge, ever.
+  // The wake turn comes at last and replies: no unread-shell nudge.
   s.out({ kind: 'cliTurn' });
   await tick();
   assert.equal(h.runner.get(id).status, 'running');
   h.clock.advance(90_000);
   await tick();
   assert.equal(s.sent.length, before);
+  s.text('m2', 'Tests pass.');
   s.result('completed');
   await tick();
   assert.equal(h.runner.get(id).needsYou, true);
@@ -648,4 +651,293 @@ test('a queued rollover after a wake-reopened end_turn keeps the post-wake shell
   const t = h.runner.get(id);
   assert.deepEqual(h.runner.threads.get(id)!.rt.awaitedShells, ['sh_tests'], 'post-wake shell survives queued rollover');
   assert.equal(t.needsYou, false);
+});
+
+test('a background wake that ends with no reply nudges the agent once without touching stoppedWorkWakes', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Run clippy on Tinker Desk');
+  const clippy = { ...SHELL, id: 'sh_clippy', description: 'cargo clippy' };
+  s.out({ kind: 'tasks', tasks: [clippy] });
+  s.text('m1', 'Waiting for cargo clippy to finish.');
+  s.result('completed');
+  await tick();
+  // Shell finishes and wakes the CLI, which runs a tool and stops without replying.
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 't1', name: 'Read', kind: 'read', title: 'Read log', input: {} } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 't1', ok: true, text: 'ok', truncated: false, images: [] } });
+  const before = s.sent.length;
+  s.result('completed');
+  await tick();
+  // Runner sends the fixed nudge once without eating stoppedWorkWakes, and card review allowlists it.
+  assert.equal(s.sent.length, before + 1);
+  assert.equal(s.sent.at(-1)!.text, SILENT_WAKE_MESSAGE);
+  assert.equal(h.runner.threads.get(id)!.rec.stoppedWorkWakes ?? 0, 0, 'separate from stoppedWorkWakes');
+  const tRunning = h.runner.get(id);
+  assert.ok(tRunning.status === 'starting' || tRunning.status === 'running', tRunning.status);
+  assert.equal(tRunning.needsYou, false);
+  const latest = latestMessages(h.runner, h.runner.threads.get(id)!);
+  assert.equal(latest.other, undefined, 'silent-wake nudge is allowlisted, not untrusted input');
+  assert.match(latest.runnerWake ?? '', /ended with no reply/);
+  const wakeEv = h.events(id).findLast((e) => e.type === 'user.message');
+  assert.equal(wakeEv?.wakeReason, SILENT_WAKE_REASON);
+  // Agent replies and calls end_turn: finishes cleanly.
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m2', 'Clippy passed with no warnings.');
+  s.result('completed');
+  await tick();
+  const tDone = h.runner.get(id);
+  assert.equal(tDone.status, 'idle');
+  assert.equal(tDone.needs, 'nothing');
+  assert.equal(tDone.preview, 'Clippy passed with no warnings.');
+  assert.equal(h.runner.threads.get(id)!.rt.silentWakeGaveUp, undefined);
+});
+
+test('a silent-wake nudge that also ends wordless does not loop and replaces the stale waiting preview', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Run clippy');
+  s.out({ kind: 'tasks', tasks: [SHELL] });
+  s.text('m1', 'Waiting for npm test to finish.');
+  s.result('completed');
+  await tick();
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  const before = s.sent.length;
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before + 1, 'nudged once');
+  // The nudge turn also finishes wordless: no second nudge, fallback note replaces stale preview.
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before + 1, 'never loops');
+  const t = h.runner.get(id);
+  assert.equal(t.status, 'idle');
+  assert.equal(t.needsYou, true);
+  assert.equal(t.preview, SILENT_WAKE_GAVE_UP_NOTE);
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && e.text === SILENT_WAKE_GAVE_UP_NOTE));
+  // Even another wordless background wake right after will not nudge again until Mike writes.
+  s.out({ kind: 'cliTurn', note: 'Background command "npm test" completed (exit code 0)' });
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before + 1, 'still capped after follow-up wake');
+});
+
+test('a silent-wake nudge that starts a second job lets that second job get its own nudge too', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Build then test');
+  const build = { ...SHELL, id: 'sh_build', description: 'npm run build' };
+  s.out({ kind: 'tasks', tasks: [build] });
+  s.text('m1', 'Building.');
+  s.result('completed');
+  await tick();
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  const before = s.sent.length;
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before + 1, 'first job nudged');
+  // On the nudge turn, the agent starts a second shell and ends without text.
+  s.out({ kind: 'tasks', tasks: [SHELL] });
+  s.result('completed');
+  await tick();
+  assert.equal(h.runner.threads.get(id)!.rt.silentWakeGaveUp, undefined, 'did not give up while starting a new job');
+  // Second job finishes and wakes wordless -> gets its own nudge.
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before + 2, 'second job also nudged');
+});
+
+test('a wordless wake does not nudge after Stop, without job evidence, or after a whitespace-only trailing block', async () => {
+  // 1. Stop racing a wordless wake completion never starts a nudge.
+  const h1 = makeHarness();
+  const r1 = start(h1, 'Run tests');
+  r1.s.out({ kind: 'tasks', tasks: [SHELL] });
+  r1.s.text('m1', 'Waiting.');
+  r1.s.result('completed');
+  await tick();
+  r1.s.out({ kind: 'tasks', tasks: [] });
+  r1.s.out({ kind: 'cliTurn' });
+  const before1 = r1.s.sent.length;
+  void h1.runner.interrupt(r1.id);
+  r1.s.result('completed');
+  await tick();
+  assert.equal(r1.s.sent.length, before1, 'Stop suppresses silent-wake nudge');
+
+  // 2. An unrelated cliTurn with no finished background job (e.g. a Codex goal) is never nudged.
+  const h2 = makeHarness();
+  const r2 = start(h2, 'Do a thing');
+  r2.s.text('m1', 'Done.');
+  r2.s.result('completed');
+  await tick();
+  r2.s.out({ kind: 'cliTurn' });
+  const before2 = r2.s.sent.length;
+  r2.s.result('completed');
+  await tick();
+  assert.equal(r2.s.sent.length, before2, 'no nudge without background job evidence');
+
+  // 3. A wake that wrote text followed by a whitespace-only block is not treated as wordless.
+  const h3 = makeHarness();
+  const r3 = start(h3, 'Run tests');
+  r3.s.out({ kind: 'tasks', tasks: [SHELL] });
+  r3.s.text('m1', 'Waiting.');
+  r3.s.result('completed');
+  await tick();
+  r3.s.out({ kind: 'tasks', tasks: [] });
+  r3.s.out({ kind: 'cliTurn' });
+  const before3 = r3.s.sent.length;
+  r3.s.text('m2', 'Tests passed.');
+  r3.s.text('m3', '\n');
+  r3.s.result('completed');
+  await tick();
+  assert.equal(r3.s.sent.length, before3, 'trailing whitespace block does not erase spoken reply');
+});
+
+test('a wordless wake does not nudge while another background shell or sub-agent is still running', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Run build and tests');
+  const build = { ...SHELL, id: 'sh_build', description: 'npm run build' };
+  s.out({ kind: 'tasks', tasks: [build, SHELL] });
+  s.text('m1', 'Running build and tests.');
+  s.result('completed');
+  await tick();
+  // First shell finishes, second still runs; wake ends wordless.
+  s.out({ kind: 'tasks', tasks: [SHELL] });
+  s.out({ kind: 'cliTurn' });
+  const before = s.sent.length;
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before, 'no nudge while second shell runs');
+  assert.equal(h.runner.get(id).needsYou, false);
+  // Second shell finishes too, but a sub-agent is still running.
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  s.out({ kind: 'subagent', update: { id: 'sub_1', description: 'check logs', status: 'running', background: true } });
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before, 'no nudge while sub-agent runs');
+});
+
+test('a wake that wrote text (even without end_turn) or kept afterJobs asks is not nudged', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Run tests');
+  s.out({ kind: 'tasks', tasks: [SHELL] });
+  s.text('m1', 'Waiting.');
+  s.result('completed');
+  await tick();
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  const before = s.sent.length;
+  s.text('m2', 'All tests passed.');
+  s.result('completed');
+  await tick();
+  assert.equal(s.sent.length, before, 'no nudge when wake wrote text');
+  assert.equal(h.runner.get(id).preview, 'All tests passed.');
+
+  // Held afterJobs card preserved across a wordless wake: no nudge.
+  const h2 = makeHarness();
+  const r2 = start(h2, 'Land it');
+  r2.s.out({ kind: 'tasks', tasks: [SHELL] });
+  r2.s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'you', asks: [{ question: 'Deploy it?' }], askWhen: 'jobsEnd' } } });
+  r2.s.text('m1', 'Landing.');
+  r2.s.result('completed');
+  await tick();
+  r2.s.out({ kind: 'tasks', tasks: [] });
+  r2.s.out({ kind: 'cliTurn' });
+  const before2 = r2.s.sent.length;
+  r2.s.result('completed');
+  await tick();
+  assert.equal(r2.s.sent.length, before2, 'no nudge when held afterJobs asks stand');
+  assert.equal(h2.runner.get(r2.id).needs, 'you');
+});
+
+test('a scheduled thread pulled from the archive stays eligible to re-archive after a silent-wake nudge, but drops it if an in-turn shell already ended with a warning', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Watch CI');
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m1', 'Watching.');
+  s.result('completed');
+  await tick();
+  h.runner.update({ threadId: id, archived: true });
+  await tick();
+  assert.ok(h.runner.get(id).archivedAt);
+  // Schedule wakes the archived thread; it starts a background shell and waits.
+  h.runner.send(id, 'Check CI', [], { origin: 'schedule' });
+  await tick();
+  const s2 = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
+  s2.init();
+  s2.out({ kind: 'tasks', tasks: [SHELL] });
+  s2.text('m2', 'Checking CI.');
+  s2.result('completed');
+  await tick();
+  // Shell finishes and wakes wordlessly -> runner nudges while preserving unarchivedBySchedule.
+  s2.out({ kind: 'tasks', tasks: [] });
+  s2.out({ kind: 'cliTurn' });
+  s2.result('completed');
+  await tick();
+  assert.ok(h.runner.threads.get(id)!.rec.unarchivedBySchedule, 'kept through the silent-wake nudge');
+  // Agent replies on the nudge with needs: nothing -> re-archives automatically.
+  s2.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e2', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s2.text('m3', 'CI is green.');
+  s2.result('completed');
+  await tick();
+  assert.ok(h.runner.get(id).archivedAt, 're-archived after nudge finished with nothing for Mike');
+
+  // If a shell finishes IN-TURN and the agent writes a red warning with no end_turn,
+  // unarchivedBySchedule must be cleared so a later green run cannot hide the warning.
+  h.runner.send(id, 'Check CI again', [], { origin: 'schedule' });
+  await tick();
+  const s3 = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
+  s3.init();
+  s3.out({ kind: 'tasks', tasks: [SHELL] });
+  s3.out({ kind: 'tasks', tasks: [] });
+  s3.text('m4', 'CI is red: build failing.');
+  s3.result('completed');
+  await tick();
+  assert.equal(h.runner.threads.get(id)!.rec.unarchivedBySchedule, undefined, 'cleared when no shell is still running');
+});
+
+test('a silent-wake nudge queued during drain stays out of Needs you, is withdrawn if Mike writes, and survives shutdown in the queue', async () => {
+  const h = makeHarness();
+  const { id, s } = start(h, 'Run tests');
+  s.out({ kind: 'tasks', tasks: [SHELL] });
+  s.text('m1', 'Waiting.');
+  s.result('completed');
+  await tick();
+  await h.runner.beginDrain([id], { onHandedOver: () => {}, ready: () => false });
+  s.out({ kind: 'tasks', tasks: [] });
+  s.out({ kind: 'cliTurn' });
+  s.result('completed');
+  await tick();
+  const st = h.runner.threads.get(id)!;
+  assert.equal(st.rec.queue.length, 1, 'nudge queued during drain');
+  assert.equal(st.rec.queue[0]?.wakeReason, SILENT_WAKE_REASON);
+  assert.equal(h.runner.get(id).needsYou, false, 'held out of Needs you while queued');
+  // Mike writing withdraws the nudge and resets its counters.
+  h.runner.send(id, 'Never mind, do this instead');
+  await tick();
+  assert.equal(st.rec.queue.length, 1);
+  assert.equal(st.rec.queue[0]?.text, 'Never mind, do this instead');
+  assert.equal(st.rt.silentWakeNudges, undefined);
+  assert.equal(st.rt.silentWakeGaveUp, undefined);
+
+  // On shutdown while queued, it stays in the queue (not converted to misleading stoppedWork)
+  // so recovery dispatches the exact silent-wake nudge cleanly.
+  const h2 = makeHarness();
+  const r2 = start(h2, 'Run tests');
+  r2.s.out({ kind: 'tasks', tasks: [SHELL] });
+  r2.s.text('m1', 'Waiting.');
+  r2.s.result('completed');
+  await tick();
+  await h2.runner.beginDrain([r2.id], { onHandedOver: () => {}, ready: () => false });
+  r2.s.out({ kind: 'tasks', tasks: [] });
+  r2.s.out({ kind: 'cliTurn' });
+  r2.s.result('completed');
+  await tick();
+  await h2.runner.shutdown();
+  const rec2 = h2.runner.threads.get(r2.id)!.rec;
+  assert.equal(rec2.stoppedWork, undefined, 'does not falsely claim Threadbear stopped a finished job');
+  assert.equal(rec2.queue.length, 1);
+  assert.equal(rec2.queue[0]?.wakeReason, SILENT_WAKE_REASON);
 });

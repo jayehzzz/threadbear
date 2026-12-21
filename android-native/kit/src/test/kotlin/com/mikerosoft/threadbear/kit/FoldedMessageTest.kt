@@ -1,6 +1,8 @@
 package com.mikerosoft.threadbear.kit
 
+import java.io.File
 import java.time.Instant
+import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -42,6 +44,16 @@ class FoldedMessageTest {
         assertFalse(FoldedMessage.folds(user("[Sent by the agent in the thread \"x\" (abc)]\n\nHi.", origin = "phone")), "Mike typing the header is still Mike")
     }
 
+    @Test fun aSchedulesCheckFoundIsItsFirstLine() {
+        val check = scheduled(
+            "[Scheduled: \"Watch PR\", Every hour]\nSay if it changed.\n\nIts check found this:\n\n```\nPR #65178 changed: OPEN\t2\t893d05f9\nMore\n```",
+        )
+        assertEquals("PR #65178 changed: OPEN", FoldedMessage.checkFound(check), "up to the first tab")
+        assertNull(FoldedMessage.checkFound(scheduled("[Scheduled: \"T\", Every hour]\nJust the brief.")), "nothing found")
+        assertNull(FoldedMessage.checkFound(scheduled("[Scheduled: \"T\", Every hour]\nBrief.\n\nIts check found this:\n\n")), "found nothing to say")
+        assertNull(FoldedMessage.checkFound(user("[Sent by the agent in the thread \"T\" (12345678)]\n\nIts check found this: x")), "only a schedule's")
+    }
+
     @Test fun theOpeningMessageIsKnownOnceTheStartIsLoaded() {
         val reply = PhoneMessage(seq = 14, role = Role.ASSISTANT, text = "b", at = Instant.ofEpochSecond(0))
         val messages = listOf(user("a", seq = 13), reply, user("c", seq = 15))
@@ -57,6 +69,18 @@ class FoldedMessageTest {
         assertNull(ScheduledHeader.parse("[Scheduled: no quotes]"))
         assertEquals("", ScheduledHeader.parse("[Scheduled: \"T\", Every hour]")?.body)
         assertEquals("Go.\n```\nx\n```", ScheduledHeader.parse("[Scheduled: \"T\", Every hour]\n\nGo.\n```\nx\n```")?.body)
+    }
+
+    /** The cases the desktop app runs too (shared/cases/folded-gist.json). */
+    @Test fun gistsFollowTheSharedCases() {
+        val cases = (parseJson(File("../../shared/cases/folded-gist.json").readText()) as JsonObject).arr("cases")!!
+        assertTrue(cases.size >= 5)
+        for (c in cases) {
+            val o = c as JsonObject
+            if (o.obj("differs")?.str("android") != null) continue
+            val input = o.obj("input")!!
+            assertEquals(o.str("expect"), FoldedMessage.gist(user(input.str("text")!!, origin = input.str("origin"))), o.str("name"))
+        }
     }
 
     @Test fun onlyAScheduleGetsTheCard() {

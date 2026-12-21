@@ -15,26 +15,17 @@ struct DictateButton<Idle: View>: View {
     private var whisperModel: WhisperModel { .shared }
 
     var body: some View {
-        Group {
-            if dictation.isTranscribing {
-                ProgressView()
-            } else {
-                Button(action: toggle) {
-                    if dictation.isListening {
-                        ListeningLabel(dictation: dictation)
-                    } else {
-                        idle()
-                    }
-                }
-                .tint(dictation.isListening ? .red : idleTint)
+        // While it's hearing, the DictationDrawer at the bottom of the screen
+        // shows it and has the Stop; the mic just turns red.
+        Button(action: toggle) { idle() }
+            .tint(dictation.isListening ? .red : idleTint)
+            .disabled(dictation.isTranscribing)
+            .confirmationDialog("Dictate with", isPresented: $askEngine, titleVisibility: .visible) {
+                Button("Whisper, \(WhisperModel.sizeText) download") { choose(.whisper) }
+                Button("Apple's dictation") { choose(.apple) }
+            } message: {
+                Text("Whisper's more accurate and runs on this phone. Change it in Settings.")
             }
-        }
-        .confirmationDialog("Dictate with", isPresented: $askEngine, titleVisibility: .visible) {
-            Button("Whisper, \(WhisperModel.sizeText) download") { choose(.whisper) }
-            Button("Apple's dictation") { choose(.apple) }
-        } message: {
-            Text("Whisper's more accurate and runs on this phone. Change it in Settings.")
-        }
     }
 
     private func toggle() {
@@ -72,33 +63,5 @@ struct DictationNotes: View {
                 Text("Downloading Whisper. Apple's dictation until then.").font(.footnote).foregroundStyle(.secondary)
             }
         }
-    }
-}
-
-/// The mic button while it's listening: the waveform, the time so far and a
-/// small stop square, so it's plain the phone's hearing.
-struct ListeningLabel: View {
-    let dictation: Dictation
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 1.0 / 15)) { context in
-            HStack(spacing: 8) {
-                HStack(alignment: .center, spacing: 2) {
-                    ForEach(Array(dictation.level.shown.enumerated()), id: \.offset) { _, value in
-                        Capsule().frame(width: 2, height: 3 + CGFloat(value) * 15)
-                    }
-                }
-                .frame(height: 18)
-                .animation(.linear(duration: 1.0 / 15), value: dictation.level.shown)
-                Text(elapsed(at: context.date)).monospacedDigit()
-                Image(systemName: "stop.fill").imageScale(.small)
-            }
-        }
-        .accessibilityLabel("Stop dictating")
-    }
-
-    private func elapsed(at now: Date) -> String {
-        let seconds = Int(now.timeIntervalSince(dictation.startedAt ?? now))
-        return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 }

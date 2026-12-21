@@ -289,7 +289,7 @@ pub fn last_thread<'a>(urls: impl IntoIterator<Item = &'a str>) -> Option<String
 /// error bar says it (`TranscriptController.openThreadLink`).
 pub fn unopened_link_message(matches: usize) -> String {
     if matches == 0 {
-        "That thread isn't in your sidebar, so it can't open here. It was deleted, or it's archived on another machine, and those aren't listed on this Mac.".to_owned()
+        "That thread isn't in your sidebar, so it can't open here. Check the thread ID in the link. The thread may also have been deleted or archived on another machine.".to_owned()
     } else {
         format!("That link matches {matches} threads, so none was opened.")
     }

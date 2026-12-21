@@ -85,13 +85,17 @@ type ResetHint = {
 }
 
 // "ultra" is Codex's multi-agent level. Claude never offers it.
-type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+// "persistent" is Codex's Persistent mode (GPT-6.3-Astra): a turn that keeps
+// working for hours, sent to Codex as turn/start's `effort`. Only a model
+// whose `effortLevels` list it takes it; apps that don't know it ignore it.
+type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
 
 type ModelChoice = {
   id: string            // what to send as `model` ("opus", "claude-fable-5-1[1m]", "gpt-6-luna")
   model: string         // the full id it runs as ("claude-opus-5-5")
   title: string         // "Opus 5.5"
   description?: string
+  supportsFastMode?: true // the login offers Fast for this model (local desktop only)
   effortLevels?: EffortLevel[] // absent when the model takes no effort level
   defaultEffort?: EffortLevel  // the model's own level, when the CLI says (Codex)
 }
@@ -113,6 +117,7 @@ type AccountUsage = {
   stale?: boolean       // Token Stats hasn't written for 15 minutes and
                         // there's no live reading since
   blocked?: boolean     // the provider says this login is at its limit
+  spendLimitUntil?: string // Claude spend limit, ISO time to retry this login
   notice?: string       // Token Stats' own note ("64,390 credits · 2 limit resets available")
   resets?: { available: number, nextExpiresAt?: string, readAt?: string }
                         // Codex: the usage resets it has left, from the newest
@@ -237,8 +242,11 @@ type ThreadSummary = {
                         // there's no commit to look for. The Updates panel
                         // lists these threads with whether the running,
                         // ready or building app has the commit.
-  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
-                        // started it when Mike didn't (Who started a thread)
+  startedBy?: { kind, label, icon?, threadId?, threadTitle?, why?, passedBack? } // who
+                        // started it when Mike didn't (Who started a thread);
+                        // passedBack: true when another runner passes its
+                        // replies back to that thread (runners.md, New
+                        // threads there), dropped when it moves
   outside?: { source: string, since: string } // outside content (an email)
                         // started its agent's work without Mike since he last
                         // wrote: until he does, it runs on no more than Auto
@@ -268,15 +276,6 @@ type ThreadSummary = {
                         // and the strong model's one line on why you didn't
                         // need to see it. Only while archivedAt is set and
                         // archivedBy is "threadbear" (threads.md, "Inbox guess")
-  coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // identifies the project home to open on desktop. Sorts
-                        // through the ordinary sections (Hibernating when idle,
-                        // Inbox when needing the user, Starred when starred).
-                        // Missing or malformed: ordinary thread.
-                        // Mirrored in thread/index rows from backend API 102.
-                        // No registry on another Mac is required to show its row.
-                        // Reading leaves open questions waiting; replying uses
-                        // the ordinary message and card-answer paths.
   starredAt?: string    // Mike starred it, at this time: it stays in the
                         // Starred section above the Inbox, hibernating or
                         // not, oldest star first. Kept while archived, when
@@ -339,6 +338,21 @@ type ThreadWorktree = {
   branch: string        // "thread/ab12cd34"
   mainCheckout: string  // the checkout with main checked out, where it lands
   path: string          // the worktree's root folder
+}
+
+// Something still open on a done card (see Loose ends in threads.md).
+type LooseEnd = {
+  kind: "unlanded" | "uncommitted" | "unpushed" | "unmerged" | "thread" | "running" | "scheduled"
+                        // show an unknown kind as its text
+  text: string          // the whole line in plain words: "PR #59 in
+                        // components-submissions-directory isn't merged"
+  threadId?: string     // thread: the thread it started
+  at?: string           // scheduled: when it runs next
+  url?: string          // unmerged with an open PR: the PR's address,
+                        // "https://github.com/<owner>/<repo>/pull/59"
+  label?: string        // with url: the chip's words, "<repo> #59"
+  after?: string        // with url: the words after the chip, "isn't merged"
+                        // or "is still a draft"
 }
 
 // A project a thread is in, as its summary shows it.
@@ -447,13 +461,16 @@ type Panel = {
   patch: string         // the patch it came from: "convex", "xcode"
   projectId?: string    // as Action's
   note?: string         // one line about it: the deployment, the project
-  convex?: {            // the built-in Convex panel for a cloud deployment:
+  convex?: {            // the built-in Convex panel for a cloud deployment,
+                        // or a project's local one (`local:`):
     deployment: string  // its name, "happy-otter-123"
     deploymentUrl: string // "https://happy-otter-123.convex.cloud": only
                         // ever the deployment's own <name>[.<region>].convex.cloud,
                         // as it's handed a deploy key and comes from an env
                         // file a cloned repo writes; any other URL, a custom
-                        // domain included, gets no `convex`
+                        // domain included, gets no `convex`. A local
+                        // deployment's is "http://127.0.0.1:3210": only
+                        // ever that host over http, with a port
     team?: string       // "mike" and "walkies": what `convex dev` notes
     project?: string    // after CONVEX_DEPLOYMENT in .env.local, if it did
   }                     // a client that knows it shows Convex's embedded
@@ -565,6 +582,10 @@ type LibrarianReason =
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
                         // kept in <data dir>/project-notes, the last 5 each)
+  | "tasks"             // a project's open tasks or questions nobody had
+                        // changed in a week, or past their date, were closed
+                        // as already settled or overtaken (an entry only:
+                        // threadId is "", projectIds has the project)
 
 type LibrarianJob = {
   threadId: string
@@ -715,45 +736,12 @@ type RunnerInfo = {
   online: boolean       // heard from in the last 3 minutes
   lastSeenAt?: string
   self: boolean         // the runner answering
-  // What its last heartbeat said, for the app's Runners panel. Absent from
+  // What its last heartbeat said, for the app's Settings > Runners. Absent from
   // an older runner.
   version?: string      // RUNNER_VERSION
   release?: string      // the release it runs (release.ts), when it runs one
   startedAt?: string    // when that runner process started
   draining?: boolean    // an old release finishing its threads in a handover
-  screenUrl?: string    // experiment runnerScreens: a web address for its
-                        // screen (a Voxl stream, say) from the answering
-                        // runner's runner.json `screens`, by name or id.
-                        // Only https, or http on loopback, and without its
-                        // query or fragment (a sign-in like `?token=` stays
-                        // out of a list any thread may read): screen.open
-                        // gives the app the whole address. Wins over `screen`
-                        // when both are there
-  screen?: RunnerScreen // experiment runnerScreens: the screen Threadbear
-                        // sets up on that Mac (runner/src/screen.ts). Only
-                        // while the answering runner has the experiment
-                        // on, and only for a runner that can have one (a
-                        // Mac, on a runner and backend new enough, API 132)
-}
-
-// A runner's own screen (experiment runnerScreens): Voxl on that Mac behind
-// `tailscale serve`, set up by runner/src/screen.ts.
-type RunnerScreen = {
-  state: "off" | "starting" | "needs-permission" | "on" | "failed"
-  // What macOS hasn't allowed yet. "screen" (Screen Recording) makes the
-  // state needs-permission; "input" (Accessibility) alone leaves it "on",
-  // view only: clicks and keys are ignored.
-  needs?: ("screen" | "input")[]
-  message?: string      // failed: why, one short sentence
-  host?: string         // its tailnet name (MagicDNS, no trailing dot), once
-                        // known: where the screen is, and what screen.approve's
-                        // thread reaches over VNC and ssh. Another runner's
-                        // is used only when the main Mac's own Tailscale
-                        // lists it as a peer
-  port?: number         // the port it's served on there, once known (from a
-                        // backend of API 133; 6901 when left out). A changed
-                        // screen.port in runner.json takes effect at the next
-                        // off and on
 }
 
 // The runner's settings, as the Settings window shows them. Everything here
@@ -807,6 +795,24 @@ type Settings = {
                         // (runner/src/runner/inbox-guess.ts); runner.json
                         // quietInbox, off unless true. Absent from an older
                         // runner: clients show no switch
+  prAutoFix?: boolean   // a pull request a thread opens is watched for it,
+                        // as if its auto-fix wand had been clicked
+                        // (runner/src/runner/pr-watch.ts); runner.json
+                        // prAutoFix, on unless false. Absent from an older
+                        // runner: clients show no switch
+  prAutoFixAlso?: string[]   // where that happens by itself, beyond the gh
+  prAutoFixNever?: string[]  // login's own repos: each entry an owner
+                        // ("acme"), a repo ("acme/api") or "*" for every
+                        // repo. Never wins over Also and over your own.
+                        // runner.json prAutoFixAlso and prAutoFixNever,
+                        // empty unless set. Absent from an older runner:
+                        // clients show no boxes
+  outsideHold?: boolean // outside content (an email) reaching a thread with
+                        // nobody watching holds it back (docs/protocol/
+                        // outside.md); runner.json outsideHold, on unless
+                        // false. Only the user changes it: a thread key's
+                        // settings.update with it is refused. Absent from an
+                        // older runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)

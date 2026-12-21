@@ -430,3 +430,25 @@ test('schedule checks reading $THREADBEAR_CHECK_STATE (or unconditional alias) s
   void h;
 });
 
+
+// The email watcher's commands run by themselves as a check does, and a
+// linked runner.json is read where it leads (Codex's review of the email
+// hold, 11 Dec 2026): an edit of either asks outside Full access, in every
+// CLI (secrets-guard.ts, protectedOutside).
+test("an Auto thread's edit of the email watcher's script, or of where a linked runner.json leads, asks", async () => {
+  const { h, root, cwd, runsAsCode } = await setup();
+  const mail = path.join(root, 'mail');
+  put(path.join(mail, 'fetch.py'), '# fetch\n');
+  put(path.join(mail, 'helper.py'), '# helper\n');
+  assert.equal(runsAsCode(path.join(mail, 'fetch.py')), false, 'no watcher yet');
+  const dotfiles = path.join(root, 'dotfiles', 'runner.json');
+  put(dotfiles, JSON.stringify({ mailWatch: { command: `/usr/bin/python3 -I ${path.join(mail, 'fetch.py')}` } }));
+  assert.equal(runsAsCode(dotfiles), false, 'not linked yet');
+  fs.rmSync(path.join(h.home, 'runner.json'), { force: true });
+  fs.symlinkSync(dotfiles, path.join(h.home, 'runner.json'));
+  assert.equal(runsAsCode(dotfiles), true, 'the file the link leads to');
+  assert.equal(runsAsCode(path.join(mail, 'fetch.py')), true, 'the script the watcher runs');
+  assert.equal(runsAsCode(path.join(mail, 'helper.py')), true, 'what it loads from beside it');
+  assert.equal(runsAsCode(path.join(mail, 'json.py')), true, 'a module planted beside it');
+  assert.equal(runsAsCode(path.join(cwd, 'README.md')), false);
+});

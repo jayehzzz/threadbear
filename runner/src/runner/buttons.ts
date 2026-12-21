@@ -15,8 +15,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { heldMode } from './outside.ts';
 
-export const MAX_BUTTON_TITLE = 60;
-export const MAX_BUTTON_TEXT = 20_000;
+const MAX_BUTTON_TITLE = 60;
+const MAX_BUTTON_TEXT = 20_000;
 // Kept per thread, newest. A daily brief makes about six a day.
 export const MAX_BUTTONS = 200;
 

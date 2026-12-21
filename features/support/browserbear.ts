@@ -22,6 +22,29 @@ export type Tab = {
 
 export type Heard = { cmd: string; args: Record<string, unknown>; thread?: string };
 
+// Chrome's windows for a web link's "Open in Chrome" submenu
+// (reply-links.feature), most recently used first, as panelChromeWindows
+// lists them, with their tabs' icons (made-up 32-pixel ones, a colour each).
+const PNG = (data: string) => `data:image/png;base64,${data}`;
+const CHROME_WINDOWS = {
+  windows: [
+    { profile: { id: 'alex-1', name: 'Alex', email: 'alex@example.com' }, windowId: 101, focusedAt: 3, incognito: false, minimized: false,
+      tabs: [{ title: 'Inbox', url: 'https://mail.google.com/mail/u/0/', active: true, icon: "https://mail.google.com" }, { title: 'Home / X', url: 'https://x.com/home', active: false, icon: "https://x.com" }] },
+    { profile: { id: 'work-2', name: 'Work', email: 'alex@work.dev' }, windowId: 202, focusedAt: 2, incognito: false, minimized: false,
+      tabs: [{ title: 'Calendar', url: 'https://calendar.google.com/', active: false, icon: "https://calendar.google.com" }, { title: 'Studio', url: 'https://studio.youtube.com/', active: true, icon: "https://studio.youtube.com" }, { title: 'Notes', url: 'https://app.notion.com/', active: false, icon: "https://app.notion.com" }, { title: 'ChatGPT', url: 'https://chatgpt.com/', active: false, icon: "https://chatgpt.com" }] },
+    { profile: { id: 'alex-1', name: 'Alex', email: 'alex@example.com' }, windowId: 103, focusedAt: 1, incognito: false, minimized: false,
+      tabs: [{ title: 'Notes', url: 'https://notes.example.com/', active: true, icon: null }, { title: 'Calendar', url: 'https://calendar.google.com/', active: false, icon: "https://calendar.google.com" }] },
+  ],
+  icons: {
+    'https://mail.google.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAUklEQVR42mNgwAJuGqj+pwVmwAdoZSlRjqG35RiOGNkOGCjL4Y4YdcCoA0YdMOgdQCkYdcCoA4a+A0bLgVEHjDpg+DtgtF8wKBww4J3TgeyeAwAMowsg7HfswAAAAABJRU5ErkJggg=='),
+    'https://x.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAUElEQVR42u3XMQoAIAxD0R4n97+gbi6KCFJb9Qc6502FmA0iqXiczeJVuoQ5Xd4h/gZElTcEAAAA0gN2AwDA/QD+AAAA7wPYBSkA4eM0cp5XQRKTo8VMFiUAAAAASUVORK5CYII='),
+    'https://calendar.google.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAUklEQVR42mNgwAKkil/8pwVmwAdoZSlRjqG35RiOGNkOGCjL4Y4YdcCoA0YdMOgdQCkYdcCoA4a+A0bLgVEHjDpg+DtgtF8wKBww4J3TgeyeAwBlagF3uIXFLwAAAABJRU5ErkJggg=='),
+    'https://studio.youtube.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAUElEQVR42u3XMQoAIAxD0dz/oF5DNxelCFJb9Qc6502FSJMUqXqcrHiVLmFOlw+IvwFR5R0BAACA9IDdAABwP4A/AADA+wB2QQpA+DiNnOcNKzERUb2MZHYAAAAASUVORK5CYII='),
+    'https://app.notion.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAT0lEQVR42u3XMQoAIAxD0R47t9fNRRFBaqv+QOe8qRCzQSQVj7NZvEqXMKfLO8TfgKjyhgAAAEB6wG4AALgfwB8AAOB9ALsgBSB8nEbO8wpyx9RQYHq9TwAAAABJRU5ErkJggg=='),
+    'https://chatgpt.com': PNG('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAUklEQVR42mNgwAIEFtf/pwVmwAdoZSlRjqG35RiOGNkOGCjL4Y4YdcCoA0YdMOgdQCkYdcCoA4a+A0bLgVEHjDpg+DtgtF8wKBww4J3TgeyeAwAGfxkA4ZLN7AAAAABJRU5ErkJggg=='),
+  },
+};
+
 // A 1×1 grey JPEG, for panelStill.
 const STILL = '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==';
 
@@ -102,6 +125,10 @@ export class StandInBrowserBear {
       case 'panelStill':
         return { ok: true, result: { data: STILL, at: Date.now() } };
       case 'panelShow':
+        return { ok: true, result: {} };
+      case 'panelChromeWindows':
+        return { ok: true, result: CHROME_WINDOWS };
+      case 'panelChromeOpen':
         return { ok: true, result: {} };
       case 'markDone': {
         const tab = this.tabs.find((t) => t.tabId === args.tab);

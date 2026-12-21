@@ -37,9 +37,9 @@ export const SWEEP_MS = 5 * 60_000;
 // How long a job has to have been going, and quiet, before it counts.
 export const QUIET_MS = 30 * 60_000;
 // A shell that used less CPU than this between two looks is idle.
-export const IDLE_CPU_SECONDS = 2;
+const IDLE_CPU_SECONDS = 2;
 
-export type IdleBackground = { threadId: string; sessionId: string; tasks: BackgroundTask[] };
+type IdleBackground = { threadId: string; sessionId: string; tasks: BackgroundTask[] };
 
 // A job's output file: when it was made (the job started) and last written.
 export type TaskFile = { startedAt: number; lastOutputAt: number };
@@ -49,7 +49,7 @@ export type TaskFile = { startedAt: number; lastOutputAt: number };
 // `processes` are everything under it, with full command lines and when
 // each started, for telling a wait on Mike apart.
 export type BackgroundShell = { taskId?: string; cpuSeconds: number; commands: string[]; processes?: ShellProcess[] };
-export type ShellProcess = { command: string; startedAt: number };
+type ShellProcess = { command: string; startedAt: number };
 
 // How long past a waiting command's own timeout before it counts as stuck
 // after all: it should have exited by itself by then.
@@ -196,7 +196,7 @@ const NUDGE_MEMORY_MS = 24 * 60 * 60_000;
 
 type Stuck = { task: BackgroundTask; minutes: number; commands?: string[] };
 
-export function stuckJobsPath(home: string): string {
+function stuckJobsPath(home: string): string {
   return path.join(home, 'stuck-jobs.json');
 }
 
@@ -380,7 +380,7 @@ function key(threadId: string, taskId: string): string {
   return `${threadId}/${taskId}`;
 }
 
-export function message(jobs: Stuck[]): string {
+function message(jobs: Stuck[]): string {
   const lines = jobs.map((j) => {
     const what = j.task.kind === 'agent' ? 'sub-agent' : j.task.kind === 'shell' ? 'shell' : 'job';
     const running = j.commands?.length ? `, running ${[...new Set(j.commands)].join(', ')}` : '';
@@ -401,7 +401,7 @@ export function message(jobs: Stuck[]): string {
 // The real look at the Mac: output files under /tmp/claude-<uid>, one ps
 // for the process tree and one lsof for the shells' stdout. All async, so
 // a busy Mac never stalls the runner.
-export function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)): Probe {
+function realProbe(root = path.join('/tmp', `claude-${process.getuid?.() ?? 0}`)): Probe {
   const dirs = new Map<string, string>();
   const sessionDir = (sessionId: string): string | undefined => {
     const known = dirs.get(sessionId);

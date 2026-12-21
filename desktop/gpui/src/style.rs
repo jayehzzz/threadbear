@@ -429,8 +429,8 @@ pub mod size {
     pub const HEADER: f32 = 15.;
     pub const COMPOSER: f32 = 15.;
     pub const CHIP: f32 = 13.;
-    /// The send button, and the height of the controls row it sits in.
-    pub const SEND_BUTTON: f32 = 28.;
+    pub const COMPOSER_CONTROLS: f32 = 28.;
+    pub const SEND_BUTTON: f32 = 36.;
     /// A picture's chip among the words (PictureChip.Metrics at 15 pt).
     pub const CHIP_HEIGHT: f32 = 20.;
     /// A picture in the strip over the words (AttachmentThumbnail.size).
@@ -1305,6 +1305,37 @@ pub fn removed_line_bg(cx: &App) -> Hsla {
     pick(cx, srgb(0.95, 0.3, 0.3, 0.12), srgb(0.85, 0.2, 0.2, 0.09))
 }
 
+/// Softer full-line washes for syntax-highlighted diffs, so coloured tokens
+/// (especially green strings) keep crisp contrast, paired with stronger inline
+/// changed-word highlights and a left gutter accent bar.
+pub fn diff_added_bg(cx: &App) -> Hsla {
+    pick(
+        cx,
+        srgb(0.25, 0.78, 0.4, 0.085),
+        srgb(0.1, 0.62, 0.25, 0.08),
+    )
+}
+
+pub fn diff_removed_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.95, 0.3, 0.3, 0.085), srgb(0.85, 0.2, 0.2, 0.075))
+}
+
+pub fn diff_added_word_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.25, 0.78, 0.4, 0.28), srgb(0.1, 0.62, 0.25, 0.22))
+}
+
+pub fn diff_removed_word_bg(cx: &App) -> Hsla {
+    pick(cx, srgb(0.95, 0.3, 0.3, 0.28), srgb(0.85, 0.2, 0.2, 0.22))
+}
+
+pub fn diff_added_gutter(cx: &App) -> Hsla {
+    pick(cx, srgb(0.42, 0.84, 0.5, 0.65), srgb(0.1, 0.55, 0.22, 0.6))
+}
+
+pub fn diff_removed_gutter(cx: &App) -> Hsla {
+    pick(cx, srgb(1., 0.45, 0.45, 0.65), srgb(0.8, 0.15, 0.15, 0.6))
+}
+
 pub fn added_text(cx: &App) -> Hsla {
     pick(cx, srgb(0.42, 0.84, 0.5, 1.), srgb(0.1, 0.55, 0.22, 1.))
 }
@@ -1319,11 +1350,6 @@ pub fn failed_text(cx: &App) -> Hsla {
 }
 
 /// `Theme.needsYou` and NSColor.systemOrange.
-/// The ring round a coordinator's own thread's icon (projects.rs).
-pub fn coordinator_ring(cx: &App) -> Hsla {
-    pick(cx, srgb(0.88, 0.64, 0.35, 1.), srgb(0.72, 0.46, 0.16, 1.))
-}
-
 pub fn needs_you_text(cx: &App) -> Hsla {
     pick(cx, srgb(1., 0.62, 0.04, 1.), srgb(0.7, 0.33, 0., 1.))
 }
@@ -1363,6 +1389,40 @@ pub fn sidebar_selection(cx: &App, active: bool) -> Hsla {
 /// `failed`'s red: they're read, not told apart at a glance.
 pub fn status_failed(cx: &App) -> Hsla {
     pick(cx, rgb_hsla(0xe0457b), rgb_hsla(0xc42a63))
+}
+
+/// A system note's colour, by what it's about (rows/note.rs): its icon, and
+/// the box it opens into. Warnings are amber whatever they're about. Picked
+/// with Mike from mockups on 18 Dec 2026 (purple hibernating, yellow woke,
+/// blue worktree, green login, pink model and speed, grey archive).
+pub fn note_tint(kind: threadbear_core::reducer::NoteKind, warning: bool, cx: &App) -> Hsla {
+    use threadbear_core::reducer::NoteKind as K;
+    if warning {
+        return pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00));
+    }
+    match kind {
+        K::Hibernate | K::Schedule => pick(cx, rgb_hsla(0xa594ff), rgb_hsla(0x6b5bd6)),
+        K::Wake => pick(cx, rgb_hsla(0xffd04d), rgb_hsla(0xa57c00)),
+        K::Inbox | K::Message => pick(cx, rgb_hsla(0x64b5ff), rgb_hsla(0x1f6fd1)),
+        K::Login => pick(cx, rgb_hsla(0x30d158), rgb_hsla(0x248a3d)),
+        K::Folder | K::Worktree => pick(cx, rgb_hsla(0x4cc9f0), rgb_hsla(0x0b7fa3)),
+        K::Patch => pick(cx, rgb_hsla(0x63e6be), rgb_hsla(0x0f8a6b)),
+        K::Review => pick(cx, rgb_hsla(0x8fb3ff), rgb_hsla(0x3d5fc4)),
+        K::Model => pick(cx, rgb_hsla(0xff6fb5), rgb_hsla(0xc2307a)),
+        K::Outside | K::Lifted => pick(cx, rgb_hsla(0xffa36c), rgb_hsla(0xb35a1f)),
+        K::Network => pick(cx, rgb_hsla(0xffb340), rgb_hsla(0xb06d00)),
+        K::Later
+        | K::Archive
+        | K::Session
+        | K::Compact
+        | K::Resume
+        | K::Clear
+        | K::NewSession
+        | K::Stopped
+        | K::Instructions
+        | K::Saved
+        | K::Other => pick(cx, rgb_hsla(0xa1a1a6), rgb_hsla(0x6e6e73)),
+    }
 }
 
 /// A list row's `warning`: Okabe-Ito's yellow, a darker gold on light.

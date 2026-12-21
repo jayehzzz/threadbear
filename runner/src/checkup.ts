@@ -37,12 +37,12 @@ import { LISTING_GIT_CONFIG, LISTING_GIT_ENV, untrustedGitEnv } from './safe-git
 import { errorKind } from './sentry.ts';
 import { RELEASE_NAME, repoKey, signersPath, TAG_PREFIX, UPSTREAM_REFS, verifiedRelease, type SignedTag } from './upstream.ts';
 
-export const CHECKUPS_REPO = 'mikecann/threadbear';
+const CHECKUPS_REPO = 'mikecann/threadbear';
 // The pinned Discussion check-ups go to, as comments
 // (https://github.com/mikecann/threadbear/discussions/85). Undefined in a
 // fork that takes this out: --post then says there's nowhere to send it,
 // and the doc's step is skipped.
-export const CHECKUPS_DISCUSSION: number | undefined = 85;
+const CHECKUPS_DISCUSSION: number | undefined = 85;
 
 const MIKES_REPO = 'github.com/mikecann/threadbear';
 const DAY_MS = 86_400_000;
@@ -74,7 +74,7 @@ export type ErrorSummary = {
   spanSeconds?: number;
 };
 
-export type RunnerHealth = {
+type RunnerHealth = {
   rolledBack?: boolean;
   restartGuardTripped?: boolean;
   // Only set when free space is under 10 GiB (rounded to 0.1 GiB).
@@ -331,19 +331,21 @@ const STEP_NAME = /^[a-z0-9][a-z0-9 .+-]{0,59}$/i;
 
 // The landing checks since `since`, from the times log's lines.
 export function landingChecks(lines: string[], since: number, knownStep: (name: string) => boolean): LandingChecks | undefined {
-  type Line = { at?: string; ok?: boolean; dryRun?: boolean; seconds?: number; waitedSeconds?: number; host?: string; steps?: { name?: string; status?: string; seconds?: number }[] };
+  type Line = { at?: string; ok?: boolean; alone?: boolean; lockGapSeconds?: number; dryRun?: boolean; seconds?: number; waitedSeconds?: number; host?: string; steps?: { name?: string; status?: string; seconds?: number }[] };
   const runs: Line[] = [];
   for (const line of lines) {
     try {
       const e = JSON.parse(line) as Line;
-      if (e && typeof e === 'object' && !e.dryRun && typeof e.seconds === 'number' && Number.isFinite(e.seconds) && typeof e.at === 'string' && Date.parse(e.at) >= since) runs.push(e);
+      if (e && typeof e === 'object' && !e.dryRun && !e.alone && typeof e.seconds === 'number' && Number.isFinite(e.seconds) && typeof e.at === 'string' && Date.parse(e.at) >= since) runs.push(e);
     } catch {
       // A line cut short.
     }
   }
   if (!runs.length) return undefined;
   const secs = runs.map((r) => r.seconds!);
-  const waits = runs.map((r) => r.waitedSeconds).filter((w): w is number => typeof w === 'number');
+  // Older entries timed preparation and sometimes even the check itself.
+  const measured = runs.filter((r) => typeof r.lockGapSeconds === 'number');
+  const waits = (measured.length ? measured : runs).map((r) => r.waitedSeconds).filter((w): w is number => typeof w === 'number');
   const byStep = new Map<string, number[]>();
   for (const r of runs) {
     // A line of any shape is skipped, never the whole check-up (Codex's review).

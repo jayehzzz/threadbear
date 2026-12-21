@@ -15,7 +15,11 @@ import { fileURLToPath } from 'node:url';
 import { linuxDf, GiB, setup, test } from '../helpers/check-remote-harness.ts';
 import { onlyFailed, onlyRan, parseCheckTimes, sameCheckHost } from '../../src/worktrees.ts';
 
-const ENV = { THREADBEAR_CHECK_POLL_SECS: '1', THREADBEAR_CHECK_MAX_SECS: '120' };
+// The cap is only a hang guard: nothing here waits in line, so a working run
+// ends long before it. A split run is two whole check-remote.sh runs at once
+// and takes 5 to 25 s on an idle Mac; at 120 s, forks at load ~386 with no
+// check host hit the cap mid-run and failed (Dec 2026).
+const ENV = { THREADBEAR_CHECK_POLL_SECS: '1', THREADBEAR_CHECK_MAX_SECS: '1800' };
 const LANDING = { ...ENV, THREADBEAR_CHECK_FIRST: '1' };
 const linux = { os: 'Linux', df: linuxDf(50 * GiB) };
 const LINUX_SAYS = 'ok    runner typecheck        1s\nok    runner unit tests     200s\n';
@@ -167,20 +171,26 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
     copy('scripts/check-remote.sh', 0o755);
     copy('runner/scripts/find-node.sh');
     copy('scripts/limit-step.mjs');
+    copy('scripts/one-build.sh', 0o755);
+    copy('ios/scripts/private-dir.mjs');
     copy('runner/test/helpers/failed-files-reporter.mjs');
     put('runner/package.json', JSON.stringify({ scripts: { typecheck: 'true' } }));
-    put('runner/node_modules/.keep', '');
+    put('runner/node_modules/.package-lock.json', '{}');
     put('runner/test/helpers/clean-env.ts', '');
     put('runner/test/unit/ok.test.ts', "import { test } from 'node:test';\ntest('ok', () => {});\n");
     put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
-    put('node_modules/.keep', '');
+    put('node_modules/.package-lock.json', '{}');
     put('mock-runner/ok.mjs', '');
     put('scripts/unused-exports.mjs', '');
-    put('mock-runner/node_modules/.keep', '');
+    put('mock-runner/node_modules/.package-lock.json', '{}');
     put('desktop/.keep', '');
     put('ios/ThreadbearKit/.keep', '');
     put('bin/swift', '#!/bin/bash\n', 0o755);
     put('bin/cargo', '#!/bin/bash\n', 0o755);
+    // The iPhone app's build: xcrun stands in too, so it runs where Xcode
+    // isn't installed as well, and skips only on Linux (no xcode-select).
+    put('bin/xcodebuild', '#!/bin/bash\n', 0o755);
+    put('bin/xcrun', '#!/bin/bash\n', 0o755);
     const list = path.join(root, '.changed');
     fs.writeFileSync(list, 'runner/src/x.ts\nios/ThreadbearKit/X.swift\ndesktop/core/src/x.rs\n');
     const check = (flags: string[]) => {
@@ -190,7 +200,7 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
       };
       for (const k of Object.keys(env)) if (/^THREAD(BEAR|BARE)_(CHECK_|HOME$)/.test(k) && k !== 'THREADBEAR_CHECK_CHANGED_FILE') delete env[k];
       delete env.NODE_TEST_CONTEXT;
-      const r = spawnSync('bash', [path.join(root, 'check.sh'), '--quick', '--local', ...flags], { env, encoding: 'utf8', timeout: 120_000 });
+      const r = spawnSync('bash', [path.join(root, 'check.sh'), '--quick', '--local', ...flags], { env, encoding: 'utf8', timeout: 600_000 });
       const out = (r.stdout ?? '') + (r.stderr ?? '');
       return { status: r.status, out, steps: parseCheckTimes(out).steps.map((x) => x.name) };
     };
@@ -204,7 +214,7 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
       assert.ok(lin.steps.includes(name), `${name}: ${lin.out}`);
       assert.ok(!mac.steps.includes(name), `${name}: ${mac.out}`);
     }
-    for (const name of ['iphone kit tests']) {
+    for (const name of ['iphone kit tests', 'iphone app build']) {
       assert.ok(mac.steps.includes(name), `${name}: ${mac.out}`);
       assert.ok(!lin.steps.includes(name), `${name}: ${lin.out}`);
     }
@@ -225,12 +235,12 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
   }
 });
 
-test("every Swift step of check.sh is the Mac part's", () => {
+test("every Swift and Xcode step of check.sh is the Mac part's", () => {
   // A step check-remote.sh's LINUX_STEPS names goes to a Linux host in a
   // split check, where swift isn't.
   const text = fs.readFileSync(path.join(repo, 'check.sh'), 'utf8');
   const linuxSteps = new RegExp(/^LINUX_STEPS='(.*)'$/m.exec(fs.readFileSync(path.join(repo, 'scripts', 'check-remote.sh'), 'utf8'))?.[1] ?? '^$');
-  const swift = [...text.matchAll(/^\s*(?:swift_test_step|step) "([^"]+)" .*\bswift (?:build|test)\b/gm)].map((m) => m[1]);
-  assert.ok(swift.length >= 1, swift.join(', '));
+  const swift = [...text.matchAll(/^\s*(?:swift_test_step|step) "([^"]+)" .*\b(?:swift (?:build|test)|xcodebuild)\b/gm)].map((m) => m[1]);
+  assert.ok(swift.length >= 2, swift.join(', '));
   for (const name of swift) assert.ok(!linuxSteps.test(name), name);
 });

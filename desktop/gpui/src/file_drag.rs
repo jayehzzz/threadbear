@@ -253,7 +253,8 @@ pub(crate) async fn file_drag_command(
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 window.find_all_by_label(&name)
-            } else if let Some(title) = cmd["highlight"].as_str() {
+            } else if let Some(title) = cmd["highlight"].as_str().or_else(|| cmd["label"].as_str())
+            {
                 window.find_all_by_label(title)
             } else if cmd["pane"].as_bool() == Some(true) {
                 window.find_all("hl-picture")

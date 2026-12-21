@@ -152,21 +152,18 @@ pub fn script_named(account: &SignInAccount, cli_path: &str, command: &str, name
     )
 }
 
-/// The file a login's year-long token is kept in, in its own folder: the
-/// runner's year-token.ts reads it.
-pub const TOKEN_FILE: &str = "threadbear-token.json";
-
 /// Year-long token…: Terminal on `claude setup-token` for one Claude login,
 /// through claude_token.py, which takes the token from what it prints and
-/// writes it to the login's TOKEN_FILE. The helper is part of this app, so
+/// writes it under the local runner's secrets folder. The helper is part of this app, so
 /// nothing a runner says picks what runs; the login's folder and the CLI's
 /// path are quoted, as in `script`.
-pub fn token_script(account: &SignInAccount, cli_path: &str) -> String {
+pub fn token_script(account: &SignInAccount, cli_path: &str, home: &std::path::Path) -> String {
     if account.provider != "claude" && !account.provider.is_empty() || !account.can_sign_in() {
         return "#!/bin/zsh -l\nprintf '%s\\n' 'A year-long token is only for Claude logins on this Mac.'\n".into();
     }
+    let secrets = quoted(&format!("{}/secrets", home.display()));
     let folder = if account.config_dir.trim().is_empty() {
-        "$HOME/.claude".to_owned()
+        "\"$HOME/.claude\"".to_owned()
     } else {
         quoted(account.config_dir.trim_end_matches('/'))
     };
@@ -180,7 +177,7 @@ pub fn token_script(account: &SignInAccount, cli_path: &str) -> String {
         one_line(&account.title)
     ));
     format!(
-        "#!/bin/zsh -l\nexport PATH=\"$HOME/.local/bin:$PATH\"\nprintf '%s\\n' {first} 'Sign in as that account on the page that opens.'\necho\nhelper=$(cat <<'THREADBEAR_PY'\n{}THREADBEAR_PY\n)\n/usr/bin/python3 -I -c \"$helper\" {binary} {folder}/{TOKEN_FILE}\n",
+        "#!/bin/zsh -l\nexport PATH=\"$HOME/.local/bin:$PATH\"\nprintf '%s\\n' {first} 'Sign in as that account on the page that opens.'\necho\nhelper=$(cat <<'THREADBEAR_PY'\n{}THREADBEAR_PY\n)\n/usr/bin/python3 -I -c \"$helper\" {binary} {folder} {secrets}\n",
         include_str!("claude_token.py")
     )
 }
@@ -195,6 +192,7 @@ pub fn sign_in_for_a_year_script(
     cli_path: &str,
     command: &str,
     name: &str,
+    home: &std::path::Path,
 ) -> String {
     let sign_in = script_named(account, cli_path, command, name);
     if !(account.provider == "claude" || account.provider.is_empty()) || !account.can_sign_in() {
@@ -203,7 +201,7 @@ pub fn sign_in_for_a_year_script(
     let Some(head) = sign_in.strip_suffix(DONE_TAIL) else {
         return sign_in;
     };
-    let token = token_script(account, cli_path);
+    let token = token_script(account, cli_path, home);
     // The token script without its own first two lines (#! and PATH).
     let body = token.splitn(3, '\n').nth(2).unwrap_or_default();
     format!("{head}echo\nprintf '%s\\n' 'Now a token, so this login lasts a year rather than 28 days.'\n{body}echo\necho \"Done. Go back to Threadbear. You can close this window.\"\n")
@@ -316,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_year_long_token_runs_setup_token_through_the_helper_into_the_login_folder() {
+    fn a_year_long_token_goes_to_the_local_runners_secrets_folder() {
         let s = token_script(
             &account(
                 "claude-1",
@@ -325,8 +323,9 @@ mod tests {
                 "/Users/x/Token Stats/claude-1",
             ),
             "/Users/x/.local/bin/claude",
+            "/data".as_ref(),
         );
-        assert!(s.contains("\n/usr/bin/python3 -I -c \"$helper\" '/Users/x/.local/bin/claude' '/Users/x/Token Stats/claude-1'/threadbear-token.json\n"), "{s}");
+        assert!(s.contains("\n/usr/bin/python3 -I -c \"$helper\" '/Users/x/.local/bin/claude' '/Users/x/Token Stats/claude-1' '/data/secrets'\n"), "{s}");
         assert!(s.contains("o'\\''ne@example.com"), "the name is quoted");
         assert!(
             s.contains("setup-token") && s.contains("\nTHREADBEAR_PY\n)"),
@@ -339,29 +338,37 @@ mod tests {
                 .count(),
             0
         );
-        let main = token_script(&account("claude-main", "claude", "me@example.com", ""), "");
+        let main = token_script(
+            &account("claude-main", "claude", "me@example.com", ""),
+            "",
+            "/data".as_ref(),
+        );
         assert!(
-            main.contains(" claude $HOME/.claude/threadbear-token.json\n"),
+            main.contains(" claude \"$HOME/.claude\" '/data/secrets'\n"),
             "{main}"
         );
-        assert!(
-            token_script(&account("codex-1", "codex", "c", "/x"), "").contains("only for Claude")
-        );
+        assert!(token_script(
+            &account("codex-1", "codex", "c", "/x"),
+            "",
+            "/data".as_ref()
+        )
+        .contains("only for Claude"));
     }
 
     #[test]
-    fn signing_in_for_a_year_signs_in_then_makes_the_token_in_the_same_folder() {
+    fn signing_in_for_a_year_signs_in_then_makes_the_token_for_that_login() {
         let s = sign_in_for_a_year_script(
             &account("claude-2", "claude", "two", "/x/accounts/claude-2"),
             "/bin/claude",
             "claude auth login",
             "Claude",
+            "/data".as_ref(),
         );
         let login = s
             .find("CLAUDE_CONFIG_DIR='/x/accounts/claude-2' '/bin/claude' auth login")
             .expect(&s);
         let token = s
-            .find("'/bin/claude' '/x/accounts/claude-2'/threadbear-token.json")
+            .find("'/bin/claude' '/x/accounts/claude-2' '/data/secrets'")
             .expect(&s);
         assert!(login < token, "{s}");
         assert_eq!(s.matches("#!/bin/zsh").count(), 1);
@@ -372,9 +379,10 @@ mod tests {
             "",
             "codex login",
             "Codex",
+            "/data".as_ref(),
         );
         assert!(
-            !codex.contains("threadbear-token.json") && codex.contains("codex login"),
+            !codex.contains("claude-year-") && codex.contains("codex login"),
             "{codex}"
         );
     }
