@@ -33,7 +33,8 @@ import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } 
 export { parseWhen };
 import { RUNNER_VERSION, expandHome } from './config.ts';
 import { COUNCIL_ASK_FACTS, COUNCIL_STARTING, userAskedForCouncil } from './council.ts';
-import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, openShellsNudge, openShellsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import type { OpenPr } from './loose-ends.ts';
+import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, openShellsNudge, openShellsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, ANSWER_DESCRIPTION_REQUIRED, NEXT_WHY_REQUIRED, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, APPROVAL_CHOICES_REQUIRED, isMissingApprovalChoices, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, openPrNudge, openPrNudged, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, handoffNudge, handoffNudged, settledElsewhereNudge, settledElsewhereNudged, settledHereNudge, settledHereNudged, KEEPS_ANSWER, threadsMikeLinked, scheduleHereNudge, scheduleHereNudged, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -56,6 +57,7 @@ import { pickRunner } from './moves.ts';
 import { above, ceilingMode, LEAST, leavesPlan, LOWERED_SINCE, PLAN_EXIT_REFUSED, raises, type Authority } from './access.ts';
 import { listMemberships } from './task-activity.ts';
 import { ARCHIVE_OFF, QUOTED, type ArchiveToolControl } from './archive-search.ts';
+import { TASK_TEXT_MAX } from './project-task-limits.ts';
 import { quotesUser, TASK_GUIDANCE, TASK_KINDS, TASK_PRIORITIES, TASK_STATES, TASK_TITLE_MAX, TASK_TYPES, type ProjectTask, type TaskControl, type TaskOwner } from './project-tasks-store.ts';
 export { above, LEAST, raises, type Authority };
 import { FINDINGS_REFUSALS, FINDINGS_REFUSED, MAX_FINDINGS, findingsProblem, refusalsThisTurn } from './runner/lab-review.ts';
@@ -107,6 +109,8 @@ export type ThreadControl = {
   openShells?: (threadId: string) => string[];
   // Asks its last turn held back for a job, still unseen (Runner.heldAsks).
   heldAsks?: (threadId: string) => string[];
+  // PRs it opened or pushed to that are still open (Runner.openPrs).
+  openPrs?: (threadId: string) => Promise<OpenPr[]>;
   // What end_turn owes a review by another lab (runner/lab-review.ts).
   reviewOwes?: (threadId: string) => ReturnType<Runner['reviewOwes']>;
   requestSecret?: (threadId: string, req: SecretRequest) => Promise<SecretAnswer>;
@@ -257,6 +261,9 @@ const LAND_POLL_MS = 50;
 const ID_LIST_TRIES = 3;
 const ID_LIST_RETRY_MS = 1000;
 const ID_LIST_TIMEOUT_MS = 2000;
+// gh asked about a thread's open PRs (Runner.openPrs): one GraphQL call,
+// and one REST call a pushed branch, side by side.
+const OPEN_PRS_TIMEOUT_MS = 8000;
 // Other Macs' threads come from the backend, which can take longer.
 const ID_REMOTE_TIMEOUT_MS = 5000;
 
@@ -329,8 +336,7 @@ export function buildThreadbearTools(
     // The once-a-turn notes on work another open thread has (needs.ts,
     // HANDOFF_NUDGE, SETTLED_ELSEWHERE_NUDGE, SCHEDULE_HERE_NUDGE), off likewise.
     otherThreadsNote?: boolean;
-    // The memory vault's remember and propose_rule (memory-vault.ts), only
-    // while that experiment is on.
+    // The memory vault's remember and propose_rule (memory-vault.ts).
     memory?: () => MemoryToolControl | undefined;
     // Project tasks (project-tasks-store.ts), offered while that experiment is on.
     tasks?: () => TaskControl | undefined;
@@ -544,6 +550,21 @@ export function buildThreadbearTools(
       markNoted('plainCard', events);
       throw new Error(plainCardNudge('next'));
     }
+  };
+  // A Done card while a PR it opened or pushed to is still open (needs.ts,
+  // OPEN_PR_NUDGE). Left alone as projectStepNote leaves it: a card that
+  // archives, sleeps or waits, work of its own still going, a check-in
+  // booked, a sub-agent's call. gh that fails or is slow leaves it out.
+  const openPrNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, events: PersistedEvent[]): Promise<string | undefined> => {
+    if (needs !== 'nothing' || !control.openPrs) return undefined;
+    if (input.archive === true || snoozeFromTool({ ...input, needs: 'nothing' }) || (Array.isArray(input.waitFor) && input.waitFor.length) || (input.waitForRuns !== undefined && input.waitForRuns !== false) || alreadyNoted('openPr', events, openPrNudged(events))) return undefined;
+    if (appRestarts?.isWatching(selfId) || control.hasStagedWatch?.(selfId) || control.ownWorkRunning?.(selfId)) return undefined;
+    if (await bookedToSelf()) return undefined;
+    if (!codex && !(await replied()).landed) return undefined;
+    const open = await inTime(control.openPrs(selfId), OPEN_PRS_TIMEOUT_MS, "couldn't read the PRs").catch(() => [] as OpenPr[]);
+    if (!open.length) return undefined;
+    markNoted('openPr', events);
+    return openPrNudge(open);
   };
   const projectStepNote = async (input: { archive?: unknown; snooze?: unknown; waitFor?: unknown; waitForRuns?: unknown }, needs: string, next: string[] | undefined, events: PersistedEvent[]): Promise<string | undefined> => {
     if (opts.projectStepNote === false || needs !== 'nothing' || !projects) return undefined;
@@ -1946,11 +1967,23 @@ export function buildThreadbearTools(
     .optional()
     .describe('Asks while a job of yours runs: "jobsEnd" holds them until it ends, "now" asks at once.');
 
+  // Each row is { text, why }, the why its muted line on the card. A bare
+  // string is still taken: a resumed session keeps the schema it first
+  // loaded, from before rows had one (needs.ts, done). A row with no why is
+  // refused like an answer with no does, never dropped.
   const nextArg = z
-    .array(z.string())
+    .array(
+      z.union([
+        z.object({
+          text: z.string().trim().min(1),
+          why: z.string({ error: NEXT_WHY_REQUIRED }).trim().min(1, NEXT_WHY_REQUIRED),
+        }, { error: NEXT_WHY_REQUIRED }),
+        z.string(),
+      ], { error: NEXT_WHY_REQUIRED }),
+    )
     .max(3)
     .optional()
-    .describe('With needs "nothing": up to 3 follow-ups in the user\'s voice (8 to 15 words). [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
+    .describe('With needs "nothing": up to 3 follow-ups as { text, why }. [] clears carried-over items. Link a PR, thread or task it names: it shows as a chip.');
   const nextPickArg = z
     .enum(['any', 'one'])
     .optional()
@@ -2057,6 +2090,8 @@ export function buildThreadbearTools(
         if (elsewhere) throw new Error(elsewhere);
         await checkJobs(input, needs, events);
         await checkOpenShells({ ...input, needs }, events);
+        const prNote = await openPrNote(input, needs, events);
+        if (prNote) throw new Error(prNote);
         const projectNote = await projectStepNote(input, needs, parsed?.next, events);
         if (projectNote) throw new Error(projectNote);
         checkPlainCard(needs, asks, parsed?.next, events);
@@ -2211,6 +2246,8 @@ export function buildThreadbearTools(
         if (elsewhere) throw new Error(elsewhere);
         await checkJobs(args, needs, events);
         await checkOpenShells({ ...args, needs }, events);
+        const prNote = await openPrNote(args, needs, events);
+        if (prNote) throw new Error(prNote);
         const projectNote = await projectStepNote(args, needs, parsed?.next, events);
         if (projectNote) throw new Error(projectNote);
         checkPlainCard(needs, asks ?? [], parsed?.next, events);
@@ -2313,8 +2350,7 @@ export function buildThreadbearTools(
     });
   };
 
-  // The memory vault's write path for agents (experiments/memoryVault.md):
-  // offered only while the experiment is on.
+  // The memory vault's write path for agents (docs/protocol/settings.md, "Memory vault").
   const memory = opts.memory?.();
   const memoryThread = async (): Promise<MemoryThread> => {
     const t = await control.get(selfId);
@@ -2358,10 +2394,10 @@ export function buildThreadbearTools(
   // the schedule came to be made (the thread that made it, and theirs), so
   // what the user types there counts as well; outside content that reached
   // the thread itself still leaves it with nobody's words.
-  const saidThisTurn = async (): Promise<string[]> => {
+  const saidThisTurn = async () => {
     try {
       const said = await usersWords();
-      if (!said) return [];
+      if (!said) return undefined;
       const { read, words } = said;
       const all: PersistedEvent[] = [];
       let before: number | undefined;
@@ -2372,14 +2408,18 @@ export function buildThreadbearTools(
         before = page.firstSeq;
       }
       const from = all.findLastIndex((e) => e.type === 'turn.started');
-      if (from < 0) return [];
+      if (from < 0) return undefined;
       const turnId = all[from].turnId;
       // The opening message comes just before its turn.started, which may
       // be the first event of the page.
       const opening = (from === 0 && all[0].seq > 1 ? (await read(all[0].seq, 10)).events : all.slice(Math.max(0, from - 10), from)).filter((e) => e.turnId === turnId);
-      return [...opening, ...all.slice(from)].flatMap(words);
+      const messages = [...opening, ...all.slice(from)];
+      // A voice schedule vouches for excerpts for task requests. An
+      // answer needs the whole message the user sent to this thread.
+      const replies = messages.flatMap((e) => e.type === 'user.message' && e.origin === 'schedule' ? [] : words(e));
+      return { said: messages.flatMap(words), replies };
     } catch {
-      return [];
+      return undefined;
     }
   };
   // What the user said last, for ask_council: their latest message and any
@@ -2481,7 +2521,7 @@ export function buildThreadbearTools(
               .array(z.object({ title: z.string(), type: z.enum(TASK_TYPES).optional().describe('Default task.'), ...taskFields, ...workspaceFields({ state: z.string().optional().describe('todo, doing or waiting.'), asked: z.string().optional().describe("With no parent: the user's own words this turn asking to track it.") }) }))
               .optional(),
             edit: z
-              .array(z.object({ ...workspaceFields({ comment: z.string().optional(), asked: z.string().optional().describe("With done or dropped on the user's task: their words this turn asking for it.") }), task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer, in the user's words."), ...taskFields }))
+              .array(z.object({ ...workspaceFields({ comment: z.string().optional(), asked: z.string().optional().describe("With done or dropped on the user's task: their words this turn asking for it.") }), task: z.string().describe('#number or id.'), title: z.string().optional(), type: z.enum(TASK_TYPES).optional(), answer: z.string().nullable().optional().describe("A question's answer. Copy the user's complete reply this turn, trimmed."), ...taskFields }))
               .optional(),
           },
           handle(async ({ project: q, add, edit }) => {
@@ -2527,7 +2567,9 @@ export function buildThreadbearTools(
               if (Number(plus[1]) < 1 || Number(plus[1]) > upTo) throw new Error(`${what} ${r}: there's no task ${plus[1]} before it in this add. Nothing was changed.`);
               return undefined;
             };
-            const said = workspace && (adds.some((a) => !given(a.parent)) || (edit ?? []).some((e) => (e.state === 'done' || e.state === 'dropped') && given(e.asked))) ? await saidThisTurn() : [];
+            const needsRequest = workspace && (adds.some((a) => !given(a.parent)) || (edit ?? []).some((e) => (e.state === 'done' || e.state === 'dropped') && given(e.asked)));
+            const turn = needsRequest || edit?.some((e) => e.answer !== undefined) ? await saidThisTurn() : undefined;
+            const said = turn?.said ?? [];
             const parents = new Set<string>();
             for (const [i, a] of adds.entries()) {
               const parentId = given(a.parent) ? await named(a.parent, i, 'parent') : undefined;
@@ -2548,6 +2590,11 @@ export function buildThreadbearTools(
             for (const e of edit ?? []) {
               const id = await named(e.task, adds.length, 'task');
               if (given(e.parent)) await named(e.parent, adds.length, 'parent');
+              // A short reply like "No" counts. Keep the whole reply so the
+              // agent can't drop a qualification or change punctuation.
+              if (e.answer !== undefined && (!e.answer || e.answer.length > TASK_TEXT_MAX || !turn?.replies.some((text) => text.trim() === e.answer))) {
+                throw new Error(`${e.task}: copy the user's complete reply from this turn into answer (up to ${TASK_TEXT_MAX} characters), or omit answer. Only the user can clear it. Nothing was changed.`);
+              }
               if (!workspace) continue;
               if (!id && (e.state === 'done' || e.state === 'dropped')) throw new Error(`A task added in this call can't be ${e.state} in the same call: finished work goes in your reply. Nothing was changed.`);
               if (id && e.state === 'dropped' && parents.has(id)) throw new Error("Dropping a task drops the subtask this call adds beneath it. Nothing was changed.");
@@ -2664,7 +2711,7 @@ export function buildThreadbearTools(
     endTurn(),
     ...(control.eventWatchesEnabled?.() && control.stageEventWatch ? [tool(
       'watch_for_event',
-      'Wake this thread once on the first matching Slack DM (including your own), Slack thread reply, email reply, GitHub Actions run finishing, another thread reporting a condition, or the deadline. Use exact conversations, one person per watch. Replaces a watch requested this turn. Then end_turn needing nothing, without another wait. Asking the user discards the watch.',
+      'Wake this thread once on the first matching Slack DM (including your own), Slack thread reply, email reply, MessageBear chat message, GitHub Actions run finishing, another thread reporting a condition, or the deadline. Use exact conversations, one person per watch. Replaces a watch requested this turn. Then end_turn needing nothing, without another wait. Asking the user discards the watch.',
       watchFields,
       handle(async (input, extra) => {
         if (appRestarts?.isWatching(selfId)) throw new Error('This thread is already waiting for an app restart.');
@@ -3098,7 +3145,7 @@ export function buildThreadbearTools(
         // Approval vouches only for the access shown (or explicitly raised
         // to), not any higher turn that starts while its card is waiting.
         if (current && id !== selfId) upd.controlCeiling = reasons.length ? higherOf(current.mode, higherOf(shownTarget.mode, upd.permissionMode ?? current.mode)) : current.mode;
-        return describe((await control.update(upd)).thread);
+        return describe((await control.update({ ...upd, agentThreadId: selfId })).thread);
       }),
     ),
     tool(
@@ -3168,7 +3215,7 @@ export function buildThreadbearTools(
         // Held back by outside content as the `then` was written (below: or since).
         const markBefore = (await control.get(selfId)).outside?.source;
         const current = await sameCaller(caller);
-        const t = (await control.update({ threadId: id, cwd, accountId, byAgent: true, ...(current && id !== selfId ? { controlCeiling: approved ? higherOf(current.mode, shownAccess ?? current.mode) : current.mode } : {}) })).thread;
+        const t = (await control.update({ threadId: id, cwd, accountId, byAgent: true, agentThreadId: selfId, ...(current && id !== selfId ? { controlCeiling: approved ? higherOf(current.mode, shownAccess ?? current.mode) : current.mode } : {}) })).thread;
         const self = id === selfId;
         if (then?.trim()) {
           // Written by a thread outside content holds back: it holds that one

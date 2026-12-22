@@ -260,7 +260,7 @@
   },
   "runner/src/github-pr.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 7
+      "count": 6
     }
   },
   "runner/src/handover.ts": {

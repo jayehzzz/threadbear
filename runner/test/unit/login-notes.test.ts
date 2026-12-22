@@ -141,7 +141,8 @@ test('through the backend: the other Mac gets the note, the phone and the websit
     p.loginMoved();
   });
   assert.deepEqual(refused, []);
-  const moved = 'Moved to alex@example.org: alex@example.net hit its 5-hour limit, back at 11:30 am.';
+  const moved = views.here.notes[0]!;
+  assert.ok(moved.startsWith(`${MOVED} Switched by the pool on `));
   assert.deepEqual(views.here.notes, [moved]);
   assert.deepEqual(views.relay.notes, [moved]);
   assert.deepEqual(views.phone.notes, [moved], 'the phone route now reads phone:messages with notes, like the app');

@@ -3,28 +3,37 @@
 // desktop/core/src/task_views.rs is the reference, and every case in
 // shared/cases/task-views.json runs through this copy and the iPhone's.
 //
-// What this version can't read is kept as it came, so saving a list loses
-// nothing, and is ignored when matching: an entry of `filter.all` that is
-// neither a clause nor an or-group, a clause with a field or op it doesn't
-// know, and a clause or group inside a group. A value it doesn't know
-// matches nothing. No React here, so the tests run it bare.
+// The filter joins its entries with "and" (`{ all }`) or "or" (`{ any }`; a
+// non-empty `any` wins over `all` beside it), and an entry is a clause or a
+// group of clauses joined either way. What this version can't read is kept
+// as it came, so saving a list loses nothing, and is ignored when matching:
+// an entry that is neither a clause nor a group, a clause with a field or op
+// it doesn't know, a group with no clause it knows, and a group inside a
+// group. A value it doesn't know matches nothing. No React here, so the
+// tests run it bare.
 import type { ProjectTask, Status } from './project-tasks.ts';
 import { GROUPS, SORTS, type TaskGroup, type TaskSort, type View } from './task-view.ts';
 
 const FIELDS = ['status', 'list', 'priority', 'due', 'project', 'tag', 'kind', 'owner', 'addedBy', 'threads', 'title', 'added', 'changed'] as const;
-type ViewField = (typeof FIELDS)[number];
-type ViewClause = { field: ViewField; op: 'is' | 'isNot'; values: string[] };
+export type ViewField = (typeof FIELDS)[number];
+export type ViewClause = { field: ViewField; op: 'is' | 'isNot'; values: string[] };
 
-// `filter.all`'s entries are kept as they came: a clause, an or-group
-// (`{ any: ViewClause[] }`) or something newer.
+// The filter's entries are kept as they came: a clause, a group
+// (`{ any: ViewClause[] }` or `{ all: ViewClause[] }`) or something newer.
+// `all` is always a list here; `any`, when it's a non-empty list, is the
+// filter instead (readFilter).
 export type TaskView = {
   id: string;
   name: string;
   prompt?: string;
-  // 'pressing': what the Tasks badge counts, and `filter` is unused. Any
-  // other value matches nothing.
+  // 'pressing': the retired Pressing view (open, and urgent, overdue or due
+  // today), kept for a list the Mac hasn't moved onto badges yet; `filter`
+  // is unused. Any other value matches nothing.
   builtin?: string;
-  filter: { all: unknown[]; [key: string]: unknown };
+  // The Tasks badge colour this view counts for (task-view-edit.ts setBadge):
+  // 'red', 'amber' or 'blue'; anything else is kept and shows no badge.
+  badge?: unknown;
+  filter: { all: unknown[]; any?: unknown; [key: string]: unknown };
   sort?: TaskSort;
   group?: TaskGroup;
   [key: string]: unknown;
@@ -37,7 +46,7 @@ export type ViewClock = { nowMs: number; offsetMinutes: number };
 const PRESSING = 'pressing';
 const DAY_MS = 86_400_000;
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isOptionalText = (v: unknown) => v === undefined || v === null || typeof v === 'string';
 
 // One view, or undefined when it can't be read (as the Mac's serde would
@@ -47,7 +56,9 @@ function readTaskView(raw: unknown): TaskView | undefined {
   if (!isObject(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') return undefined;
   if (!isOptionalText(raw.prompt) || !isOptionalText(raw.builtin)) return undefined;
   const filter = raw.filter === undefined ? {} : raw.filter;
-  if (!isObject(filter) || (filter.all !== undefined && !Array.isArray(filter.all))) return undefined;
+  // A non-empty `any` is the filter whatever `all` holds.
+  const anyLine = isObject(filter) && Array.isArray(filter.any) && filter.any.length > 0;
+  if (!isObject(filter) || (!anyLine && filter.all !== undefined && !Array.isArray(filter.all))) return undefined;
   const all: unknown[] = Array.isArray(filter.all) ? filter.all : [];
   const view = { ...raw, id: raw.id, name: raw.name, filter: { ...filter, all } } as TaskView;
   for (const key of ['prompt', 'builtin'] as const) if (view[key] === null) delete view[key];
@@ -62,7 +73,7 @@ export function readTaskViews(json: unknown): TaskView[] {
   return json.map(readTaskView).filter((v) => v !== undefined);
 }
 
-function readClause(entry: unknown): ViewClause | undefined {
+export function readClause(entry: unknown): ViewClause | undefined {
   if (!isObject(entry)) return undefined;
   const { field, op, values } = entry;
   if (!FIELDS.includes(field as ViewField) || (op !== 'is' && op !== 'isNot')) return undefined;
@@ -70,16 +81,36 @@ function readClause(entry: unknown): ViewClause | undefined {
   return { field: field as ViewField, op, values: values as string[] };
 }
 
-// An or-group's clauses, ignored ones left out; undefined when the entry
-// isn't a group. A clause comes first, as on the Mac.
+// How a filter or a group joins: "and" (`all`) or "or" (`any`).
+export type Join = 'all' | 'any';
+export const otherJoin = (join: Join): Join => (join === 'all' ? 'any' : 'all');
+
+// A filter's join and entries: a non-empty `any` list whatever `all` holds,
+// else `all` (missing is empty).
+export function readFilter(filter: unknown): { join: Join; entries: unknown[] } {
+  const f = isObject(filter) ? filter : {};
+  if (Array.isArray(f.any) && f.any.length) return { join: 'any', entries: f.any };
+  return { join: 'all', entries: Array.isArray(f.all) ? f.all : [] };
+}
+
+// A group's join and members as saved, read as a filter is; undefined when
+// the entry is a clause or has neither list.
+export function readGroupOf(entry: unknown): { join: Join; members: unknown[] } | undefined {
+  if (!isObject(entry) || readClause(entry)) return undefined;
+  if (!Array.isArray(entry.any) && !Array.isArray(entry.all)) return undefined;
+  const { join, entries } = readFilter(entry);
+  return { join: Array.isArray(entry.any) && !Array.isArray(entry.all) ? 'any' : join, members: entries };
+}
+
+// A group's clauses, ignored ones left out; undefined when the entry isn't a
+// group. A clause comes first, as on the Mac.
 function readGroup(entry: unknown): ViewClause[] | undefined {
-  if (!isObject(entry) || readClause(entry) || !Array.isArray(entry.any)) return undefined;
-  return entry.any.map(readClause).filter((c) => c !== undefined);
+  return readGroupOf(entry)?.members.map(readClause).filter((c) => c !== undefined);
 }
 
 // Every clause the view reads, those in groups too.
 function listClauses(view: TaskView): ViewClause[] {
-  return view.filter.all.flatMap((entry) => {
+  return readFilter(view.filter).entries.flatMap((entry) => {
     const clause = readClause(entry);
     return clause ? [clause] : (readGroup(entry) ?? []);
   });
@@ -218,17 +249,28 @@ function isPressing(t: ProjectTask, clock: ViewClock): boolean {
   return day !== undefined && day <= dayOfMs(clock.nowMs, clock);
 }
 
-// Whether a task shows in a view: every entry it can read holds, a group
-// when one of its clauses does. A filter with nothing it can read shows
-// every task.
+// Results joined one way, those ignored (undefined) left out; undefined when
+// every one is.
+function join(how: Join, results: (boolean | undefined)[]): boolean | undefined {
+  const known = results.filter((r) => r !== undefined);
+  if (!known.length) return undefined;
+  return how === 'all' ? known.every(Boolean) : known.some(Boolean);
+}
+
+// Whether a task shows in a view: the entries it can read joined the
+// filter's way, a group's clauses joined the group's. An entry it can't read
+// is ignored, and a filter with nothing it can read shows every task.
 export function matchesView(view: TaskView, task: ProjectTask, status: Status, now: ViewClock): boolean {
   if (view.builtin !== undefined) return view.builtin === PRESSING && isPressing(task, now);
-  return view.filter.all.every((entry) => {
+  const judge = (c: ViewClause | undefined) => (c ? holds(c, task, status, now) : undefined);
+  const filter = readFilter(view.filter);
+  const results = filter.entries.map((entry) => {
     const clause = readClause(entry);
-    if (clause) return holds(clause, task, status, now);
-    const group = readGroup(entry);
-    return !group?.length || group.some((c) => holds(c, task, status, now));
+    if (clause) return judge(clause);
+    const group = readGroupOf(entry);
+    return group ? join(group.join, group.members.map((m) => judge(readClause(m)))) : undefined;
   });
+  return join(filter.join, results) ?? true;
 }
 
 const asksFor = (view: TaskView, field: ViewField, words: string[]) =>
@@ -275,4 +317,26 @@ export function applySavedView(view: View, saved: TaskView | undefined): View {
     group: saved.group ?? view.group,
     show: { ...view.show, closed: view.show.closed || showsClosed(saved), agentAdded: view.show.agentAdded || showsAgentAdded(saved) },
   };
+}
+
+// The Tasks badge colours (docs/protocol/task-workspace.md, "The Tasks
+// badge"), in the order the pills stack down the Tasks button.
+export const BADGE_COLORS = ['red', 'amber', 'blue'] as const;
+export type BadgeColor = (typeof BADGE_COLORS)[number];
+export type BadgePill = { color: BadgeColor; count: number; view: string };
+
+// The pills a runner's `taskBadges` (phone:runners, API 164) draws: each
+// colour once, with a count, red, amber then blue. A colour this version
+// doesn't know is left out.
+export function listBadgePills(badges: readonly { color: string; count: number; view: string }[]): BadgePill[] {
+  return BADGE_COLORS.flatMap((color) => {
+    const b = badges.find((x) => x.color === color);
+    return b && b.count > 0 ? [{ color, count: b.count, view: b.view }] : [];
+  });
+}
+
+// The Tasks button's tooltip with pills: each count and its view.
+export function describeBadgePills(pills: readonly BadgePill[]): string {
+  const how = "Change a view's Tasks badge from its More menu";
+  return pills.length ? `Tasks: ${pills.map((p) => `${p.count} in ${p.view}`).join(', ')}. ${how}` : `Tasks. ${how}`;
 }

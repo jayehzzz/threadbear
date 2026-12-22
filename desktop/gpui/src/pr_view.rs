@@ -26,9 +26,12 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use threadbear_core::inbox::{ago, parse_ms, ThreadSummary};
+use threadbear_core::pr_activity::BodyBlock;
 use threadbear_core::pull_requests::{
     self as rules, CachedPr, CheckState, MergeMethod, PrFiles, PrRef, PrState, PrTab, PrView,
 };
+
+mod activity;
 
 /// The tip on a PR's buttons while the copy kept from an earlier run is
 /// read again.
@@ -53,8 +56,20 @@ pub(crate) struct PrUi {
     pub(crate) error: Option<String>,
     /// Read again after an action or Refresh, with the old one still showing.
     refreshing: bool,
-    body: Option<(String, Entity<TextViewState>)>,
-    notes: HashMap<usize, (String, Entity<TextViewState>)>,
+    /// Markdown views by what they draw (the description's blocks, an
+    /// entry's), each made again only when its words change, and only once
+    /// it shows: a folded bot's entry has none.
+    notes: HashMap<String, (String, Entity<TextViewState>)>,
+    /// Words split into blocks (`split_body_blocks`) and bots' one-line
+    /// summaries, by the same keys, kept until the words change.
+    blocks: HashMap<String, (String, Arc<Vec<BodyBlock>>)>,
+    summaries: HashMap<String, (String, SharedString)>,
+    /// Activity rows and `<details>` blocks clicked away from how they
+    /// start (bots' rows shut, or open with `bots_full`; details shut), by
+    /// a key that holds across a refresh (`activity_key`).
+    flipped: std::collections::HashSet<String>,
+    /// "Show bots in full" is on.
+    bots_full: bool,
     comment: Option<Entity<TextareaState>>,
     /// Diff files folded shut, by path.
     folded: std::collections::HashSet<String>,
@@ -95,6 +110,10 @@ pub(crate) struct PrPanes {
     /// The PRs showing as the cache kept them from an earlier run, until
     /// GitHub's answer replaces them: their buttons wait for that.
     from_cache: std::collections::HashSet<String>,
+    /// The text styles PR words are drawn in (as a reply's, and small
+    /// print's), built once per look: a new one each frame would have the
+    /// kit lay every view out again.
+    text_styles: Option<(style::ReadingStyleKey, activity::TextStyles)>,
     /// The PR the pane drew last, for a script's click to scroll to a
     /// button below its bottom.
     #[cfg(feature = "automation")]
@@ -126,7 +145,7 @@ impl PrPanes {
                             crate::rows::diff::diff_highlight_stats(&format!("pr-diff-{url}-{i}"));
                         (syn + s.syntax_lines, word + s.word_diff_lines)
                     });
-                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": pr.activity.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url), "diffHighlights": { "syntaxLines": syntax_lines, "wordDiffLines": word_diff_lines } })
+                json!({ "title": pr.title, "state": pr.state.words(), "status": rules::status_words(pr), "checks": checks, "failed": failed, "files": pr.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), "filesLater": pr.files_later, "activity": pr.activity.iter().map(|a| a.body.clone()).collect::<Vec<_>>(), "activityRows": activity::describe_rows(pr, ui), "folds": activity::describe_folds(pr, ui), "canMerge": pr.can_merge, "fromCache": self.from_cache.contains(url), "diffHighlights": { "syntaxLines": syntax_lines, "wordDiffLines": word_diff_lines } })
             }
             Some(PrLoad::Failed(e)) => json!({ "error": e }),
             _ => json!("loading"),
@@ -1301,10 +1320,6 @@ impl SidePane {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "baselined at 286 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
-    )]
     fn pr_overview(
         &mut self,
         cwd: &str,
@@ -1348,7 +1363,36 @@ impl SidePane {
                     .child(e),
             );
         }
-        // The fields.
+        col = col.child(self.pr_fields(url, pr, p, cx));
+        col = col.child(self.pr_claude_buttons(cwd, pr, cx));
+        let place = activity::Place { cwd, url, p, now };
+        // The description, its <details> folded as on GitHub.
+        if !pr.body.trim().is_empty() {
+            col = col.child(
+                div()
+                    .mt(px(16.))
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(p.hairline)
+                    .child(self.pr_body(place, activity::DESCRIPTION, &pr.body, 0, cx)),
+            );
+        }
+        // What's happened on it.
+        if !pr.activity.is_empty() {
+            col = col.child(self.pr_activity(place, pr, cx));
+        }
+        col.child(self.pr_footer(url, pr, p, window, cx))
+            .into_any_element()
+    }
+
+    /// Branch, Status and Checks.
+    fn pr_fields(
+        &mut self,
+        url: &str,
+        pr: &Arc<PrView>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (checks_words, failed) = rules::checks_summary(&pr.checks);
         let mut fields = v_flex().mt(px(14.)).gap(px(7.));
         let mono = cx.theme().mono_font_family.clone();
@@ -1396,7 +1440,7 @@ impl SidePane {
             p,
         ));
         let to_checks = url.to_owned();
-        fields = fields.child(field(
+        fields.child(field(
             "Checks",
             tipped(
                 div().id("pr-checks-row").cursor_pointer().child(
@@ -1419,112 +1463,76 @@ impl SidePane {
             }))
             .into_any_element(),
             p,
-        ));
-        col = col.child(fields);
-        // Claude: a thread to review it, or to work on it.
+        ))
+    }
+
+    /// Claude: a thread to review it, or to work on it. Two buttons that
+    /// wrap onto a second line in a narrow pane, rather than words saying
+    /// what they're for: their tips say that.
+    fn pr_claude_buttons(
+        &mut self,
+        cwd: &str,
+        pr: &Arc<PrView>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let starting = self.prs.starting.is_some();
         let (review_pr, work_pr, review_cwd, work_cwd) =
             (pr.clone(), pr.clone(), cwd.to_owned(), cwd.to_owned());
-        // Two buttons that wrap onto a second line in a narrow pane, rather
-        // than words saying what they're for: their tips say that.
-        col = col.child(
-            h_flex()
-                .mt(px(14.))
-                .flex_wrap()
-                .gap(px(8.))
-                .items_center()
-                .child(
-                    crate::push_button::PushButton::new(
-                        "pr-claude-work",
-                        "Start a thread",
-                        "A new thread in this folder, with the PR in its message box",
-                    )
-                    .small()
-                    .render(cx, {
-                        let side = cx.entity().downgrade();
-                        move |_, window, cx| {
-                            let _ = side.update(cx, |this, cx| {
-                                this.start_pr_draft(&work_pr, &work_cwd, window, cx)
-                            });
-                        }
-                    }),
+        h_flex()
+            .mt(px(14.))
+            .flex_wrap()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                crate::push_button::PushButton::new(
+                    "pr-claude-work",
+                    "Start a thread",
+                    "A new thread in this folder, with the PR in its message box",
                 )
-                .child(
-                    crate::push_button::PushButton::new(
-                        "pr-claude-review",
-                        "Ask Claude to review",
-                        "Starts a thread in this folder that reads it and says whether to merge",
-                    )
-                    .small()
-                    .busy(starting)
-                    .render(cx, {
-                        let side = cx.entity().downgrade();
-                        move |_, window, cx| {
-                            let _ = side.update(cx, |this, cx| {
-                                this.start_pr_review(&review_pr, &review_cwd, window, cx)
-                            });
-                        }
-                    }),
-                ),
-        );
-        // The description.
-        if !pr.body.trim().is_empty() {
-            let doc = self.pr_markdown(url, None, &pr.body, cx);
-            col = col.child(
-                div()
-                    .mt(px(16.))
-                    .pt(px(12.))
-                    .border_t_1()
-                    .border_color(p.hairline)
-                    .text_size(px(style::size::LABEL))
-                    .line_height(px(20.))
-                    .child(self.pr_text(&doc, cwd, cx)),
-            );
-        }
-        // What's happened on it.
-        if !pr.activity.is_empty() {
-            col = col.child(
-                div()
-                    .mt(px(18.))
-                    .mb(px(6.))
-                    .text_size(px(style::size::LABEL))
-                    .font_semibold()
-                    .text_color(p.fg)
-                    .child("Activity"),
-            );
-            for (i, a) in pr.activity.iter().enumerate() {
-                let what = match a.review.as_deref() {
-                    Some("approved") => "approved",
-                    Some("changes") => "asked for changes",
-                    _ if a.kind == "review" => "reviewed",
-                    _ => "commented",
-                };
-                let when = parse_ms(&a.at)
-                    .map(|ms| format!(" · {}", ago(ms, now)))
-                    .unwrap_or_default();
-                let mut entry = v_flex().py(px(6.)).gap(px(3.)).child(
-                    div()
-                        .text_size(px(style::size::DETAIL))
-                        .text_color(p.secondary)
-                        .child(format!("{} {what}{when}", a.author)),
-                );
-                if !a.body.trim().is_empty() {
-                    let doc = self.pr_markdown(url, Some(i), &a.body, cx);
-                    entry = entry.child(
-                        div()
-                            .text_size(px(style::size::LABEL))
-                            .line_height(px(20.))
-                            .child(self.pr_text(&doc, cwd, cx)),
-                    );
-                }
-                col = col.child(entry);
-            }
-        }
-        // A comment to GitHub, and Request changes' words.
+                .small()
+                .render(cx, {
+                    let side = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.start_pr_draft(&work_pr, &work_cwd, window, cx)
+                        });
+                    }
+                }),
+            )
+            .child(
+                crate::push_button::PushButton::new(
+                    "pr-claude-review",
+                    "Ask Claude to review",
+                    "Starts a thread in this folder that reads it and says whether to merge",
+                )
+                .small()
+                .busy(starting)
+                .render(cx, {
+                    let side = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.start_pr_review(&review_pr, &review_cwd, window, cx)
+                        });
+                    }
+                }),
+            )
+    }
+
+    /// A comment to GitHub (and Request changes' words), then Close or
+    /// Reopen, which is rare and final enough to sit at the bottom, not
+    /// beside Merge.
+    fn pr_footer(
+        &mut self,
+        url: &str,
+        pr: &Arc<PrView>,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let box_ = self.pr_comment_box(url, window, cx);
         let busy = self.prs.ui.get(url).and_then(|u| u.busy);
         let send_url = url.to_owned();
-        col = col.child(
+        let mut col = v_flex().child(
             v_flex()
                 .mt(px(14.))
                 .rounded(px(9.))
@@ -1568,48 +1576,45 @@ impl SidePane {
                     ),
                 ),
         );
-        // Closing (or opening it again) is rare and final enough to sit
-        // at the bottom, not beside Merge.
-        if pr.can_merge || pr.state == PrState::Closed {
-            let (label, action) = if pr.state == PrState::Closed {
-                ("Reopen", "reopen")
-            } else {
-                ("Close without merging", "close")
-            };
-            if pr.state != PrState::Merged {
-                let act_url = url.to_owned();
-                col = col.child(
-                    h_flex().mt(px(10.)).child(div().flex_1()).child(
-                        crate::push_button::PushButton::new(
-                            "pr-close",
-                            label,
-                            if action == "close" {
-                                "Closes the PR on GitHub"
-                            } else {
-                                "Opens the PR again on GitHub"
-                            },
-                        )
-                        .small()
-                        .busy(busy == Some(if action == "close" { "close" } else { "reopen" }))
-                        .render(cx, {
-                            let side = cx.entity().downgrade();
-                            move |_, window, cx| {
-                                let _ = side.update(cx, |this, cx| {
-                                    this.pr_act(
-                                        &act_url,
-                                        if action == "close" { "close" } else { "reopen" },
-                                        json!({ "action": action }),
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            }
-                        }),
-                    ),
-                );
-            }
+        if !(pr.can_merge || pr.state == PrState::Closed) || pr.state == PrState::Merged {
+            return col;
         }
-        col.into_any_element()
+        let (label, action) = if pr.state == PrState::Closed {
+            ("Reopen", "reopen")
+        } else {
+            ("Close without merging", "close")
+        };
+        let act_url = url.to_owned();
+        col = col.child(
+            h_flex().mt(px(10.)).child(div().flex_1()).child(
+                crate::push_button::PushButton::new(
+                    "pr-close",
+                    label,
+                    if action == "close" {
+                        "Closes the PR on GitHub"
+                    } else {
+                        "Opens the PR again on GitHub"
+                    },
+                )
+                .small()
+                .busy(busy == Some(action))
+                .render(cx, {
+                    let side = cx.entity().downgrade();
+                    move |_, window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.pr_act(
+                                &act_url,
+                                if action == "close" { "close" } else { "reopen" },
+                                json!({ "action": action }),
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                }),
+            ),
+        );
+        col
     }
 
     fn pr_comment_box(
@@ -1626,21 +1631,17 @@ impl SidePane {
         c
     }
 
-    /// A markdown view kept for the description (`None`) or a comment, made
-    /// again only when its words change.
+    /// A markdown view kept under `key` (a block of the description or of
+    /// a comment), made again only when its words change.
     fn pr_markdown(
         &mut self,
         url: &str,
-        at: Option<usize>,
+        key: &str,
         text: &str,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
         let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        let kept = match at {
-            None => ui.body.as_ref(),
-            Some(i) => ui.notes.get(&i),
-        };
-        if let Some((was, doc)) = kept {
+        if let Some((was, doc)) = ui.notes.get(key) {
             if was == text {
                 return doc.clone();
             }
@@ -1648,25 +1649,21 @@ impl SidePane {
         let source = text.to_owned();
         let doc = cx.new(|cx| TextViewState::markdown(&source, cx));
         let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        match at {
-            None => ui.body = Some((source, doc.clone())),
-            Some(i) => {
-                ui.notes.insert(i, (source, doc.clone()));
-            }
-        }
+        ui.notes.insert(key.to_owned(), (source, doc.clone()));
         doc
     }
 
-    /// PR words, drawn as a reply's, their links going where a reply's go
-    /// from the pane (another PR opens as its own panel).
+    /// PR words, drawn as a reply's (`style`, from `text_styles`), their
+    /// links going where a reply's go from the pane (another PR opens as
+    /// its own panel).
     fn pr_text(
         &self,
         doc: &Entity<TextViewState>,
         cwd: &str,
+        style: gpui_kit::base::TextViewStyle,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let side = cx.entity().downgrade();
-        let style = crate::rows::reading_style(cx);
         // Through the open gate's view, its click handler replaced by the
         // pane's, which still opens only through the gate (or as a PR panel).
         crate::open_gate::text_view(doc, crate::open_gate::Origin::ThisMac, cwd)

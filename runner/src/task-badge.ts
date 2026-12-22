@@ -1,10 +1,15 @@
-// The Tasks badge for the iPhone and the website (docs/protocol/task-workspace.md,
-// "The Tasks badge"): how many open tasks are overdue, due today or urgent,
-// each once, and red when any is overdue, else amber. The same default rules
-// as the desktop's (desktop/core/src/task_badge.rs), counted here with this
-// machine's local date and sent on the runner's heartbeat, so a phone needn't
-// read every task to show a number.
+// The Tasks badges for the iPhone and the website (docs/protocol/task-workspace.md,
+// "The Tasks badge"), counted here with this machine's local date and sent on
+// the runner's heartbeat, so a phone needn't read every task to show a number.
+//
+// `taskBadges` (API 164): a pill for each saved view holding a colour (red,
+// amber, blue), counting the open tasks it matches, as the Mac's Tasks button.
+// `taskBadge` (API 148), for apps from before: how many open tasks are
+// overdue, due today or urgent, each once, and red when any is overdue, else
+// amber, the desktop's old default rules.
 import type { ProjectTask } from './project-tasks-store.ts';
+import type { WaitState } from './wait-state.ts';
+import { getViewClock, matchesView, readMatchView, type ShownStatus } from './task-view-match.ts';
 
 export type TaskBadge = { count: number; tone: 'amber' | 'red' };
 
@@ -37,4 +42,76 @@ export function taskBadge(tasks: Iterable<ProjectTask>, today: string): TaskBadg
     late ||= overdue;
   }
   return count ? { count, tone: late ? 'red' : 'amber' } : undefined;
+}
+
+const BADGE_COLORS = ['red', 'amber', 'blue'] as const;
+type BadgeColor = (typeof BADGE_COLORS)[number];
+export type TaskBadgeCount = { color: BadgeColor; count: number; view: string };
+// The longest view name a badge carries (a view's own limit, task-view-limits.ts).
+const BADGE_VIEW_NAME_MAX = 40;
+
+// What a linked thread is doing, as far as a task's status cares: the Mac's
+// thread_live (desktop/core/src/project_tasks.rs) from the thread's wait state.
+export type ThreadLive = 'running' | 'needsYou' | 'idle';
+
+export function threadLive(state: WaitState | undefined): ThreadLive | undefined {
+  if (state === undefined) return undefined;
+  if (state === 'card' || state === 'review' || state === 'needsYou') return 'needsYou';
+  if (state === 'working' || state === 'job' || state === 'onThreads' || state === 'landing' || state === 'appRestart' || state === 'sending') return 'running';
+  return 'idle';
+}
+
+// The status the Tasks list shows, as the Mac's ProjectTask::status and the
+// website's statusOf: its stored state, raised by what its threads are doing.
+// A question, a task on the user, or one whose thread waits on him, needs
+// him; one on him whose thread is running is in progress till it stops.
+export function statusOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): ShownStatus {
+  if (t.state === 'done' || t.state === 'dropped') return t.state;
+  const lives = t.threadIds.map(live);
+  if (lives.includes('needsYou')) return 'needsYou';
+  const onMike = t.type === 'question' || t.owner?.kind === 'you';
+  if (onMike) return lives.includes('running') ? 'doing' : 'needsYou';
+  if (t.state === 'doing' || lives.includes('running')) return 'doing';
+  if (t.state === 'waiting') return 'waiting';
+  return 'todo';
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+// Each colour's pill from the synced saved views: the open tasks its view
+// matches (a task in two badge views counts in both), only the colours with
+// a count, in red, amber, blue order. A colour no readable view holds, or
+// one a second view also holds, is the first view's. Undefined, so the
+// heartbeat leaves the field off and the apps show the old single badge,
+// when the views aren't known, and while the list still holds the retired
+// Pressing view (`builtin: 'pressing'`) with no view holding a colour: a Mac
+// not yet moved onto views, whose own button still counts by its old rules.
+export function taskBadges(
+  views: readonly unknown[] | undefined,
+  tasks: Iterable<ProjectTask>,
+  live: (threadId: string) => ThreadLive | undefined,
+  nowMs: number,
+): TaskBadgeCount[] | undefined {
+  if (!views) return undefined;
+  const held = new Map<BadgeColor, { name: string; view: NonNullable<ReturnType<typeof readMatchView>> }>();
+  for (const raw of views) {
+    if (!isObject(raw) || !(BADGE_COLORS as readonly unknown[]).includes(raw.badge)) continue;
+    const color = raw.badge as BadgeColor;
+    const view = readMatchView(raw);
+    if (view && !held.has(color)) held.set(color, { name: String(raw.name), view });
+  }
+  if (!held.size && views.some((v) => isObject(v) && v.builtin === 'pressing')) return undefined;
+  if (!held.size) return [];
+  const clock = getViewClock(nowMs);
+  const counts = new Map<BadgeColor, number>();
+  for (const t of tasks) {
+    if (closed(t)) continue;
+    const status = statusOf(t, live);
+    for (const [color, { view }] of held) if (matchesView(view, t, status, clock)) counts.set(color, (counts.get(color) ?? 0) + 1);
+  }
+  return BADGE_COLORS.flatMap((color) => {
+    const count = counts.get(color) ?? 0;
+    const name = held.get(color)?.name;
+    return count && name !== undefined ? [{ color, count, view: [...name].slice(0, BADGE_VIEW_NAME_MAX).join('') }] : [];
+  });
 }

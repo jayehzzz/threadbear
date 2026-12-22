@@ -3,6 +3,9 @@
 // option at a time, its pictures, pages, clips and sounds one under the other
 // with the agent's notes under each; along the bottom, in line with the
 // message box, a small picture of every option to flick between and tick.
+// A review whose options have questions (the multiReview experiment) has the
+// answer tray there instead: a row for each question, a note and its own
+// Send, and its picks never go on the message box.
 //
 // On macOS 14+ the option's page runs in the sealed WKWebView
 // (`html_canvas.rs`, `web/src/review-pane-host.tsx`) so live HTML pages,
@@ -20,11 +23,12 @@ use super::{queued_answer, reviews, riding_out, write_drafts};
 use crate::app::Threadbear;
 use crate::call;
 use crate::composer::{Composer, RestoreDraft};
-use crate::highlights::{icon, palette, tipped};
+use crate::highlights::{icon, palette, tipped, tipped_as};
 use crate::spinner::Spinner;
 use crate::style::{self, px, size};
 use crate::tips::Tip as _;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -63,6 +67,96 @@ fn review_pane_target_width(dock_width: f32, min_width: f32, max_width: f32) -> 
 /// the strip's width, and scroll sideways when there are too many), and
 /// this tall.
 const THUMB: (f32, f32) = (112., 80.);
+
+/// An option's picture on the answer tray (Mike's pick, 21 Dec; the
+/// sketch's 66 pt ones were too small to hit, so half as big again, the
+/// same shape), the pick ring on its corner and the clickable square
+/// round it, and its question's words beside the row.
+const TRAY_THUMB: (f32, f32) = (108., 56.);
+/// The narrowest a tray picture gets, in a narrow pane (CI's are about
+/// 300 pt), so the first two still show with their rings.
+const TRAY_THUMB_MIN_WIDTH: f32 = 64.;
+const TRAY_TICK: f32 = 22.;
+const TRAY_TICK_HIT: f32 = 34.;
+const TRAY_LABEL_WIDTH: f32 = 96.;
+const TRAY_LABEL_MIN_WIDTH: f32 = 48.;
+const TRAY_THUMB_GAP: f32 = 6.;
+/// What a tray row takes besides its pictures, at its narrowest: the
+/// tray's margins and padding, the row's, the label at its least, the
+/// gaps, and the ⋯ menu.
+const TRAY_ROW_FIXED: f32 =
+    2. * style::COMPOSER_PADDING + 12. + 16. + TRAY_LABEL_MIN_WIDTH + 12. + 36.;
+
+/// How big a tray picture is in a pane this wide: full size while two fit
+/// beside the label at its least, else as narrow as it takes, down to
+/// `TRAY_THUMB_MIN_WIDTH`, the same shape. 0 (not drawn yet) is full size.
+fn tray_thumb_size(pane_width: f32) -> (f32, f32) {
+    let room = (pane_width - TRAY_ROW_FIXED - TRAY_THUMB_GAP) / 2.;
+    let w = if pane_width <= 0. {
+        TRAY_THUMB.0
+    } else {
+        room.clamp(TRAY_THUMB_MIN_WIDTH, TRAY_THUMB.0)
+    };
+    (w, (w * TRAY_THUMB.1 / TRAY_THUMB.0).round())
+}
+const NOTE_PLACEHOLDER: &str = "Add a note for the agent…";
+const NOTE_TIP: &str = "A note for the agent, sent with your answers";
+pub(crate) const TRAY_SEND_TIP: &str = "Send every answer and your note";
+pub(crate) const TRAY_BLOCKED_TIP: &str = "Every question needs a pick, None or Decide later";
+const TRAY_ALL_LATER_TIP: &str = "Answer at least one question now";
+
+/// What a question on the tray has for an answer.
+#[derive(Clone, Debug, PartialEq)]
+enum TrayAnswer {
+    /// The options picked, by name.
+    Picked(String),
+    None,
+    Later,
+    Open,
+}
+
+impl TrayAnswer {
+    fn words(&self) -> String {
+        match self {
+            TrayAnswer::Picked(names) => names.clone(),
+            TrayAnswer::None => "None of these".to_owned(),
+            TrayAnswer::Later => "Decide later".to_owned(),
+            TrayAnswer::Open => "Pick one".to_owned(),
+        }
+    }
+}
+
+fn tray_answer(review: &DesignReview, draft: &ReviewDraft, question: &str) -> TrayAnswer {
+    let picked: Vec<&str> = review
+        .options
+        .iter()
+        .filter(|o| o.question.as_deref() == Some(question) && draft.picked_ids.contains(&o.id))
+        .map(|o| o.title.as_str())
+        .collect();
+    if !picked.is_empty() {
+        TrayAnswer::Picked(picked.join(" + "))
+    } else if draft.none || draft.none_for.iter().any(|q| q == question) {
+        TrayAnswer::None
+    } else if draft.later.iter().any(|q| q == question) {
+        TrayAnswer::Later
+    } else {
+        TrayAnswer::Open
+    }
+}
+
+/// The tray's Send: its words and tooltip. It says how many questions are
+/// left until every one has a pick, None or Decide later.
+fn tray_send_words(open: usize, ready: bool, sending: bool) -> (String, &'static str) {
+    if sending {
+        ("Sending…".to_owned(), TRAY_SEND_TIP)
+    } else if open > 0 {
+        (format!("Answer {open} more"), TRAY_BLOCKED_TIP)
+    } else if ready {
+        ("Send".to_owned(), TRAY_SEND_TIP)
+    } else {
+        ("Send".to_owned(), TRAY_ALL_LATER_TIP)
+    }
+}
 
 pub(crate) const MARKS_ON_TIP: &str =
     "Hide the agent's marks. One still shows while you point at its note";
@@ -361,6 +455,56 @@ fn at_words(
     (label, line)
 }
 
+/// Whether a review asks two questions or more: one question name alone
+/// (the runner wants one beside `suggested`) is an ordinary review.
+fn asks_several(review: &DesignReview) -> bool {
+    let mut first: Option<&str> = None;
+    review
+        .options
+        .iter()
+        .filter_map(|o| o.question.as_deref())
+        .any(|q| {
+            let other = first.is_some_and(|f| f != q);
+            first.get_or_insert(q);
+            other
+        })
+}
+
+/// The line a message carries while the tray's up: each question's answer
+/// so far, by option id: `(Picks in the review "X": Account: B, Fallback:
+/// none of these)`.
+fn tray_line(review: &DesignReview, draft: &ReviewDraft) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for q in review.options.iter().filter_map(|o| o.question.as_deref()) {
+        if !seen.contains(&q) {
+            seen.push(q);
+        }
+    }
+    let answers: Vec<String> = seen
+        .iter()
+        .map(|q| {
+            let picked: Vec<&str> = review
+                .options
+                .iter()
+                .filter(|o| o.question.as_deref() == Some(*q) && draft.picked_ids.contains(&o.id))
+                .map(|o| o.id.as_str())
+                .collect();
+            let answer = match tray_answer(review, draft, q) {
+                TrayAnswer::Picked(_) => picked.join(" + "),
+                TrayAnswer::None => "none of these".to_owned(),
+                TrayAnswer::Later => "later".to_owned(),
+                TrayAnswer::Open => "not yet".to_owned(),
+            };
+            format!("{q}: {answer}")
+        })
+        .collect();
+    format!(
+        "(Picks in the review \"{}\": {})",
+        review.title,
+        answers.join(", ")
+    )
+}
+
 /// A colour as CSS, for the page.
 fn css(c: Hsla) -> String {
     let c = Rgba::from(c);
@@ -420,6 +564,22 @@ pub(crate) struct ReviewPane {
     /// The save or send on its way: kept, as a dropped task stops.
     save_task: Option<Task<()>>,
     call_task: Option<Task<()>>,
+    /// The answer tray's note for the agent (a review with questions),
+    /// made with the first draw that has a window.
+    note: Option<Entity<InputState>>,
+    _note_sub: Option<Subscription>,
+    /// Another review took this one's place: the note empties next draw.
+    note_reset: bool,
+    /// The tray's rows, for ← → and Return once a thumbnail's been clicked.
+    tray_focus: FocusHandle,
+}
+
+/// Where the answer tray's Send gives back what was typed if the answer
+/// doesn't land: the message box's words, or nothing (the tray's note stays
+/// in its box until it lands).
+pub(crate) enum GiveBack {
+    Composer(RestoreDraft, WeakEntity<Composer>),
+    Tray,
 }
 
 struct PaneInit {
@@ -478,7 +638,16 @@ impl ReviewPane {
             save_timer: None,
             save_task: None,
             call_task: None,
+            note: None,
+            _note_sub: None,
+            note_reset: false,
+            tray_focus: cx.focus_handle(),
         }
+    }
+
+    /// Two questions or more: the answer tray instead of the single strip.
+    fn uses_tray(&self) -> bool {
+        asks_several(self.review())
     }
 
     fn uses_native_body(&self) -> bool {
@@ -580,6 +749,7 @@ impl ReviewPane {
         (self.shot, self.time) = (0, None);
         self.native.reset_option();
         (self.save_timer, self.save_task, self.call_task) = (None, None, None);
+        self.note_reset = true;
     }
 
     fn receive(&mut self, review: DesignReview, cx: &mut Context<Self>) {
@@ -618,7 +788,7 @@ impl ReviewPane {
             && !self.session.submitting()
             && review.is_pending()
             && review.created_at > has.created_at
-            && !(has.is_pending() && has.options.iter().any(|o| o.question.is_some()))
+            && !(has.is_pending() && asks_several(has))
         {
             // The agent's next one (the same options changed as asked, say).
             self.take(review, cx);
@@ -657,13 +827,7 @@ impl ReviewPane {
         self.option = option;
         (self.shot, self.time) = (0, None);
         self.native.reset_option();
-        let group = &self.review().options[option].question;
-        self.strip.scroll_to_item(
-            self.review().options[..option]
-                .iter()
-                .filter(|o| &o.question == group)
-                .count(),
-        );
+        self.strip.scroll_to_item(option);
         self.tell_box(cx);
         cx.notify();
     }
@@ -797,7 +961,9 @@ impl ReviewPane {
     /// The ticks waiting to go with the next message.
     pub(crate) fn picks(&self) -> Option<Picks> {
         let draft = self.session.draft();
-        if self.loading
+        // A review with two questions or more sends from its tray, not the box.
+        if self.uses_tray()
+            || self.loading
             || self.load_error.is_some()
             || !self.review().is_pending()
             || self.session.submitting()
@@ -814,13 +980,7 @@ impl ReviewPane {
                 .iter()
                 .filter_map(|id| {
                     let option = self.review().options.iter().find(|o| &o.id == id)?;
-                    Some((
-                        id.clone(),
-                        option.question.as_ref().map_or_else(
-                            || option.title.clone(),
-                            |q| format!("{q} · {}", option.title),
-                        ),
-                    ))
+                    Some((id.clone(), option.title.clone()))
                 })
                 .collect(),
             none: draft.none,
@@ -838,7 +998,13 @@ impl ReviewPane {
         if self.told.as_ref() == Some(&key) {
             return None;
         }
-        let (label, line) = at_words(review, option, self.shot, self.time);
+        let (label, mut line) = at_words(review, option, self.shot, self.time);
+        // On the tray, what's on show says little about which question a
+        // message means: it says the picks so far instead (a comment was
+        // put on the last option looked at, Dec).
+        if self.uses_tray() {
+            line = tray_line(review, self.session.shown_draft());
+        }
         Some(At {
             review: key.0,
             option: self.option,
@@ -951,17 +1117,16 @@ impl ReviewPane {
         }));
     }
 
-    /// The message box's Send with something ticked here: its words and
-    /// pictures are the review's reply, and the ticks go with them
-    /// (`reviews.respond`, as the window's Send). False when it can't go, and
-    /// nothing has changed. A send that fails gives the box its words back
-    /// and says why over the strip.
+    /// The message box's Send with something ticked here, or the answer
+    /// tray's: its words and pictures are the review's reply, and the ticks
+    /// go with them (`reviews.respond`, as the window's Send). False when it
+    /// can't go, and nothing has changed. A send that fails gives the box its
+    /// words back (the tray's note never left) and says why over the strip.
     pub(crate) fn submit(
         &mut self,
         words: &str,
         images: Vec<ImageRef>,
-        restore: RestoreDraft,
-        composer: WeakEntity<Composer>,
+        give_back: GiveBack,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(question) = self
@@ -1094,8 +1259,10 @@ impl ReviewPane {
                     if still(this) {
                         this.session.set_reply_with_pictures("", Vec::new());
                     }
-                    if let Some(composer) = composer.upgrade() {
-                        composer.update(cx, |c, cx| c.restore_draft(restore, cx));
+                    if let GiveBack::Composer(restore, composer) = give_back {
+                        if let Some(composer) = composer.upgrade() {
+                            composer.update(cx, |c, cx| c.restore_draft(restore, cx));
+                        }
                     }
                 }
                 write_drafts(cx);
@@ -1158,144 +1325,493 @@ impl ReviewPane {
         }
     }
 
-    fn render_questions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let draft = self.session.shown_draft();
-        let mut tabs = h_flex()
-            .id("review-questions")
-            .w_full()
-            .flex_none()
-            .overflow_x_scroll()
-            .p(px(8.))
-            .gap(px(6.));
-        let mut seen = HashSet::new();
+    // ------------------------------------------------------------ the answer tray
+
+    /// The tray's rows: each question in the order it first comes, with its
+    /// options; any option with no question last, under no name.
+    fn tray_rows(&self) -> Vec<(Option<String>, Vec<usize>)> {
+        let mut rows: Vec<(Option<String>, Vec<usize>)> = Vec::new();
         for (i, option) in self.review().options.iter().enumerate() {
-            let Some(q) = &option.question else { continue };
-            if !seen.insert(q) {
-                continue;
+            match rows.iter_mut().find(|(q, _)| *q == option.question) {
+                Some((_, list)) => list.push(i),
+                None => rows.push((option.question.clone(), vec![i])),
             }
-            let active = self.review().options[self.option].question.as_ref() == Some(q);
-            let picked = self
-                .review()
-                .options
-                .iter()
-                .find(|o| o.question.as_ref() == Some(q) && draft.picked_ids.contains(&o.id));
-            let label = if let Some(choice) = picked {
-                format!("✓ {q} · {}", choice.title)
-            } else if draft.none_for.contains(q) || draft.none {
-                format!("✓ {q} · None")
-            } else if draft.later.contains(q) {
-                format!("{q} · Later")
-            } else {
-                q.clone()
-            };
-            let key = q.clone();
-            tabs = tabs.child(
-                tipped(
-                    div()
-                        .id(("review-question", i))
-                        .flex_1()
-                        .min_w(px(124.))
-                        .rounded(px(7.))
-                        .py(px(7.))
-                        .px(px(10.))
-                        .text_size(px(size::WORK))
-                        .text_center()
-                        .truncate()
-                        .cursor_pointer()
-                        .when(active, |s| s.bg(p.hairline))
-                        .when(!active, |s| {
-                            s.text_color(p.secondary).hover(move |s| s.bg(p.hover))
-                        })
-                        .child(label),
-                    format!("Review {q}"),
-                )
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| this.open_question(&key, cx)),
-                ),
-            );
         }
-        tabs.into_any_element()
+        rows.sort_by_key(|(q, _)| q.is_none());
+        rows
     }
 
-    fn render_question_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let p = palette(cx);
-        let current = &self.review().options[self.option];
-        let Some(q) = current.question.as_ref() else {
-            return div().into_any_element();
+    /// How many questions still have no pick, None or Decide later.
+    fn tray_open(&self) -> usize {
+        let (review, draft) = (self.review(), self.session.shown_draft());
+        self.tray_rows()
+            .iter()
+            .filter_map(|(q, _)| q.as_deref())
+            .filter(|q| tray_answer(review, draft, q) == TrayAnswer::Open)
+            .count()
+    }
+
+    /// The tray's Send: every answer, None and Decide later, the marks, and
+    /// the note as the reply, through the same `reviews.respond` as the
+    /// message box's (`submit`).
+    fn send_tray(&mut self, cx: &mut Context<Self>) {
+        if !self.session.can_submit() {
+            return;
+        }
+        // No runner and no restart to wait for: nothing goes, and the error
+        // bar says why, as the message box's Send.
+        let away = self.app.upgrade().and_then(|app| {
+            let composer = app.read(cx).composers.get(&self.thread_id)?.clone();
+            let pane = composer.read(cx).pane()?;
+            pane.read(cx).cant_send_now()
+        });
+        if let Some(why) = away {
+            let app = self.app.clone();
+            cx.defer(move |cx| {
+                if let Some(app) = app.upgrade() {
+                    app.update(cx, |app, cx| app.show_connection_error(why, cx));
+                }
+            });
+            return;
+        }
+        let words = self
+            .note
+            .as_ref()
+            .map(|n| n.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        self.submit(&words, Vec::new(), GiveBack::Tray, cx);
+    }
+
+    /// The note's box, made the first time there's a window to make it in.
+    fn note_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(note) = self.note.clone() {
+            if std::mem::take(&mut self.note_reset) {
+                note.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            return note;
+        }
+        let note = cx.new(|cx| InputState::new(window, cx).placeholder(NOTE_PLACEHOLDER));
+        self._note_sub = Some(cx.subscribe_in(&note, window, |this, _, event, _, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.send_tray(cx);
+            }
+        }));
+        self.note = Some(note.clone());
+        self.note_reset = false;
+        note
+    }
+
+    /// ← and → move between the options of the question on show; Return
+    /// picks the one on show, or takes it back.
+    fn tray_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        if keystroke.modifiers.modified() {
+            return;
+        }
+        let options = &self.review().options;
+        let Some(current) = options.get(self.option) else {
+            return;
         };
-        let draft = self.session.draft();
-        let mut row = h_flex()
-            .w_full()
+        let same: Vec<usize> = options
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.question == current.question)
+            .map(|(i, _)| i)
+            .collect();
+        let at = same.iter().position(|&i| i == self.option).unwrap_or(0);
+        match keystroke.key.as_str() {
+            "left" | "right" if same.len() > 1 => {
+                let n = same.len();
+                let next = if keystroke.key == "right" {
+                    (at + 1) % n
+                } else {
+                    (at + n - 1) % n
+                };
+                self.go(same[next], cx);
+                cx.stop_propagation();
+            }
+            "enter" if !current.reference => {
+                let id = current.id.clone();
+                self.pick(&id, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    /// The answer tray along the bottom, for a review with questions: a row
+    /// for each question (its answer, its options' small pictures, and ⋯ for
+    /// None of these or Decide later), then a note for the agent and Send.
+    fn render_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = palette(cx);
+        let review = self.review().clone();
+        let draft = self.session.shown_draft().clone();
+        let pending = review.is_pending() && !self.session.submitting();
+        // None of these and Decide later, as the tabs had them: not for
+        // another Mac's review.
+        let can_say = pending && !self.is_remote;
+        let current = review.options[self.option].question.clone();
+        let mut list = v_flex()
+            .id("review-tray-rows")
+            .track_focus(&self.tray_focus)
+            .on_key_down(cx.listener(Self::tray_key));
+        for (row_ix, (q, indices)) in self.tray_rows().into_iter().enumerate() {
+            let active = q == current;
+            let answer = q.as_deref().map(|q| tray_answer(&review, &draft, q));
+            let group: SharedString = format!("review-tray-row-{row_ix}").into();
+            // In a narrow pane the question's name gives way first, so the
+            // first two pictures and their rings stay in sight.
+            let label = v_flex()
+                .w(px(TRAY_LABEL_WIDTH))
+                .flex_shrink(1.)
+                .min_w(px(TRAY_LABEL_MIN_WIDTH))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(size::WORK))
+                        .line_height(px(style::natural_line(size::WORK)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child(q.clone().unwrap_or_else(|| "Also here".to_owned())),
+                )
+                .when_some(answer.clone(), |s, answer| {
+                    let color = match answer {
+                        TrayAnswer::Picked(_) => style::tick_green(cx),
+                        TrayAnswer::None | TrayAnswer::Later => style::status_warning(cx),
+                        TrayAnswer::Open => p.secondary,
+                    };
+                    s.child(
+                        div()
+                            .truncate()
+                            .text_size(px(size::DETAIL))
+                            .line_height(px(style::natural_line(size::DETAIL)))
+                            .text_color(color)
+                            .child(answer.words()),
+                    )
+                });
+            let shown = indices.len().min(2) as f32;
+            let thumb = tray_thumb_size(f32::from(self.drawn.get().1.size.width));
+            let mut thumbs = h_flex()
+                .id(("review-tray-thumbs", row_ix))
+                .flex_1()
+                .min_w(px(shown * thumb.0 + (shown - 1.).max(0.) * TRAY_THUMB_GAP))
+                .gap(px(TRAY_THUMB_GAP))
+                .overflow_x_scroll();
+            for index in indices {
+                thumbs = thumbs
+                    .child(self.render_tray_thumb(index, thumb, &review, &draft, pending, cx));
+            }
+            let mut line = h_flex()
+                .id(("review-tray-row", row_ix))
+                .group(group.clone())
+                .w_full()
+                .items_center()
+                .gap(px(12.))
+                .pl(px(10.))
+                .pr(px(6.))
+                .py(px(2.))
+                .rounded(px(10.))
+                .when(active, |s| s.bg(p.hover))
+                .child(label)
+                .child(thumbs);
+            if let (Some(q), true) = (q.as_deref(), can_say) {
+                let set = answer
+                    .as_ref()
+                    .is_some_and(|a| matches!(a, TrayAnswer::None | TrayAnswer::Later));
+                line =
+                    line.child(self.render_tray_more(q, row_ix, active || set, &draft, group, cx));
+            }
+            list = list.child(line);
+        }
+        // The note and Send, while there's an answer to send.
+        let footer = (review.is_pending() || self.session.submitting()).then(|| {
+            let note = self.note_input(window, cx);
+            let sending = self.session.submitting();
+            let ready = self.session.can_submit();
+            let (words, tip) = tray_send_words(self.tray_open(), ready, sending);
+            let on = ready && !sending;
+            let send = tipped(
+                h_flex()
+                    .id("review-tray-send")
+                    .flex_none()
+                    .min_w(px(112.))
+                    .h(px(30.))
+                    .px(px(12.))
+                    .gap(px(6.))
+                    .justify_center()
+                    .rounded(px(8.))
+                    .text_size(px(size::WORK))
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(on, |s| {
+                        s.bg(style::control_accent(cx))
+                            .text_color(style::on_accent_text(cx))
+                            .cursor_pointer()
+                    })
+                    .when(!on, |s| s.bg(p.hover).text_color(p.faint))
+                    .when(sending, |s| {
+                        s.child(Spinner::new().color(p.secondary).with_size(px(12.)))
+                    })
+                    .child(words),
+                tip,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_tray(cx)));
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .items_center()
+                .mt(px(4.))
+                .pt(px(6.))
+                .px(px(2.))
+                .pb(px(2.))
+                .border_t(px(1.))
+                .border_color(p.hairline)
+                .child(tipped_as(
+                    div()
+                        .id("review-tray-note")
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .px(px(4.))
+                        .rounded(px(8.))
+                        .border(px(1.))
+                        .border_color(p.hairline)
+                        .bg(cx.theme().background)
+                        .child(Input::new(&note).small().appearance(false)),
+                    NOTE_TIP,
+                    Role::GenericContainer,
+                ))
+                .child(send)
+        });
+        div()
             .flex_none()
-            .px(px(16.))
-            .py(px(4.))
-            .gap(px(6.))
-            .text_size(px(size::DETAIL));
-        for (id, action, label, selected) in [
-            (
-                "review-reject",
-                QuestionAction::None,
-                "None of these",
-                draft.none_for.contains(q),
-            ),
-            (
-                "review-later",
-                QuestionAction::Later,
-                "Decide later",
-                draft.later.contains(q),
-            ),
-        ] {
-            let key = q.clone();
-            row = row.child(
-                tipped(
-                    div()
-                        .id(id)
-                        .px(px(9.))
-                        .py(px(5.))
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.hover))
-                        .text_color(if selected { p.accent } else { p.secondary })
-                        .child(if selected {
-                            format!("✓ {label}")
-                        } else {
-                            label.into()
-                        }),
-                    format!("{label} for {q}"),
+            .mx(px(style::COMPOSER_PADDING))
+            .mt(px(4.))
+            .mb(px(20.))
+            .relative()
+            .rounded(px(style::COMPOSER_RADIUS))
+            .bg(style::composer_fill(cx))
+            .when(!cx.theme().is_dark(), |s| s.shadow_md())
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(style::COMPOSER_RADIUS))
+                    .border(px(0.5))
+                    .border_color(p.hairline),
+            )
+            .child(v_flex().px(px(6.)).py(px(4.)).child(list).children(footer))
+            .into_any_element()
+    }
+
+    /// One option's small picture on the tray: a click shows it; the ring on
+    /// its corner picks it.
+    fn render_tray_thumb(
+        &self,
+        index: usize,
+        size: (f32, f32),
+        review: &DesignReview,
+        draft: &ReviewDraft,
+        pending: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = palette(cx);
+        let (green, blue) = (style::tick_green(cx), style::control_accent(cx));
+        let option = &review.options[index];
+        let on = index == self.option;
+        let ticked = draft.picked_ids.contains(&option.id);
+        let shots = option.all_shots();
+        let name = option_name(option);
+        let starred = option.suggested || review.recommended.as_deref() == Some(option.id.as_str());
+        let mut picture = div()
+            .relative()
+            .w_full()
+            .h(px(size.1))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(style::primary_opacity(cx, 0.08))
+            .when(option.reference, |s| s.opacity(0.75))
+            .when(!shots[0].image.path.is_empty(), |s| {
+                s.child(
+                    img(crate::rows::markdown::file_picture(&shots[0].image.path))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if this.session.toggle_question(&key, action) {
-                        this.edited(cx);
-                    }
-                })),
+            });
+        // How many things it has to scroll through.
+        if shots.len() > 1 {
+            picture = picture.child(
+                div()
+                    .absolute()
+                    .bottom(px(2.))
+                    .left(px(2.))
+                    .px(px(3.))
+                    .rounded(px(3.))
+                    .bg(black().opacity(0.7))
+                    .text_color(white())
+                    .text_size(px(9.5))
+                    .line_height(px(12.))
+                    .child(shots.len().to_string()),
             );
         }
-        row = row.child(div().flex_1());
-        if !current.reference {
-            let id = current.id.clone();
-            let picked = draft.picked_ids.contains(&id);
-            row = row.child(
-                tipped(
+        let caption = h_flex()
+            .w_full()
+            .gap(px(3.))
+            .items_center()
+            .text_size(px(11.5))
+            .line_height(px(15.))
+            .text_color(if on { p.fg } else { p.secondary })
+            // Its title, not its id: ids are the agent's own.
+            .child(div().min_w_0().truncate().child(option.title.clone()))
+            .when(starred, |s| {
+                s.child(icon("star.fill", 9., style::recommended_star(cx)))
+            });
+        let mut thumb = v_flex()
+            .id(("review-pane-option", index))
+            .relative()
+            .flex_none()
+            .w(px(size.0))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .border(px(2.))
+            .border_color(if ticked {
+                green
+            } else if on {
+                blue
+            } else {
+                transparent_black()
+            })
+            .when(on, |s| s.bg(blue.opacity(0.16)))
+            .cursor_pointer()
+            .child(picture)
+            .child(caption);
+        // Today's version is there to compare with, not to pick.
+        if !option.reference && (pending || ticked) {
+            let id = option.id.clone();
+            // The ring sits in the picture's corner; the square round it
+            // takes the click, so it's easy to hit.
+            let ring = div()
+                .id(("review-pane-tick", index))
+                .absolute()
+                .top_0()
+                .right_0()
+                .size(px(TRAY_TICK_HIT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
                     div()
-                        .id("review-pick-current")
-                        .px(px(12.))
-                        .py(px(5.))
+                        .size(px(TRAY_TICK))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded_full()
-                        .bg(p.hairline)
-                        .hover(move |s| s.bg(p.hover))
-                        .cursor_pointer()
-                        .child(if picked { "✓ Picked" } else { "Pick this" }),
-                    format!(
-                        "{} {}",
-                        if picked { "Unpick" } else { "Choose" },
-                        current.title
-                    ),
+                        .border(px(1.5))
+                        .border_color(if ticked { green } else { white().opacity(0.8) })
+                        .bg(if ticked { green } else { black().opacity(0.55) })
+                        .when(ticked, |s| s.child(icon("checkmark", 12., black()))),
+                );
+            thumb = thumb.child(if pending {
+                tipped(
+                    ring.cursor_pointer(),
+                    if ticked {
+                        format!("Take back {name}")
+                    } else {
+                        format!("Pick {name}")
+                    },
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(&id, cx))),
-            );
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.pick(&id, cx);
+                    this.go(index, cx);
+                    window.focus(&this.tray_focus, cx);
+                    crate::web_panels::keyboard_to_app(window);
+                }))
+                .into_any_element()
+            } else {
+                ring.into_any_element()
+            });
         }
-        row.into_any_element()
+        tipped(thumb, format!("Show {name}"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.go(index, cx);
+                window.focus(&this.tray_focus, cx);
+                crate::web_panels::keyboard_to_app(window);
+            }))
+            .into_any_element()
+    }
+
+    /// ⋯ at a row's end: None of these, or Decide later, for its question.
+    fn render_tray_more(
+        &self,
+        question: &str,
+        row_ix: usize,
+        shown: bool,
+        draft: &ReviewDraft,
+        group: SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+        let none = draft.none_for.iter().any(|q| q == question);
+        let later = draft.later.iter().any(|q| q == question);
+        let pane = cx.entity().downgrade();
+        let key = question.to_owned();
+        let menu = crate::popup_host::dropdown_button(
+            format!("review-tray-more-{row_ix}"),
+            Button::new(("review-tray-more-button", row_ix))
+                .icon(crate::icons::symbol("ellipsis"))
+                .xsmall()
+                .ghost(),
+            px(250.),
+            move |mut menu: PopupMenu, _, _, _| {
+                for (label, detail, action, on) in [
+                    (
+                        "None of these",
+                        "Tell the agent none of them work",
+                        QuestionAction::None,
+                        none,
+                    ),
+                    (
+                        "Decide later",
+                        "Answer the rest now, this one later",
+                        QuestionAction::Later,
+                        later,
+                    ),
+                ] {
+                    let (pane, key) = (pane.clone(), key.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .detail(detail)
+                            .checked(on)
+                            .on_click(move |_, _, cx| {
+                                pane.update(cx, |p, cx| {
+                                    if p.session.toggle_question(&key, action) {
+                                        p.edited(cx);
+                                    }
+                                })
+                                .ok();
+                            }),
+                    );
+                }
+                menu
+            },
+        );
+        tipped_as(
+            div()
+                .id(("review-tray-more", row_ix))
+                .flex_none()
+                .when(!shown, |s| {
+                    s.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                })
+                .child(menu),
+            format!("None of these, or decide later, for {question}"),
+            Role::GenericContainer,
+        )
+        .into_any_element()
     }
 
     /// The strip along the bottom: each option's small picture, to show it,
@@ -1320,9 +1836,6 @@ impl ReviewPane {
             .overflow_x_scroll()
             .track_scroll(&self.strip);
         for (index, option) in review.options.iter().enumerate() {
-            if option.question != review.options[self.option].question {
-                continue;
-            }
             let on = index == self.option;
             let ticked = picked.contains(&option.id);
             let shots = option.all_shots();
@@ -1499,6 +2012,24 @@ impl ReviewPane {
             "loading": self.loading,
             "error": self.load_error.as_ref().or(self.session.error.as_ref()),
             "wide": self.widened.is_some(),
+            // The answer tray's rows ("Account · One picker") and its Send.
+            "tray": self.uses_tray().then(|| {
+                let draft = self.session.shown_draft();
+                json!({
+                    "questions": self
+                        .tray_rows()
+                        .iter()
+                        .filter_map(|(q, _)| q.as_deref())
+                        .map(|q| format!("{q} \u{00B7} {}", tray_answer(review, draft, q).words()))
+                        .collect::<Vec<_>>(),
+                    "send": tray_send_words(
+                        self.tray_open(),
+                        self.session.can_submit(),
+                        self.session.submitting(),
+                    )
+                    .0,
+                })
+            }),
         })
     }
 }
@@ -1647,24 +2178,22 @@ impl Render for ReviewPane {
         });
         let show_strip =
             !self.loading && self.load_error.is_none() && self.option < self.review().options.len();
+        // Questions get the answer tray; the rest the single strip. Either
+        // keeps its height, and the body above scrolls in what's left.
+        let bottom = if !show_strip {
+            None
+        } else if self.uses_tray() {
+            Some(self.render_tray(window, cx))
+        } else {
+            Some(self.render_strip(cx))
+        };
         v_flex()
             .id("review-pane")
             .size_full()
             .bg(cx.theme().background)
-            .when(
-                show_strip && self.review().options[self.option].question.is_some(),
-                |s| s.child(self.render_questions(cx)),
-            )
             .child(div().flex_1().min_h_0().w_full().child(body))
             .children(error)
-            .when(
-                show_strip
-                    && !self.is_remote
-                    && self.session.editable()
-                    && self.review().options[self.option].question.is_some(),
-                |s| s.child(self.render_question_actions(cx)),
-            )
-            .when(show_strip, |s| s.child(self.render_strip(cx)))
+            .children(bottom)
     }
 }
 
@@ -2078,118 +2607,6 @@ impl Composer {
         }
     }
 
-    fn add_question_chips(
-        &self,
-        mut row: Stateful<Div>,
-        pane: &Entity<ReviewPane>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let green = style::tick_green(cx);
-        let review = pane.read(cx).review();
-        let draft = pane.read(cx).session.draft();
-        if review.options.iter().any(|o| o.question.is_some()) && self.editing.is_none() {
-            let unanswered = draft.unanswered_question(&review.options);
-            let count = draft.picked_ids.len() + draft.none_for.len();
-            let current = review
-                .options
-                .get(pane.read(cx).option)
-                .and_then(|o| o.question.as_deref());
-            if let Some(q) = unanswered.filter(|q| Some(*q) != current) {
-                let target = pane.clone();
-                let key = q.to_owned();
-                row = row.child(
-                    tipped(
-                        div()
-                            .id("review-next-question")
-                            .flex_none()
-                            .px(px(9.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_size(px(size::CHIP))
-                            .text_color(style::control_accent(cx))
-                            .child(format!("Review {q} →")),
-                        format!("Go to {q}"),
-                    )
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        target.update(cx, |p, cx| p.open_question(&key, cx))
-                    })),
-                );
-            } else if unanswered.is_none()
-                && count > 0
-                && pane.read(cx).session.can_submit()
-                && self.can_send(cx)
-            {
-                let words = match count {
-                    1 => "Send 1 answer".to_owned(),
-                    2 => "Send both".to_owned(),
-                    n => format!("Send {n} answers"),
-                };
-                let expected = review.id.clone();
-                row = row.child(
-                    tipped(
-                        div()
-                            .id("review-send-answers")
-                            .flex_none()
-                            .px(px(10.))
-                            .py(px(4.))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_size(px(size::CHIP))
-                            .bg(style::control_accent(cx))
-                            .text_color(style::on_accent_text(cx))
-                            .child(words),
-                        "Send the answers with your message",
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            if this.review_pane_picks(cx).is_some_and(|(pane, _)| {
-                                pane.read(cx).review().id == expected
-                                    && pane.read(cx).session.can_submit()
-                            }) && this.editing.is_none()
-                            {
-                                this.send(window, cx);
-                            }
-                        },
-                    )),
-                );
-            }
-        }
-        for (list, action, label) in [
-            (&draft.none_for, QuestionAction::None, "None"),
-            (&draft.later, QuestionAction::Later, "Later"),
-        ] {
-            for q in list {
-                let text = format!("{q} · {label} ×");
-                let key = q.clone();
-                let target = pane.clone();
-                row = row.child(
-                    tipped(
-                        div()
-                            .id(SharedString::from(format!("question-action-{q}")))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(green.opacity(0.14))
-                            .px(px(9.))
-                            .py(px(4.))
-                            .text_size(px(size::CHIP))
-                            .cursor_pointer()
-                            .child(text),
-                        format!("Take back the answer for {q}"),
-                    )
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        target.update(cx, |p, cx| {
-                            if p.session.toggle_question(&key, action) {
-                                p.edited(cx);
-                            }
-                        })
-                    })),
-                );
-            }
-        }
-        row
-    }
-
     /// Over the box: the ticks, so it's plain they go with the message, each
     /// with × to take it back, and what's on show beside the thread.
     pub(crate) fn render_review_pane_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2225,7 +2642,6 @@ impl Composer {
                 .iter()
                 .map(|(id, title)| (Some(id.clone()), format!("{id} \u{00B7} {title}")))
                 .collect();
-            row = self.add_question_chips(row, &pane, cx);
             if picks.none {
                 chips.push((None, "None of them".to_owned()));
             }
@@ -2360,7 +2776,9 @@ impl Composer {
         };
         let restore = RestoreDraft::plain(draft_text, images.clone());
         let composer = cx.entity().downgrade();
-        let sent = review.update(cx, |p, cx| p.submit(&reply, images, restore, composer, cx));
+        let sent = review.update(cx, |p, cx| {
+            p.submit(&reply, images, GiveBack::Composer(restore, composer), cx)
+        });
         if sent {
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             self.forget_chips();
@@ -2378,7 +2796,11 @@ impl Composer {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui_kit's own `test` would come with it.
-    use super::{at_words, clock, panel, panel_thread, review_pane_target_width};
+    use super::{
+        asks_several, at_words, clock, panel, panel_thread, review_pane_target_width, tray_answer,
+        tray_line, tray_send_words, tray_thumb_size, TrayAnswer, TRAY_BLOCKED_TIP, TRAY_ROW_FIXED,
+        TRAY_SEND_TIP, TRAY_THUMB, TRAY_THUMB_GAP, TRAY_THUMB_MIN_WIDTH,
+    };
     use serde_json::json;
     use threadbear_core::reducer::DesignReview;
 
@@ -2402,6 +2824,18 @@ mod tests {
             ]
         }))
         .expect("a review")
+    }
+
+    #[test]
+    fn tray_pictures_are_full_size_where_two_fit_and_narrow_in_a_narrow_pane() {
+        assert_eq!(tray_thumb_size(0.), TRAY_THUMB);
+        assert_eq!(tray_thumb_size(520.), TRAY_THUMB);
+        // CI's pane, about 300 pt: two pictures still fit beside the label.
+        let (w, h) = tray_thumb_size(300.);
+        assert!(w < TRAY_THUMB.0 && w >= TRAY_THUMB_MIN_WIDTH);
+        assert!(TRAY_ROW_FIXED + 2. * w + TRAY_THUMB_GAP <= 300.);
+        assert_eq!(h, (w * TRAY_THUMB.1 / TRAY_THUMB.0).round());
+        assert_eq!(tray_thumb_size(120.).0, TRAY_THUMB_MIN_WIDTH);
     }
 
     #[test]
@@ -2440,6 +2874,62 @@ mod tests {
             "(Looking at \"A. Mail activity panel\" in the review \"Email watcher\", shot 2 of 2, \"Handing one over\", 1:04 into the clip)"
         );
         assert_eq!(clock(5), "0:05");
+    }
+
+    #[test]
+    fn the_tray_says_each_questions_answer_and_what_send_needs() {
+        let mut review = review();
+        review.options[0].question = Some("Panel".into());
+        review.options[1].question = Some("Labels".into());
+        let mut draft = review.draft.clone();
+        assert_eq!(tray_answer(&review, &draft, "Panel"), TrayAnswer::Open);
+        assert_eq!(TrayAnswer::Open.words(), "Pick one");
+        draft.picked_ids = vec!["A".into()];
+        assert_eq!(
+            tray_answer(&review, &draft, "Panel"),
+            TrayAnswer::Picked("Mail activity panel".into())
+        );
+        draft.later = vec!["Labels".into()];
+        assert_eq!(tray_answer(&review, &draft, "Labels"), TrayAnswer::Later);
+        draft.later.clear();
+        draft.none_for = vec!["Labels".into()];
+        assert_eq!(
+            tray_answer(&review, &draft, "Labels").words(),
+            "None of these"
+        );
+        // Send says how many are left, and only sends once none are.
+        assert_eq!(
+            tray_send_words(2, false, false),
+            ("Answer 2 more".to_owned(), TRAY_BLOCKED_TIP)
+        );
+        assert_eq!(
+            tray_send_words(0, true, false),
+            ("Send".to_owned(), TRAY_SEND_TIP)
+        );
+        assert_eq!(tray_send_words(0, true, true).0, "Sending…");
+        assert_ne!(tray_send_words(0, false, false).1, TRAY_SEND_TIP);
+    }
+
+    #[test]
+    fn one_question_is_an_ordinary_review_and_the_tray_line_says_each_pick() {
+        let mut review = review();
+        assert!(!asks_several(&review));
+        review.options[0].question = Some("Panel".into());
+        review.options[1].question = Some("Panel".into());
+        assert!(!asks_several(&review), "one question name is no tray");
+        review.options[1].question = Some("Labels".into());
+        assert!(asks_several(&review));
+        let mut draft = review.draft.clone();
+        assert_eq!(
+            tray_line(&review, &draft),
+            "(Picks in the review \"Email watcher\": Panel: not yet, Labels: not yet)"
+        );
+        draft.picked_ids = vec!["A".into()];
+        draft.later = vec!["Labels".into()];
+        assert_eq!(
+            tray_line(&review, &draft),
+            "(Picks in the review \"Email watcher\": Panel: A, Labels: later)"
+        );
     }
 
     #[test]

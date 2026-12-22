@@ -6,7 +6,9 @@ import com.mikerosoft.threadbear.kit.Answers
 import com.mikerosoft.threadbear.kit.ApprovalOption
 import com.mikerosoft.threadbear.kit.AskAnswer
 import com.mikerosoft.threadbear.kit.BackendApi
+import com.mikerosoft.threadbear.kit.CarryOnRow
 import com.mikerosoft.threadbear.kit.PendingApproval
+import com.mikerosoft.threadbear.kit.PendingCommand
 import com.mikerosoft.threadbear.kit.PhoneBackend
 import com.mikerosoft.threadbear.kit.PhoneThread
 import com.mikerosoft.threadbear.kit.Question
@@ -29,6 +31,7 @@ import com.mikerosoft.threadbear.kit.WaitingSends
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -326,11 +329,68 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         send(AskAnswer.message(asks, picks, extra), answers, cardBack = back, onFailed = { back(); onFailed(extra) })
     }
 
-    fun sendFollowUps(followUps: List<String>, lastSeq: Int?) {
-        if (followUps.isEmpty()) return
+    /** The ticked follow-ups, then a question about the ones asked about, as the Mac's one message. */
+    fun sendFollowUps(followUps: List<String>, explain: List<String>, lastSeq: Int?) {
+        if (followUps.isEmpty() && explain.isEmpty()) return
         answeredDone.value = lastSeq
         val back = { answeredDone.compareAndSet(lastSeq, null); Unit }
-        send(AskAnswer.followUpMessage(followUps), cardBack = back, onFailed = { back() })
+        send(AskAnswer.followUpMessage(followUps, explain = explain), cardBack = back, onFailed = { back() })
+    }
+
+    /**
+     * The done card rows being started in new threads from here: a spinner,
+     * no more taps, while the command is locked (on its way, as every
+     * control's); one that's timed out stops spinning and isn't offered again.
+     */
+    val carryingOn: StateFlow<Set<CarryOnRow>> = model.commands.entries.map { pending ->
+        pending.mapNotNullTo(HashSet()) { (key, entry) ->
+            (key as? CommandKey.CarryOn)?.takeIf { it.threadId == threadId && entry.state.locked }?.row
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
+    /** A follow-up started in a new thread: that thread's id, if the runner named it, for the snackbar's Open. */
+    val carriedOn = MutableSharedFlow<String?>(extraBufferCapacity = 4)
+
+    /**
+     * The done card rows started from here, with the new thread each went
+     * to if the runner named it (CarryOnOffer): its menu opens that thread
+     * rather than starting another. Only the card that's up keeps them.
+     */
+    val carried = MutableStateFlow<Map<CarryOnRow, String?>>(emptyMap())
+
+    /** A new done card is up: the rows started from the old ones go. */
+    fun keepCarriedFor(card: Int?) = carried.update { rows -> rows.filterKeys { it.card == card } }
+
+    /**
+     * Starts a done card row in a new thread of its own (API 166), staying
+     * here: the row's own words, which the runner checks are still on the
+     * card. False if one for that row is already on its way. [failed] hears
+     * a start that failed (not one that timed out, which may well have
+     * gone), to put the row's picks back.
+     */
+    fun carryOn(row: CarryOnRow, failed: () -> Unit): Boolean {
+        val b = model.backend.value ?: return false
+        // Let go once done: the snackbar says so, and the row's menu opens the new thread.
+        return model.commands.start(CommandKey.CarryOn(threadId, row), row.text, settleMs = 0, send = { b.carryOn(threadId, row.index, row.text) }) { state ->
+            when (state) {
+                is PendingCommand.Done -> {
+                    val made = state.result?.threadId?.takeIf { it.isNotEmpty() }
+                    carried.update { it + (row to made) }
+                    carriedOn.tryEmit(made)
+                }
+                is PendingCommand.Failed -> {
+                    carried.update { it - row }
+                    failed()
+                    model.said(state, "The runner couldn't start that thread.")
+                }
+                // The backend has it: it may yet start, so it isn't offered again.
+                is PendingCommand.TimedOut -> {
+                    if (state.id != null) carried.update { if (row in it) it else it + (row to null) }
+                    model.said(state, "The runner couldn't start that thread.")
+                }
+                else -> Unit
+            }
+        }
     }
 
     /**

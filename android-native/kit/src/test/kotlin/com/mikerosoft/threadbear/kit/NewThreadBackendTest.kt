@@ -22,6 +22,18 @@ class NewThreadBackendTest {
         assertEquals("\"mac-mini\"", args["runnerId"].toString())
     }
 
+    /** A done card's follow-up in a new thread (API 166): the thread, the row and its words, nothing else. */
+    @Test fun carryOnSendsTheRowItStarts() = runTest {
+        val t = FakeTransport()
+        assertEquals("cmd1", PhoneBackend(t, "tok").carryOn("t1", 2, "Draft the Slack message"))
+        val (name, args) = t.calls.last()
+        assertEquals("phone:carryOn", name)
+        assertEquals(setOf("token", "threadId", "index", "text"), args.keys)
+        assertEquals("\"t1\"", args["threadId"].toString())
+        assertEquals("2", args["index"].toString())
+        assertEquals("\"Draft the Slack message\"", args["text"].toString())
+    }
+
     @Test fun accountsAreLive() = runTest {
         val t = FakeTransport()
         t.subscriptions = { _, _ -> listOf("""[{"id":"claude-1","runnerId":"laptop","provider":"claude","title":"me","models":[{"id":"opus","title":"Opus"}]}]""") }

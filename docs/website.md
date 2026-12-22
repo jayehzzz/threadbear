@@ -81,6 +81,40 @@ Built 28 Oct 2026 (thread 66935d23).
   to Backlog with optional projects and tags, or select a row for its
   history and comments. These go directly to Convex even if the runner
   is asleep. Saving or commenting leaves threads alone.
+- With the Mac's saved views synced (`userPrefs.taskViews`), the filter
+  menu lists All tasks, the views, **＋ New view**, then the projects. A
+  picked view gets the Mac's compact top (`web/src/view-top.tsx`): its
+  name as the title (click to rename; Return saves, Escape cancels), a ⋯
+  menu (Rename, Duplicate, Delete), its counts and the Mac's named Sort,
+  Group and Show tools, then its conditions as chips, edited as on the Mac
+  (docs/protocol/task-workspace.md, "Saved views (desktop)", editing by hand): the op ▾ for the
+  field's ops (is, is not, contains, is empty...), the values for a menu
+  to tick several (with Or…, And… on an "or" line, for another condition
+  beside it as a group), × to take one away, ＋ for a field (a dashed chip
+  saved once a value is ticked) or a Group, the first and ▾ / or ▾ between
+  chips to switch the line, **Edit** to say what to change, and **Undo**
+  (one level) for the last change. Dashed chips and unfinished groups
+  live only on the page. Every change goes
+  up at once as the whole list through `phone:setUserPrefs`, rolled back
+  with a note if it's refused; a list from the Mac replaces what's shown
+  and clears Undo. The moves are `web/src/task-view-edit.ts` (tested):
+  they work on the list as it came, so a view, clause or field the
+  website can't read is saved back exactly as it was. Edit and New view
+  open the Mac's dialog (`web/src/view-dialog.tsx`); the sentence goes to
+  the runner Tasks shows as a `parseView` command (`web/src/view-parse.ts`,
+  `phone:parseView`, answered on `phone:command`'s `result`), offered only
+  when that runner's row says `parseView` and it's online, and waited on
+  for at most a minute. Without it, chips, rename, delete, Undo and Pick
+  filters by hand still work. Reordering views stays on the Mac, and the
+  website writes no list while the Mac hasn't synced one.
+- `web/tasks-fixture.html` shows the Tasks page on sample tasks with no
+  backend (`npm run web:dev`, then `/tasks-fixture.html`): `?dark=1`,
+  `?views=1` for saved views with a pretend save and a pretend Mac that
+  reads a few sentences (the dialog's examples, and "not in the backlog by
+  friday" for the amber line), `?reading=offline` or `old` for one that
+  can't, `?savefail=1` for a refused save. What it would have saved is in
+  `window.__viewsSaved`. Pictures come from it in headless Chrome
+  (`taskpolicy -c utility`), driven through the DOM, never the real pointer.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
   from `runner.status`'s `sync.site` (configured in runner.json), falling
   back to `sync.url` (`.convex.cloud` → `.convex.site`), so

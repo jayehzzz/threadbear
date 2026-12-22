@@ -105,6 +105,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'turn.asks': { what: 'Needs-you card', ios: 'yes', android: 'yes', web: 'yes', sign: { android: 'asksSeq' } },
   'turn.carriedAsks': { what: 'A card kept open across a background wake, in a transcript from before project coordinators were removed', ios: CURRENT_ASK_CARD, android: CURRENT_ASK_CARD, web: CURRENT_ASK_CARD },
   'turn.next': { what: "Done card's follow-ups", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'nextPicks', android: 'sendFollowUps', web: 'followUpMessage' } },
+  'turn.nextNotes': { what: "Why each done-card follow-up is suggested, the line under its row", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'nextNotes', android: 'nextNotes', web: 'nextNotes' } },
   'turn.nextPick': { what: "Done card's pick-one follow-up mode", ios: 'yes', android: 'yes', web: 'yes' },
   'turn.nextSuggested': { what: "Done card's recommended follow-up", ios: 'yes', android: 'yes', web: 'yes' },
   'turn.review': { what: "Another lab's review ledger", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'LabReviewText', android: 'LabReviewText', web: 'LabReviewLedger' } },

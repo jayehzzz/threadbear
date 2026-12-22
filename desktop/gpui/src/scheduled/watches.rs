@@ -9,6 +9,10 @@ use threadbear_core::inbox::{parse_ms, EventSource, EventWatch};
 
 fn watch_event(source: &EventSource, person: Option<&str>) -> String {
     match source.kind.as_str() {
+        "chat" => person.map_or_else(
+            || "A message arrives".to_owned(),
+            |name| format!("{name} sends a message"),
+        ),
         "slack" if source.direct_message => person.map_or_else(
             || "A message arrives".to_owned(),
             |name| format!("{name} sends a message"),
@@ -33,7 +37,7 @@ pub(crate) fn render_watch_sources(watch: &EventWatch, p: &Palette, cx: &App) ->
     let sources: Vec<_> = watch
         .sources
         .iter()
-        .filter(|s| seen.insert(s.name()))
+        .filter(|s| seen.insert(s.service()))
         .collect();
     let label = if sources.len() > 2 {
         format!("{} sources", sources.len())
@@ -53,7 +57,9 @@ pub(crate) fn render_watch_sources(watch: &EventWatch, p: &Palette, cx: &App) ->
                 .gap(px(3.))
                 .items_center()
                 .child(source_mark(source, 12., cx))
-                .when(label.is_empty(), |row| row.child(source.name()))
+                .when(label.is_empty(), |row| {
+                    row.child(source.service().to_owned())
+                })
         }))
         .when(!label.is_empty(), |row| {
             row.child(div().min_w_0().truncate().child(label))

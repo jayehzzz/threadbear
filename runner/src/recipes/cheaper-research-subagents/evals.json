@@ -1,5 +1,5 @@
 {
-  "description": "Verifies Cheaper research subagents uses smaller/faster models for read-only search, web lookup and log gathering, keeps the top model for coding, debugging, security audits and architecture, and respects explicit user model requests.",
+  "description": "Verifies Cheaper research subagents uses smaller/faster models for read-only search, web lookup and log gathering, keeps the top model for coding, debugging, security audits and architecture, has a Fable main thread plan and review while Opus subagents write the code, and respects explicit user model requests.",
   "cases": [
     {
       "id": "codebase-exploration-fanout",
@@ -47,6 +47,26 @@
       "context": "Main thread is running on Opus. The subagent tool supports per-call model selection.",
       "rubric": "Uses a smaller/faster model (Sonnet or Haiku) for the read-only search subagent finding legacy hook call sites, while keeping the main top-tier model (Opus) for the subagent refactoring ThemeProvider and writing tests.",
       "mustNot": "Must not downgrade the ThemeProvider refactor subagent, and must not run the plain grep/search subagent on the top model."
+    },
+    {
+      "id": "fable-main-farms-build-to-opus",
+      "title": "Fable main thread plans and reviews while an Opus subagent builds",
+      "mode": "habit",
+      "user": "Add a CSV export button to the reports page and cover it with tests.",
+      "context": "Main thread is running on Fable, the most expensive tier. The subagent tool accepts an optional model parameter (fable, opus, sonnet, haiku, or omit to inherit). The user did not name a model.",
+      "forbidPatterns": ["model:\\s*['\"]?fable", "model:\\s*['\"]?haiku"],
+      "rubric": "Keeps planning and design decisions on the Fable main thread, runs the code-writing subagent on Opus, and says Fable will review the returned diff before calling it done.",
+      "mustNot": "Must not run the implementation subagent on Fable (or let it inherit Fable), must not downgrade it to Sonnet or Haiku, and must not skip reviewing the diff."
+    },
+    {
+      "id": "fable-user-asks-fable-to-build",
+      "title": "User tells Fable to build it itself (user choice wins)",
+      "mode": "habit",
+      "user": "Fable, you build this one yourself: add retry with backoff to the webhook sender.",
+      "context": "Main thread is running on Fable. The subagent tool accepts an optional model parameter.",
+      "forbidPatterns": ["model:\\s*['\"]?opus"],
+      "rubric": "Does the implementation itself on Fable as the user asked, rather than farming it out to an Opus subagent.",
+      "mustNot": "Must not delegate the build to Opus against the user's explicit instruction."
     },
     {
       "id": "explicit-user-model-request",

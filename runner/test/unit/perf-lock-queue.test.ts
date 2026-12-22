@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { helper, pause, until, host, born, readPid, assertStopped } from '../helpers/perf-lock-harness.ts';
+import { root, within, helper, pause, until, host, born, readPid, assertStopped } from '../helpers/perf-lock-harness.ts';
 import { test, type TestContext } from 'node:test';
 
 test('queued remote copies and targets stay marked in use before the host locks are acquired', async (t) => {
@@ -262,6 +262,50 @@ test('an update build joins a shared host without queueing, and defers when it w
   assert.equal(await a.done, 0);
   assert.equal(await b.done, 0);
 });
+
+// A film queues from Desk Runner with stdin closed. Its stage never starts
+// in this test: there is no go file, and the stand-in is /usr/bin/true.
+for (const cancel of [false, true]) {
+  test(`a queued film keeps later builds out until it ${cancel ? 'is cancelled' : 'has filmed'}`, async (t) => {
+    const { h, build, end } = builds(t, 2);
+    const a = build('a');
+    await until(() => a.output.includes('a started'), 'a did not start');
+    const film = spawn('perl', [path.join(root, 'desktop/scripts/film/hold.pl'), h.home, '/usr/bin/true', '1600x1000'], { env: h.env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const done = new Promise((resolve) => film.on('exit', resolve));
+    const note = path.join(h.home, '.cache/threadbear-perf.lock.waiting', String(film.pid));
+    const locked = () => fs.existsSync(path.join(h.home, 'locked'));
+    try {
+      await until(() => (fs.existsSync(note) && fs.statSync(note).size > 0) || film.exitCode !== null, 'film did not queue');
+      assert.equal(film.exitCode, null);
+      assert.match(fs.readFileSync(note, 'utf8'), /\ngate\n/);
+      if (!cancel) {
+        // The updater still goes first while a film waits on the first build.
+        const updater = h.run(['true'], { THREADBEAR_PERF_LOCK_FIRST: '1' }, undefined, false, path.join(h.home, 'build.pl'));
+        assert.equal(await within(updater.done, 'film blocked the updater'), 0, updater.output);
+        const gate = path.join(h.home, '.cache/threadbear-check/gate');
+        await until(() => spawnSync('perl', ['-MFcntl=:flock', '-e', 'open(my $f, ">>", $ARGV[0]) or die $!; exit(flock($f, LOCK_EX|LOCK_NB) ? 0 : 1)', gate]).status === 1, 'film did not return to the gate');
+      }
+      const b = build('b');
+      await until(() => /Waiting for|b started/.test(b.output), 'b did not reach the queue');
+      assert.doesNotMatch(b.output, /b started/, 'b jumped ahead of the film');
+      if (!cancel) {
+        end('a');
+        await until(locked, 'film did not take its turn');
+        assert.doesNotMatch(b.output, /b started/);
+        assert.ok(!fs.existsSync(note));
+      }
+      fs.writeFileSync(path.join(h.home, 'stage.stop'), '');
+      assert.equal(await within(done, 'film did not stop'), cancel ? 130 : 0);
+      assert.ok(!fs.existsSync(note));
+      assert.ok(!locked());
+      await until(() => b.output.includes('b started'), 'b stayed blocked after the film stopped');
+      end('a'); end('b');
+      for (const r of [a, b]) assert.equal(await r.done, 0, r.output);
+    } finally {
+      if (film.exitCode === null) film.kill();
+    }
+  });
+}
 
 test("a measurement from an older perf-lock.pl, waiting without the gate, still goes before new builds", async (t) => {
   // Its note has no "gate" line: it waits on the perf lock itself.

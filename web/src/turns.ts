@@ -57,6 +57,16 @@ export function isNote(m: TurnMessage): boolean {
   return m.role === 'note';
 }
 
+// Which message a Done card belongs to, for what's ticked, asked about or
+// saved on it: the last that isn't a note. A note lands after the card
+// without making a new one (Start it in a new thread's "started" note, a
+// schedule's), so it mustn't clear the card's ticks. As the iPhone's
+// Turns.doneCardSeq.
+export function doneCardSeq(messages: readonly Pick<TurnMessage, 'seq' | 'role'>[]): number | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) if (messages[i]!.role !== 'note') return messages[i]!.seq;
+  return undefined;
+}
+
 // Whether a runner's message is a code-review delivery (structured,
 // unstructured, or a review/panel put away before finishing), matching
 // desktop/core's ReviewNote::is_review_message.

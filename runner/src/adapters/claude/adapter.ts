@@ -170,8 +170,8 @@ export type ClaudeAdapterDeps = {
   // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
   // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
   claudeMainDir?: string;
-  // The memory vault is the one memory store (experiments/memoryVault.md, "One
-  // store"): true once Claude's memory folders are reconciled into it, read
+  // The memory vault is the one memory store (docs/protocol/settings.md, "Memory vault",
+  // "One store"): true once Claude's memory folders are reconciled into it, read
   // as each session starts, which then runs with Claude Code's own
   // auto-memory off so the vault's remember tool is the one way to save.
   autoMemoryOff?: () => boolean;

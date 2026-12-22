@@ -301,6 +301,13 @@ public enum Turns {
     /// An agent that writes its reply and then calls end_turn ends on that
     /// tool's row, and the done card went by the very last row, so it never
     /// showed there while the Mac and the website did (the parity run, 9 Nov).
+    /// The row the done card belongs to: the last but a runner's note, so a
+    /// note arriving under the card (Start it in a new thread's "Started a
+    /// new thread from a follow-up") keeps what's ticked on it.
+    public static func doneCardSeq(_ messages: [PhoneMessage]) -> Int? {
+        messages.last { $0.role != .note }?.seq
+    }
+
     public static func lastShown(_ messages: [PhoneMessage]) -> PhoneMessage? {
         // Nor a login's note: it's the runner's line, after the reply.
         messages.last { $0.role != .note && ($0.role != .tool || isStep($0)) }
@@ -462,10 +469,17 @@ public struct AskAnswer: Codable, Sendable, Hashable {
     }
 
     /// The message for follow-ups ticked on the done card, as the Mac
-    /// sends it (Decisions.followUpMessage): the one on its own, or
-    /// several as a list, then anything else he wrote.
-    public static func followUpMessage(_ followUps: [String], extra: String = "") -> String {
+    /// sends it (desktop/core/src/composer.rs follow_up_message): the one on
+    /// its own, or several as a list; then the rows he asked about with Ask
+    /// what this means, as a question; then anything else he wrote.
+    public static func followUpMessage(_ followUps: [String], explain: [String] = [], extra: String = "") -> String {
         var body = followUps.count == 1 ? followUps[0] : followUps.map { "- \($0)" }.joined(separator: "\n")
+        if !explain.isEmpty {
+            let question = explain.count == 1
+                ? "What do you mean by \"\(explain[0])\"? Please explain."
+                : "What do you mean by these? Please explain.\n" + explain.map { "- \($0)" }.joined(separator: "\n")
+            body += (body.isEmpty ? "" : "\n\n") + question
+        }
         let more = extra.trimmingCharacters(in: .whitespacesAndNewlines)
         if !more.isEmpty { body += (body.isEmpty ? "" : "\n\n") + more }
         return body
@@ -505,5 +519,37 @@ extension ThreadItem {
         case .worked: nil
         case let .gap(g): g.seq
         }
+    }
+}
+
+/// A done card row going off in a new thread (Start it in a new thread):
+/// off the next message, ticked or asked about, from the moment it's sent,
+/// so two agents never both do it; back on only if the start fails. The
+/// other rows stay as they are.
+public struct CarryOnTaken: Equatable, Sendable {
+    public let index: Int
+    public let ticked: Bool
+    public let explained: Bool
+
+    /// Takes the row off: what it had, for `restore`.
+    public static func take(_ index: Int, picked: inout Set<Int>, explained: inout Set<Int>) -> CarryOnTaken {
+        let taken = CarryOnTaken(index: index, ticked: picked.contains(index), explained: explained.contains(index))
+        picked.remove(index)
+        explained.remove(index)
+        return taken
+    }
+
+    /// Whether a start's card is older than one of `cards` (each a reply's
+    /// seq, Turns.doneCardSeq): what it made is no longer worth keeping,
+    /// and must never replace a newer card's.
+    public static func isLate(_ card: Int?, after cards: [Int?]) -> Bool {
+        cards.contains { ($0 ?? .min) > (card ?? .min) }
+    }
+
+    /// The start failed: the row back as it was. On a pick-one card a row
+    /// picked meanwhile keeps it, as only one can be.
+    public func restore(picked: inout Set<Int>, explained: inout Set<Int>, pickOne: Bool) {
+        if ticked, !(pickOne && !picked.isEmpty) { picked.insert(index) }
+        if self.explained { explained.insert(index) }
     }
 }

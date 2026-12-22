@@ -26,9 +26,20 @@ impl EventSource {
         match self.kind.as_str() {
             "slack" => "Slack",
             "email" => "Email",
+            "chat" => "Chat",
             "github" => "GitHub",
             "thread" => "Threadbear",
             _ => "Event",
+        }
+    }
+
+    /// What a person sees the source called: a chat's own app (Messenger),
+    /// every other kind its service.
+    pub fn service(&self) -> &str {
+        if self.kind == "chat" {
+            &self.label
+        } else {
+            self.name()
         }
     }
 
@@ -36,6 +47,7 @@ impl EventSource {
         match self.kind.as_str() {
             "slack" => "number",
             "email" => "envelope",
+            "chat" => "bubble.left",
             "github" => "arrow.triangle.branch",
             "thread" => "bubble.left.and.bubble.right",
             _ => "eye",
@@ -77,12 +89,12 @@ impl EventWatch {
     }
 
     /// Keep original indices even when the inline sentence groups a person's
-    /// Slack and email together. A click must edit the sources it named.
+    /// Slack, chat and email together. A click must edit the sources it named.
     pub fn reply_indices(&self) -> Vec<usize> {
         self.sources
             .iter()
             .enumerate()
-            .filter(|(_, source)| matches!(source.kind.as_str(), "email" | "slack"))
+            .filter(|(_, source)| matches!(source.kind.as_str(), "email" | "slack" | "chat"))
             .map(|(index, _)| index)
             .collect()
     }
@@ -2296,6 +2308,22 @@ mod event_watch_tests {
         assert_eq!(watch.message_noun(), "message");
         watch.sources.remove(0);
         assert_eq!(watch.message_noun(), "reply");
+    }
+
+    #[test]
+    fn chat_source_waits_for_the_persons_message() {
+        let watch: EventWatch = serde_json::from_value(json!({
+            "id":"w","title":"Chris on Messenger","until":"later","person":"Chris",
+            "sources":[{"kind":"github","label":"Build"},
+                       {"kind":"chat","label":"Messenger","directMessage":true}]
+        }))
+        .unwrap();
+        assert_eq!(watch.reply_indices(), [1]);
+        assert_eq!(watch.message_noun(), "message");
+        assert_eq!(watch.sources[1].name(), "Chat");
+        assert_eq!(watch.sources[1].service(), "Messenger");
+        assert_eq!(watch.sources[0].service(), "GitHub");
+        assert_eq!(watch.sources[1].symbol(), "bubble.left");
     }
 
     #[test]

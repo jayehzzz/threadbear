@@ -776,5 +776,68 @@
 //    a `name` (1 to 40 characters), at most 16 KB each and 256 KB in all,
 //    everything else in a view kept as it came. An older backend's validator
 //    refuses the field, so a runner sends it only to 158 or later.
-// 159: private snapshots explicitly shared from desktop file previews.
-export const API_VERSION = 159;
+// 159: phone:parseView({ token, runnerId, text, current? }), the website's
+//    saved view in words: a `parseView` command for no thread, answered
+//    with the runner's tasks.parseView reply as phone:command's `result`
+//    ({ view?, unused, reason?, changed? }). text 1 to 500 characters,
+//    current an object of at most 16 KB as JSON. A heartbeat's
+//    `parseView: true` (with taskWorkspace only) says the runner answers
+//    it, and phone:runners passes it on; phone:parseView refuses a runner
+//    without it (badArgs), so nothing waits on a runner from before. A
+//    runner sends the flag only to 159 or later, whose validator takes it.
+// 160: sync:projectTasksSince { key, runnerId, since? } answers { tasks,
+//    newest?, more? }: without `since` every task, as sync:projectTasks;
+//    with it only those written at or after `since`, oldest first. Each
+//    projectTasks row keeps Convex's time of its last write (`changedMs`,
+//    never sent out). A runner follows it from 60 s before `newest`,
+//    so a change re-reads only what changed rather than the whole list
+//    (docs/protocol/projects.md, "Tasks"). A runner asks only a backend of
+//    160 or later and keeps sync:projectTasks for older ones.
+// 161: the runner's heartbeat can carry `agentFinished` ([{ taskId,
+//    threadId }], at most 100): the open tasks of the user's an agent says it
+//    finished, waiting on a tick on that thread's Done card or shelved after
+//    an archive (docs/protocol/task-workspace.md, "Closing on the done
+//    card"). Convex keeps it on the runners row only with Tasks on and
+//    phone:runners returns it, so the phone's and website's Tasks say "Agent
+//    finished" on those rows. phone:update's taskClosing takes `settle: true`
+//    (with on false): the user says it isn't finished, and the runner drops
+//    the note. A runner sends the field, and an app sends settle, only to a
+//    backend of 161 or later; an older runner sends neither and an older app
+//    ignores the field.
+// 162: sync:appendBodies takes `unknownJob` on a withheld body: a read of a
+//    background job whose start its runner never saw (a restart reads again
+//    only from its head). A full body with its answer at that seq stays over
+//    it; the mark isn't stored. A runner sends it only to 162 or later.
+// 163: thread rows can carry `nextNotes`, parallel to `next`: why the agent
+//    suggests each follow-up, drawn as a muted line under its row ("" for a
+//    row with none). A runner sends it only to a backend of 163 or later; an
+//    older app ignores it and ticking a row still sends only its text.
+// 164: the runner's heartbeat can carry `taskBadges` ([{ color: "red" |
+//    "amber" | "blue", count, view }]): a pill for each saved view holding a
+//    badge colour, the open tasks it matches, and the view's name
+//    (docs/protocol/task-workspace.md, "The Tasks badge"). Kept on the
+//    runners row only with Tasks on, at most one per colour, whole counts
+//    of 1 to 1,000,000, names cut to 40 characters, and returned by
+//    phone:runners beside `taskBadge`, which runners still send for older
+//    apps. [] is kept: the views hold no badge that counts anything, so the
+//    apps show no pill rather than taskBadge. A runner sends it only to a
+//    backend of 164 or later; an app without it shows taskBadge.
+// 165: a note row's `noteCard` can carry `full`, what its box says when it
+//    isn't the note's whole text (the "Out of Claude" note a usage limit's
+//    switch leaves: its sentence alone, its other lines being the pill and
+//    the facts), and the kind `model`, drawn with a cpu, which a backend
+//    from before keeps as "other". A runner sends `full` only to 165 or
+//    later; an app given a card without it shows the whole note.
+// 166: phone:carryOn({ token, threadId, index, text }), the done card's
+//    "Start it in a new thread" on one follow-up row: a `create` command on
+//    the thread's own runner, naming the thread, with `text: ""` and
+//    `carryOn: { threadId, index, text }`; relay:queueCommand's `create`
+//    takes the same from the main Mac. That runner starts it through its
+//    threads.carryOn, which checks the row and picks the folder, login and
+//    the rest from the source thread. The command's resultThreadId is the
+//    new thread. A runner from before 166 refuses it ("nothing to send")
+//    rather than starting a plain thread, as the row's text is only in
+//    `carryOn`. The apps show the menu item only from 166
+//    (CARRY_ON_API_VERSION in each app; runner/src/protocol.ts).
+// 167: private snapshots explicitly shared from desktop file previews.
+export const API_VERSION = 167;

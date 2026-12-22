@@ -1,7 +1,7 @@
 // node --test web/src/project-tasks.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { canAddTasks, canSaveFollowUps, cleanTitle, followUpTitle, grouped, isPending, nextState, ownerLabel, statusOf, threadLive, withAdding, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
+import { canAddTasks, canCarryOn, giveBackRow, mayCarryOnFrom, takeRow, canSaveFollowUps, cleanTitle, followUpDetails, followUpMessage, followUpNotes, followUpTitle, grouped, isPending, nextState, ownerLabel, statusOf, threadLive, withAdding, withTicks, type ProjectTask, type ThreadLive } from './project-tasks.ts';
 import type { ThreadRow } from './sections.ts';
 
 let n = 0;
@@ -156,8 +156,85 @@ test('Save as task fills the title from a follow-up: link words, cut at a word t
   assert.equal(followUpTitle('Ship it.'), 'Ship it');
 });
 
+test('each follow-up row gets its own why, missing ones empty and extras dropped', () => {
+  assert.deepEqual(followUpNotes(3, ['Checks the fix on a phone', '', 'Last step']), ['Checks the fix on a phone', '', 'Last step']);
+  assert.deepEqual(followUpNotes(3, undefined), ['', '', '']);
+  assert.deepEqual(followUpNotes(3, ['Only the first']), ['Only the first', '', '']);
+  assert.deepEqual(followUpNotes(2, ['a', 'b', 'c']), ['a', 'b']);
+  assert.deepEqual(followUpNotes(2, [42, '  spaced  ']), ['', 'spaced']);
+  assert.deepEqual(followUpNotes(0, ['a']), []);
+});
+
+test('Save as task details: the why when the title holds the row, the row then the why when it was cut', () => {
+  // The title holds it all (a closing full stop aside): details are the why.
+  assert.equal(followUpDetails('Review [PR #59](https://github.com/o/r/pull/59).', 'It fixes the [crash](thread:abc) you hit'), 'It fixes the crash you hit');
+  // The title was cut: the whole row, a blank line, then the why.
+  const long = 'Install the latest Threadbear iPhone build on my phone, then check the Done card, the Tasks sheet and the new Save as task button';
+  assert.equal(followUpDetails(long, 'The fix only shows on a real phone'), `${long}\n\nThe fix only shows on a real phone`);
+  // No why: the whole row, as before.
+  assert.equal(followUpDetails('Rename the helper file', '  '), 'Rename the helper file');
+  assert.equal(followUpDetails(long), long);
+});
+
 test('Save as task needs a backend with createTask details and threadId (API 147)', () => {
   assert.equal(canSaveFollowUps(undefined), false);
   assert.equal(canSaveFollowUps(146), false);
   assert.equal(canSaveFollowUps(147), true);
+});
+
+test('Start it in a new thread needs a backend with phone:carryOn (API 166)', () => {
+  assert.equal(canCarryOn(undefined), false);
+  assert.equal(canCarryOn(165), false);
+  assert.equal(canCarryOn(166), true);
+});
+
+// The same message the Mac sends (desktop/core composer.rs follow_up_messages).
+test('a Done card sends ticked rows, then the ones to explain as a question, then what was typed', () => {
+  assert.equal(followUpMessage(['Fix the logo'], [], ''), 'Fix the logo');
+  assert.equal(followUpMessage(['A', 'B'], ['C'], 'and hurry'), '- A\n- B\n\nWhat do you mean by "C"? Please explain.\n\nand hurry');
+  assert.equal(followUpMessage([], ['C'], ''), 'What do you mean by "C"? Please explain.');
+  assert.equal(followUpMessage([], ['A', 'B'], '  thanks  '), 'What do you mean by these? Please explain.\n- A\n- B\n\nthanks');
+  assert.equal(followUpMessage(['A'], [], 'now'), 'A\n\nnow');
+  assert.equal(followUpMessage([], [], 'just this'), 'just this');
+});
+
+test("Start it in a new thread is hidden for a box on a virtual runner, and until the runners load", () => {
+  const runners = [{ runnerId: 'mac' }, { runnerId: 'box1', box: true }, { runnerId: 'old', box: false }];
+  assert.equal(mayCarryOnFrom(runners, 'mac'), true);
+  assert.equal(mayCarryOnFrom(runners, 'old'), true);
+  assert.equal(mayCarryOnFrom(runners, 'box1'), false);
+  // A runner not listed isn't known to be a box.
+  assert.equal(mayCarryOnFrom(runners, 'gone'), true);
+  assert.equal(mayCarryOnFrom(undefined, 'mac'), false);
+  assert.equal(mayCarryOnFrom(runners, undefined), false);
+});
+
+test('a row being started comes off its card\'s ticks and asks at once, the others stay', () => {
+  const ticked = { seq: 7, set: new Set([0, 2]) };
+  const explained = { seq: 7, set: new Set([1]) };
+  const r = takeRow(ticked, explained, 7, 2);
+  assert.deepEqual([...r.ticked.set], [0]);
+  assert.equal(r.explained, explained);
+  assert.deepEqual(r.taken, { card: 7, index: 2, ticked: true, explained: false });
+  assert.deepEqual([...ticked.set], [0, 2]);
+  // Marks from another card aren't this card's: left alone, nothing taken.
+  const old = takeRow({ seq: 5, set: new Set([2]) }, { seq: 5, set: new Set([2]) }, 7, 2);
+  assert.deepEqual(old.taken, { card: 7, index: 2, ticked: false, explained: false });
+  assert.deepEqual([...old.ticked.set], [2]);
+});
+
+test('a failed start gives back only what it took, only on its card and row', () => {
+  const taken = { card: 7, index: 2, ticked: true, explained: false };
+  assert.deepEqual([...giveBackRow({ seq: 7, set: new Set([0]) }, true, taken, 7, false).set], [0, 2]);
+  // Not taken: nothing to give back.
+  const marks = { seq: 7, set: new Set([0]) };
+  assert.equal(giveBackRow(marks, false, taken, 7, false), marks);
+  // The card has moved on: nothing changes.
+  assert.equal(giveBackRow(marks, true, taken, 9, false), marks);
+  // The marks were cleared by a send meanwhile: back on this card.
+  assert.deepEqual(giveBackRow({ set: new Set() }, true, taken, 7, false), { seq: 7, set: new Set([2]) });
+  // Pick one: not over a pick made since, but into an empty card.
+  const picked = { seq: 7, set: new Set([1]) };
+  assert.equal(giveBackRow(picked, true, taken, 7, true), picked);
+  assert.deepEqual([...giveBackRow({ seq: 7, set: new Set() }, true, taken, 7, true).set], [2]);
 });

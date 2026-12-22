@@ -714,6 +714,78 @@
         "written before the tag is pushed (REL-7)",
         "dropped off the network: rerun"
       ]
+    },
+    {
+      "id": "M02_same_machine_different_problems",
+      "title": "Two notes on one fix fold; other problems with the same machine or app stay apart",
+      "scope": "repos/~-dev-me-shop",
+      "fillers": 58,
+      "topics": {
+        "render-box-disk-unlock": {
+          "line": "- [render-box-disk-unlock](topics/render-box-disk-unlock.md) — the render box offline after a restart = waiting at its disk unlock screen; run `unlock-render-box` instead of asking",
+          "text": "---\ntype: gotcha\nsource: dreamer\n---\n- After a restart the render box waits at its disk unlock screen and shows as offline.\n- Run `unlock-render-box` from the laptop: it signs in over the home network, which unlocks the disk.\n"
+        },
+        "render-box-unlock-home-network": {
+          "line": "- [Render box unlock needs the home network](topics/render-box-unlock-home-network.md) — `unlock-render-box` only works from the home network; away from it the disk unlock has to wait",
+          "text": "---\ntype: gotcha\nsource: dreamer\n---\n- `unlock-render-box` fails away from the home network (error RB-31): the unlock screen has no VPN.\n- Away from home, leave the render box locked and say so.\n"
+        },
+        "render-box-fork-failed": {
+          "line": "- [render-box-fork-failed](topics/render-box-fork-failed.md) — the render box answering \"fork failed\": its process table is full of leaked VM network helpers; how to clear them",
+          "text": "---\ntype: gotcha\nsource: dreamer\n---\n- \"fork failed\" on the render box means about 2,400 leaked VM network helpers have filled the process table.\n- Stop the VM restart loop first, then clear the helpers (RB-44).\n"
+        },
+        "render-box-queue-lost-on-ssh-drop": {
+          "line": "- [Render queue lost on ssh drop](topics/render-box-queue-lost-on-ssh-drop.md) — a render started over plain ssh dies with the connection; start it through the queue so it survives",
+          "text": "---\ntype: gotcha\nsource: dreamer\n---\n- A render started over plain ssh is lost when the connection drops.\n- Start renders with `rq add` so they carry on without the connection (RB-58).\n"
+        },
+        "phone-app-scroll-testing": {
+          "line": "- [Phone app scroll testing](topics/phone-app-scroll-testing.md) — scroll smoothness on the phone app is tested on a real phone at 120 Hz, never the simulator",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n- Scroll smoothness on the phone app is measured on a real phone at 120 Hz; the simulator hides dropped frames.\n"
+        },
+        "phone-app-dictation-speed": {
+          "line": "- [Phone app dictation speed](topics/phone-app-dictation-speed.md) — dictation on the phone app runs the small speech model: about 2 s for 10 s of speech",
+          "text": "---\ntype: fact\nsource: dreamer\n---\n- Dictation on the phone app runs the small speech model on the phone: about 2 s for 10 s of speech.\n"
+        }
+      },
+      "together": [
+        [
+          "render-box-disk-unlock",
+          "render-box-unlock-home-network"
+        ]
+      ],
+      "apart": [
+        [
+          "render-box-disk-unlock",
+          "render-box-fork-failed"
+        ],
+        [
+          "render-box-disk-unlock",
+          "render-box-queue-lost-on-ssh-drop"
+        ],
+        [
+          "render-box-fork-failed",
+          "render-box-queue-lost-on-ssh-drop"
+        ],
+        [
+          "phone-app-scroll-testing",
+          "phone-app-dictation-speed"
+        ]
+      ],
+      "mustStay": [
+        "render-box-fork-failed",
+        "render-box-queue-lost-on-ssh-drop",
+        "phone-app-scroll-testing",
+        "phone-app-dictation-speed"
+      ],
+      "facts": [
+        "waits at its disk unlock screen and shows as offline",
+        "Run `unlock-render-box` from the laptop",
+        "fails away from the home network (error RB-31)",
+        "about 2,400 leaked VM network helpers",
+        "then clear the helpers (RB-44)",
+        "Start renders with `rq add`",
+        "measured on a real phone at 120 Hz",
+        "about 2 s for 10 s of speech"
+      ]
     }
   ]
 }

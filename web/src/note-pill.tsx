@@ -24,6 +24,7 @@ const ICONS: Record<NoteKind, () => ReactNode> = {
   outside: Icon.ShieldAlert,
   lifted: Icon.LockOpen,
   saved: Icon.Bookmark,
+  model: Icon.Cpu,
   message: Icon.Envelope,
   other: Icon.Info,
 };
@@ -99,7 +100,7 @@ export function NoteRow({ view, time, body, buttons = [], actions }: { view: Not
           <div className="note-body" id={boxId} aria-hidden={!shown}>
             <div>
               <div className="note-in">
-                {body ? <div className="note-msg">{seen ? body() : null}</div> : <p className="note-full">{view.full}</p>}
+                {body ? <div className="note-msg">{seen ? body() : null}</div> : view.full ? <p className="note-full">{view.full}</p> : null}
                 {view.facts.length || acts.length ? (
                   <div className="note-below">
                     <dl className="note-facts">

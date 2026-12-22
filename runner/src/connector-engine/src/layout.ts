@@ -19,7 +19,6 @@ export type Layout = {
   clientsDir: string;
   // upstream-tokens/<upstream>: static bearer tokens.
   upstreamTokensDir: string;
-  ntfyTopic: string;
   // HMAC key for the admin pages' CSRF tokens.
   csrfKey: string;
   // Local mode: the key behind the admin pages' sign-in cookie.
@@ -61,7 +60,6 @@ export function makeLayout(
     oauthDir: join(secrets, "oauth"),
     clientsDir: join(secrets, "clients"),
     upstreamTokensDir: join(secrets, "upstream-tokens"),
-    ntfyTopic: join(secrets, "ntfy-topic"),
     csrfKey: join(secrets, "csrf-key"),
     adminKey: join(secrets, "admin-key"),
     state,

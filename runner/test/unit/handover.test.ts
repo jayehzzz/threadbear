@@ -14,7 +14,7 @@ import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { RpcClientError } from '../../src/client.ts';
-import { ErrorCode, RpcError } from '../../src/protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError } from '../../src/protocol.ts';
 
 const MIN = 60_000;
 
@@ -1203,6 +1203,10 @@ test("the phone's commands reach a thread a draining runner still has", async ()
   // The main Mac's tool note keeps why it woke the thread (reviews, 13 Dec 2026).
   await host.send(busy.id, 'CI is red', [], { origin: 'runner', wakeReason: 'CI failed', ceiling: 'ask' });
   assert.deepEqual(sent.pop()![1], { threadId: busy.id, text: 'CI is red', origin: 'runner', wakeReason: 'CI failed', ceiling: 'ask' });
+  // A done-card follow-up started in a new thread from the phone (API 166):
+  // refused until the thread has moved, nothing sent to the draining runner.
+  await assert.rejects(host.startFollowUp!({ threadId: busy.id, index: 1, text: 'Ship it', origin: 'phone' }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+  assert.equal(sent.length, 8);
   // The primary's own threads are done here.
   await host.update({ threadId: idle.id, title: 'Renamed' });
   assert.equal(b.runner.get(idle.id).title, 'Renamed');

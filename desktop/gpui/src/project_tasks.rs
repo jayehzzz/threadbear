@@ -141,8 +141,6 @@ pub(crate) struct TasksState {
     pub(crate) on: bool,
     pub(crate) workspace: bool,
     pub(crate) page: crate::task_workspace::Workspace,
-    /// The Tasks button's right-click popover (`task_badge.rs`).
-    pub(crate) badge_popover: Option<FocusHandle>,
     // Secondary project views never duplicate the authoritative storage groups.
     pub(crate) memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
@@ -312,6 +310,7 @@ impl Threadbear {
                         );
                         if this.tasks.workspace {
                             this.make_starter_views_once(cx);
+                            this.send_unsynced_task_views(cx);
                         }
                     }
                     Err(_) => {
@@ -1225,11 +1224,7 @@ impl Threadbear {
             TaskMenuAction::SortTasks(sort) => self.choose_task_order(Some(sort), None, cx),
             TaskMenuAction::GroupTasks(group) => self.choose_task_order(None, Some(group), cx),
             TaskMenuAction::View(action) => self.run_view_action(action, window, cx),
-            TaskMenuAction::LayTasksOut(layout) => {
-                self.settings.saved.task_layout = Some(layout);
-                self.save_settings_soon(cx);
-                cx.notify();
-            }
+            TaskMenuAction::LayTasksOut(layout) => self.choose_task_layout(layout, cx),
             TaskMenuAction::ToggleShown(shown) => {
                 let saved = &mut self.settings.saved;
                 let switch = match shown {

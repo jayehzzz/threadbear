@@ -452,8 +452,8 @@ async function logins(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
 }
 
 // `tb runner memory`: which runners with a key of their own get this Mac's
-// memory (its rules and memory notes: the sharedMemory files and the memory
-// vault's), as the switch on each card in Settings > Runners sets it
+// memory (its rules and memory notes: CLAUDE.md and Claude's memory folders,
+// and the memory vault's), as the switch on each card in Settings > Runners sets it
 // (memory-access.ts; convex/sync.ts setRunnerMemoryAccess). The backend takes
 // only this Mac's word, and gives a runner the files only once it's `on`.
 // `off` also has that runner remove the copy it has, so it's how one never
@@ -474,7 +474,7 @@ async function memory(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
   if (id === ownId) return fail(`${id} is this Mac's own runner id: the memory is its own already.`);
   if ((word !== 'on' && word !== 'off') || more.length) return fail(`Say on or off: tb runner memory ${id} on.`);
   await call('mutation', 'sync:setRunnerMemoryAccess', { runnerId: id, access: word });
-  print(word === 'on' ? `Runner ${id} gets this Mac's memory now, within a minute or so of its next check (with shared memory or the memory vault on there).` : `Runner ${id} gets none of this Mac's memory now, and removes the copy it has at its next check (files changed there since stay).`);
+  print(word === 'on' ? `Runner ${id} gets this Mac's memory now, within a minute or so (this Mac puts it up at its next pass, and that runner takes it at its next check).` : `Runner ${id} gets none of this Mac's memory now, and removes the copy it has at its next check (files changed there since stay).`);
   return 0;
 }
 

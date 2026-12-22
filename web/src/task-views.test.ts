@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { ProjectTask, Status } from './project-tasks.ts';
-import { applySavedView, findSavedView, getViewChoice, getViewClock, matchesView, readTaskViews, resolveFilter, showsAgentAdded, showsClosed, type ViewClock } from './task-views.ts';
+import { applySavedView, describeBadgePills, findSavedView, getViewChoice, getViewClock, listBadgePills, matchesView, readTaskViews, resolveFilter, showsAgentAdded, showsClosed, type ViewClock } from './task-views.ts';
 import { VIEW_DEFAULT } from './task-view.ts';
 
 type Case = {
@@ -54,10 +54,14 @@ test('a list drops only the views it cannot read, and keeps what it does not kno
       filter: { all: [{ field: 'estimate', op: 'is', values: ['small'] }, { any: [{ field: 'priority', op: 'is', values: ['high'] }] }], mode: 'x' },
     },
     { id: 'v_eeeeee', name: 'E' },
+    { id: 'v_ffffff', name: 'F', filter: { all: 'x', any: [{ field: 'tag', op: 'is', values: ['a'] }] } },
+    { id: 'v_gggggg', name: 'G', filter: { all: null, any: [{ field: 'tag', op: 'is', values: ['a'] }] } },
+    { id: 'v_hhhhhh', name: 'H', filter: { all: 'x', any: [] } },
   ]);
   assert.deepEqual(
     views.map((v) => v.id),
-    ['v_aaaaaa', 'v_dddddd', 'v_eeeeee'],
+    ['v_aaaaaa', 'v_dddddd', 'v_eeeeee', 'v_ffffff', 'v_gggggg'],
+    'a non-empty any is the filter whatever all holds',
   );
   const d = views[1];
   assert.equal(d.color, 'red');
@@ -118,4 +122,22 @@ test("the browser's clock matches by its local day", () => {
   const today = readTaskViews([{ id: 'v_today', name: 'Today', filter: { all: [{ field: 'due', op: 'is', values: ['today'] }] } }])[0];
   const local = new Date(nowMs + clock.offsetMinutes * 60_000).toISOString().slice(0, 10);
   assert.equal(matchesView(today, due(local), 'todo', clock), true);
+});
+
+// docs/protocol/task-workspace.md, "The Tasks badge": the Tasks button's pills.
+test("a runner's taskBadges draw as pills red, amber, blue, each once, and the tooltip names each view", () => {
+  const pills = listBadgePills([
+    { color: 'blue', count: 5, view: 'Needs you' },
+    { color: 'green', count: 3, view: 'New' },
+    { color: 'red', count: 2, view: 'Overdue' },
+    { color: 'amber', count: 0, view: 'Due Now' },
+    { color: 'red', count: 9, view: 'Again' },
+  ]);
+  assert.deepEqual(pills, [
+    { color: 'red', count: 2, view: 'Overdue' },
+    { color: 'blue', count: 5, view: 'Needs you' },
+  ]);
+  assert.equal(describeBadgePills(pills), "Tasks: 2 in Overdue, 5 in Needs you. Change a view's Tasks badge from its More menu");
+  assert.deepEqual(listBadgePills([]), []);
+  assert.equal(describeBadgePills([]), "Tasks. Change a view's Tasks badge from its More menu");
 });

@@ -68,8 +68,8 @@ export function nameTools(
 }
 
 /**
- * The name policy rules match against, and the call log and approvals
- * record: prefix plus the upstream's own name, whatever style the agent sees.
+ * The name policy rules match against, and the call log records: prefix
+ * plus the upstream's own name, whatever style the agent sees.
  */
 export function policyName(prefix: string, original: string): string {
   return `${prefix}${SEPARATOR}${original}`;

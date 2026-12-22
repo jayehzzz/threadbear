@@ -188,8 +188,96 @@ class NotesTest {
         assertEquals(emptyList(), buttons(byHand, archived), "archived by hand")
         assertEquals(
             """{"unarchive":true,"verdict":"shouldHaveShown"}""",
-            NoteButton.SHOULD_HAVE_SHOWN.change.json.toString(),
+            NoteButton.SHOULD_HAVE_SHOWN.change?.json.toString(),
         )
-        assertEquals("""{"wake":true}""", NoteButton.WAKE_NOW.change.json.toString())
+        assertEquals("""{"wake":true}""", NoteButton.WAKE_NOW.change?.json.toString())
+    }
+
+    private val outOf = "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance. The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm."
+
+    private fun outOfNote(seq: Int = 4, kind: String = "model") = row(
+        """{"seq":$seq,"role":"note","text":"${outOf.replace("\n", "\\n")}","at":"2026-12-21T01:17:00.000Z",
+           "noteCard":{"kind":"$kind","warning":true,"headline":"Out of Claude","detail":"now on Gemini Neon",
+             "facts":[{"label":"From","value":"Claude Opus 5.5"},{"label":"To","value":"Gemini Neon"},{"label":"Claude back","value":"Thu 24 Dec, 2:36 pm"}],
+             "full":"Your Google login ran out of its Claude allowance. The pool carried on with Gemini Neon on the same login."}}""",
+    )
+
+    @Test fun anOutOfNoteIsAModelWarningWhoseBoxSaysOnlyItsSentence() {
+        val m = outOfNote()
+        assertEquals("Your Google login ran out of its Claude allowance. The pool carried on with Gemini Neon on the same login.", m.noteCard?.full)
+        val v = NoteView.of(m)
+        assertEquals(NoteKind.MODEL, v.kind)
+        assertTrue(v.warning)
+        assertEquals("Out of Claude", v.headline)
+        assertEquals("now on Gemini Neon", v.detail)
+        assertEquals(m.noteCard?.full, v.full, "the box's sentence, not the whole note")
+        assertEquals(listOf("From", "To", "Claude back"), v.facts.map { it.label })
+        assertTrue(v.opens)
+        assertEquals(NoteKind.LOGIN, NoteView.of(outOfNote(kind = "login")).kind)
+    }
+
+    @Test fun aSwitchNotesEmptyFullLeavesTheBoxNoSentence() {
+        val switched = row(
+            """{"seq":4,"role":"note","text":"Model changed by this thread’s agent on Mon 21 Dec, 8:15 am: Opus → Sonnet.","at":"2026-12-21T01:17:00.000Z",
+               "noteCard":{"kind":"model","headline":"Model changed","detail":"by an agent","facts":[{"label":"From","value":"Opus"},{"label":"To","value":"Sonnet"}],"full":""}}""",
+        )
+        val v = NoteView.of(switched)
+        assertEquals(NoteKind.MODEL, v.kind)
+        assertFalse(v.warning)
+        assertEquals("", v.full)
+        assertTrue(v.opens, "its facts")
+        val bare = row("""{"seq":5,"role":"note","text":"Model changed.","at":"2026-12-21T01:17:00.000Z","noteCard":{"kind":"model","headline":"Model changed","full":""}}""")
+        assertFalse(NoteView.of(bare).opens, "nothing in the box")
+        val older = row("""{"seq":6,"role":"note","text":"Model changed by the pool: Opus → Sonnet.","at":"2026-12-21T01:17:00.000Z","noteCard":{"kind":"other","headline":"Model changed"}}""")
+        assertNull(older.noteCard?.full)
+        assertEquals(older.text, NoteView.of(older).full, "an older runner's card: the whole note")
+    }
+
+    @Test fun moveToShowsOnAnOutOfNoteWhenThePhoneCanPickAModel() {
+        val awake = thread("a", 1)
+        fun move(m: PhoneMessage, can: Boolean = true) =
+            NoteButton.of(NoteView.of(m), m.seq, awake, null, BackendApi.SHOULD_HAVE_SHOWN, NOW, canPickModel = can)
+        assertEquals(listOf(NoteButton.MOVE_TO), move(outOfNote()))
+        assertEquals(listOf(NoteButton.MOVE_TO), move(outOfNote(kind = "login")), "a login move too")
+        assertEquals(emptyList(), move(outOfNote(), can = false), "not while the composer's chip can't change it")
+        assertEquals(emptyList(), buttons(outOfNote(), awake), "off unless asked")
+        assertEquals(emptyList(), move(note(5, "Model changed by the pool.", "model", "Model changed")), "a switch isn't a limit")
+        assertEquals(emptyList(), move(note(6, "Couldn't switch login.", "login", "Couldn't switch login", warning = true)), "another warning")
+        assertEquals(emptyList(), move(note(7, "Out of room.", "other", "Out of room", warning = true)), "a kind with no model to pick")
+        assertNull(NoteButton.MOVE_TO.change, "it opens the picker, which sends the change")
+        assertEquals("Move to…", NoteButton.MOVE_TO.label)
+    }
+
+    /**
+     * Every card the runner sends for shared/cases/note-cards.json reads
+     * back to the kind, headline and box the runner meant, and only an amber
+     * Out of note offers Move to….
+     */
+    @Test fun theSharedNoteCardsReadBack() {
+        val cases = (parseJson(java.io.File("../../shared/cases/note-cards.json").readText()) as JsonObject).arr("cases")!!.map { it as JsonObject }
+        assertTrue(cases.isNotEmpty())
+        for (c in cases) {
+            val name = c.str("name")!!
+            val input = c.str("input")!!
+            val expect = c.obj("expect")!!
+            val m = PhoneMessage.read(
+                kotlinx.serialization.json.buildJsonObject {
+                    put("seq", kotlinx.serialization.json.JsonPrimitive(1))
+                    put("role", kotlinx.serialization.json.JsonPrimitive("note"))
+                    put("text", kotlinx.serialization.json.JsonPrimitive(input))
+                    put("at", kotlinx.serialization.json.JsonPrimitive("2026-12-21T01:17:00.000Z"))
+                    put("noteCard", expect)
+                },
+            )
+            val card = m.noteCard ?: error("$name: no card")
+            assertEquals(NoteKind.of(expect.str("kind")), card.kind, name)
+            assertEquals(expect.str("headline"), card.headline, name)
+            val v = NoteView.of(m)
+            assertEquals(expect.str("full") ?: input.trim(), v.full, name)
+            val offered = NoteButton.of(v, 1, thread("a", 1), null, BackendApi.SHOULD_HAVE_SHOWN, NOW, canPickModel = true)
+            // A usage limit's card is amber; "Out of disk space: ..." isn't one.
+            val outOf = input.startsWith("Out of ") && expect.bool("warning") == true
+            assertEquals(outOf, NoteButton.MOVE_TO in offered, name)
+        }
     }
 }

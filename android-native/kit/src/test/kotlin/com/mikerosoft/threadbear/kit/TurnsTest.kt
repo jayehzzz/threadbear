@@ -125,6 +125,15 @@ class TurnsTest {
         assertEquals(1, Turns.lastShown(messages)?.seq)
     }
 
+    /** A note (a follow-up started in a new thread) after the reply keeps the done card, and its ticks, as they were. */
+    @Test fun theDoneCardIsKeyedPastNotes() {
+        val reply = listOf(msg(1, USER, "Go", 0.0), msg(2, ASSISTANT, "Done", 1.0))
+        assertEquals(2, Turns.doneCardSeq(reply))
+        assertEquals(2, Turns.doneCardSeq(reply + msg(3, Role.NOTE, "Started a new thread from a follow-up", 2.0)))
+        assertEquals(4, Turns.doneCardSeq(reply + msg(3, Role.NOTE, "n", 2.0) + msg(4, USER, "More", 3.0)))
+        assertEquals(null, Turns.doneCardSeq(emptyList()))
+    }
+
     @Test fun gapsSayHowLongAndWhy() {
         assertEquals("Moments later", TurnGap.later(1.0))
         assertEquals("6 min later", TurnGap.later(360.0))

@@ -29,3 +29,14 @@ private let strip = PhoneDoneTasks(closes: [.init(taskId: "t1", number: 5, title
     let decoded = try JSONDecoder().decode(PhoneDoneTasks.self, from: Data(json.utf8))
     #expect(decoded.closes == [.init(taskId: "t1", number: 5, title: "Relay keys", on: false)])
 }
+
+/// "Agent finished" on the Tasks page (backend API 161): the runner's list
+/// reads off phone:runners, and saying one isn't finished is the Done card's
+/// untick with settle.
+@Test func agentFinishedReadsOffTheRunnerAndIsntFinishedSettlesIt() throws {
+    let json = #"{"runnerId":"m","name":"Mac","lastSeenAt":"2026-12-21T00:00:00Z","taskWorkspace":true,"agentFinished":[{"taskId":"t1","threadId":"th1"}]}"#
+    let runner = try JSONDecoder().decode(PhoneRunner.self, from: Data(json.utf8))
+    #expect(runner.agentFinished == [PhoneAgentFinished(taskId: "t1", threadId: "th1")])
+    #expect(ThreadChange.taskNotFinished(taskId: "t1").json == ["taskClosing": ["taskId": "t1", "on": false, "settle": true]])
+    #expect(BackendCompatibility.agentFinishedAPIVersion == 161)
+}

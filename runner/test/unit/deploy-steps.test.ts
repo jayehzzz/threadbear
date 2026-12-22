@@ -233,6 +233,9 @@ test('remoteChecks hands the runner checks to check.sh --runner with the hosts a
   assert.deepEqual(calls, [{ cmd: path.join(root, 'check.sh'), args: ['--runner'] }]);
   assert.equal(env?.THREADBEAR_CHECK_HOST, 'build-box,cloud');
   assert.equal(env?.THREADBEAR_NODE, '/opt/node/bin/node');
+  // Every host out of reach: it waits and tries later, never runs them here.
+  assert.equal(env?.THREADBEAR_CHECK_OFFLINE_EXIT, String(steps.UNAVAILABLE_EXIT));
+  assert.equal(env?.THREADBEAR_CHECK_BUSY_EXIT, String(steps.UNAVAILABLE_EXIT));
   assert.equal(env?.PATH, '/bin');
 });
 

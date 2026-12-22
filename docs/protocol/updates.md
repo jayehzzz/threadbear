@@ -15,6 +15,11 @@ type RunnerUpdates = {
   commit?: string       // main's short commit it last saw or is building
   subject?: string      // that commit's subject line
   reason?: string       // off: why; failed: what went wrong
+  // idle, but main's build is waiting for a check host to run its checks
+  // (none was reachable or free): since when, when it gives up and fails
+  // (6 hours on), and the hosts named in runner.json, if any. Left out
+  // otherwise, and by runners before 21 Dec 2026, which showed this as idle.
+  hostWait?: { since: string; until: string; hosts: string[] }
   // Runners that handed over and are still finishing turns (Handovers).
   oldRunners: { version: string; threads: string[] }[]
   // The LaunchAgent is behind main in a way only install-runner.sh fixes:
@@ -632,14 +637,26 @@ restart wait for busy threads. It hands over instead:
 - Project tasks belong to the primary too (it follows Convex and owns
   `tasks.json`). A kept thread's `list_tasks`, `update_tasks` and
   `read_project` go there with `drain.tasks { op, args }`: `op` is
-  `list`, `find`, `create` or `update`, with the arguments the tool built,
+  `list`, `find`, `create`, `update`, `waitingWhy` or `forgetClosingWith`, with the arguments the tool built,
   the agent as the maker, and the answer is `{ result }` (`null` for no
   such task); the primary reads each argument as the tools would and
   records the agent as the maker. The draining runner's own copy refuses
   changes. Until the draining runner knows the primary's port, or when the
   primary is starting or older (`-32601`), reads use the draining runner's
   last copy; a change says to try again in a few seconds, or to make it
-  next turn. Threads can't call `drain.*` methods, Full access or not.
+  next turn. After an `update` naming the thread, the draining runner asks
+  `waitingWhy [threadId]` (the reason a task of the user's now waits on that
+  thread's done card, or `null`) and uses that answer when the turn ends,
+  so a scheduled run isn't archived over a task only the primary knows is
+  waiting; a primary without `waitingWhy`, or a failed call, counts an
+  agent's `done` on a task left open as waiting. Archiving or deleting a
+  kept thread sends `forgetClosingWith [threadId, gone]` there, as its
+  notes are the primary's. At the handover the draining runner's tasks
+  stop taking changes (a first upload sends no more parts), and a write
+  already on its way to Convex has up to 20 seconds (longer than a post can
+  take) to answer and be saved, so the primary starts from the rev it
+  left; after that the draining runner never writes `tasks.json` again.
+  Threads can't call `drain.*` methods, Full access or not.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
   from then. One that moves across while the primary is still starting

@@ -1,6 +1,6 @@
 // Session-only MCP sharing. The runner owns the service and never edits a CLI's
-// config. A new session replaces that thread's grant, not its pending decisions.
-import { RemotePanel, servePanel, type Held } from './shared-panel.ts';
+// config. A new session replaces that thread's grant.
+import { RemotePanel, servePanel } from './shared-panel.ts';
 import { providerAccess, remoteConnection, remoteAgent } from './shared-runners.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -14,14 +14,11 @@ import { loadSettings } from './connector-engine/src/settings.ts';
 import { deleteTokens, oauthFilePath, redirectUrlFor, staticClientPath } from './connector-engine/src/oauth.ts';
 import { writeSecretFile } from './connector-engine/src/secretFiles.ts';
 import type { RunningServer } from './connector-engine/src/server.ts';
-import type { ApprovalRecord } from './connector-engine/src/db.ts';
 import { silentLogger } from './connector-engine/src/log.ts';
 
 type Options = {
   home: string;
   canUse?: (threadId: string) => boolean;
-  active?: (threadId: string) => boolean;
-  ask?: (threadId: string, record: Held, signal: AbortSignal) => Promise<'allow' | 'deny' | 'expired'>;
   open?: (url: string) => Promise<void>;
   port?: number;
   // Starts the thread that walks the user through a service that needs an
@@ -155,7 +152,6 @@ export class SharedConnectors {
   private remote?: RemotePanel;
   private grants = new Map<string, Grant>();
   private byThread = new Map<string, Grant>();
-  private showing = new Map<string, AbortController>();
   private matches = new Map<string, Match>();
   private checking = new Set<string>();
   private changing = false;
@@ -244,16 +240,6 @@ export class SharedConnectors {
     };
   }
 
-  approvalPage(id: string) {
-    const origin =
-      this.host.state === 'remote'
-        ? this.host.client.origin
-        : this.host.state === 'running' && this.host.server.settings.mode === 'tailscale'
-          ? this.host.server.settings.publicUrl
-          : undefined;
-    return origin ? origin + '/approvals/' + encodeURIComponent(id) : undefined;
-  }
-
   get replacingGateway() {
     return this.prefs.replaceGateway === true;
   }
@@ -288,12 +274,12 @@ export class SharedConnectors {
         this.unreadable = false;
         if (this.host.state === 'running') await this.host.server.gateway.drain(RELOAD_WAIT_MS, { longPolls: false });
         if (this.stopped) throw new Error('Connectors are changing. Try again in a moment.');
-        if (this.remote?.busy() || (this.host.state === 'running' && this.host.server.gateway.callsInFlight({ longPolls: false })))
+        if (this.host.state === 'running' && this.host.server.gateway.callsInFlight({ longPolls: false }))
           throw new Error('Finish pending connector calls before reloading.');
         if (this.host.state === 'remote') {
           const client = remoteConnection(this.root);
           if (client?.origin === this.host.client.origin && client.publicKey === this.host.client.publicKey) {
-            // Preserve existing thread registrations between turns.
+            // The same host and key: nothing to restart.
             this.prefs = next;
             this.host = { state: 'remote', client };
             return await this.fetchStatus();
@@ -536,7 +522,7 @@ export class SharedConnectors {
       const client = remoteConnection(this.root);
       if (client) {
         if (this.prefs.existingHost) throw new Error('Select either a local profile or a remote host.');
-        this.remote = new RemotePanel(client, this.opts);
+        this.remote = new RemotePanel(client);
         this.host = { state: 'remote', client };
         return;
       }
@@ -573,25 +559,12 @@ export class SharedConnectors {
         config,
         settings,
         log: silentLogger,
-        holdMs: 45_000,
-        panel: servePanel(this.root, settings.publicUrl, scope),
+        panel: servePanel(this.root, settings.publicUrl),
         localAgent: (key) => {
           if (settings.mode === 'tailscale' && key.startsWith('tb1.')) return remoteAgent(this.root, settings.publicUrl, key, scope);
           const g = this.grants.get(key);
           return g && this.opts.canUse?.(g.threadId) !== false ? g.agent : undefined;
         },
-        canResume: scope
-          ? (agent, record) => {
-              if (config.agents.includes(agent)) return true;
-              const allows = (a: AgentConfig) => a.upstreams.includes('*') || a.upstreams.includes(record.upstream);
-              if (!allows(agent)) return false;
-              if (!agent.id.startsWith('thread-')) return true;
-              // A local request may have started waiting before a provider change.
-              const current = [...this.byThread.values()].find((g) => g.agent.id === agent.id);
-              return !!current && this.opts.canUse?.(current.threadId) !== false && allows(current.agent);
-            }
-          : undefined,
-        onHeld: (r) => this.offerApproval(r),
       });
       if (this.stopped) {
         await server.close();
@@ -609,31 +582,11 @@ export class SharedConnectors {
     }
   }
 
-  private offerApproval(record: ApprovalRecord) {
-    if (this.host.state !== 'running' || this.showing.has(record.id) || !this.opts.ask) return;
-    const g = [...this.byThread.values()].find((x) => x.agent.id === record.agent);
-    if (!g || !this.host.server.manager.get(record.upstream)) return;
-    const controller = new AbortController(),
-      { server } = this.host;
-    this.showing.set(record.id, controller);
-    void this.opts
-      .ask(g.threadId, record, controller.signal)
-      .then((answer) => {
-        if (controller.signal.aborted || answer === 'expired' || this.host.state !== 'running' || this.host.server !== server) return;
-        server.approvals.decide(record.id, answer === 'allow' ? 'approved' : 'declined');
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (this.showing.get(record.id) === controller) this.showing.delete(record.id);
-      });
-  }
-
   servers(threadId: string, provider: string, login?: string): Record<string, RunnerMcpServer> {
     if (this.stopped || !threadId || this.opts.canUse?.(threadId) === false) return {};
     if (this.host.state === 'remote') {
       const client = this.host.client;
       const thread = 'thread-' + digest(threadId).slice(0, 24);
-      this.remote?.track(threadId, thread, provider);
       const key = client.sign(thread, provider === 'grok' ? '_' : '__', provider);
       return { threadbear_shared: { kind: 'http', url: client.origin + '/mcp', headers: { Authorization: 'Bearer ' + key } } };
     }
@@ -667,12 +620,9 @@ export class SharedConnectors {
   }
 
   private async closeHost() {
-    this.remote?.stop();
     this.remote = undefined;
     const prior = this.host;
     this.host = { state: 'available' };
-    for (const c of this.showing.values()) c.abort();
-    this.showing.clear();
     this.grants.clear();
     this.byThread.clear();
     this.matches.clear();
@@ -680,7 +630,7 @@ export class SharedConnectors {
   }
 
   async handover() {
-    // Remote approvals still belong to the old runner's draining turns.
+    // A remote host runs elsewhere: the old runner's draining turns keep using it.
     if (this.host.state !== 'remote') await this.stop();
   }
 

@@ -284,12 +284,16 @@ test('SHA256 destinations accept matching version3 Git bundles', async () => {
 test('a fresh cloud checkout reaches git with the clone options the runner supplies', async () => {
   const { gitStepsForTests } = await import('../../src/safe-git.ts');
   const dir = tmp();
-  let ran = false;
-  gitStepsForTests.ran = () => { ran = true; };
+  let args: readonly string[] = [];
+  gitStepsForTests.ran = (command) => { args = command; };
   try {
     // A closed local endpoint makes the clone fail immediately, after argument validation.
-    const result = await cloneRepo('https://127.0.0.1:1/example.git', path.join(dir, 'repo'));
-    assert.ok(ran, JSON.stringify(result));
+    const to = path.join(dir, 'repo');
+    assert.equal((await cloneRepo('git@example.org:a/b.git', to, 'box')).ok, false);
+    assert.equal(args.length, 0);
+    const result = await cloneRepo('https://127.0.0.1:1/example.git', to, 'box');
+    const at = args.indexOf('http.followRedirects=false');
+    assert.ok(at > 0 && args[at - 1] === '-c' && at < args.indexOf('clone'), JSON.stringify(result));
   } finally {
     delete gitStepsForTests.ran;
     fs.rmSync(dir, { recursive: true, force: true });

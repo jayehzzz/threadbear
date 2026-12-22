@@ -1,6 +1,7 @@
 // Shared by the runner-facing and phone-facing functions: who may call what.
-import { ConvexError } from 'convex/values';
-import type { QueryCtx, MutationCtx } from './_generated/server';
+import { ConvexError, v } from 'convex/values';
+import { internalQuery, type ActionCtx, type QueryCtx, type MutationCtx } from './_generated/server';
+import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { BOX_KEY_PREFIX, BOX_READS, callerFrom, FORBIDDEN, forbiddenMessage, isOwnerKey, mayCall, validRunnerId, type Caller } from './runnerAccess';
 import { findTaskViewsProblem, type TaskViewPref } from '../runner/src/task-view-limits';
@@ -48,6 +49,23 @@ export async function runnerAuth(ctx: QueryCtx | MutationCtx, key: string, fn: s
   if (boxRow && !BOX_READS.has(fn) && fn !== 'boxSaved' && !opts.housekeeping) await keyUsed(ctx, boxRow);
   return c;
 }
+
+// An action's own gate: actions have no database, so runnerAuth runs in a
+// query, under the action's own name (runnerAccess.ts ACCESS).
+// A box's call through an action is read-only (`housekeeping`): a query
+// can't mark its attempt as holding work, and reading makes none.
+export async function actionAuth(ctx: ActionCtx, key: string, fn: string, opts: { housekeeping?: boolean } = {}): Promise<void> {
+  await ctx.runQuery(internal.lib.authorize, { key, fn, ...(opts.housekeeping ? { housekeeping: true } : {}) });
+}
+
+export const authorize = internalQuery({
+  args: { key: v.string(), fn: v.string(), housekeeping: v.optional(v.boolean()) },
+  returns: v.null(),
+  handler: async (ctx, { key, fn, housekeeping }) => {
+    await runnerAuth(ctx, key, fn, { housekeeping: housekeeping === true });
+    return null;
+  },
+});
 
 /**
  * Invariant W, where an attempt joins the boxes that may hold work newer

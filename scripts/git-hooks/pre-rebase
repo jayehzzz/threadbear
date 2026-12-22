@@ -1,5 +1,5 @@
 #!/bin/sh
-# threadbear-pre-rebase 2
+# threadbear-pre-rebase 3
 #
 # Git's pre-rebase hook for this repo: refuses an agent rebasing main
 # itself, before the rebase starts. The reference-transaction hook beside

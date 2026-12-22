@@ -373,7 +373,7 @@ case "$cmd" in
     fi
     # What dev-app.sh needs there, and the recorder.
     (cd "$root" && rsync -rlpcR --delete -e "${SSH[*]}" --exclude node_modules \
-      desktop/scripts runner/scripts/find-node.sh runner/src mock-runner site/scripts/record-window.swift "$host:$base/checkout/")
+      desktop/scripts scripts/perf-lock.pl runner/scripts/find-node.sh runner/src mock-runner site/scripts/record-window.swift "$host:$base/checkout/")
     "${SSH[@]}" "$host" "rm -f $base/live-page.html"
     if [ ${#mock_env[@]} -gt 0 ]; then printf 'export %q\n' "${mock_env[@]}" | "${SSH[@]}" "$host" "cat > $base/mock.env"; else "${SSH[@]}" "$host" "rm -f $base/mock.env"; fi
     [ -z "$live_page" ] || rsync -c -e "${SSH[*]}" "$live_page" "$host:$base/live-page.html"
@@ -390,9 +390,23 @@ case "$cmd" in
     fi
     there "[ -d mock-runner/node_modules ] || (. runner/scripts/find-node.sh && n=\"\$(threadbear_find_node)\" && PATH=\"\${n%/*}:\$PATH\" npm ci --silent --prefix mock-runner)
       clang -fobjc-arc -O -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework IOKit desktop/scripts/film/stage.m -o $base/stage"
+    # The watchdog probes the gate even if hold.pl stalls before its first
+    # instruction. On a fresh --no-build host the directory may not exist.
+    there 'mkdir -p "$HOME/.cache/threadbear-check"' || die "could not prepare the build queue"
     there "rm -f -- $(q "$base/relaunch.old" "$base/relaunch.pid")" || die "couldn't clear the previous relaunch markers"
     # The host's build-and-measurement lock first (film/hold.pl), so the app's
     # window and the stage never land in another thread's --desk run.
+    # Bash defers a signal trap while a foreground ssh is waiting. Wait on
+    # its pid instead, so cancelling a queued take can tell the holder now.
+    poll_pid=""
+    cancel_film_start() {
+      [ -z "$poll_pid" ] || kill "$poll_pid" 2>/dev/null || true
+      "${SSH[@]}" -o ConnectTimeout=5 "$host" "touch $(q "$base/stage.stop")" </dev/null || true
+    }
+    trap cancel_film_start EXIT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
     desk "(perl desktop/scripts/film/hold.pl $base $base/stage $stage_size >$base/stage.log 2>&1 </dev/null &)"
     # Wait for hold.pl in one SSH session instead of polling over fresh
     # connections (4 per 5s tripped macOS sshd's connection limit, exit 255,
@@ -401,7 +415,7 @@ case "$cmd" in
     wait_tries=0
     while :; do
       rc=0
-      "${SSH[@]}" "$host" "sh -s -- $(q "$base" "$host")" <<'EOF' || rc=$?
+      "${SSH[@]}" "$host" "sh -s -- $(q "$base" "$host")" <<'EOF' &
 set -eu
 base="$1"
 host="$2"
@@ -422,11 +436,17 @@ until [ -f "$base/locked" ]; do
       exit 10
     fi
   fi
-  # Whether anyone holds the lock right now (a moment's try for it, let go
+  # Whether anyone holds the gate or locks (a moment's try for them, let go
   # at once): if nobody does, hold.pl should have had it already.
   # Free for 30 seconds while hold.pl hasn't said it has it: it's stuck
   # on something else (opening $base, say), not waiting its turn.
-  if perl -MFcntl=:flock -e 'open(my $l, q(>>), "$ENV{HOME}/.cache/threadbear-perf.lock") or exit 1; exit(flock($l, LOCK_EX|LOCK_NB) ? 0 : 1)'; then
+  if perl -MFcntl=:flock -e '
+    for my $path (qw(threadbear-check/gate threadbear-perf.lock threadbear-check/lock)) {
+      open(my $l, q(>>), "$ENV{HOME}/.cache/$path") or exit 1;
+      flock($l, LOCK_EX|LOCK_NB) or exit 1;
+      push @locks, $l;
+    }
+  '; then
     free=$((free + 1))
   else
     free=0
@@ -457,6 +477,9 @@ until [ -f "$base/locked" ]; do
   sleep 5
 done
 EOF
+      poll_pid=$!
+      wait "$poll_pid" || rc=$?
+      poll_pid=""
       case "$rc" in
         0) break ;;
         10) die "the lock holder stopped (above says why)" ;;
@@ -471,17 +494,17 @@ EOF
       esac
     done
     if ! desk "desktop/scripts/dev-app.sh start --film --mock --id film --no-build --appearance $(q "$appearance") --size $(q "$size") ${fixtures[*]+${fixtures[*]}}"; then
-      there "touch $base/stage.stop"
       die "the app didn't start"
     fi
     if ! pid="$(get_film_instance_field pid)" || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
-      there "touch $(q "$base/stage.stop")" || true
       devapp stop >/dev/null 2>&1 || true
       die "couldn't find the app's pid"
     fi
+    there "echo $pid > $base/go"
+    trap - EXIT TERM HUP INT
     # Long enough for all the stage's own waits (making the display 20s, the
     # window on it 30s, moving it 10s), as an error line ends it at once.
-    there "echo $pid > $base/go; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; cat $base/stage.log"
+    there "for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; cat $base/stage.log"
     if ! there "[ -f $base/stage.json ]"; then
       there "desktop/scripts/dev-app.sh stop --id film >/dev/null 2>&1; touch $base/stage.stop"
       # Its own words, in the message itself: on 19 Nov all that showed was

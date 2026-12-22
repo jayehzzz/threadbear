@@ -545,6 +545,129 @@ fn testFollowUpsAskedAboutGoWithTheTicks() {
     );
 }
 
+/// Start it in a new thread (`threads.carryOn`) leaves a note on this
+/// thread naming the one it made. The card stays open as it was, with the
+/// rows Mike ticked or asked about, as he may start two or three (the
+/// phones and the website once keyed the card to the very last message,
+/// and the note wiped his ticks).
+#[test]
+fn testAStartedThreadsNoteKeepsTheDoneCardAndItsTicks() {
+    let mut model = from_events(vec![needs_nothing(
+        1,
+        "t1",
+        json!([
+            "Turn on the lint rule",
+            "Run the end-to-end test",
+            "Drop lodash"
+        ]),
+    )]);
+    model.set_next_picks(1, ticks(&[0]), ticks(&[2]));
+    model.apply(vec![event_no_turn(
+        2,
+        "system.note",
+        json!({"text": "Started a new thread from a follow-up: \"Run the end-to-end test\".",
+            "startedThreadId": "th_new"}),
+    )]);
+    let Some(row) = model.open_card() else {
+        panic!("the done card is still open")
+    };
+    assert_eq!(row.id, "ak:1");
+    let RowContent::Asks(open) = &row.content else {
+        panic!("a card")
+    };
+    assert!(open.is_open);
+    assert_eq!(open.source_seq, 1);
+    assert_eq!(open.picked_next, ticks(&[0]));
+    assert_eq!(open.explain_next, ticks(&[2]));
+    // And the note is on show, not folded into the turn's work.
+    assert!(model.row("n:2").is_some(), "{:?}", ids(&model));
+}
+
+/// The runner's note names the thread a follow-up started: the note's pill
+/// opens it, and the row it names links to it, read back from the events
+/// alone, so after a restart too. A row the runner cut short still matches.
+#[test]
+fn testAStartedThreadsNoteLinksTheNoteAndItsRow() {
+    let long = format!(
+        "Run the end-to-end test {}",
+        "and check every upload ".repeat(6)
+    );
+    let cut = format!("{}...", long[..117].trim_end());
+    let mut model = from_events(vec![needs_nothing(
+        1,
+        "t1",
+        json!(["Turn on the lint rule", "Run the end-to-end test", long]),
+    )]);
+    model.apply(vec![
+        event_no_turn(
+            2,
+            "system.note",
+            json!({"text": "Started a new thread from a follow-up: \"Run the end-to-end test\".",
+                "startedThreadId": "th_new"}),
+        ),
+        event_no_turn(
+            3,
+            "system.note",
+            json!({"text": format!("Started a new thread from a follow-up: \"{cut}\"."),
+                "startedThreadId": "th_long"}),
+        ),
+        // Another runner's note comes through the backend with no id: no link.
+        event_no_turn(
+            4,
+            "system.note",
+            json!({"text": "Started a new thread from a follow-up: \"Turn on the lint rule\"."}),
+        ),
+    ]);
+    let started = |id: &str| model.item(id).and_then(|r| r.started_thread.clone());
+    assert_eq!(started("n:2").as_deref(), Some("th_new"));
+    assert_eq!(started("n:3").as_deref(), Some("th_long"));
+    assert_eq!(started("n:4"), None);
+    let Some(RowContent::Asks(card)) = model.open_card().map(|r| &r.content) else {
+        panic!("the done card is still open")
+    };
+    assert_eq!(
+        card.started_next,
+        [(1, "th_new".to_owned()), (2, "th_long".to_owned())]
+            .into_iter()
+            .collect()
+    );
+}
+
+/// A note names the row its words are, even when an earlier row starts
+/// with them; words the runner cut short name a row only when just one
+/// row starts with them.
+#[test]
+fn testAStartedThreadsNotePrefersTheExactRowAndSkipsAnAmbiguousCut() {
+    let note = |seq: i64, words: &str, id: &str| {
+        event_no_turn(
+            seq,
+            "system.note",
+            json!({"text": format!("Started a new thread from a follow-up: \"{words}\"."),
+                "startedThreadId": id}),
+        )
+    };
+    let mut model = from_events(vec![needs_nothing(
+        1,
+        "t1",
+        json!([
+            "Run the tests on CI and locally",
+            "Run the tests",
+            "Run the tests locally"
+        ]),
+    )]);
+    model.apply(vec![
+        note(2, "Run the tests", "th_exact"),
+        note(3, "Run the tests...", "th_either"),
+    ]);
+    let Some(RowContent::Asks(card)) = model.open_card().map(|r| &r.content) else {
+        panic!("the done card is still open")
+    };
+    assert_eq!(
+        card.started_next,
+        [(1, "th_exact".to_owned())].into_iter().collect()
+    );
+}
+
 /// The open card is what the composer draws at its top, with its picks;
 /// Mike's reply takes it out of the composer as well.
 #[test]
@@ -1176,6 +1299,64 @@ fn testDoneCardPickOneFollowUpsAndRecommendation() {
         RowDebug::text(single.row("ak:2").unwrap()),
         "open, nothing needed, next: Only one"
     );
+}
+
+/// Each follow-up's reason (`nextNotes`, docs/protocol/needs-you.md): on the
+/// card by position, "" where the agent gave none, and kept in step with
+/// `next` whatever length the runner sends.
+#[test]
+fn done_card_follow_ups_carry_their_reasons() {
+    let done = |notes: Option<Value>| {
+        let mut fields = json!({
+            "turnId": "t1",
+            "outcome": "completed",
+            "durationMs": 1000,
+            "needs": "nothing",
+            "next": ["Turn on the lint rule", "Tidy the tests too"],
+        });
+        if let Some(notes) = notes {
+            fields["nextNotes"] = notes;
+        }
+        from_events(vec![
+            event_turn(1, "turn.started", json!({"turnId": "t1"}), Some("t1")),
+            event_turn(2, "turn.completed", fields, Some("t1")),
+        ])
+    };
+
+    // Present: one reason, one row without.
+    let model = done(Some(json!(["Nothing stops the mess coming back", ""])));
+    let c = card(&model, "ak:2").expect("done card");
+    assert_eq!(c.next_note(0), Some("Nothing stops the mess coming back"));
+    assert_eq!(c.next_note(1), None);
+    assert_eq!(
+        RowDebug::text(model.row("ak:2").unwrap()),
+        "open, nothing needed, next: Turn on the lint rule (why: Nothing stops the mess coming back); Tidy the tests too"
+    );
+
+    // Absent, as an old runner sends it: no reasons, the row as before.
+    let model = done(None);
+    let c = card(&model, "ak:2").expect("done card");
+    assert_eq!(c.next_notes, vec![String::new(), String::new()]);
+    assert_eq!(
+        RowDebug::text(model.row("ak:2").unwrap()),
+        "open, nothing needed, next: Turn on the lint rule; Tidy the tests too"
+    );
+
+    // Too short: the missing one is "".
+    let model = done(Some(json!(["Only the first"])));
+    let c = card(&model, "ak:2").expect("done card");
+    assert_eq!(c.next_note(0), Some("Only the first"));
+    assert_eq!(c.next_note(1), None);
+    assert_eq!(c.next_notes.len(), 2);
+
+    // Too long, or not strings: extras dropped, odd ones "".
+    let model = done(Some(json!([42, "Second", "Extra"])));
+    let c = card(&model, "ak:2").expect("done card");
+    assert_eq!(c.next_notes, vec![String::new(), "Second".to_owned()]);
+
+    // Not a list at all: no reasons.
+    let model = done(Some(json!("not a list")));
+    assert_eq!(card(&model, "ak:2").unwrap().next_note(0), None);
 }
 
 /// Option A (Mike, 30 Nov 2026): quiet code-review rounds fold their

@@ -37,6 +37,10 @@ public extension Backend {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: [])
     }
 
+    func carryOn(threadId: String, index: Int, text: String) async throws -> String {
+        throw TransportError.server("Starting a follow-up in a new thread is unavailable on this backend.")
+    }
+
     func create(text: String, runnerId: String?, cwd: String?, images: [String]) async throws -> String {
         try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, settings: NewThreadSettings())
     }
@@ -186,6 +190,12 @@ public protocol Backend: Sendable {
     /// `settings` (backend API 20 for an effort): the model and effort it starts on.
     func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String
     func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String
+    /// Starts done card follow-up `index` (its words `text`, which must still
+    /// be that row) in a new thread of its own, on the thread's runner, login
+    /// and folder, pointing back at it (`phone:carryOn`, backend API 166,
+    /// `BackendCompatibility.carryOnAPIVersion`). The command's result names
+    /// the new thread; the thread itself stays as it is.
+    func carryOn(threadId: String, index: Int, text: String) async throws -> String
     /// Every runner's logins with the models they offer (backend API 20), for the new thread pickers.
     func accounts() -> AsyncThrowingStream<[PhoneAccount], Error>
     /// The newest `limit` messages of a thread, tool lines included, live
@@ -679,6 +689,12 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         if let runnerId { extra["runnerId"] = .string(runnerId) }
         if let cwd { extra["cwd"] = .string(cwd) }
         return try await command("phone:create", extra)
+    }
+
+    public func carryOn(threadId: String, index: Int, text: String) async throws -> String {
+        try await command("phone:carryOn", [
+            "threadId": .string(threadId), "index": .number(Double(index)), "text": .string(text),
+        ])
     }
 
     public func loadEarlier(threadId: String, beforeSeq: Int) async throws -> String {

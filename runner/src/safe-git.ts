@@ -159,6 +159,8 @@ export type UntrustedGitOptions = {
   // 'bundle': a fetch from a bundle file (the file protocol only).
   // 'remote': a fetch or clone from a remote, see above.
   network?: 'bundle' | 'remote';
+  // A cloud box must clone the given HTTPS address directly.
+  boxClone?: boolean;
   // For the whole call, reading the repo's config included.
   timeoutMs?: number;
   bytes?: boolean;
@@ -1317,6 +1319,12 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
   // No lazy fetch even for a fetch: a local origin's upload-pack inherits
   // it, and would otherwise fetch what it lacks through its own config.
   const env: NodeJS.ProcessEnv = { ...untrustedGitEnv(), GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':', ...opts.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: opts.network === 'remote' ? 'https:ssh:file' : opts.network === 'bundle' ? 'file' : 'none' };
+  // Read the same settings for URL resolution and the clone itself.
+  // A box has no personal Git rewrites or per-site redirect preferences.
+  if (opts.boxClone) {
+    env.GIT_CONFIG_NOSYSTEM = '1';
+    env.GIT_CONFIG_GLOBAL = '/dev/null';
+  }
   // A clone or fetch of a big repo can take a while.
   const timeout = opts.timeoutMs ?? (opts.network === 'remote' ? 30 * 60_000 : 5 * 60_000);
   const extra: string[] = [];
@@ -1560,6 +1568,11 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       // ls-remote --get-url and clone.
       if (transport === 'network') env.GIT_ALLOW_PROTOCOL = opts.network === 'remote' ? 'https:ssh' : 'none';
       config = transport === 'local' ? repoProofConfig(entries.filter((e) => TRUSTED_SCOPES.has(e.scope) || !/^http\./.test(e.key)), 'bundle') : repoProofConfig(entries, opts.network);
+      if (opts.boxClone) {
+        if (sub !== 'clone' || transport !== 'network' || opts.network !== 'remote') throw refuse('A cloud box needs a direct HTTPS clone.');
+        env.GIT_ALLOW_PROTOCOL = 'https';
+        config.push('-c', 'http.followRedirects=false');
+      }
     } catch (e) {
       return { result: { ok: false, code: 1, stdout: '', stderr: e instanceof Error ? e.message : String(e) } };
     }
@@ -1589,7 +1602,7 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
 // test can change the repository between check and use. Unset outside
 // node --test. `ran`: after the command itself, before its copy is put away.
 const UNDER_TEST = process.env.NODE_TEST_CONTEXT !== undefined;
-export const gitStepsForTests: { after?: (args: readonly string[]) => void; ran?: () => void } = {};
+export const gitStepsForTests: { after?: (args: readonly string[]) => void; ran?: (args: readonly string[]) => void } = {};
 function stepped(args: readonly string[]): void {
   if (UNDER_TEST) gitStepsForTests.after?.(args);
 }
@@ -1610,7 +1623,7 @@ export async function untrustedGit(dir: string, args: readonly string[], opts: U
   if ('result' in step.value) return timedOut && !step.value.result.ok ? { ...step.value.result, timedOut: true } : step.value.result;
   const s = step.value.run;
   const ran = await execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
-  if (UNDER_TEST) gitStepsForTests.ran?.();
+  if (UNDER_TEST) gitStepsForTests.ran?.(s.args);
   return finished(step.value, ran);
 }
 

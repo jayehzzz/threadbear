@@ -1,4 +1,4 @@
-// The Dreamer's prompt (memoryVault experiment): its system prompt, and the
+// The Dreamer's prompt (memory vault): its system prompt, and the
 // prompt it's sent for a batch of threads (the scopes' indexes and topic
 // names, then each thread as untrusted <thread-data>). Its own module so the
 // memory eval (runner/evals/memory) sends the Dreamer exactly what the

@@ -594,6 +594,29 @@ test('event watch: exact sender and conversation win once, invalidating sibling 
   assert.throws(() => h.runner.editWatch(id, watch.id, 'stop'));
 });
 
+test('event watch: a MessageBear chat source wakes on a message in that chat only, and names the app', () => {
+  const { h, id, finish } = createWatchTest();
+  h.runner.stageEventWatch(id, { title: 'Chris on Messenger', person: 'Chris', until: '1d', sources: [
+    { kind: 'chat', label: 'Messenger', chatId: 'messenger:42' },
+  ] });
+  finish();
+  const watch = h.runner.get(id).eventWatch!;
+  assert.deepEqual(watch.sources[0], { kind: 'chat', label: 'Messenger', directMessage: true });
+  const chat = { id: 'c', from: 'Chris (Messenger)', threadId: 'messenger:42', source: 'Messenger' };
+  assert.equal(h.runner.matchWatchEmail({ ...chat, threadId: 'messenger:43' }, 'no').length, 0);
+  assert.equal(h.runner.matchWatchEmail({ ...chat, source: undefined }, 'no').length, 0, 'an email with the same thread id');
+  const { from: _from, ...noSender } = chat;
+  assert.equal(h.runner.matchWatchEmail(noSender, 'Yes').length, 1, 'a chat item needs no sender');
+  assert.equal(h.runner.get(id).eventWatch, undefined);
+  const note = h.events(id).map((e) => String((e as { text?: string }).text ?? '')).find((t) => /^Woke up/.test(t));
+  assert.match(note ?? '', /a Messenger message matched the watch/);
+});
+
+test('event watch: a chat source needs the sender\'s name', () => {
+  const { h, id } = createWatchTest();
+  assert.throws(() => h.runner.stageEventWatch(id, { title: 'Chris', until: '1d', sources: [{ kind: 'chat', label: 'Messenger', chatId: 'messenger:42' }] }), /name of the sender/);
+});
+
 test('event watch: source edits are revisioned, undoable and cancelled by a new message', () => {
   const { h, id, arm } = createWatchTest();
   const watch = arm();

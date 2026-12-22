@@ -19,7 +19,7 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { RunnerClient, RpcClientError } from './client.ts';
 import { openCardEvents } from './open-cards.ts';
-import { ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
 import type { PermissionMode, PersistedEvent, ThreadSummary } from './protocol.ts';
 import type { Notification, Runner } from './runner.ts';
 import { DRAIN_MAX_OLD_MS } from './runner.ts';
@@ -32,7 +32,7 @@ import type { Scheduler } from './schedules.ts';
 import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
-import type { DrainTaskOp, ProjectTaskStore, TaskControl } from './project-tasks-store.ts';
+import { TASK_WAIT_WHY, type DrainTaskOp, type ProjectTaskStore, type TaskControl } from './project-tasks-store.ts';
 import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { movingFreezes } from './moves.ts';
@@ -1094,6 +1094,10 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.heldAsks(threadId);
   }
 
+  openPrs(threadId: string): ReturnType<Runner['openPrs']> {
+    return this.runner.openPrs(threadId);
+  }
+
   // Always this runner's, for the session it runs itself, as above.
   reviewOwes(threadId: string): ReturnType<Runner['reviewOwes']> {
     return this.runner.reviewOwes(threadId);
@@ -1272,6 +1276,11 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     // Up to whatever it has: markSeen keeps it within the thread's events.
     markSeen: (id) => at(id, 'threads.markSeen', { seq: Number.MAX_SAFE_INTEGER }, () => runner.markSeen(id, runner.get(id).lastSeq)),
     create: (p) => runner.createAfterModelProbe(p),
+    // A draining runner makes no threads: wait for the thread to move (round-two review).
+    startFollowUp: async (p) => {
+      if (!runner.has(p.threadId) && remote?.owns(p.threadId)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
+      return runner.startFollowUp(p);
+    },
     share: (id, p) => at(id, 'threads.share', { ...p }, () => runner.share(id, p)),
     interrupt: (id, opts) => at(id, 'threads.interrupt', opts?.byMike === false ? { byAgent: true } : {}, () => runner.interrupt(id, { byMike: opts?.byMike !== false })),
     pressButton: (id, buttonId) => at(id, 'buttons.press', { buttonId }, () => runner.pressButton(id, buttonId)),
@@ -1417,6 +1426,11 @@ export function projectRouter(
 // Convex and owns tasks.json), so once this runner is draining its tools
 // read and change them there (drain.tasks), like projectRouter.
 export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean; ownerSaid?: TaskControl['ownerSaid'] }): TaskControl {
+  // A kept thread's task change made on the new runner can leave a task of
+  // the user's waiting on its done card there, which this runner's frozen
+  // copy never hears of: asked of the new one after each change, and kept
+  // for the end of the turn's archive check (runner.ts taskWaitWhy).
+  const waitsThere = new Map<string, string | undefined>();
   const via = async <K extends DrainTaskOp>(op: K, args: Parameters<ProjectTaskStore[K]>): Promise<ReturnType<ProjectTaskStore[K]>> => {
     const here = () => (local[op] as (...a: unknown[]) => ReturnType<ProjectTaskStore[K]>).apply(local, args);
     const read = op === 'list' || op === 'find';
@@ -1446,7 +1460,32 @@ export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined
     // No such task comes back as null.
     find: async (ref, projectId) => (await via('find', projectId === undefined ? [ref] : [ref, projectId])) ?? undefined,
     create: (p) => via('create', [p]),
-    update: (id, e) => via('update', [id, e]),
+    update: async (id, e) => {
+      const task = await via('update', [id, e]);
+      const threadId = e.addThread;
+      if (threadId && opts.draining() && link()) {
+        try {
+          waitsThere.set(threadId, (await via('waitingWhy', [threadId])) ?? undefined);
+        } catch {
+          // An older new runner, or the link dropped: an agent's done on a
+          // task left open there is one waiting for the user's tick.
+          if (e.state === 'done' && !e.userAsked && task.state !== 'done' && local.workspace()) waitsThere.set(threadId, TASK_WAIT_WHY);
+        }
+      }
+      return task;
+    },
+    waitingWhy: (threadId) => (waitsThere.has(threadId) ? waitsThere.get(threadId) : local.waitingWhy(threadId)),
+    forgetClosingWith: async (threadId, gone = false) => {
+      // Its notes go (shelved or deleted), there as here.
+      if (opts.draining()) waitsThere.set(threadId, undefined);
+      if (!opts.draining()) return local.forgetClosingWith(threadId, gone);
+      try {
+        await via('forgetClosingWith', [threadId, gone]);
+      } catch {
+        // Not reachable, or an older new runner: its Tasks page may go on
+        // showing the mark until the task changes.
+      }
+    },
     ...(opts.ownerSaid ? { ownerSaid: opts.ownerSaid } : {}),
   };
 }

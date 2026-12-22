@@ -649,7 +649,9 @@ function installHooks(home: string, repo: string): string {
   const dir = path.join(repo, 'scripts', 'git-hooks');
   fs.mkdirSync(dir, { recursive: true });
   for (const f of fs.readdirSync(HOOK_DIR)) fs.copyFileSync(path.join(HOOK_DIR, f), path.join(dir, f));
-  const r = spawnSync('bash', [path.join(dir, 'install.sh')], { cwd: repo, encoding: 'utf8', env: gitEnv(home) });
+  // The sandbox's main has no scripts/ (no sandbox file says a rule), so
+  // install.sh is told to take the hooks from this copy, not main's commit.
+  const r = spawnSync('bash', [path.join(dir, 'install.sh')], { cwd: repo, encoding: 'utf8', env: { ...gitEnv(home), THREADBEAR_HOOKS_FROM: dir } });
   fs.rmSync(dir, { recursive: true, force: true });
   const hooks = path.join(repo, '.git', 'hooks');
   const missing = HOOKS.filter((f) => !fs.existsSync(path.join(hooks, f)));

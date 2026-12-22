@@ -9,6 +9,11 @@ public enum NoteButton: String, Sendable, Hashable, CaseIterable, Identifiable {
     case wakeNow
     /// On a note saying Quiet inbox archived it, while it's still archived.
     case shouldHaveShown
+    /// On a note saying a usage limit moved the thread ("Out of Claude: now
+    /// on Gemini Neon."): opens the composer's model picker, and a pick
+    /// there moves it as the chip's does. No change of its own (`change`
+    /// is nil); the thread's page opens the picker.
+    case moveTo
 
     public var id: String { rawValue }
 
@@ -16,6 +21,7 @@ public enum NoteButton: String, Sendable, Hashable, CaseIterable, Identifiable {
         switch self {
         case .wakeNow: "Wake now"
         case .shouldHaveShown: "Should've shown me"
+        case .moveTo: "Move to…"
         }
     }
 
@@ -24,14 +30,17 @@ public enum NoteButton: String, Sendable, Hashable, CaseIterable, Identifiable {
         switch self {
         case .wakeNow: "Brings this thread back to the inbox now"
         case .shouldHaveShown: "Brings it back, and teaches Quiet inbox to show threads like this"
+        case .moveTo: "Pick a login, pool or model to move this thread to"
         }
     }
 
-    /// What it asks the runner to do (phone:update).
-    public var change: ThreadChange {
+    /// What it asks the runner to do (phone:update); nil for one that
+    /// opens something on the phone instead (Move to…).
+    public var change: ThreadChange? {
         switch self {
         case .wakeNow: .wake
         case .shouldHaveShown: .unarchiveWithVerdict(.shouldHaveShown)
+        case .moveTo: nil
         }
     }
 
@@ -39,9 +48,11 @@ public enum NoteButton: String, Sendable, Hashable, CaseIterable, Identifiable {
     /// `messages` the thread's, in order; `thread` as the phone shows it
     /// now, so a tap here takes its button away at once.
     /// `canSayShouldHaveShown`: the backend takes the verdict
-    /// (`BackendCompatibility.shouldHaveShownAPIVersion`).
+    /// (`BackendCompatibility.shouldHaveShownAPIVersion`). `canMove`: the
+    /// thread's model can be changed from here, as the composer's chip.
     public static func buttons(for pill: NotePill, note: PhoneMessage, in messages: [PhoneMessage],
-                               thread: PhoneThread, now: Date = .now, canSayShouldHaveShown: Bool) -> [NoteButton] {
+                               thread: PhoneThread, now: Date = .now, canSayShouldHaveShown: Bool,
+                               canMove: Bool) -> [NoteButton] {
         var buttons: [NoteButton] = []
         if [.hibernate, .schedule].contains(pill.kind), !pill.warning, sleeps(thread, now: now),
            !messages.contains(where: { $0.seq > note.seq && sleepsOrWakes($0) }) {
@@ -49,6 +60,9 @@ public enum NoteButton: String, Sendable, Hashable, CaseIterable, Identifiable {
         }
         if canSayShouldHaveShown, pill.kind == .archive, pill.headline.contains("Quiet inbox"), thread.archivedAt != nil {
             buttons.append(.shouldHaveShown)
+        }
+        if canMove, pill.isOutOf {
+            buttons.append(.moveTo)
         }
         return buttons
     }

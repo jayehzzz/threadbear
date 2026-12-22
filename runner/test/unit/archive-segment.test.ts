@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { cutToken, ftsTokens, Tokens, MAX_ENTRY, MAX_REPACKS, MAX_TOKEN_BYTES, partsReader, segmentTokens, SegmentReader, SegmentError, SLOT_BYTES, utf8, type ReadRange } from '../../src/archive-segment.ts';
+import { cutToken, ftsTokens, Tokens, MAX_ENTRY, MAX_REPACKS, MAX_TOKEN_BYTES, partsReader, readFront, segmentTokens, SegmentReader, SegmentError, SLOT_BYTES, utf8, type ReadRange } from '../../src/archive-segment.ts';
 import { SegmentWriter } from '../../src/archive-segment-build.ts';
 import { FTS5_SQLITE } from '../../src/archive-tokens.ts';
 
@@ -328,4 +328,25 @@ test("a corrupt term count or a front header that isn't an object of the right f
     await assert.rejects(SegmentReader.open(reader(front(json), 1 << 20).read), SegmentError, json.slice(0, 30));
   }
   await SegmentReader.open(reader(front(JSON.stringify(header)), 1 << 20).read);
+});
+
+test("a reader opened from a stored header (Convex's segment row) reads what one opened from the front does, without reading the front; a bad header is refused the same", async () => {
+  const { bytes } = build([
+    { num: 1, seq: 0, piece: 0, ts: 0, text: 'hello world' },
+    { num: 2, seq: 4, piece: 0, ts: 60_000, text: 'world again' },
+  ]);
+  const header = readFront(bytes.subarray(0, SLOT_BYTES));
+  const opened = await SegmentReader.open(reader(bytes, 1 << 20).read);
+  assert.deepEqual(header, opened.header);
+  const r = reader(bytes, 1 << 20);
+  const stored = SegmentReader.fromHeader(header, async (start, end) => {
+    assert.ok(start >= SLOT_BYTES, 'the front is never read');
+    return r.read(start, end);
+  });
+  assert.deepEqual(await stored.lookup('world'), await opened.lookup('world'));
+  assert.equal(await stored.lookup('absent'), undefined);
+  for (const bad of [{ ...header, tokenizer: 'other' }, { ...header, postingsStart: header.postingsStart + 1 }, { ...header, t1: header.t0 }, { ...header, slots: 0 }]) {
+    assert.throws(() => SegmentReader.fromHeader(bad, r.read), SegmentError);
+  }
+  assert.throws(() => readFront(bytes.subarray(0, SLOT_BYTES - 1)), SegmentError);
 });

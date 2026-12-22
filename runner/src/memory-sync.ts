@@ -1,20 +1,23 @@
-// Shared memory (docs/protocol/settings.md, "Shared memory"; the sharedMemory
-// experiment). What makes a thread on the M5 know Mike is mostly what Claude
-// Code loads before the first message: the global CLAUDE.md and the memory
+// Shared memory (docs/protocol/settings.md, "Shared memory"). What makes a
+// thread on the M5 know Mike is mostly what Claude Code loads before the
+// first message: the global CLAUDE.md and the memory
 // folder of the project it's in (MEMORY.md and its files, which agents write
 // as they learn things). Those lived on the M5 alone, so a thread on Bruce or
 // Tinker Desk started knowing nothing about him (17 Nov 2026).
 //
-// The main Mac (the owner key) puts its files up (sync:putMemory). Every other
+// The main Mac (the owner key) puts its files up (sync:putMemory), only while
+// it has at least one other runner switched on (21 Dec 2026). With none, it
+// puts nothing more up, and the backend keeps the copy it already had until
+// one is switched on again. Every other
 // runner it has switched on (Settings > Runners, memory-access.ts; API 144)
 // keeps a copy of them (memory-cache/ in its data dir, from
 // sync:memorySince) and, each pass, makes every one of its Claude logins (and
 // Codex's AGENTS.md, for the global file) match it. One it has switched off
 // removes its copy (the vault's snapshot views too), and one never chosen
-// gets nothing and keeps what it has:
-// before, any runner with the experiment on took them, and Mike's cloud
-// server held his whole vault with shared memory left off there (16 Dec
-// 2026). A file someone changed
+// gets nothing and keeps what it has: that switch is the only gate.
+// Before it, any runner with the sharedMemory experiment on took them, and
+// Mike's cloud server held his whole vault with shared memory left off
+// there (16 Dec 2026). A file someone changed
 // there isn't written over unseen: it's offered back first
 // (sync:offerMemory), and one that was there before sync ever wrote to that
 // place is left alone. Offers land on the main Mac in memory-offers/ in the
@@ -38,9 +41,6 @@ const MEMORY_BATCH = 50;
 const MEMORY_BATCH_BYTES = 1024 * 1024;
 export const GLOBAL_PATH = 'global/CLAUDE.md';
 const MEMORY_TICK_MS = 60_000;
-// A runner taking no part (both experiments off) that still holds a copy only
-// waits on its switch, to remove the copy when told: it asks this often.
-const IDLE_ASK_MS = 10 * 60_000;
 export const MEMORY_API_VERSION = 84;
 // API 117: backend accepts `vault/...` paths for the unified Memory Vault.
 export const VAULT_SYNC_API_VERSION = 117;
@@ -64,12 +64,30 @@ export type MemoryAccess = 'on' | 'off' | 'unset';
 
 /**
  * sync:memorySince's `access` as it arrived. None is a backend from before
- * API 144, which gives every runner the files; a word this runner doesn't
- * know is read as never chosen, which changes nothing here.
+ * API 144, which has no switch (MemorySync reads that as never chosen); a
+ * word this runner doesn't know is read as never chosen, which changes
+ * nothing here.
  */
 export function memoryAccessFrom(sent: unknown): MemoryAccess | undefined {
   if (sent === undefined || sent === null) return undefined;
   return sent === 'on' || sent === 'off' ? sent : 'unset';
+}
+
+/**
+ * The main Mac: whether it has switched any other runner on (owner only,
+ * sync:listRunnerMemoryAccess, API 144). False for a backend from before the
+ * switch, which chooses nobody; undefined for an answer that can't be read or
+ * an API not known yet, which is never taken as "none". A failed call throws.
+ */
+export async function memoryAnyOn(api: number | undefined, self: string, list: () => Promise<unknown>): Promise<boolean | undefined> {
+  if (api === undefined) return undefined;
+  if (api < MEMORY_ACCESS_API_VERSION) return false;
+  const rows = await list();
+  if (!Array.isArray(rows)) return undefined;
+  return rows.some((r: unknown) => {
+    const row = r as { runnerId?: unknown; access?: unknown } | null;
+    return typeof row?.runnerId === 'string' && row.runnerId !== '' && row.runnerId !== self && row.access === 'on';
+  });
 }
 
 export type MemoryBackend = {
@@ -77,9 +95,15 @@ export type MemoryBackend = {
   readonly owner: boolean;
   // Backend accepts `vault/...` paths (API 116).
   readonly vaultSync?: boolean;
+  // The owner only: whether any other runner is switched on (memoryAnyOn).
+  anyOn(): Promise<boolean | undefined>;
+  // Whether the backend has the switch (API 144): false for one known to be
+  // older, undefined while its API isn't known. A runner that isn't the main
+  // Mac asks such a backend nothing, as it would answer with every file.
+  hasSwitch(): boolean | undefined;
   put(files: MemoryPut[]): Promise<number>;
   // `access`: this runner's switch on the main Mac. Left out by a backend
-  // from before API 144, which gives every runner the files.
+  // from before API 144, which has no switch: taken as never chosen.
   since(after: number): Promise<{ rows: MemoryRow[]; more: boolean; seq: number; access?: MemoryAccess }>;
   offer(files: { path: string; hash: string; text: string }[]): Promise<void>;
   offers(): Promise<MemoryOffer[]>;
@@ -87,7 +111,6 @@ export type MemoryBackend = {
 };
 
 type MemoryVaultSync = {
-  on: () => boolean;
   dir: string;
   scan: () => Map<string, string>;
   scanLocal?: () => Map<string, string>;
@@ -98,9 +121,8 @@ type MemoryVaultSync = {
   // unreadable or deleted outside it for now.
   removed?: (vaultPrefixedPath: string) => boolean;
   // The snapshot views sessions here were given (memory-vault-views/), which
-  // hold whole copies of the vault's files: whether any is on disk, and
-  // removing every one (true once none is left), for a runner switched off.
-  hasViews?: () => boolean;
+  // hold whole copies of the vault's files: removing every one (true once
+  // none is left), for a runner switched off.
   removeViews?: () => boolean;
   // The vault's git history, which can hold files sync wrote there (a
   // project's mirror commits its whole folder): dropped, and started again
@@ -114,8 +136,8 @@ export type MemorySyncDeps = {
   // The runner's data dir: memory-sync.json and memory-cache/, and
   // memory-offers/ on the main Mac.
   dataDir: string;
-  on: () => boolean;
-  // Unified Memory Vault (memory-vault.ts, memoryVault experiment).
+  // Unified Memory Vault (memory-vault.ts): its files go as `vault/...`
+  // where the backend takes them (API 117).
   vault?: MemoryVaultSync;
   // The main Mac's global CLAUDE.md as it goes up while the vault writes that
   // file (vault-rules.ts), undefined for the file as it is.
@@ -132,7 +154,6 @@ export type MemorySyncDeps = {
   scrub: (text: string) => string;
   log: Pick<Logger, 'info' | 'warn' | 'debug'>;
   setTimer?: (run: () => void, ms: number) => { unref?: () => void };
-  now?: () => number;
 };
 
 // The main Mac's mark for a path put up with no answer yet. Never a hash (64
@@ -154,8 +175,16 @@ type Manifest = {
   // Receivers: the newest seq taken into memory-cache/.
   after: number;
   // Receivers: set once a follower has pulled from seq 0 with vaultSync enabled,
-  // so upgrading an existing sharedMemory follower backfills earlier vault rows.
+  // so a follower that took only the native files before (an older backend,
+  // or the vault off there) backfills earlier vault rows.
   vaultPulled?: boolean;
+  // Receivers: whether a vault file has really come down since. `true` the
+  // first time one is cached, `false` when vaultPulled is first set with
+  // none, absent in a record from before 21 Dec 2026 (taken as sent). A runner
+  // switched on that polled before the main Mac's first put has an empty
+  // answer behind its vaultPulled, and its vault's git history holds nothing
+  // of the main Mac's (removeCopy's vaultFed).
+  vaultRows?: boolean;
   // Main Mac: each path's hash as last put up, or SENT while a put of it is
   // unanswered. Others: as the main Mac has it now, which is what
   // memory-cache/ holds.
@@ -184,7 +213,7 @@ type Manifest = {
   // on, so a later off still finishes it. None: no removal asked for yet.
   removal?: Removal;
   // This data dir's vault has been the main Mac's: a runner on the main key
-  // ran here with the vault taking part. Never unset. Its git history is
+  // ran here with the vault syncing. Never unset. Its git history is
   // then the real one, or all that's left of it, so a later life as another
   // runner that is switched off keeps it (removeCopy).
   wasMain?: true;
@@ -420,9 +449,8 @@ export class MemorySync {
   private stopped = false;
   private chained = false;
   private fullSaid = false;
-  // When a runner taking no part last asked for its switch (IDLE_ASK_MS).
-  private askedAt = -Infinity;
   private historyKeptSaid = false;
+  private anyOnSaid = false;
 
   constructor(deps: MemorySyncDeps) {
     this.deps = deps;
@@ -433,6 +461,7 @@ export class MemorySync {
     this.manifest = {
       after: typeof m?.after === 'number' ? m.after : 0,
       ...(m?.vaultPulled === true ? { vaultPulled: true } : {}),
+      ...(typeof m?.vaultRows === 'boolean' ? { vaultRows: m.vaultRows } : {}),
       files: obj(m?.files),
       fileSigs: obj(m?.fileSigs),
       wrote: obj(m?.wrote),
@@ -485,35 +514,33 @@ export class MemorySync {
   // One pass. Exposed for tests.
   async tick(): Promise<void> {
     if (this.running || this.stopped || !this.backend) return;
-    // What this runner takes part in is its own experiments'. One with both
-    // off still asks while it holds a copy from when one was on, so the main
-    // Mac switching it off removes that copy too: every ten minutes, as that
-    // is all it's waiting for.
-    const takes = this.deps.on() || Boolean(this.deps.vault?.on() && this.backend.vaultSync);
-    if (!takes) {
-      if (this.backend.owner || !this.hasCopy()) return;
-      const now = (this.deps.now ?? Date.now)();
-      if (now - this.askedAt < IDLE_ASK_MS) return;
-      this.askedAt = now;
-    }
+    // Every runner takes part; which others get anything is the main Mac's
+    // switch for each (memory-access.ts), which the backend answers with.
     this.running = true;
     try {
+      const vaultSync = Boolean(this.deps.vault && this.backend.vaultSync);
       if (this.backend.owner) {
-        if (!this.manifest.wasMain && this.deps.vault?.on() && this.backend.vaultSync) {
+        if (!this.manifest.wasMain && vaultSync) {
           this.manifest.wasMain = true;
           this.save();
         }
-        await this.putUp();
+        // Memory goes up only while the main Mac has a computer switched on
+        // to get it. None, or no clear answer: nothing more goes up, and
+        // what the backend already has stays as it is until one is switched
+        // on again, when putUp sends what changed meanwhile. Never taken
+        // down from here: a switch flipped mid-pass, or an outgoing runner's
+        // late batch in a handover, would make that wipe a copy someone gets.
+        if ((await this.anyOn()) === true) await this.putUp();
         await this.takeOffers();
       } else {
-        const vaultOn = Boolean(this.deps.vault?.on() && this.backend.vaultSync);
-        if (vaultOn && !this.manifest.vaultPulled) {
+        // No switch, or not known yet: nothing asked, nothing offered.
+        if (this.backend.hasSwitch() !== true) return;
+        if (vaultSync && !this.manifest.vaultPulled) {
           if (this.manifest.after > 0) this.manifest.after = 0;
         }
-        const access = takes ? await this.pullDown() : await this.askAccess();
+        const access = await this.pullDown();
         if (access === 'off') {
-          // Once carried out, an off asks nothing more of this runner.
-          if (this.manifest.removal !== 'done') this.removeCopy(takes);
+          this.switchedOff();
           return;
         }
         // Switched on, or back to never chosen: the next off is a new one.
@@ -522,16 +549,21 @@ export class MemorySync {
           this.save();
         }
         // Never chosen: nothing comes down, nothing is written or offered,
-        // and what's here stays. Nor does anything with both experiments off.
-        if (access !== 'on' || !takes) return;
-        if (vaultOn && !this.manifest.vaultPulled) {
+        // and what's here stays.
+        if (access !== 'on') return;
+        if (vaultSync && !this.manifest.vaultPulled) {
           this.manifest.vaultPulled = true;
+          // Set by pullDown if one came down just now.
+          if (this.manifest.vaultRows === undefined) this.manifest.vaultRows = false;
           this.save();
         }
         if (await this.reconcile()) {
           // Cache entries were missing, corrupted or forged: cursor was reset
           // to 0, so do one immediate re-pull and reconcile to repair them.
-          if ((await this.pullDown()) === 'on') await this.reconcile();
+          // An off answered then is carried out like the first pull's.
+          const again = await this.pullDown();
+          if (again === 'off') this.switchedOff();
+          else if (again === 'on') await this.reconcile();
         }
       }
     } catch (e) {
@@ -541,6 +573,11 @@ export class MemorySync {
     }
   }
 
+  // Once carried out, an off asks nothing more of this runner.
+  private switchedOff(): void {
+    if (this.manifest.removal !== 'done') this.removeCopy();
+  }
+
   private save(): void {
     this.live();
     atomicWriteFileSync(this.manifestPath, JSON.stringify(this.manifest), 0o600);
@@ -548,12 +585,32 @@ export class MemorySync {
 
   // ---- the main Mac
 
+  // Undefined for a failed call or an answer that can't be read, said once
+  // until a clear answer comes back.
+  private async anyOn(): Promise<boolean | undefined> {
+    let on: boolean | undefined;
+    let error: string | undefined;
+    try {
+      on = await this.backend!.anyOn();
+    } catch (e) {
+      error = String((e as Error)?.message ?? e);
+    }
+    this.live();
+    if (on === undefined) {
+      if (!this.anyOnSaid) this.deps.log.warn('memory sync could not learn whether any computer is switched on to get memory; nothing put up until it can', { ...(error ? { error } : {}) });
+      this.anyOnSaid = true;
+      return undefined;
+    }
+    this.anyOnSaid = false;
+    return on;
+  }
+
   private async putUp(): Promise<void> {
-    const local = this.deps.on() ? scanLocal(this.deps.home, this.deps.claudeDirs()) : new Map<string, string>();
+    const local = scanLocal(this.deps.home, this.deps.claudeDirs());
     // Never an edit to the file not yet approved: what the vault writes there.
-    const global = this.deps.on() ? this.deps.globalText?.() : undefined;
+    const global = this.deps.globalText?.();
     if (global !== undefined) local.set(GLOBAL_PATH, global);
-    const vaultActive = Boolean(this.deps.vault?.on() && this.backend?.vaultSync);
+    const vaultActive = Boolean(this.deps.vault && this.backend?.vaultSync);
     if (vaultActive) {
       for (const [p, text] of this.deps.vault!.scan()) {
         if (memoryPathOk(p)) local.set(p, text);
@@ -569,7 +626,6 @@ export class MemorySync {
       // Only mark gone for a namespace we actually scanned this pass.
       if (p.startsWith('vault/') && !vaultActive) continue;
       if (p.startsWith('vault/') && !local.has(p) && this.deps.vault?.removed && !this.deps.vault.removed(p)) continue;
-      if (!p.startsWith('vault/') && !this.deps.on()) continue;
       if (!local.has(p)) changes.push({ path: p, hash: sha256(''), gone: true });
     }
     for (const batch of batches(changes)) {
@@ -637,36 +693,10 @@ export class MemorySync {
     return path.join(this.cacheDir, ...p.split('/'));
   }
 
-  // Something here is sync's, or may hold the main Mac's memory: a cursor, a
-  // cache entry or the cache folder, a file it wrote, a snapshot view of the
-  // vault, or a removal still to finish. Nothing once a removal is done:
-  // what's left then (a file kept on purpose, a view made since) is this
-  // computer's own.
-  private hasCopy(): boolean {
-    const m = this.manifest;
-    if (m.removal === 'done') return false;
-    return (
-      m.removal === 'unfinished' ||
-      m.after > 0 ||
-      Object.keys(m.files).length > 0 ||
-      Object.keys(m.wrote).length > 0 ||
-      fs.existsSync(this.cacheDir) ||
-      Boolean(this.deps.vault?.hasViews?.())
-    );
-  }
-
-  // This runner's switch alone: asked from past the newest seq there can be,
-  // so no file comes with the answer.
-  private async askAccess(): Promise<MemoryAccess> {
-    const page = await this.backend!.since(Number.MAX_SAFE_INTEGER);
-    this.live();
-    return page.access ?? 'on';
-  }
-
   // The main Mac switched this runner off: its copy goes. By reconcile()'s
   // own rule for a path the main Mac no longer has, with every path counted
   // as one: a file still exactly as sync wrote it is deleted, vault files
-  // included (with the vault experiment off here too); one changed here
+  // included; one changed here
   // since, one that was already there (adopted), one sync never wrote and
   // anything a relinked folder now leads to stay. Nothing is offered, as a
   // runner that isn't on sends nothing up.
@@ -692,26 +722,16 @@ export class MemorySync {
   // which an off changes nothing here. The record is saved once, at the end,
   // so a runner stopped part way redoes the pass (a file already gone is
   // forgotten). The cursor goes back to the start, so a later `on` pulls
-  // everything again.
-  //
-  // `takes`: an experiment is on here, so this runner keeps asking anyway
-  // and a file kept on purpose keeps its record (switched on again, it's
-  // still sync's, changed since it wrote it: offered, then replaced). With
-  // both off those records are forgotten, the files being this computer's
-  // own from then on: only ones known to be, though, text that differs from
-  // what sync wrote, something that is no longer a file sync would write (a
-  // folder there now, one grown past the size limit) or one adopted. A file
-  // that couldn't be read may still be the synced one, so its record stays
-  // and it's tried again. Once done, nothing here is the main Mac's and the
-  // asking stops (tick, hasCopy).
-  private removeCopy(takes: boolean): void {
+  // everything again. A file kept on purpose keeps its record: switched on
+  // again, it's still sync's, changed since it wrote it (offered, then
+  // replaced).
+  private removeCopy(): void {
     const m = this.manifest;
     const had = m.after > 0 || m.vaultPulled === true || Object.keys(m.files).length > 0 || Object.keys(m.fileSigs).length > 0;
     // Only a runner that follows records any of these.
-    const vaultFed = m.vaultPulled === true || Object.keys(m.fileSigs).some((p) => p.startsWith('vault/')) || Object.values(m.wrote).some((w) => w.path.startsWith('vault/'));
+    const vaultFed = m.vaultRows === true || (m.vaultPulled === true && m.vaultRows === undefined) || Object.keys(m.fileSigs).some((p) => p.startsWith('vault/')) || Object.values(m.wrote).some((w) => w.path.startsWith('vault/'));
     fs.rmSync(this.cacheDir, { recursive: true, force: true });
     const vault = this.deps.vault;
-    // The vault's folder with the experiment off here too: its files still go.
     const roots = this.writeRoots(this.deps.claudeDirs(), this.deps.codexDirs(), vault?.dir);
     let removed = 0;
     let failed = 0;
@@ -731,10 +751,7 @@ export class MemorySync {
       }
       // Kept on purpose: changed here since, there first, or (a tampered
       // record) not the vault's own file for the path it names.
-      if (seen.state !== 'text' || seen.hash !== mine.hash || m.adopted[at] || (mine.path.startsWith('vault/') && !this.isVaultFile(at, mine.path))) {
-        if (!takes) forget();
-        continue;
-      }
+      if (seen.state !== 'text' || seen.hash !== mine.hash || m.adopted[at] || (mine.path.startsWith('vault/') && !this.isVaultFile(at, mine.path))) continue;
       if (!this.removeWritten(at, mine.path)) {
         failed++;
         continue;
@@ -750,8 +767,13 @@ export class MemorySync {
     m.fileSigs = {};
     m.removal = failed === 0 && viewsGone && historyGone ? 'done' : 'unfinished';
     // Until it's done, the record goes on saying the vault here was sent files.
-    if (vaultFed && m.removal === 'unfinished') m.vaultPulled = true;
-    else delete m.vaultPulled;
+    if (vaultFed && m.removal === 'unfinished') {
+      m.vaultPulled = true;
+      m.vaultRows = true;
+    } else {
+      delete m.vaultPulled;
+      delete m.vaultRows;
+    }
     this.save();
     if (removed || had || m.removal === 'unfinished') this.deps.log.info('memory removed: the main Mac switched this runner off', { deleted: removed, ...(m.removal === 'unfinished' ? { left: failed, viewsGone, historyGone } : {}) });
     if (keepsHistory && !this.historyKeptSaid) {
@@ -802,8 +824,18 @@ export class MemorySync {
     for (let pages = 0; pages < 500; pages++) {
       const page = await this.backend!.since(this.manifest.after);
       this.live();
-      const access = page.access ?? 'on';
+      // A backend from before API 144 has no switch, so none of its
+      // runners is chosen: nothing comes down.
+      const access = page.access ?? 'unset';
       if (access !== 'on') return access;
+      // Switched on: an earlier removal's `done` no longer stands, before
+      // anything from this answer is kept, so an off before the next page
+      // removes it.
+      if (this.manifest.removal === 'done') {
+        delete this.manifest.removal;
+        // On disk too, so a runner stopped while caching still removes it.
+        this.save();
+      }
       for (const row of page.rows) {
         if (row.seq <= this.manifest.after) continue;
         if (memoryPathOk(row.path)) {
@@ -814,6 +846,7 @@ export class MemorySync {
           } else if (sha256(row.text) === row.hash) {
             atomicWriteFileSync(this.cacheFile(row.path), row.text, 0o600);
             this.manifest.files[row.path] = row.hash;
+            if (row.path.startsWith('vault/')) this.manifest.vaultRows = true;
             if (this.deps.sign) this.manifest.fileSigs[row.path] = this.deps.sign(`memory-sync-cache-v1\n${row.path}\n${row.hash}`);
           }
         }
@@ -835,18 +868,18 @@ export class MemorySync {
   }
 
   /**
-   * Another runner, sharedMemory on: the main Mac's global CLAUDE.md as last
-   * synced here (memory-cache/, as the manifest has it). With the vault's
-   * rules, that's the full rules, topics and all (vault-rules.ts), which
-   * briefs carry for a CLI that doesn't load the file itself.
+   * Another runner: the main Mac's global CLAUDE.md as last synced here
+   * (memory-cache/, as the manifest has it). With the vault's rules, that's
+   * the full rules, topics and all (vault-rules.ts), which briefs carry for
+   * a CLI that doesn't load the file itself.
    */
   syncedGlobal(): string | undefined {
-    if (!this.deps.on() || this.backend?.owner) return undefined;
+    if (this.backend?.owner) return undefined;
     return this.cached(GLOBAL_PATH);
   }
 
   // Signed like the vault's: the global file carries the rules (the full rules,
-  // topics and all, with the memory vault on) to every login here.
+  // topics and all, once the vault has taken them over) to every login here.
   private signedPath(p: string): boolean {
     return p.startsWith('vault/') || p === GLOBAL_PATH;
   }
@@ -867,7 +900,7 @@ export class MemorySync {
     const { home } = this.deps;
     const claude = this.deps.claudeDirs();
     const codex = this.deps.codexDirs();
-    const vaultSync = this.deps.vault?.on() && this.backend?.vaultSync ? this.deps.vault : undefined;
+    const vaultSync = this.deps.vault && this.backend?.vaultSync ? this.deps.vault : undefined;
     const roots = this.writeRoots(claude, codex, vaultSync?.dir);
     const offers: { file: string; path: string; text: string; hash: string }[] = [];
     const writes: { file: string; path: string; text: string; hash: string; expect: string | undefined }[] = [];
@@ -907,7 +940,6 @@ export class MemorySync {
         if (!vaultSync) continue;
         dests = [path.join(vaultSync.dir, ...p.slice('vault/'.length).split('/'))];
       } else {
-        if (!this.deps.on()) continue;
         dests = targetsOf(p, home, claude, codex);
       }
       for (const file of dests) {
@@ -963,10 +995,9 @@ export class MemorySync {
     for (const [at, mine] of Object.entries(this.manifest.wrote)) {
       if (this.manifest.files[mine.path] !== undefined || repullPaths.has(mine.path)) continue;
       handled.add(at);
-      // A vault file with the vault experiment off here is out of reach, not
-      // gone (its folder isn't among the roots): its record stays, so turning
-      // the vault back on, or the main Mac switching this runner off, still
-      // removes it.
+      // A vault file while the backend doesn't take vault paths is out of
+      // reach, not gone (its folder isn't among the roots): its record
+      // stays, so the main Mac switching this runner off still removes it.
       if (mine.path.startsWith('vault/') && !vaultSync) continue;
       // A folder relinked since sync wrote here leads somewhere else now:
       // forgotten, never deleted.
@@ -991,8 +1022,8 @@ export class MemorySync {
     }
 
     // Anything else here: new memories, new local vault files, and a global file the main Mac doesn't have.
-    const local = this.deps.on() ? memoryFiles(home, claudeDirsOf(home, claude)) : new Map<string, string[]>();
-    if (this.deps.on() && this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
+    const local = memoryFiles(home, claudeDirsOf(home, claude));
+    if (this.manifest.files[GLOBAL_PATH] === undefined) local.set(GLOBAL_PATH, targetsOf(GLOBAL_PATH, home, claude, codex));
     if (vaultSync) {
       for (const p of (vaultSync.scanLocal ? vaultSync.scanLocal() : vaultSync.scan()).keys()) {
         // A vault path the backend doesn't take (global/rules/ topics) would

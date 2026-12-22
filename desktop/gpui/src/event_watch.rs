@@ -106,7 +106,7 @@ impl Target {
             Target::Person => watch.person.clone().unwrap_or_default(),
             Target::Source(i) => {
                 let s = &watch.sources[i];
-                if matches!(s.kind.as_str(), "github" | "thread")
+                if matches!(s.kind.as_str(), "github" | "thread" | "chat")
                     || watch
                         .sources
                         .iter()
@@ -240,7 +240,7 @@ pub(crate) fn source_mark(source: &EventSource, side: f32, cx: &App) -> AnyEleme
             .into_any_element();
     }
     let color = match source.kind.as_str() {
-        "email" => style::accent(cx),
+        "email" | "chat" => style::accent(cx),
         "thread" => style::added_text(cx),
         _ => style::label_text(cx),
     };

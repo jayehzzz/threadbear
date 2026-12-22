@@ -1,9 +1,9 @@
 // Gmail tools for the built-in Google server, exposed as gmail__<tool>.
 // Reads, labels, drafts and sending. A draft or send can have an HTML
-// version and attachments, inline images included (see buildRawMessage). Sending matches the policy's
-// "*__*send*" rule, so the owner approves every send and sees the full message
-// on the approval page. There's deliberately no "send draft" tool: its
-// approval page would show only a draft id, not what goes out.
+// version and attachments, inline images included (see buildRawMessage).
+// Sending matches the default policy's "*__*send*" rule, which blocks it, so
+// agents leave drafts for the owner to send. There's deliberately no "send
+// draft" tool: a policy that allowed it would let out a message nobody saw.
 
 import { randomBytes } from "node:crypto";
 
@@ -915,7 +915,7 @@ export const gmailTools: ToolDef[] = [
     name: "send_message",
     title: "Send an email",
     description:
-      "Sends an email from the user's Gmail: plain text, or with htmlBody and attachments (inline images too). Whether a send waits for the user's approval first depends on the gateway's policy, so don't count on it. To reply in a thread, pass replyToMessageId.",
+      "Sends an email from the user's Gmail: plain text, or with htmlBody and attachments (inline images too). The gateway's policy may block sending. To reply in a thread, pass replyToMessageId.",
     inputSchema: {
       type: "object",
       properties: composeProperties,

@@ -6,8 +6,9 @@ import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { Account, ImageRef, Pool, Provider, UsageWindow } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
+import { outOfNote, poolLoginNote, shortWhen, stoppedOutOfNote } from '../place-notes.ts';
 import { cutOut } from '../store.ts';
-import { accountRoom, MIN_ROOM_PERCENT, resetTime, type UsageReading } from '../usage.ts';
+import { accountRoom, MIN_ROOM_PERCENT, resetTime, spendLimited, type UsageReading } from '../usage.ts';
 import { DEFAULT_POOL_FOLDERS, peekRunnerJson, readRunnerJson, writeRunnerJson } from '../config.ts';
 import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, backAt, blockedUntil, limitWhy, isBackup, isClaudeSpendLimit, loginOk, nextLogin, nextSpendLimitWait, parseResetAt, parseResetIn, pickInPool, pickLogin, poolAccounts, poolForFolder, poolProviders, readPools, roomWait, validatePools } from '../pools.ts';
 import { combineHandoff, HANDOFF_BUDGET, HANDOFF_IMAGE_LIMIT, historyItems, selectHistory } from '../handoff-history.ts';
@@ -71,25 +72,45 @@ function claudeModelLimit(account: Account, model: string | undefined, now: numb
 // 0% for that group (its tightest, the 5-hour on a tie), until the reset the
 // message names, else the window's own, else UNKNOWN_WAIT_MS. Undefined
 // anywhere else, where the whole login ran dry (markRanDry).
-function antigravityGroupLimit(account: Account, model: string | undefined, now: number, message: string): { group: AntigravityModelGroup; window: UsageWindow; room: number } | undefined {
-  const group = antigravityModelGroup(account, model);
+// Antigravity's own words for its Claude and GPT quota ("⚠ Third-party quota
+// reached. ... Resets in 77h19m34s.", 21 Dec 2026) name that group when the
+// turn's model is unknown (a small job). On a Gemini model they're taken as
+// the whole login out, rather than marking Claude out and carrying on in
+// Gemini there into the same refusal.
+// The adapter's own error for it says "out of its Claude and GPT quota".
+const ANTIGRAVITY_THIRD_PARTY_LIMIT = /\bthird-party (?:quota|usage limit) reached\b|\bout of its (?:5-hour |weekly )?Claude and GPT quota\b/i;
+
+function antigravityGroupLimit(account: Account, model: string | undefined, now: number, message: string): { group: AntigravityModelGroup; window: UsageWindow; room: number; named?: true } | undefined {
+  const thirdParty = antigravityRunsBothGroups(account) && ANTIGRAVITY_THIRD_PARTY_LIMIT.test(message);
+  const modelGroup = antigravityModelGroup(account, model);
+  if (thirdParty && modelGroup === 'gemini') return undefined;
+  const group = modelGroup ?? (thirdParty ? 'claude_gpt' : undefined);
   if (!group) return undefined;
   const windows = antigravityGroupWindows(account, group);
   const effective = (w: UsageWindow) => (w.resetsAt && Date.parse(w.resetsAt) <= now ? 100 : w.remainingPercent);
   const isFiveHour = (w: UsageWindow) => w.kind === 'five_hour' || /^5-hour\b/i.test(w.title);
-  const target = [...windows].sort((a, b) => effective(a) - effective(b) || Number(isFiveHour(b)) - Number(isFiveHour(a)))[0] ?? {
-    kind: group === 'gemini' ? ('five_hour' as const) : ('other' as const),
-    title: group === 'gemini' ? '5-hour' : '5-hour Claude and GPT',
+  const resetIn = message ? parseResetIn(message) : undefined;
+  // Which window the words name: "5-hour third-party usage limit",
+  // "Weekly third-party quota", or a reset further off than 5 hours (77h on
+  // 21 Dec), which only the weekly has.
+  const fiveHour = /\b5-hour (?:[\w-]+ ){0,3}(?:quota|limit)\b/i.test(message);
+  const weekly = !fiveHour && (/\bweekly (?:[\w-]+ ){0,3}(?:quota|limit)\b/i.test(message) || (resetIn !== undefined && resetIn > 5 * 3600_000));
+  const named = fiveHour ? windows.find(isFiveHour) : weekly ? windows.find((w) => !isFiveHour(w)) : undefined;
+  // The window as the reading would name it, when the reading hasn't it.
+  const made: UsageWindow = {
+    kind: group === 'gemini' ? (weekly ? 'weekly' : 'five_hour') : (weekly ? 'weekly_model' : 'other'),
+    title: `${weekly ? 'Weekly' : '5-hour'}${group === 'gemini' ? '' : ' Claude and GPT'}`,
     remainingPercent: 0,
   };
-  const resetIn = message ? parseResetIn(message) : undefined;
+  const target = named ?? (fiveHour || weekly ? made : [...windows].sort((a, b) => effective(a) - effective(b) || Number(isFiveHour(b)) - Number(isFiveHour(a)))[0] ?? made);
   const targetEnd = target.resetsAt ? Date.parse(target.resetsAt) : NaN;
   const resetsAt = resetIn !== undefined
     ? new Date(now + resetIn).toISOString()
     : Number.isFinite(targetEnd) && targetEnd > now ? target.resetsAt! : new Date(now + UNKNOWN_WAIT_MS).toISOString();
-  // The room it had, from the reading: none, and only the reset ends the hold.
-  const room = windows.length ? Math.min(...windows.map(effective)) : Infinity;
-  return { group, window: { kind: target.kind, title: target.title, remainingPercent: 0, resetsAt }, room };
+  // The room it had, from the reading (the named window's, so another
+  // window coming back doesn't end the hold): none, and only the reset ends it.
+  const room = named ? effective(named) : fiveHour || weekly || !windows.length ? Infinity : Math.min(...windows.map(effective));
+  return { group, window: { kind: target.kind, title: target.title, remainingPercent: 0, resetsAt }, room, ...(fiveHour || weekly ? { named: true as const } : {}) };
 }
 
 function overlayWindow(account: Account, dry: UsageWindow): Account {
@@ -104,6 +125,36 @@ function overlayWindow(account: Account, dry: UsageWindow): Account {
       windows,
     },
   };
+}
+
+// What a usage limit took away, when it makes the pool switch a thread: for
+// the amber "Out of …" note the switch leaves (place-notes.ts outOfNote).
+// `what` names it ("Claude" on a Google login's Claude and GPT quota, "Fable"
+// for a Claude model's own weekly window, "room" for the whole login), and
+// `said` opens the box's sentence.
+export type RanOut = { what: string; said: string; back?: { label: string; at: number } };
+
+// A model's window or an `agy` group that ran out (window), or the whole
+// login (reason: "hit its 5-hour limit").
+function ranOutOf(account: Account | undefined, loginTitle: string, model: string | undefined, o: { window?: UsageWindow; group?: AntigravityModelGroup; reason?: string; back?: number }): RanOut {
+  const end = o.back ?? (o.window?.resetsAt ? Date.parse(o.window.resetsAt) : NaN);
+  const at = Number.isFinite(end) ? end : undefined;
+  if (o.window && account) {
+    const span = /^(weekly|5-hour|daily)\b/i.exec(o.window.title)?.[1]?.toLowerCase();
+    const family = o.window.title.replace(/^(?:weekly|5-hour|daily)\s*/i, '').trim();
+    const google = account.provider === 'antigravity';
+    let what = o.group === 'gemini' || (google && !family) ? 'Gemini' : family || 'this model';
+    // "Claude and GPT" is one quota on Antigravity: name the half the
+    // thread was using.
+    const title = model ? modelTitle(account, model).toLowerCase() : '';
+    const half = what.split(/\s+and\s+/).find((p) => title.startsWith(p.toLowerCase()));
+    if (half && half !== what) what = half;
+    const said = google
+      ? `Your Google login ran out of its ${what} allowance${what === 'Gemini' ? '' : " (Google keeps it separate from Gemini's)"}.`
+      : `${loginTitle} ran out of its ${span ? `${span} ` : ''}${what} allowance.`;
+    return { what, said, ...(at !== undefined ? { back: { label: what, at } } : {}) };
+  }
+  return { what: 'room', said: `${loginTitle} ${o.reason ?? 'hit its usage limit'}.`, ...(at !== undefined ? { back: { label: loginTitle, at } } : {}) };
 }
 
 export const poolsPart = {
@@ -139,11 +190,18 @@ export const poolsPart = {
   },
 
   // A small-model call found this login out of room: the same as a turn
-  // that did. A Claude model-specific limit (e.g. Opus/Fable) exhausts only
-  // that model window instead of blocking the whole login.
+  // that did. A Claude model-specific limit (e.g. Opus/Fable), or
+  // Antigravity's Claude and GPT quota, exhausts only that model window or
+  // group instead of blocking the whole login.
   noteRanDry(this: Runner, accountId: string, message = ''): void {
     const account = this.safeAccounts().find((a) => a.id === accountId);
     if (!account) return;
+    const groupDry = antigravityGroupLimit(account, undefined, this.clock.now(), message);
+    if (groupDry) {
+      this.recordAntigravityGroupDry(account.id, groupDry);
+      this.armRoomTimer();
+      return;
+    }
     const modelOnly = claudeModelLimit(account, undefined, this.clock.now(), message);
     if (modelOnly) {
       this.recordClaudeModelDry(account.id, modelOnly);
@@ -411,6 +469,65 @@ export const poolsPart = {
     return accounts.map((a) => viewForModel(a, this.turnModel(rec, a, now)));
   },
 
+  // When a usage limit is why a pool thread's model can't run on its login
+  // (needsScheduledFallback): the model's window, or its `agy` group, ran out.
+  // What the runner holds as out on this login for this model (a limit a
+  // turn hit: an `agy` group, a Claude model's window, the whole login),
+  // for the amber note when the move comes before the next turn rather
+  // than as the limit hit (a message was queued then). Undefined when
+  // nothing ran out, as on a move for low room, or when the login is
+  // signed out or its plan ended (no reset brings it back). By the
+  // thread's own model there, not a fallback its next turn would take.
+  heldRanOut(this: Runner, account: Account, rec: ThreadRecord): RanOut | undefined {
+    if (account.signedOut || account.planEnded) return undefined;
+    const model = account.provider === rec.provider ? rec.model ?? account.defaultModel : account.defaultModel;
+    const now = this.clock.now();
+    const group = antigravityModelGroup(account, model);
+    const held = group ? this.groupDry.get(account.id)?.get(group) : undefined;
+    if (held && held.until > now) return ranOutOf(account, account.title, model, { window: { ...held.window, resetsAt: new Date(held.until).toISOString() }, group: group! });
+    const window = model ? exhaustedModelWindow(account, model, now) : undefined;
+    if (window) return ranOutOf(account, account.title, model, { window, ...(group ? { group } : {}) });
+    const dry = this.dryUntil(account.id);
+    if (dry === undefined) return undefined;
+    const reason = spendLimited(account.usage) ? 'hit its individual spend limit' : limitWhy(viewForModel(account, model), now, true).split(', back at ')[0]!;
+    return ranOutOf(account, account.title, model, { reason, back: dry });
+  },
+
+  // A thread that won't carry on by itself stopped at its limit (pinned,
+  // or a pool with no login left): no move and no wait, but the same amber note says what ran out and when
+  // it's back, its box offering Move to… Before, the phones and the website
+  // had only the provider's banner as the reply, which it no longer is.
+  stoppedAtLimit(this: Runner, st: ThreadState, own: Account | undefined, model: string | undefined, limitMessage: string, window?: UsageWindow, group?: AntigravityModelGroup): void {
+    const { rec } = st;
+    const now = this.clock.now();
+    const title = own?.title ?? rec.accountId;
+    let ranOut: RanOut;
+    if (window) ranOut = ranOutOf(own, title, model, { window, ...(group ? { group } : {}) });
+    else {
+      const view = own ? viewForModel(own, model) : undefined;
+      const reason = own && isClaudeSpendLimit(own, limitMessage) ? 'hit its individual spend limit' : view ? limitWhy(view, now, true).split(', back at ')[0]! : 'hit its usage limit';
+      const back = view ? backAt(view, now, this.dryUntil(view.id)) : undefined;
+      ranOut = ranOutOf(own, title, model, { reason, ...(back !== undefined ? { back } : {}) });
+    }
+    const onModel = window && model ? (own ? modelTitle(own, model) : model) : undefined;
+    const text = stoppedOutOfNote({
+      what: ranOut.what,
+      said: `${ranOut.said} ${ranOut.back ? "It won't carry on by itself: send a message once it's back, or move it." : "It won't carry on by itself: move it, or send a message to try again."}`,
+      on: onModel ? { login: false, name: onModel } : { login: true, name: title },
+      ...(ranOut.back ? { back: { ...ranOut.back, short: resetTime(new Date(ranOut.back.at).toISOString(), now) } } : {}),
+    }, Intl.DateTimeFormat().resolvedOptions().timeZone);
+    this.emit(st, { type: 'system.note', text, login: true }, st.rt.turn?.turnId);
+    this.markDirty(st);
+  },
+
+  modelRanOut(this: Runner, rec: ThreadRecord, account: Account): RanOut | undefined {
+    const model = rec.model ?? account.defaultModel;
+    const window = model ? exhaustedModelWindow(account, model, this.clock.now()) : undefined;
+    if (!window) return undefined;
+    const group = antigravityModelGroup(account, model);
+    return ranOutOf(account, account.title, model, { window, ...(group ? { group } : {}) });
+  },
+
   needsScheduledFallback(this: Runner, rec: ThreadRecord, account: Account): boolean {
     if (!this.allowsModelFallback(rec)) return false;
     const model = rec.model ?? account.defaultModel;
@@ -548,7 +665,12 @@ export const poolsPart = {
         this.markRanDry(own, limitMessage);
         this.armRoomTimer();
       }
-      if (this.bucket(rec) !== 'inbox' || rec.queue.length || rec.carryOnAtReset === false) return;
+      if (this.bucket(rec) !== 'inbox' || rec.queue.length) return;
+      if (rec.carryOnAtReset === false) {
+        // Read again: marked out just now, so it says when it's back.
+        this.stoppedAtLimit(st, this.usableAccounts().find((a) => a.id === rec.accountId), model, limitMessage, agyGroupDry?.window ?? claudeModelOnly?.window, agyGroupDry?.group);
+        return;
+      }
       this.waitForOwnLogin(st, 'hit its usage limit.', limitMessage, agyGroupDry?.window ?? claudeModelOnly?.window, agyGroupDry?.group);
       return;
     }
@@ -582,10 +704,18 @@ export const poolsPart = {
           ? `No login in ${pool.title} has room for ${was ? modelTitle(was, rec.model) : rec.model}.`
           : `Every login in ${pool.title} is out of room.`;
         this.startWait(st, fallback || modelLimit ? this.poolRoomWait(rec, pool, rawAccounts, now, Boolean(modelLimit && !fallback)) : next, lead);
+      } else {
+        // Nowhere to go and not carrying on by itself: stopped, as a
+        // pinned thread is, with the same amber note.
+        this.stoppedAtLimit(st, this.usableAccounts().find((a) => a.id === rec.accountId), model, limitMessage, modelLimit, agyGroupDry?.group);
       }
       return;
     }
-    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : was && isClaudeSpendLimit(was, limitMessage) ? 'hit its individual spend limit' : after ? limitWhy(viewForModel(after, model), now, true) : 'hit its usage limit'}`);
+    const reason = was && isClaudeSpendLimit(was, limitMessage) ? 'hit its individual spend limit' : after ? limitWhy(viewForModel(after, model), now, true).split(', back at ')[0]! : 'hit its usage limit';
+    const ranOut = modelLimit
+      ? ranOutOf(was, title, model, { window: modelLimit, ...(agyGroupDry ? { group: agyGroupDry.group } : {}) })
+      : ranOutOf(was, title, model, { reason, ...(after ? { back: backAt(viewForModel(after, model), now, this.dryUntil(after.id)) } : {}) });
+    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : reason}`, ranOut);
     this.carryOn(st, CARRY_ON_MOVED);
   },
 
@@ -633,15 +763,20 @@ export const poolsPart = {
   // next reading, taken moments later, can still show the room it refused.
   // A refusal while it's held keeps the hold's room (the 0% the window shows
   // then is the hold's own), and its end only moves later.
-  recordAntigravityGroupDry(this: Runner, accountId: string, dry: { group: AntigravityModelGroup; window: UsageWindow; room: number }): void {
+  recordAntigravityGroupDry(this: Runner, accountId: string, dry: { group: AntigravityModelGroup; window: UsageWindow; room: number; named?: true }): void {
     let window = dry.window;
     const until = Date.parse(window.resetsAt ?? '');
     if (Number.isFinite(until)) {
       const holds = this.groupDry.get(accountId) ?? new Map();
       const prev = holds.get(dry.group);
       const held = prev && prev.until > this.clock.now() ? prev : undefined;
-      if (held && held.until > until) window = { ...window, resetsAt: held.window.resetsAt };
-      holds.set(dry.group, { window, until: Math.max(until, held?.until ?? 0), room: held?.room ?? dry.room });
+      // A hold that ends later stands as it is, its window and room too: a
+      // 5-hour refusal doesn't take over a weekly hold.
+      if (held && held.until >= until) window = held.window;
+      const same = held?.window.title === window.title;
+      const keep = held && (same || held.until >= until);
+      const named = same ? held.named ?? dry.named : keep ? held.named : dry.named;
+      holds.set(dry.group, { window, until: Math.max(until, held?.until ?? 0), room: keep ? held.room : dry.room, ...(named ? { named } : {}) });
       this.groupDry.set(accountId, holds);
     }
     try {
@@ -664,7 +799,12 @@ export const poolsPart = {
     const account: Account = { id: accountId, provider: 'antigravity', title: '', configDir: '', usage: { readAt: new Date(now).toISOString(), source: 'live', windows: reading.windows } };
     let windows = reading.windows;
     for (const [group, hold] of holds) {
-      const own = antigravityGroupWindows(account, group);
+      // A hold on the window the agent's words named is judged by that
+      // window alone (a reading without it leaves the hold as it is), so the
+      // group's other one coming back or running out doesn't move it; a
+      // guessed one, by the whole group.
+      const inGroup = antigravityGroupWindows(account, group);
+      const own = hold.named ? inGroup.filter((w) => w.title === hold.window.title) : inGroup;
       const was = hold.until;
       const ends = own.filter((w) => w.remainingPercent < MIN_ROOM_PERCENT).map((w) => Date.parse(w.resetsAt ?? '')).filter(Number.isFinite);
       if (ends.length) {
@@ -829,8 +969,21 @@ export const poolsPart = {
   // (carryTranscript), else with a handoff note. Another provider takes
   // its own default model and effort, like any provider change. The move
   // is a note in the transcript.
-  moveLogin(this: Runner, st: ThreadState, to: Account, why: string): void {
+  // With `ranOut`, a usage limit forced it: the note is the amber "Out of
+  // …" one (place-notes.ts outOfNote) in place of "Moved to" or "Model
+  // changed".
+  moveLogin(this: Runner, st: ThreadState, to: Account, why: string, ranOut?: RanOut): void {
     const { rec, rt } = st;
+    const previousModel = this.modelLabel(rec);
+    // The models by name, for the "Out of" note: none when the login's
+    // default isn't known.
+    const modelName = (account: Account | undefined): string | undefined => {
+      const id = rec.model ?? account?.defaultModel;
+      return id && account ? modelTitle(account, id) : id;
+    };
+    const fromAccount = this.accounts.get(rec.accountId);
+    const fromLogin = fromAccount?.title ?? rec.accountId;
+    const fromModel = modelName(fromAccount);
     const modelUnavailable = this.needsScheduledFallback(rec, to);
     const accountChanged = rec.accountId !== to.id;
     if (accountChanged) {
@@ -841,7 +994,7 @@ export const poolsPart = {
     // The app keeps this note on show by its shape, "Moved to <login>:
     // <why>" (is_login_note in desktop/core/src/reducer/row.rs), so Mike
     // sees a thread change login by itself. Reword it there too.
-    let note = accountChanged ? `Moved to ${to.title}: ${why}.` : `${why}.`;
+    let note = `${why}.`;
     const providerChanged = to.provider !== rec.provider;
     if (providerChanged) {
       rec.provider = to.provider;
@@ -867,6 +1020,25 @@ export const poolsPart = {
       if (!rt.turn) this.releaseSession(st);
     }
     rec.updatedAt = this.isoNow();
+    const nowModel = modelName(to);
+    const modelChanged = nowModel !== undefined && nowModel !== fromModel;
+    if (ranOut && (accountChanged || modelChanged)) {
+      const summary = providerChanged && rec.sessionUsed ? ', with a summary of the thread so far' : '';
+      const carried = !accountChanged ? `${nowModel} on the same login` : modelChanged ? `${nowModel} on ${to.title}` : to.title;
+      note = outOfNote({
+        what: ranOut.what,
+        now: accountChanged ? to.title : nowModel!,
+        said: `${ranOut.said} The pool carried on with ${carried}${summary}.`,
+        change: accountChanged
+          ? { login: true, from: modelChanged && fromModel ? `${fromLogin} (${fromModel})` : fromLogin, to: modelChanged ? `${to.title} (${nowModel})` : to.title }
+          : { login: false, from: fromModel ?? previousModel, to: nowModel! },
+        ...(ranOut.back ? { back: ranOut.back } : {}),
+      }, Intl.DateTimeFormat().resolvedOptions().timeZone);
+    } else if (accountChanged) note = poolLoginNote(to.title, note, this.clock.now());
+    else if (previousModel !== this.modelLabel(rec)) {
+      const when = shortWhen(this.clock.now(), Intl.DateTimeFormat().resolvedOptions().timeZone);
+      note = `Model changed by the pool on ${when}: ${previousModel} → ${this.modelLabel(rec)}.\n${note}`;
+    }
     this.emit(st, { type: 'system.note', text: note, login: true }, rt.turn?.turnId);
     this.markDirty(st);
   },
@@ -894,7 +1066,7 @@ export const poolsPart = {
     const claudeModelDry = account?.provider === 'claude' && !shortLimit
       ? (groupDry?.kind === 'weekly_model' ? groupDry : (model ? exhaustedModelWindow(account, model, now) : undefined))
       : undefined;
-    const seen = account ? viewForModel(groupDry && groupDry.kind !== 'weekly_model' ? overlayWindow(account, groupDry) : account, model) : undefined;
+    const seen = account ? viewForModel(groupDry && (groupDry.kind !== 'weekly_model' || account.provider === 'antigravity') ? overlayWindow(account, groupDry) : account, model) : undefined;
     const claudeModelEnd = claudeModelDry?.resetsAt ? Date.parse(claudeModelDry.resetsAt) : NaN;
     const at = claudeModelDry && loginOk(account!)
       ? (Number.isFinite(claudeModelEnd) && claudeModelEnd > now ? claudeModelEnd : now + UNKNOWN_WAIT_MS)
@@ -986,7 +1158,7 @@ export const poolsPart = {
     const eligible = this.poolTurnAccounts(rec, pool, accounts, deferredSchedule === 'reset');
     const to = early === undefined ? undefined : eligible.find((a) => a.id === early && modelLoginOk(a, this.turnModel(rec, a, now)) && pool.accountIds.includes(a.id));
     if (to) {
-      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(viewForModel(current, threadModel), now, true)}` : `${rec.accountId} isn't available on ${this.ownName ?? 'this runner'}`);
+      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(viewForModel(current, threadModel), now, true)}` : `${rec.accountId} isn't available on ${this.ownName ?? 'this runner'}`, current && pool.accountIds.includes(current.id) ? this.heldRanOut(current, rec) : undefined);
       moved = true;
     } else if (!current || !eligible.includes(current) || !pool.accountIds.includes(current.id) || !modelLoginOk(current, threadModel)) {
       const next = nextLogin(pool, this.modelViews(rec, eligible, now), rec, now, (id) => this.dryUntil(id));
@@ -1001,11 +1173,11 @@ export const poolsPart = {
         }
       } else {
         const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(viewForModel(current, threadModel), now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't available on ${this.ownName ?? 'this runner'}`;
-        this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why);
+        this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why, current && pool.accountIds.includes(current.id) ? this.heldRanOut(current, rec) : undefined);
         moved = true;
       }
     } else if (current && this.needsScheduledFallback(rec, current)) {
-      this.moveLogin(st, current, `${rec.model ?? current.defaultModel ?? 'The default model'} is unavailable on ${current.title}`);
+      this.moveLogin(st, current, `${rec.model ?? current.defaultModel ? modelTitle(current, (rec.model ?? current.defaultModel)!) : 'The default model'} is unavailable on ${current.title}`, this.modelRanOut(rec, current));
       moved = true;
     }
     if (deferredSchedule) this.kickQueue(st);

@@ -242,6 +242,17 @@ class PhoneBackend(
     }
 
     /**
+     * A done card's follow-up started in a new thread of its own (API 166):
+     * `text` is the row's own words, `next[index]`, which the runner checks
+     * are still on the card. A create command on the thread's runner, whose
+     * result names the new thread.
+     */
+    suspend fun carryOn(threadId: String, index: Int, text: String): String = command(
+        "phone:carryOn",
+        args("threadId" to JsonPrimitive(threadId), "index" to JsonPrimitive(index), "text" to JsonPrimitive(text)),
+    )
+
+    /**
      * API 37: pictures of rows read once, from `from` on. A picture can
      * finish uploading after its row went into a chunk or slid off the live
      * page, and neither is read again.

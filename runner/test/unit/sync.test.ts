@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, NEXT_NOTES_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { Scheduler, type ScheduleBackend } from '../../src/schedules.ts';
@@ -17,7 +17,7 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { COUNCIL_BAR_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { COUNCIL_BAR_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, sendFrom } from '../../src/sync.ts';
 import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
@@ -272,6 +272,16 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.deepEqual(olderNext.next, ['Option A', 'Option B']);
   assert.ok(!('nextPick' in olderNext) && !('nextSuggested' in olderNext));
   assert.equal(forBackend(pickNext, NEXT_PICK_API_VERSION, now), pickNext);
+  // Why each follow-up is suggested goes up from NEXT_NOTES_API_VERSION, one
+  // per row: a note past the rows or not a string goes, and none at all
+  // leaves the field off.
+  const why = (notes: unknown[]) => toThreadDoc({ ...base, needs: 'nothing', asksSeq: 52 }, 'r', now, undefined, undefined, ['A', 'B'], undefined, undefined, undefined, undefined, undefined, undefined, notes as string[]);
+  const withWhy = why(['Only the Mac has it', 7, 'Past the rows']);
+  assert.deepEqual(withWhy.nextNotes, ['Only the Mac has it', '']);
+  assert.ok(!('nextNotes' in why(['', '', 'Past the rows'])));
+  assert.ok(!('nextNotes' in forBackend(withWhy, NEXT_NOTES_API_VERSION - 1, now)));
+  assert.deepEqual(forBackend(withWhy, NEXT_NOTES_API_VERSION - 1, now).next, ['A', 'B']);
+  assert.equal(forBackend(withWhy, NEXT_NOTES_API_VERSION, now), withWhy);
   // Nothing the phone doesn't need.
   assert.ok(!('lastSeq' in inbox) && !('contextTokens' in inbox) && !('panels' in inbox));
 });
@@ -897,6 +907,10 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
         applied.push(`create ${p.text} ${p.origin}${p.model ? ` ${p.model}` : ''}${p.effort ? ` ${p.effort}` : ''}`);
         return phoneCommands(h.runner).create(p);
       },
+      startFollowUp: (p) => {
+        applied.push(`startFollowUp ${p.threadId} ${p.index} ${p.text} ${p.origin}`);
+        return phoneCommands(h.runner).startFollowUp!(p);
+      },
       share: (id, p) => {
         applied.push(`share ${id} ${p.access}${p.newLink ? ' new' : ''}`);
         return h.runner.share(id, p);
@@ -1416,6 +1430,49 @@ test('commands: a create from the phone can name its model and effort; an effort
   ]);
   await tick(10);
   assert.deepEqual(applied, ['create one phone haiku high', 'create two phone']);
+});
+
+// The Done card's "Start it in a new thread" from the phone, the website or
+// another Mac (API 166): a create naming its source thread, run through the
+// same threads.carryOn as the Mac app's, never as a plain create.
+test('commands: a create with carryOn starts the follow-up through threads.carryOn; a stale row, a mismatched or unreadable one, or an agent\'s makes nothing', async () => {
+  const { h, sync, push, applied, calls } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'one', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', next: ['Ship it', 'Check it'] } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: 'Noted.', truncated: false, images: [] } });
+  s.result('completed');
+  await tick();
+  const count = h.runner.list().length;
+  push([
+    { commandId: 'c1', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 0, text: 'Ship it' } }, createdAt: 1 },
+    { commandId: 'c2', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 0, text: 'Check it' } }, createdAt: 2 },
+    { commandId: 'c3', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: 'other-thread', index: 1, text: 'Check it' } }, createdAt: 3 },
+    { commandId: 'c4', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: '1', text: 'Check it' } }, createdAt: 4 },
+    { commandId: 'c5', kind: 'create', threadId: t.id, args: { text: '', by: 'agent', starter: 'abc', carryOn: { threadId: t.id, index: 1, text: 'Check it' }, from: 'mac' }, createdAt: 5 },
+    { commandId: 'c6', kind: 'create', threadId: t.id, args: { text: '', carryOn: { threadId: t.id, index: 1, text: 'Check it' }, from: 'mac' }, createdAt: 6 },
+    // Naming no thread, it isn't bound to the runner that has one.
+    { commandId: 'c7', kind: 'create', args: { text: '', carryOn: { threadId: t.id, index: 1, text: 'Check it' } }, createdAt: 7 },
+  ]);
+  await tick(20);
+  assert.deepEqual(applied.filter((a) => a.startsWith('startFollowUp') || a.startsWith('create')), [`startFollowUp ${t.id} 0 Ship it phone`, `startFollowUp ${t.id} 0 Check it phone`, `startFollowUp ${t.id} 1 Check it undefined`]);
+  const finished = new Map(calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => [c.args.commandId, c.args]));
+  const made = finished.get('c1')!;
+  assert.equal(made.ok, true);
+  assert.equal(typeof made.resultThreadId, 'string');
+  assert.equal(h.events(String(made.resultThreadId)).find((e) => e.type === 'user.message')!.text, `Ship it\n\n(Carried on from "one", thread ${t.id.slice(0, 8)}. Use read_thread on it for the context.)`);
+  assert.equal(h.runner.mustGet(String(made.resultThreadId)).rec.startedBy, undefined);
+  // The phone's message is marked as the phone's, the main Mac's isn't.
+  assert.equal(h.events(String(made.resultThreadId)).find((e) => e.type === 'user.message')!.origin, 'phone');
+  assert.equal(h.events(String(finished.get('c6')!.resultThreadId)).find((e) => e.type === 'user.message')!.origin, undefined);
+  for (const [id, why] of [['c2', /isn't on the card any more/], ['c3', /another thread/], ['c7', /another thread/], ['c4', /couldn't be read/], ['c5', /agent can't/]] as const) {
+    assert.equal(finished.get(id)!.ok, false, id);
+    assert.match(String(finished.get(id)!.note ?? finished.get(id)!.error), why, id);
+  }
+  assert.equal(h.runner.list().length, count + 2);
 });
 
 test('commands: website and iPhone create with only a model id use a login that offers it', async (t) => {
@@ -2805,9 +2862,9 @@ test("commands: an answer naming its ask in the scrubbed words the phone saw goe
 function ruleCardSync(opts: Parameters<typeof setupFull>[0] = {}) {
   const vault = new MemoryVault({ dataDir: tmpDir('tb-vault-'), token: 'tok', git: false });
   let methods: ReturnType<typeof memoryVaultMethods> | undefined;
-  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ on: () => true, vault, methods: () => methods ?? {} }) });
-  methods = memoryVaultMethods({ vault, on: () => true, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
-  const memory = memoryToolControl({ vault, on: () => true, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
+  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ vault, methods: () => methods ?? {} }) });
+  methods = memoryVaultMethods({ vault, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
+  const memory = memoryToolControl({ vault, home: tmpDir('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
   return { vault, memory, ...setupFull(opts, h) };
 }
 
@@ -5070,6 +5127,34 @@ test("a note row goes with its card only from API 149, read from the words as th
     assert.ok(note, `backend ${backend}: the note went`);
     assert.deepEqual(note.noteCard, says ? noteCard(note.text) : undefined, `backend ${backend}`);
     if (says) assert.equal(note.noteCard!.kind, 'login');
+    await f.sync.stop();
+  }
+});
+
+test("a usage limit's note goes with its box words (full), and a model note as kind model, only from API 165", async () => {
+  for (const [backend, full] of [[NOTE_CARD_FULL_API_VERSION, true], [NOTE_CARD_FULL_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.moveLogin(f.h.runner.threads.get(t.id)!, { id: 'claude-1', title: 'alex@example.org', provider: 'claude' } as never, 'alex@example.net hit its 5-hour limit', { what: 'room', said: 'alex@example.net hit its 5-hour limit.' });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.match(note.text, /^Out of room: now on alex@example\.org\./, `backend ${backend}`);
+    const card = noteCard(note.text);
+    assert.equal(card.full, 'alex@example.net hit its 5-hour limit. The pool carried on with alex@example.org.');
+    const { full: _full, ...older } = card;
+    assert.deepEqual(note.noteCard, full ? card : older, `backend ${backend}`);
+    assert.equal(note.noteCard!.warning, true);
+    f.h.runner.update({ threadId: t.id, model: 'sonnet', byAgent: true, agentThreadId: t.id });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const changed = rows().find((m) => m.threadId === t.id && m.role === 'note' && m.text.startsWith('Model changed'))!;
+    assert.equal(changed.noteCard!.kind, full ? 'model' : 'other', `an older backend has no kind model (${backend})`);
     await f.sync.stop();
   }
 });

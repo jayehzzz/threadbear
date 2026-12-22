@@ -85,8 +85,8 @@ import kotlin.math.sin
 // wait line between turns and a schedule's message are pills too; a
 // schedule's opens into the same box with its message in it (Mike, option A
 // of review 8e97aa7f, 19 Dec 2026). What can be done about a note (Wake now,
-// Should've shown me) sits bottom right in its box, the layout Mike picked
-// ("L3").
+// Should've shown me, an Out of note's Move to…) sits bottom right in its
+// box, the layout Mike picked ("L3").
 
 private val PILL_HEIGHT = 26.dp
 private val BOX_RADIUS = 14.dp
@@ -103,6 +103,7 @@ private fun noteTint(kind: NoteKind, warning: Boolean): Color {
         NoteKind.INBOX, NoteKind.MESSAGE -> pick(0xFF64B5FF, 0xFF1F6FD1)
         NoteKind.LOGIN -> pick(0xFF30D158, 0xFF248A3D)
         NoteKind.FOLDER -> pick(0xFF4CC9F0, 0xFF0B7FA3)
+        NoteKind.MODEL -> pick(0xFFFF6FB5, 0xFFC2307A)
         NoteKind.OUTSIDE, NoteKind.LIFTED -> pick(0xFFFFA36C, 0xFFB35A1F)
         NoteKind.LATER, NoteKind.ARCHIVE, NoteKind.SAVED, NoteKind.OTHER -> pick(0xFFA1A1A6, 0xFF6E6E73)
     }
@@ -118,6 +119,7 @@ private fun noteIcon(view: NoteView): ImageVector = if (view.warning && view.kin
     NoteKind.ARCHIVE -> Line.Archive
     NoteKind.INBOX -> Line.Inbox
     NoteKind.LOGIN -> Line.Key
+    NoteKind.MODEL -> Line.Cpu
     NoteKind.FOLDER -> Line.Folder
     NoteKind.OUTSIDE -> Line.ShieldAlert
     NoteKind.LIFTED -> Line.LockOpen
@@ -297,11 +299,13 @@ private fun NoteBox(
     val faint = LocalSignals.current.faint
     Column(modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = PILL_HEIGHT / 2 + 10.dp, bottom = 14.dp)) {
         val rise = Modifier.graphicsLayer { alpha = words; translationY = (words - 1f) * 4.dp.toPx() }
+        // A switch note's card can leave the box no sentence: its facts say it all.
+        val said = body != null || view.full.isNotBlank()
         if (body != null) Box(rise.fillMaxWidth()) { body() }
-        else Text(view.full, rise, fontSize = 12.5.sp, lineHeight = 19.sp, color = secondary)
+        else if (said) Text(view.full, rise, fontSize = 12.5.sp, lineHeight = 19.sp, color = secondary)
         if (view.facts.isNotEmpty() || time != null || buttons.isNotEmpty()) {
             Row(
-                Modifier.padding(top = 10.dp).fillMaxWidth().graphicsLayer { alpha = below; translationY = (below - 1f) * 4.dp.toPx() },
+                Modifier.padding(top = if (said) 10.dp else 0.dp).fillMaxWidth().graphicsLayer { alpha = below; translationY = (below - 1f) * 4.dp.toPx() },
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {

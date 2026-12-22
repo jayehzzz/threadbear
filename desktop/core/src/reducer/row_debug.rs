@@ -134,7 +134,11 @@ impl RowDebug {
                                 } else {
                                     ""
                                 };
-                                format!("{mark}{n}{star}")
+                                let why = card
+                                    .next_note(i)
+                                    .map(|w| format!(" (why: {w})"))
+                                    .unwrap_or_default();
+                                format!("{mark}{n}{star}{why}")
                             })
                             .collect();
                         let label = if pick_one { "next (pick one)" } else { "next" };
@@ -440,7 +444,7 @@ fn row_ids_for(
                 done.turn_id.clone()
             }
         )],
-        P::SystemNote(_) => vec![format!("n:{seq}")],
+        P::SystemNote { .. } => vec![format!("n:{seq}")],
         P::ThreadRewound(_) => vec![format!("rw:{seq}")],
         P::Error(_) => vec![format!("e:{seq}")],
         P::ActionRun(_) => vec![format!("t:{}", ActionRun::item_id(seq))],

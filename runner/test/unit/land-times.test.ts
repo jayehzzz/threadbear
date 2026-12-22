@@ -39,6 +39,8 @@ test('parseCheckTimes reads check.sh lines: host, copy, steps, skips and a step 
     'ok    runner unit tests     304s  (passed on a second run of the files that failed:)',
     '        ✖ a test that needed it (6622.234ms)',
     'FAIL  web tests               7s  /tmp/logs/web-tests.log',
+    'FAIL  runner deploy tests    12s  /tmp/logs/again.log (failed again on its own; the whole run: /tmp/logs/deploy.log)',
+    'FAIL  runner unit tests      30s  /tmp/logs/unit.log',
     'skip  app release build    (nothing in app/ or dock/ changed; --all runs it)',
   ].join('\n');
   assert.deepEqual(parseCheckTimes(text), {
@@ -48,6 +50,9 @@ test('parseCheckTimes reads check.sh lines: host, copy, steps, skips and a step 
       { name: 'runner typecheck', status: 'ok', seconds: 1 },
       { name: 'runner unit tests', status: 'ok', seconds: 304, secondRun: ['a test that needed it'] },
       { name: 'web tests', status: 'FAIL', seconds: 7 },
+      // How it failed, in the step's own words, up to its first semicolon.
+      { name: 'runner deploy tests', status: 'FAIL', seconds: 12, why: 'failed again on its own' },
+      { name: 'runner unit tests', status: 'FAIL', seconds: 30 },
       { name: 'app release build', status: 'skip' },
     ],
   });
@@ -74,6 +79,7 @@ test('parseCheckTimes: the host and steps are the last run\'s, and a run that fe
     steps: [{ name: 'runner typecheck', status: 'ok', seconds: 2 }, { name: 'runner unit tests', status: 'ok', seconds: 300 }],
   });
   assert.deepEqual(parseCheckTimes([...dropped, 'So the checks run on this Mac instead, at low priority.', 'ok    runner typecheck        2s', 'ok    runner unit tests    300s'].join('\n')), {
+    here: true,
     steps: [{ name: 'runner typecheck', status: 'ok', seconds: 2 }, { name: 'runner unit tests', status: 'ok', seconds: 300 }],
   });
 });

@@ -16,6 +16,10 @@ export type ScrubStatus = {
   // Strings held back because the check itself failed.
   failed: number;
   lastFailure?: string;
+  // Known values the regex engine refused in one pattern (S1d): how many
+  // are looked for as text, and how many patterns the rest are in.
+  valuesAsText?: number;
+  valuePatterns?: number;
 };
 
 export class Scrubber {
@@ -38,6 +42,8 @@ export class Scrubber {
       now: opts.now,
       folders: opts.folders,
       onError: (what) => this.log?.debug('secret check could not read a file', { what }),
+      // Why masking may be slower: counts only, never a value (S1d).
+      onSplit: (split) => this.log?.info('secret check: some known values are looked for as text, as the regex engine refused one pattern of them all', { asText: split.literals, patterns: split.groups }),
     });
     if (opts.secretsDir || opts.answersDir) void this.known.refresh();
   }
@@ -79,6 +85,7 @@ export class Scrubber {
   }
 
   status(): ScrubStatus {
+    const split = this.known.split;
     return {
       rulesVersion: SCRUB_RULES_VERSION,
       knownValues: this.known.count,
@@ -86,6 +93,7 @@ export class Scrubber {
       changed: this.changed,
       failed: this.failed,
       ...(this.lastFailure ? { lastFailure: this.lastFailure } : {}),
+      ...(split ? { valuesAsText: split.literals, valuePatterns: split.groups } : {}),
     };
   }
 }

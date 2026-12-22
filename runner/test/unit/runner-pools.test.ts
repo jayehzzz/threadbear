@@ -15,9 +15,11 @@ import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts
 import { RpcError } from '../../src/protocol.ts';
 import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import { UsageStore, type UsageReading } from '../../src/usage.ts';
+import { resetTime, UsageStore, type UsageReading } from '../../src/usage.ts';
+import { noteCard } from '../../src/note-card.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
+import { shortWhen } from '../../src/place-notes.ts';
 import { discoverAccounts } from '../../src/accounts.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
@@ -709,6 +711,9 @@ test('an agent move does not release a deferred prompt with an older message beh
   h.runner.send(thread.id, 'Queued earlier');
   h.runner.update({ threadId: thread.id, poolId: 'other', byAgent: true });
   assert.equal(h.adapter.sessions.length, 0);
+  const changes = notes(h, thread.id).filter(note => note.startsWith('Login changed by an agent on '));
+  assert.equal(changes.length, 1);
+  assert.match(changes[0]!, /first → second/);
   h.runner.send(thread.id, 'Go ahead');
   assert.equal(h.adapter.last.opts.account.id, 'second');
   assert.deepEqual(userMessages(h, thread.id).map(e => e.text), ['Weekly review']);
@@ -745,7 +750,9 @@ test('a scheduled start waits for both quotas before switching from an exhausted
   h.clock.advance(5 * MIN);
   await tick();
   assert.equal(h.adapter.last.opts.model, 'sonnet');
-  assert.match(notes(h, thread.id).at(-1)!, /opus is unavailable on first.*uses sonnet/i);
+  // Its weekly Opus window is what ran out: the amber "Out of" note says so.
+  const back = shortWhen(START + 10 * MIN, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  assert.equal(notes(h, thread.id).at(-1)!, `Out of Opus: now on sonnet.\nfirst ran out of its weekly Opus allowance. The pool carried on with sonnet on the same login.\nModel: opus → sonnet.\nOpus back: ${back}.`);
 });
 
 test('deleting a schedule during a model probe prevents its first thread from starting', async (t) => {
@@ -1372,6 +1379,23 @@ test('carryOnAtReset: off ends the wait and stops the next one; on again waits w
   limit(h.adapter.last);
   await tick();
   assert.equal(h.runner.get(p.id).waitingForRoom, undefined);
+  // But it says so, with the same amber note a pinned one gets.
+  assert.match(notes(h, p.id).find((n) => n.startsWith('Out of')) ?? notes(h, p.id).join('\n'), /^Out of .+: (back |stopped)[^\n]*\n.*It won't carry on by itself/);
+});
+
+test('a pinned thread that won\'t carry on says when it\'s back, though its reading showed room', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'x', accountId: 'claude-3' });
+  h.runner.update({ threadId: thread.id, carryOnAtReset: false });
+  h.adapter.last.init();
+  h.setUsage('claude-3', room(80, 300));
+  h.adapter.last.result('failed', undefined, "You've hit your usage limit. Resets in 2h.", { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  const out = notes(h, thread.id).find((n) => n.startsWith('Out of'));
+  assert.ok(out, notes(h, thread.id).join('\n'));
+  assert.match(out!.split('\n')[0]!, /^Out of .+: back /);
+  assert.match(out!, /send a message once it's back, or move it\./);
 });
 
 // ------------------------------------------------------- during a turn
@@ -1398,7 +1422,7 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   assert.equal(s2.sent[0].text, CARRY_ON_MOVED);
   const carry = userMessages(h, thread.id).at(-1);
   assert.equal(carry.origin, 'runner');
-  assert.match(notes(h, thread.id)[0], /^Moved to three@example\.com: main@example\.com hit its 5-hour limit, back at /);
+  assert.match(notes(h, thread.id)[0], /^Out of room: now on three@example\.com\.\nmain@example\.com hit its 5-hour limit\. The pool carried on with three@example\.com\.\n/);
   // The new login fails the same way straight away: both are marked, so
   // no loop back to main, a wait.
   s2.init();
@@ -1732,7 +1756,7 @@ test('a turn refused as signed out marks the login, moves the pool thread and ca
   assert.notEqual(s2, s);
   assert.equal(s2.opts.account.id, 'claude-3');
   assert.equal(s2.sent[0].text, CARRY_ON_SIGNED_OUT);
-  assert.equal(notes(h, thread.id)[0], 'Moved to three@example.com: main@example.com is signed out.');
+  assert.match(notes(h, thread.id)[0] ?? '', /^Moved to three@example\.com: main@example\.com is signed out\. Switched by the pool on .+\.$/);
   s2.init();
   s2.result();
   await tick();
@@ -1808,6 +1832,190 @@ test('a refused Codex login marks signedOut, moves its pool thread to another lo
   h.runner.send(pinned.id, '/model');
   await tick();
   assert.deepEqual(h.signInLog.slice(logBefore), [], 'local command must not call noteWorked');
+});
+
+test('Antigravity\'s Third-party quota banner puts its Claude and GPT quota out until the reset, moves the Claude thread and leaves Gemini running there', async () => {
+  const agyModels = [modelChoice('gemini-4-neon', 'gemini-4-neon'), modelChoice('claude-opus-5-5', 'claude-opus-5-5')];
+  const DAY = 24 * 60 * MIN;
+  // What the ACP adapter makes of the banner (acp-adapter.test.ts).
+  const said = 'antigravity-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped partway through (Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 77h19m34s).';
+  // Logins whose usage comes from a real UsageStore, with room in both
+  // groups, as antigravity-main's reading had when the turn started (21 Dec 2026).
+  const harness = (ids: string[], gemini: number[]) => {
+    const dir = tmpDir();
+    const adapter = new FakeAdapter('antigravity');
+    const bases = ids.map((id) => listedLogin(id, 'antigravity', agyModels));
+    let store!: UsageStore;
+    const fake = new FakeAccounts(bases);
+    fake.list = () => bases.map((b) => ({ ...b, usage: store.usageFor(b) }));
+    fake.get = (id) => fake.list().find((a) => a.id === id);
+    const h = makeHarness(tmpDir(), { pools: [{ id: 'main', title: 'Main', accountIds: ids }] }, { accounts: fake, adapters: { antigravity: adapter } });
+    store = new UsageStore({ limitsFile: path.join(dir, 'limits.json'), dataDir: dir, clock: h.clock, log: nullLogger });
+    ids.forEach((id, i) => store.record(id, {
+      windows: [
+        { kind: 'five_hour', title: '5-hour', remainingPercent: gemini[i]!, resetsAt: new Date(START + 2 * 60 * MIN).toISOString() },
+        { kind: 'weekly', title: 'Weekly', remainingPercent: gemini[i]!, resetsAt: new Date(START + 6 * DAY).toISOString() },
+        { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: gemini[i]!, resetsAt: new Date(START + 6 * DAY).toISOString() },
+        // Less room in the 5-hour than the weekly, so a reading with the
+        // 5-hour back is more room in the group than when it ran out.
+        { kind: 'other', title: '5-hour Claude and GPT', remainingPercent: gemini[i]! - 20 },
+      ],
+      blocked: false,
+      aside: ['Weekly Claude and GPT', '5-hour Claude and GPT'],
+    }));
+    (h.runner as unknown as { usage: UsageStore }).usage = store;
+    return { h, adapter, store, bases };
+  };
+
+  // Another login in the pool has Claude room: the thread moves there on its
+  // own model and carries on.
+  const { h, adapter, store, bases } = harness(['antigravity-main', 'antigravity-2'], [93, 50]);
+  const { thread } = h.runner.create({ text: 'Write the intro script', poolId: 'main', model: 'claude-opus-5-5' });
+  assert.equal(h.runner.get(thread.id).accountId, 'antigravity-main');
+  adapter.last.init();
+  adapter.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+  await tick();
+  const resetAt = h.clock.now() + (77 * 60 + 19) * MIN + 34_000;
+  assert.equal(h.runner.groupDry.get('antigravity-main')?.get('claude_gpt')?.until, resetAt, 'Claude and GPT quota out until the reset the banner names');
+  assert.equal(h.runner.groupDry.get('antigravity-main')?.has('gemini'), false);
+  assert.equal(h.runner.ranDry.has('antigravity-main'), false, 'the login as a whole is not out');
+  const usage = store.usageFor(bases[0]!);
+  assert.equal(usage?.blocked, undefined);
+  assert.deepEqual(usage?.windows.find((w) => w.title === 'Weekly Claude and GPT'), { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: 0, resetsAt: new Date(resetAt).toISOString() }, 'Usage shows the Claude and GPT quota out until then');
+  assert.equal(usage?.windows.find((w) => w.title === 'Weekly')?.remainingPercent, 93, 'and Gemini\'s as it was');
+  const moved = h.runner.get(thread.id);
+  assert.equal(moved.accountId, 'antigravity-2', 'the Claude thread moves to a login with room');
+  assert.equal(adapter.last.opts.model, 'claude-opus-5-5');
+  assert.ok(adapter.last.sent[0].text.endsWith(CARRY_ON_MOVED), 'and carries on there');
+  // One amber note says what ran out, written as the pool moved it (Mike's
+  // design A, 21 Dec 2026), never "Moved to" or "Model changed".
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  assert.deepEqual(notes(h, thread.id).filter((n) => n.startsWith('Out of') || n.startsWith('Moved') || n.startsWith('Model changed')), [
+    `Out of Claude: now on antigravity-2.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with antigravity-2.\nLogin: antigravity-main → antigravity-2.\nClaude back: ${shortWhen(resetAt, zone)}.`,
+  ]);
+  // A Claude turn isn't sent to antigravity-main while its quota is out,
+  // though it has the more room...
+  const { thread: again } = h.runner.create({ text: 'Another Opus job', poolId: 'main', model: 'claude-opus-5-5' });
+  assert.equal(again.accountId, 'antigravity-2');
+  assert.equal(adapter.last.opts.model, 'claude-opus-5-5');
+  // ...but a Gemini turn still runs there.
+  const { thread: gem } = h.runner.create({ text: 'A Gemini job', poolId: 'main', model: 'gemini-4-neon' });
+  assert.equal(gem.accountId, 'antigravity-main');
+  assert.equal(adapter.last.opts.model, 'gemini-4-neon');
+  // A reading with the 5-hour Claude window back and the weekly as stale as
+  // before doesn't end the hold on the weekly.
+  h.runner.recordReading(store, 'antigravity-main', {
+    windows: [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 93, resetsAt: new Date(START + 2 * 60 * MIN).toISOString() },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 93, resetsAt: new Date(START + 6 * DAY).toISOString() },
+      { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: 93, resetsAt: new Date(START + 6 * DAY).toISOString() },
+      { kind: 'other', title: '5-hour Claude and GPT', remainingPercent: 100 },
+    ],
+    full: true,
+    blocked: false,
+    aside: ['Weekly Claude and GPT', '5-hour Claude and GPT'],
+  });
+  assert.equal(h.runner.groupDry.get('antigravity-main')?.get('claude_gpt')?.until, resetAt);
+  assert.equal(h.runner.create({ text: 'A third Opus job', poolId: 'main', model: 'claude-opus-5-5' }).thread.accountId, 'antigravity-2');
+  // Nor does the 5-hour running out and coming back again.
+  const claudeReading = (fiveHour: number) => ({
+    windows: [
+      { kind: 'five_hour' as const, title: '5-hour', remainingPercent: 93, resetsAt: new Date(START + 2 * 60 * MIN).toISOString() },
+      { kind: 'weekly' as const, title: 'Weekly', remainingPercent: 93, resetsAt: new Date(START + 6 * DAY).toISOString() },
+      { kind: 'weekly_model' as const, title: 'Weekly Claude and GPT', remainingPercent: 93, resetsAt: new Date(START + 6 * DAY).toISOString() },
+      { kind: 'other' as const, title: '5-hour Claude and GPT', remainingPercent: fiveHour },
+    ],
+    full: true,
+    blocked: false,
+    aside: ['Weekly Claude and GPT', '5-hour Claude and GPT'],
+  });
+  h.runner.recordReading(store, 'antigravity-main', claudeReading(0));
+  h.runner.recordReading(store, 'antigravity-main', claudeReading(100));
+  assert.equal(h.runner.groupDry.get('antigravity-main')?.get('claude_gpt')?.until, resetAt);
+  // Nor a reading without the weekly in it.
+  const noWeekly = claudeReading(100);
+  h.runner.recordReading(store, 'antigravity-main', { ...noWeekly, windows: noWeekly.windows.filter((w) => w.title !== 'Weekly Claude and GPT') });
+  assert.equal(h.runner.groupDry.get('antigravity-main')?.get('claude_gpt')?.until, resetAt);
+
+  // With no other login with Claude room, the pool's model fallback carries
+  // on in Gemini on the same login (docs/protocol/settings.md, "Where it
+  // moves"), never Claude there.
+  const solo = harness(['antigravity-main'], [93]);
+  const { thread: t2 } = solo.h.runner.create({ text: 'Write the intro script', poolId: 'main', model: 'claude-opus-5-5' });
+  solo.adapter.last.init();
+  solo.adapter.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(solo.h.runner.ranDry.has('antigravity-main'), false);
+  assert.equal(solo.h.runner.get(t2.id).accountId, 'antigravity-main');
+  assert.equal(solo.adapter.last.opts.model, 'gemini-4-neon');
+  assert.ok(solo.adapter.last.sent[0].text.endsWith(CARRY_ON_MOVED));
+  // Thread 92d74ade: the note named the raw id and blamed Gemini, and only
+  // after Mike's next message. Now it's the switch's own, by display names.
+  const soloReset = solo.h.clock.now() + (77 * 60 + 19) * MIN + 34_000;
+  assert.deepEqual(notes(solo.h, t2.id).filter((n) => n.startsWith('Out of') || n.startsWith('Moved') || n.startsWith('Model changed')), [
+    `Out of Claude: now on gemini-4-neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with gemini-4-neon on the same login.\nModel: claude-opus-5-5 → gemini-4-neon.\nClaude back: ${shortWhen(soloReset, zone)}.`,
+  ]);
+
+  // The same words on a turn sent on a Gemini model hold the whole login
+  // out, so it can't carry on in Gemini there into the same refusal.
+  const odd = harness(['antigravity-main'], [93]);
+  odd.h.runner.create({ text: 'A Gemini job', poolId: 'main', model: 'gemini-4-neon' });
+  odd.adapter.last.init();
+  odd.adapter.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(odd.h.runner.groupDry.has('antigravity-main'), false);
+  assert.equal(odd.h.runner.ranDry.get('antigravity-main'), odd.h.clock.now() + (77 * 60 + 19) * MIN + 34_000);
+
+  // The adapter's own words for it now (no banner in them) are read the same.
+  const ownWords = 'antigravity-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped partway through (it resets in 77h19m34s).';
+
+  // A message queued as the quota ran out: the move comes before its turn,
+  // with the same amber note, never "Moved to".
+  const q = harness(['antigravity-main', 'antigravity-2'], [93, 50]);
+  const { thread: tq } = q.h.runner.create({ text: 'Write the intro script', poolId: 'main', model: 'claude-opus-5-5' });
+  q.adapter.last.init();
+  q.h.runner.send(tq.id, 'And the outro', [], { queue: true });
+  q.adapter.last.result('failed', undefined, ownWords, { errorKind: 'usageLimit' });
+  await tick();
+  const qReset = q.h.clock.now() + (77 * 60 + 19) * MIN + 34_000;
+  assert.equal(q.h.runner.groupDry.get('antigravity-main')?.get('claude_gpt')?.until, qReset);
+  assert.equal(q.h.runner.get(tq.id).accountId, 'antigravity-2', 'its queued message runs on a login with room');
+  assert.deepEqual(notes(q.h, tq.id).filter((n) => n.startsWith('Out of') || n.startsWith('Moved') || n.startsWith('Model changed')), [
+    `Out of Claude: now on antigravity-2.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with antigravity-2.\nLogin: antigravity-main → antigravity-2.\nClaude back: ${shortWhen(qReset, zone)}.`,
+  ]);
+
+  // The same with its model held to (a strict schedule): its login is off
+  // the list for that model, which is still the limit's doing.
+  const sq = harness(['antigravity-main', 'antigravity-2'], [93, 50]);
+  const { thread: ts } = sq.h.runner.create({ text: 'Write the intro script', origin: 'schedule', poolId: 'main', model: 'claude-opus-5-5', modelFallback: false });
+  sq.adapter.last.init();
+  sq.h.runner.send(ts.id, 'And the outro', [], { queue: true });
+  sq.adapter.last.result('failed', undefined, ownWords, { errorKind: 'usageLimit' });
+  await tick();
+  assert.equal(sq.h.runner.get(ts.id).accountId, 'antigravity-2');
+  const strictNotes = notes(sq.h, ts.id).filter((n) => n.startsWith('Out of') || n.startsWith('Moved'));
+  assert.equal(strictNotes.length, 1, strictNotes.join('\n---\n'));
+  assert.match(strictNotes[0]!, /^Out of Claude: now on antigravity-2\./);
+
+  // Pinned, with Carry on by itself off: no move and no wait, but the same
+  // amber note, saying when it's back (the phones and the website had only
+  // the banner before, as the reply).
+  const pin = harness(['antigravity-main'], [93]);
+  const { thread: tp } = pin.h.runner.create({ text: 'Write the intro script', accountId: 'antigravity-main', model: 'claude-opus-5-5' });
+  pin.h.runner.update({ threadId: tp.id, carryOnAtReset: false });
+  pin.adapter.last.init();
+  pin.adapter.last.result('failed', undefined, ownWords, { errorKind: 'usageLimit' });
+  await tick();
+  const pReset = pin.h.clock.now() + (77 * 60 + 19) * MIN + 34_000;
+  assert.equal(pin.h.runner.get(tp.id).waitingForRoom, undefined);
+  assert.equal(pin.h.runner.get(tp.id).accountId, 'antigravity-main');
+  assert.deepEqual(notes(pin.h, tp.id).filter((n) => n.startsWith('Out of') || n.startsWith('Moved')), [
+    `Out of Claude: back ${resetTime(new Date(pReset).toISOString(), pin.h.clock.now())}.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). It won't carry on by itself: send a message once it's back, or move it.\nModel: claude-opus-5-5.\nClaude back: ${shortWhen(pReset, zone)}.`,
+  ]);
+  const card = noteCard(notes(pin.h, tp.id).find((n) => n.startsWith('Out of'))!);
+  assert.equal(card.kind, 'model');
+  assert.equal(card.warning, true);
+  assert.deepEqual(card.facts?.map((f) => f.label), ['Model', 'Claude back']);
 });
 
 test('Antigravity usageLimit with relative reset time blocks for that duration and fails over in the pool', async () => {
@@ -1906,7 +2114,7 @@ test('a schedule pinned to a signed-out login runs on a pool holding it, and say
   assert.equal(thread.poolId, 'claude');
   assert.equal(h.adapter.last.opts.account.id, 'claude-3');
   const note = h.events(thread.id).find((e) => e.type === 'system.note' && e.login);
-  assert.equal(note?.text, 'Moved to three@example.com: main@example.com is signed out.');
+  assert.match(note?.text ?? '', /^Moved to three@example\.com: main@example\.com is signed out\. Switched by the pool on .+\.$/);
   // Alone in its pool (Convex work only): nowhere else to go, so it stays
   // pinned and its banner offers the sign-in.
   const alone = h.runner.create({ text: 'Daily brief', accountId: 'claude-2', origin: 'schedule', scheduleId: 's2' }).thread;
@@ -1933,7 +2141,7 @@ test('before a turn: a pool thread on a signed-out login moves first', async () 
   h.runner.send(thread.id, 'next');
   await tick();
   assert.equal(h.adapter.last.opts.account.id, 'claude-main');
-  assert.equal(notes(h, thread.id)[0], 'Moved to main@example.com: three@example.com is signed out.');
+  assert.match(notes(h, thread.id)[0] ?? '', /^Moved to main@example\.com: three@example\.com is signed out\. Switched by the pool on .+\.$/);
 });
 
 test('a carry-on that runs dry too moves on again while another login in the pool has room', async () => {
@@ -2354,7 +2562,7 @@ test('spill: with no Claude login left, a mixed pool moves the thread to Codex a
   const cx = h.codex.last;
   assert.equal(cx.opts.resume, false);
   assert.match(cx.sent[0].text, /^\[Threadbear handoff\][\s\S]*Half done\.[\s\S]*Carry on from where you left off\.$/);
-  assert.match(notes(h, thread.id)[0], /^Moved to Codex · main@example\.com: three@example\.com hit its 5-hour limit, back at .*\. It's on Codex now, with GPT-6-Luna and a summary of the thread so far\.$/);
+  assert.match(notes(h, thread.id)[0], /^Out of room: now on Codex · main@example\.com\.\nthree@example\.com hit its 5-hour limit\. The pool carried on with GPT-6-Luna on Codex · main@example\.com, with a summary of the thread so far\.\nLogin: three@example\.com \(claude-opus-5-5\) → Codex · main@example\.com \(GPT-6-Luna\)\.\nthree@example\.com back: .+\.$/);
   assert.equal(h.copies.length, 0, 'no transcript copy across providers');
   // Claude has room again later: the thread doesn't move back by itself.
   cx.init('019a-1', 'gpt-6-luna');
@@ -3294,7 +3502,7 @@ test('a normal pool thread on Fable hitting a Fable-only limit keeps the login u
   assert.equal(h.runner.get(thread.id).waitingForRoom, undefined, 'carries on immediately instead of waiting');
   assert.equal(h.runner.get(thread.id).accountId, 'claude-1');
   assert.equal(h.adapter.last.opts.model, undefined, 'switched to CLI default Opus');
-  assert.match(notes(h, thread.id).join('\n'), /hit its Weekly Fable limit/);
+  assert.match(notes(h, thread.id).join('\n'), /^Out of Fable: now on opus\.\nclaude-1 ran out of its weekly Fable allowance\. The pool carried on with opus on the same login\.\nModel: fable → opus\.\nFable back: /m);
 });
 
 test('a normal pool thread on Fable spills to Codex when every Claude login is out of room', async () => {

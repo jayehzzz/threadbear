@@ -6,8 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { agentCanUse } from '../../src/connector-engine/src/access.ts';
-import { Approvals } from '../../src/connector-engine/src/approvals.ts';
-import { loadSearchConfig, type AgentConfig, type Policy } from '../../src/connector-engine/src/config.ts';
+import { loadConfig, loadSearchConfig, type AgentConfig, type Policy } from '../../src/connector-engine/src/config.ts';
 import { Store } from '../../src/connector-engine/src/db.ts';
 import { Gateway, instructionsFor } from '../../src/connector-engine/src/gateway.ts';
 import {
@@ -633,26 +632,27 @@ function connection(id: string, tools: Tools, more: { google?: 'gmail' | 'calend
 
 function gateway(connections: ReturnType<typeof connection>[], policy: Policy = { default: 'allow', rules: [] }, more: Record<string, unknown> = {}) {
   const store = new Store(':memory:');
-  const approvals = new Approvals(store);
   const manager = {
     all: () => connections,
     get: (id: string) => connections.find((c) => c.id === id),
     forAgent: (agent: AgentConfig) => connections.filter((c) => c.config.enabled && agentCanUse(agent, c.config)),
-    resolve: () => undefined,
+    resolve: (name: string, separator = '__') => {
+      for (const c of connections) {
+        const original = c.originalName(name, separator);
+        if (original !== undefined) return { connection: c, original };
+      }
+      return undefined;
+    },
     whenSettled: async () => {},
   } as unknown as UpstreamManager;
   const made = new Gateway({
     config: { upstreams: [], agents: [], policy },
     manager,
-    approvals,
     store,
-    notify: async () => {},
-    publicUrl: 'https://host.example.com',
     ownerName: 'Sam',
-    holdMs: 20,
     ...more,
   });
-  return { gateway: made, store, approvals };
+  return { gateway: made, store };
 }
 
 const agent = (upstreams: string[], toolSeparator: '__' | '_' = '__'): AgentConfig => ({ id: 'thread-abc', title: 'Claude in Threadbear', upstreams, toolSeparator });
@@ -692,39 +692,35 @@ test('gateway: search only reaches services the agent may use, and every call is
   assert.deepEqual(store.calls({}).map((c) => c.tool).sort(), ['gmail__get_thread', 'gmail__search_threads', 'gmail__search_threads']);
 });
 
-test('gateway: a search tool the policy denies or would ask about is skipped, never held, and its source is named', async () => {
+test('gateway: a search tool the policy denies is skipped and its source is named', async () => {
   const mail = connection('gmail', mailTools(), { google: 'gmail', title: 'Gmail' });
   const cal = connection('gcal', { list_events: () => ({ events: [] }), get_event: () => ({ eventId: 'e1', summary: 'Studio sync' }) }, { google: 'calendar', title: 'Calendar' });
   const slack = connection('slack', { slack_search_public: () => ({ results: '' }), slack_read_thread: () => ({ messages: '' }) }, { title: 'Slack' });
   const policy: Policy = {
     default: 'allow',
     rules: [
-      { tool: 'gmail__*', action: 'ask' },
+      { tool: 'gmail__*', action: 'deny' },
       { tool: 'gcal__list_events', action: 'deny' },
-      { tool: 'gcal__get_event', action: 'ask', ifArgs: ['eventId'] },
+      { tool: 'gcal__get_event', action: 'deny', ifArgs: ['eventId'] },
     ],
   };
-  let held = 0;
-  const { gateway: g, store, approvals } = gateway([mail, cal, slack], policy, { onHeld: () => held++ });
+  const { gateway: g, store } = gateway([mail, cal, slack], policy);
   const ctx = { agent: agent(['*']), tailscaleLogin: null };
   const text = said(await g.callTool(ctx, 'connectors__search', { query: 'studio', keywords: ['studio'] }));
   assert.match(text, /Nothing found in: Slack, public channels\./);
-  assert.match(text, /Couldn't search: Gmail \(gmail__search_threads needs Sam's approval, so call it yourself\); Calendar \(gcal__list_events is blocked by policy\)\./);
+  assert.match(text, /Couldn't search: Gmail \(gmail__search_threads is blocked by policy\); Calendar \(gcal__list_events is blocked by policy\)\./);
   assert.equal(mail.calls.length + cal.calls.length, 0);
-  assert.equal(approvals.pending().length, 0);
-  assert.equal(held, 0);
-  // The refusal is logged as a direct call's would be; nothing ran for the one that would ask.
+  // Each refusal is logged as a direct call's would be.
   assert.deepEqual(
     store.calls({}).map((c) => [c.tool, c.decision]).sort(),
-    [['gcal__list_events', 'deny'], ['slack__slack_search_public', 'allow']],
+    [['gcal__list_events', 'deny'], ['gmail__search_threads', 'deny'], ['slack__slack_search_public', 'allow']],
   );
   for (const ref of ['gmail:t1', 'gcal:e1']) {
     const opened = await g.callTool(ctx, 'connectors__open', { ref });
     assert.equal(opened.isError, true);
-    assert.match(said(opened), /needs Sam's approval/);
+    assert.match(said(opened), /is blocked by policy/);
   }
   assert.equal(mail.calls.length + cal.calls.length, 0);
-  assert.equal(approvals.pending().length, 0);
 });
 
 test('gateway: a whole search is one call against the limit, stops when the caller hangs up, and names signed-out mail', async () => {
@@ -770,9 +766,9 @@ test('gateway: both tools are listed and called in either naming, and only for a
   const mail = connection('gmail', mailTools(), { google: 'gmail', title: 'Gmail' });
   const { gateway: g } = gateway([mail]);
   const names = async (a: AgentConfig) => (await g.listTools(a)).map((tool) => tool.name);
-  assert.deepEqual((await names(agent(['gmail']))).slice(0, 4), ['connectors__await_approval', 'connectors__status', 'connectors__search', 'connectors__open']);
-  assert.deepEqual((await names(agent(['gmail'], '_'))).slice(0, 4), ['connectors_await_approval', 'connectors_status', 'connectors_search', 'connectors_open']);
-  assert.deepEqual(await names(agent([])), ['connectors__await_approval', 'connectors__status']);
+  assert.deepEqual((await names(agent(['gmail']))).slice(0, 3), ['connectors__status', 'connectors__search', 'connectors__open']);
+  assert.deepEqual((await names(agent(['gmail'], '_'))).slice(0, 3), ['connectors_status', 'connectors_search', 'connectors_open']);
+  assert.deepEqual(await names(agent([])), ['connectors__status']);
 
   const grok = { agent: agent(['gmail'], '_'), tailscaleLogin: null };
   const text = said(await g.callTool(grok, 'connectors_search', { query: 'studio budget' }));
@@ -791,11 +787,60 @@ test('gateway: both tools are listed and called in either naming, and only for a
   assert.ok(size < 1700, `search and open take ${size} bytes of every session's tool list`);
 });
 
+test('gateway: a policy.json that still says "ask" loads as deny, with one warning', async () => {
+  const configDir = tmpDir();
+  fs.writeFileSync(
+    path.join(configDir, 'policy.json'),
+    JSON.stringify({ default: 'ask', rules: [{ tool: 'gmail__send_message', action: 'ask' }, { tool: 'gmail__search_threads', action: 'allow' }] }),
+  );
+  const warnings: string[] = [];
+  const log = { info() {}, warn: (message: string) => warnings.push(message), error() {} };
+  const examplesDir = path.join(import.meta.dirname, '..', '..', 'src', 'connector-engine', 'config');
+  const { policy } = loadConfig({ configDir, examplesDir }, { log });
+  assert.deepEqual(policy, {
+    default: 'deny',
+    rules: [
+      { tool: 'gmail__send_message', action: 'deny' },
+      { tool: 'gmail__search_threads', action: 'allow' },
+    ],
+  });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /policy\.json still uses "ask".*Change each "ask" to "allow" or "deny"/);
+
+  const mail = connection('gmail', mailTools(), { google: 'gmail', title: 'Gmail' });
+  const { gateway: g, store } = gateway([mail], policy);
+  const names = (await g.listTools(agent(['gmail']))).map((tool) => tool.name);
+  assert.ok(names.includes('gmail__search_threads'));
+  // Refused whatever the arguments, so not listed: the old ask rule and the old ask default.
+  assert.ok(!names.includes('gmail__send_message'));
+  assert.ok(!names.includes('gmail__get_thread'));
+  const ctx = { agent: agent(['gmail']), tailscaleLogin: null };
+  const sent = await g.callTool(ctx, 'gmail__send_message', { to: ['ana@example.com'], body: 'Hi' });
+  assert.equal(sent.isError, true);
+  assert.match(said(sent), /policy doesn't allow gmail__send_message/);
+  assert.equal(mail.calls.length, 0);
+  assert.deepEqual(store.calls({}).map((c) => [c.tool, c.decision]), [['gmail__send_message', 'deny']]);
+});
+
+test('gateway: await_approval, from a session that listed it before approvals went, says so and runs nothing', async () => {
+  const mail = connection('gmail', mailTools(), { google: 'gmail', title: 'Gmail' });
+  const { gateway: g, store } = gateway([mail]);
+  for (const [name, separator] of [['connectors__await_approval', '__'], ['connectors_await_approval', '_'], ['connectors__await_approval', '_']] as const) {
+    const result = await g.callTool({ agent: agent(['gmail'], separator), tailscaleLogin: null }, name, { id: 'ap_old' });
+    assert.equal(result.isError, true);
+    assert.match(said(result), /^Approvals were removed from Connectors, so there's nothing to wait for\. A call that was waiting didn't run/);
+  }
+  assert.equal(store.calls({}).length, 0);
+  assert.equal(mail.calls.length, 0);
+  assert.ok(!(await g.listTools(agent(['gmail']))).some((tool) => tool.name.includes('await_approval')));
+});
+
 test('the instructions name search and open in the agent\'s naming, only when it has services', () => {
   const owner = { name: 'Sam', Name: 'Sam', possessive: "Sam's" };
   const withServices = instructionsFor({ toolSeparator: '_' }, owner, ['Gmail: gmail_']);
   assert.match(withServices, /To find what Sam already said, heard or wrote about a topic across these services at once, call connectors_search, then connectors_open on a result\.$/);
   assert.doesNotMatch(instructionsFor({ toolSeparator: '__' }, owner, []), /connectors__search/);
+  assert.doesNotMatch(withServices, /approv/i);
   const added = Buffer.byteLength(withServices) - Buffer.byteLength(instructionsFor({ toolSeparator: '_' }, owner, []));
   assert.ok(added - Buffer.byteLength(' (Gmail: gmail_)') < 160, `the search sentence adds ${added} bytes to every session`);
 });

@@ -96,7 +96,9 @@ a reason when:
   that needs work to answer is a subtask for that work with the question
   in its details, and any other is kept as a comment on the task it is
   about or a note on the project. A question from before the experiment
-  can still be answered and closed.
+  can still be answered and closed. For an answer, update_tasks requires
+  one complete user message from this turn, trimmed at both ends. Only
+  the user can clear an answer. This also applies with the workspace off.
 
 The librarian adds no questions with the experiment on, though it still
 closes open ones that a thread settles, and its stale cleanup skips any
@@ -224,9 +226,24 @@ for the desktop, whose Tasks rows and project tables' Status column say
 shelved or not, until the user closes the task or sets a state. Setting the state it already
 has counts, and the desktop sends that for such a task: it is how they say
 it isn't finished. Deleting the thread drops its notes, shelved ones too.
-An archive by an agent, a schedule or Quiet inbox leaves the notes. The
-phone's and the website's Tasks pages don't show the mark: the note never
-reaches Convex. A tick that reaches the runner after the archive
+An archive by an agent, a schedule or Quiet inbox leaves the notes.
+
+The note itself never reaches Convex's task rows. For the phone's and the
+website's Tasks, from backend API 161 the runner's heartbeat carries
+`agentFinished: [{ taskId, threadId }]` (project-tasks-store.ts
+agentFinished): every open task with an unticked note, shelved or not, at
+most 100, newest change first. Convex keeps it on the runners row only with
+Tasks on and drops bad entries, never the heartbeat; phone:runners returns
+it, and a change brings the heartbeat forward as the Tasks badge's does.
+Both pages show "Agent finished" in Done's green on those rows: the website
+at the row's right-hand end, the phone in place of the row's status word.
+Ticking the task off closes it, and any new status settles it, through the
+task row as always. On the phone, picking the status it already has (or "It
+isn't finished" in the row's More) sends phone:update `taskClosing: {
+taskId, on: false, settle: true }` on the thread named, and the runner
+drops the note (settleClosing) as the desktop's same-state tasks.update
+does. The website's page has no status menu, so there it's only the tick.
+A tick that reaches the runner after the archive
 took its row (they ticked, then archived at once) still closes the task;
 the desktop sends one tick per task at a time.
 
@@ -275,22 +292,51 @@ relay of this runner's threads don't draw it yet.
 
 ## The Tasks badge
 
-The desktop's Tasks button counts open tasks by rules each Mac picks
-(desktop/core/src/task_badge.rs, saved in that Mac's desktop-settings.json).
-The phone and the website show the default rules' count: open tasks
-overdue, due today or urgent, each once, red when any is overdue and amber
-otherwise. Reading every task for that would cost a phone a full task read
-on every change, so from backend API 148 the runner counts it
-(runner/src/task-badge.ts) with its own local date and sends
-`taskBadge: { count, tone: "amber" | "red" }` on its heartbeat, left off when
-nothing is pressing or Tasks is off. Convex keeps it on the runners row and
-phone:runners returns it beside `taskWorkspace`; the apps show the count of
-the runner their Tasks opens on (the main Mac, else the first), so it
-matches the list. A task change that moves the count brings the next
-heartbeat forward (two seconds later); midnight can take up to a heartbeat
-(a minute), and a sleeping Mac's count stays as it last sent. Convex drops
-a count that isn't a positive whole number, or comes without Tasks on. An
-older backend refuses the field, so the runner sends it only from 148.
+The Tasks button shows up to three count pills, red, amber and blue, each
+counting a saved view (see "Saved views (desktop)"): the view whose `badge`
+is that colour. A pill's count is the number of open tasks its view matches,
+by the same matcher as the left bar (closed tasks never count, whatever the
+view says), so a task in two badge views counts in both and the button
+agrees with the left bar. A colour no view holds, or a count of 0, shows
+nothing. The pills stack down from the icon's top right corner in that order
+(only the non-zero ones, packed from the top), drawn over the button without
+moving its icon or label.
+
+The phones and the website don't read every task for this: from backend API
+164 the runner counts each badge for them (runner/src/task-badge.ts
+`taskBadges`) over its open tasks, from the synced `userPrefs.taskViews`,
+each task's status the list shows (worked out from its threads, as the
+Mac's), on this machine's local date, and sends
+`taskBadges: [{ color: "red" | "amber" | "blue", count, view }]` on its
+heartbeat, `view` the view's name (up to 40 characters), in red, amber, blue
+order, only the colours with a count above 0. It is sent as `[]` when the
+list has badge views but none counts anything, or no view has a badge any
+more, so an app shows no pills rather than the old count. It is left off
+when Tasks is off, when the runner hasn't heard the synced list, and while
+the list still holds a `builtin: "pressing"` view and no view has a `badge`
+(a Mac not moved onto views yet, whose own button still counts by its old
+rules). A colour a runner doesn't know, and a second view holding a colour,
+are ignored. Convex keeps it on the runners row only with Tasks on (at most
+three entries of distinct colours, counts whole numbers of 1 to 1,000,000,
+`view` cut to 40 characters; anything else is dropped, never refusing the
+heartbeat), and phone:runners returns it beside `taskBadge`. The apps show
+the pills of the runner their Tasks opens on (the main Mac, else the first),
+so they match the list; the tooltip or accessibility value names each
+count's view ("2 in Overdue, 5 in Needs you"). With no `taskBadges` (an
+older runner or backend) they show the old single badge.
+
+That old badge, `taskBadge: { count, tone: "amber" | "red" }` (API 148),
+stays on the heartbeat as it was for older apps: open tasks overdue, due
+today or urgent, each once, red when any is overdue and amber otherwise,
+left off when none is or Tasks is off. Convex drops a count that isn't a
+positive whole number, or comes without Tasks on.
+
+A task change, a thread whose status a task shows moving (needs you,
+running, idle), or a new synced views list brings the next heartbeat forward
+(two seconds later) when it moves a count; midnight can take up to a
+heartbeat (a minute), and a sleeping Mac's counts stay as it last sent. An
+older backend refuses the new field, so the runner sends `taskBadges` only
+from 164.
 
 ## Task management by agents
 
@@ -347,23 +393,55 @@ type TaskView = {
   id: string;             // "v_" and 6 to 20 of a-z0-9, made by the app
   name: string;           // 1 to 40 characters
   prompt?: string;        // the sentence it was made from, up to 500
-  builtin?: 'pressing';   // matches what the Tasks badge counts; filter unused
-  filter: { all: (Clause | Group)[] };  // every entry holds; up to 12
+  builtin?: 'pressing';   // retired: only in lists from before badges came from views
+  filter: Filter;
   sort?: 'added' | 'oldest' | 'changed' | 'priority' | 'due';
   group?: 'none' | 'status' | 'project' | 'priority';
+  layout?: 'list' | 'columns' | 'calendar';  // the Mac's; unset is the app's own
+  badge?: 'red' | 'amber' | 'blue';  // the Tasks badge this view counts for
 };
+type Filter =
+  | { all: (Clause | AnyGroup)[] }     // "and": every entry holds; up to 12
+  | { any: (Clause | AllGroup)[] };    // "or": one entry is enough; up to 12
 type Clause = { field: Field; op: 'is' | 'isNot'; values: string[] };  // 1 to 20 values, each up to 200
-type Group = { any: Clause[] };        // holds when one of its 2 to 6 clauses does
+type AnyGroup = { any: Clause[] };     // holds when one of its 2 to 6 clauses does
+type AllGroup = { all: Clause[] };     // holds when all of its 2 to 6 clauses do
 ```
 
 A clause with `is` holds when the task matches any of its values, one with
 `isNot` when it matches none. Text values compare without case.
 
-A group joins clauses on different fields with "or": "due today or overdue,
-or urgent" is `all: [{ any: [due is [overdue, today], priority is [urgent]] }]`,
-and "only the weekend ones" adds `tag is [weekend]` beside it. Groups don't
-nest. The 12 counts entries of `all`, a group as one. A group of one clause
-is saved as that clause, and an empty one is dropped.
+The filter joins its entries one way, and a group joins its clauses the
+other way. With `all` (and), a group joins with "or": "due today or
+overdue, or urgent" is `all: [{ any: [due is [overdue, today], priority is
+[urgent]] }]`, and "only the weekend ones" adds `tag is [weekend]` beside
+it. With `any` (or), a group joins with "and": "tagged weekday, or urgent
+and high on my list" is `any: [tag is [weekday], { all: [priority is
+[urgent], list is [Up next]] }]`. Groups don't nest. The 12 counts entries,
+a group as one. A group of one clause is saved as that clause, and an empty
+one is dropped. An empty filter shows everything, whichever way it joins.
+
+`all` is the filter as it was before or-joined filters (Mac 21 Dec 2026),
+and a writer uses it unless the filter joins with "or". An "or" filter is
+written as `{ any: [...] }` with no `all`, so a reader from before it, which
+takes a missing `all` as empty, shows every task rather than hiding some.
+A reader takes a non-empty `any` list as the filter whatever `all` holds
+(an older writer can leave `"all": []` beside it), and `all` otherwise.
+Matching treats a group of either kind the same way wherever it is (a
+group joining the same way as the filter holds as its clauses would on
+their own), so readers needn't refuse one; only the apps' own editing keeps
+groups the other way.
+
+The Mac and the website name the ops by field, as Notion does. A field
+with a value list offers Is and Is not (`tag` and `project`, which a task
+can have several of, say Contains and Does not contain); fields a task can
+leave unset offer Is empty and Is not empty too, which are `is [none]` and
+`isNot [none]` (`due` and `threads` write Is not empty as `is [any]`, and
+read both). There is no op for them on the wire. A clause with `none`
+beside other values (`priority is [high, none]`) is read as it always was
+and shown as its values. `status`, `addedBy`, `added` and `changed` are
+never empty, so they offer Is and Is not only, and `threads` offers only
+the two empty ones.
 
 | field | values | matches |
 |---|---|---|
@@ -382,32 +460,108 @@ is saved as that clause, and an empty one is dropped.
 
 A clause whose field or op a reader doesn't know is kept as it is when the
 view is saved and ignored when matching; an unknown value matches nothing.
-In a group such a clause is kept too and never holds, and a group whose
-clauses are all unknown is ignored, as an unknown clause is.
+In a group such a clause is kept too and ignored: in an `any` group it
+never holds, in an `all` group it doesn't stop the others holding. A group
+whose clauses are all unknown, and a group inside a group, are ignored as an
+unknown clause is, and so is an "or" filter whose entries are all ignored
+(it shows everything, as an empty filter does).
 The filter menu's switches still apply to a view, with two exceptions so a
 view never comes up empty by a switch: done and dropped tasks show in a view
 whose `status` clause with `is` names `done` or `dropped`, and tasks an agent
 or the librarian added show in one whose `addedBy` clause with `is` names
-them, a clause in a group as well. A view's `sort` and `group` are used while it is open, and changing
-either from the list's menus saves it on that view; All tasks and the
-project rows keep the app's own.
+them, a clause in a group as well. A view's `sort`, `group` and `layout` are used while it is open, and
+changing one from the page's top saves it on that view; All tasks and the
+project rows keep the app's own (`layout` unset is the app's too). A
+`layout` the Mac doesn't know is kept on save and read as unset; the phones
+and the website ignore the field.
+
+On the Mac every change to a view saves at once: a chip changed, added
+(＋, Or…) or removed, the line's joiner switched, a rename (click the name at the top of the page), the
+sort, grouping or layout, a change in words, or a view made. There is no
+draft and no Save. Undo, at the end of the chips, puts the list and the
+pick back to how they were before the last change, one level; it goes once
+used, once another list is picked, and when a list from another device
+arrives. A new view's sentence (New view's dialog) makes the view at once
+with the model's name and picks it; Pick filters by hand makes an empty one
+called "New view" and starts renaming it. Edit, beside the chips, opens the
+same dialog to change the open view: the app sends `tasks.parseView` the
+sentence with the view as `current` (without the clauses it can't read,
+which it puts back after the answer), uses the whole view that comes back,
+and shows what couldn't be used as one amber line under the chips. An
+answer with no view, or one without `changed: true` (a runner from before
+changes in words), keeps the dialog up with the reason.
+
+Editing by hand (the Mac and the website): a chip's op (the word after
+the field, with ▾) opens the field's ops; picking Is empty or Is not empty
+sets the values to that one; picking Is or Is not from either of those
+shows the chip with that op, nothing ticked and its values open, and the
+filter keeps the empty op until a value is ticked (closing the menu with
+none ticked leaves the chip as it was), as a clause needs a value. ＋ then a field puts a dashed chip for
+it on the line with its values open and nothing ticked; its op can be
+changed first, and it is saved (added to the filter) when a value is ticked
+or an empty op picked, and goes when its menu closes with neither. Between
+the line's entries is the joiner word, "and" or "or"; with two or more
+saved entries the first is a menu (And, Or) switching how the whole line
+joins, and the rest follow it. A line of fewer than two saved entries is
+"and" (an "or" view cut down to one is written and read as `all`). A
+group keeps how it joins, so after a switch it joins the same way as the
+line and is spread into it (its clauses become entries), which holds as
+it did; the switch is greyed out when that would make more than 12. ＋'s menu ends with Group: an outlined box joined the other
+way, with a ＋ of its own; it is only saved once it holds two conditions
+(one is just a chip), so until then it's on that app alone, like a dashed
+chip. A chip's Or… (And… on an "or" line) adds a choice beside it as a
+group, as before.
+
+A view's `badge` gives the Tasks button a count pill in that colour (The
+Tasks badge, above). At most one view holds each colour and a view holds at
+most one: setting a colour on a view takes it off whichever view had it, and
+a copy of a view (Duplicate) has none. A value a reader doesn't know is kept
+on save and read as no badge. On the Mac, right-clicking a view in the left
+bar offers Tasks badge, a submenu of Red, Amber and Blue (each with its
+coloured dot; the one this view holds ticked; a colour another view holds
+with that view's name dimmed beside it), then None. Right-clicking the Tasks
+button offers the three colours, each a submenu of the views to give it to
+(the one holding it ticked) and None, which takes that badge away. A badge
+view's count in the left bar is a pill in its colour, as on the button;
+other views' counts stay grey numbers. Deleting a view that holds a badge
+asks first: `Delete "<name>"?`, "The <colour> Tasks badge counts this view.
+Delete it and that badge goes until you give another view its colour.",
+Cancel or Delete.
 
 Until the user changes them the views are the starters, made once the first
-task list has arrived: Needs you (`status is needsYou`), Pressing
-(`builtin`), Up next (`status is todo`, `list is Up next`), Backlog (`status
-is todo`, `list is Backlog`), No project (`project is none`), and one view
-per tag on an open task (`tag is <tag>`). Each is an ordinary view: it can be
-renamed, changed, reordered or deleted. Up to 50 views. `taskViewStarters`
+task list has arrived: Needs you (`status is needsYou`, `badge: 'blue'`),
+Pressing (`all: [{ any: [due is [overdue, today], priority is [urgent]] }]`,
+`badge: 'amber'`), Up next (`status is todo`, `list is Up next`), Backlog
+(`status is todo`, `list is Backlog`), No project (`project is none`), and
+one view per tag on an open task (`tag is <tag>`). Each is an ordinary view:
+it can be renamed, changed, reordered or deleted. Up to 50 views. `taskViewStarters`
 beside `taskViews` records that they were made, so deleting them all doesn't
 bring them back; a list saved without that mark which holds only views made
 from sentences never got its starters, and gets them ahead of those views.
+
+`builtin: 'pressing'` is retired: it was a view matching what the Mac's
+old badge rules counted, with no filter of its own. Readers still take it
+(open tasks overdue, due today or urgent) in an older list. The Mac moves
+such a list on, once it knows whether a synced list is coming (as for the
+starters): the `builtin` view is rewritten in place, keeping its id, name,
+sort, group and layout, as an ordinary view whose filter is that Mac's
+saved badge rules (`desktop-settings.json` `taskBadge`, unset being overdue,
+due today and urgent): overdue and due today join into one `due` clause,
+urgent is `priority is [urgent]`, needs you `status is [needsYou]` and all
+open `status is [todo, doing, needsYou, waiting]`; more than one field
+makes one `{ any: [...] }` group, one stays a clause, and no rules is an
+empty filter. It gets `badge: 'amber'`, and the list is saved and goes up
+like any change. Not when any view in the list already has a `badge`, so
+it never fights a list another device has already moved on. `taskBadge` is
+read for this alone and no longer written.
 
 Where they're kept: the Mac app's `desktop-settings.json` (`taskViews`, with
 `taskViewStarters`), and, when the runner is connected to a backend of API
 158 or later, the user's synced preferences, `userPrefs.taskViews`
 (docs/protocol/connection.md, `userPrefs.get`), the one list for every
-device. The phones and the website read that same field and never write
-it; only the Mac makes starters, and `taskViewStarters` stays on each Mac.
+device. The iPhone reads that same field and never writes it; the website
+also changes it (Saved views on the website, below). Only the Mac makes
+starters, and `taskViewStarters` stays on each Mac.
 With the field present (an empty list too), the iPhone's chips are All,
 then each view in the list's order, then Project, and the website's filter
 offers All tasks, each view, then the projects, in place of their own fixed
@@ -434,6 +588,14 @@ with `builtin: 'pressing'` when there is one.
   replaces one another device saved first. The runner also seeds an existing
   list from `desktop-settings.json` that way, once `taskViewStarters` is set
   there: a list from before the starters is the app's to send, with them.
+  Views changed on the Mac before that (while it's still asking, or kept
+  on the Mac after the 30 seconds) are merged with the synced list by view
+  id against the list as it was before the first change: a view changed on
+  one side keeps that change (on both, the Mac's), one deleted on one side
+  goes unless the other changed it, and new ones from both stay. The merge
+  goes up once synced (with `onlyIfUnset` where the backend has none). The
+  base is kept in `desktop-settings.json` (`taskViewsBase`), so a quit before
+  sync doesn't lose the changes.
   Without `taskViews` in `fields`
   (sync off, an older runner or backend) the list stays on the Mac, as before.
 - Limits, checked by the backend and the runner (runner/src/task-view-limits.ts):
@@ -445,7 +607,7 @@ with `builtin: 'pressing'` when there is one.
 
 | Request | Params | Result |
 |---|---|---|
-| `tasks.parseView` | `{ text: string }` (1 to 500 characters) | `{ view?: { name, filter, sort?, group? }, unused: string[], reason?: string }` |
+| `tasks.parseView` | `{ text: string, current?: { name, filter, sort?, group? } }` (text 1 to 500 characters) | `{ view?: { name, filter, sort?, group? }, unused: string[], reason?: string, changed?: true }` |
 
 `tasks.parseView` asks the runner's model (as the New task box's fields are
 filled, runner/src/task-autofill.ts) to read the sentence, given the
@@ -454,8 +616,12 @@ Every clause is checked against the table: one with an unknown field or op is
 dropped, values not allowed for its field are dropped, a project value must
 be a live project's id, and a clause left with no values is dropped; a group
 is kept to 6 clauses that hold up, and one left with a single clause becomes
-it. "Or" between conditions on different fields makes a group; "or" between
-values of one field stays one clause; the rest is joined by "and". `name`
+it; a group joining the same way as the filter is spread into it when that
+keeps it to 12 entries (else it stays a group, which matches the same). "Or"
+between conditions on different fields makes an `any` group; "or" between
+values of one field stays one clause; the rest is joined by "and". A
+sentence that is mostly "or" ("tagged weekday, or urgent and on Up next")
+makes an `any` filter with `all` groups. `name`
 is a few words for the left bar. `unused` are the parts of the sentence no
 clause covers, in the user's words, for the app to show ("Couldn't use:
 …"). `view` is left out, with `reason` in plain words, when no model can
@@ -464,3 +630,69 @@ sort or grouping left); the app then lets the user add
 conditions by hand. It changes nothing on the runner, starts no thread and
 is refused with `-32602` for empty or overlong text. With the taskWorkspace
 experiment off it answers `-32601`.
+
+With `current`, the open view (unknown clauses left out by the app), the
+sentence changes that view rather than making one: the model is given the
+view as JSON and returns the whole view after the change. "Also X" adds a
+choice (another value, or a group with the matching clause), "only X" and
+"not X" add a clause, "drop X" takes one out, "sort by" and "group by" set
+those, and the name stays unless the sentence renames it. A project, list
+or tag `current` names is kept even if no longer in use. `current` is
+checked against the table and limits above and refused with `-32602` if
+anything in it is off (a value, a repeat, a group not of 2 to 6), never
+trimmed. The answer is checked as above; an empty filter is a view here.
+`view` is left out, with `reason`, when nothing holds up or the view comes
+back as it was. Every reply to a request with `current` has `changed:
+true`, read or not; a reply without it is from a runner before this, and
+the app must not use its view.
+
+### Saved views on the website
+
+The website makes and changes views as the Mac does, and saves the whole
+list with `phone:setUserPrefs({ token, patch: { taskViews } })`, checked by
+the same limits; the Mac adopts a list saved there as one from any other
+device. An open view's More menu (also on a right-click of its name at the
+page's top, as the website has no left bar of views) has Tasks badge, the
+Mac's submenu: Red, Amber and Blue (the one this view has ticked, a colour
+another view holds with that view's name beside it) and None; picking one
+saves the list with the colour moved onto this view. Deleting a view that
+holds a badge asks first, in the Mac's words; deleting one that doesn't
+still goes at once, with Undo. A copy (Duplicate) never takes the badge.
+Reading a sentence needs a runner's model, so from backend API 159
+the website asks one through Convex:
+
+- `phone:parseView({ token, runnerId, text, current? })` queues a
+  `parseView` command for that runner, for no thread, and returns its
+  `commandId`. `text` is 1 to 500 characters (not blank); `current`, the
+  view to change, is an object of at most 16 KB as JSON. Anything else is
+  refused with `badArgs`, an unknown runner (or a box) with `notFound`, and
+  a runner that hasn't said it reads views with `badArgs` ("That Mac's
+  Threadbear needs updating to read views in words."). It counts against
+  the phone's send limits as any command does.
+- The website watches `phone:command({ token, commandId })`. Done: `result`
+  is the runner's `tasks.parseView` reply as it is, `{ view?, unused,
+  reason?, changed? }`, read as the Mac reads it (a reply to a request with
+  `current` but without `changed: true` isn't used). Failed: `note` says why
+  in plain words, such as a `current` the runner's strict reading refused.
+  The website stops waiting after 60 seconds and says so; the runner then
+  never reads it, as it fails a `parseView` command over 2 minutes old
+  without asking the model.
+- The runner answers through the very function `tasks.parseView` uses
+  (runner/src/project-tasks-store.ts `answerParseView`), with the same checks,
+  the same strict `current` and the same privacy: a project in a private
+  folder, and its tasks' titles, are left out of what the model is told
+  (task-views.ts `viewContext`). With Tasks off it fails the command. It
+  runs these in a line of their own, so one waiting on the model holds up
+  no new thread from the phone.
+
+Which runner, and whether it can: a runner says it reads views with
+`parseView: true` on its heartbeat (only with `taskWorkspace`, never a box,
+and only to a backend of 159 or later), and `phone:runners` returns that
+`parseView` beside `taskWorkspace`. The website sends `parseView` to the
+runner whose tasks the Tasks page is showing (the one picked, else the
+one marked `main`, else the first with `taskWorkspace`): its projects,
+lists and tags are the ones the view's values name. It offers reading in
+words when that runner has `parseView: true` and is online (`lastSeenAt`
+within 3 minutes and not `draining`); without the flag, "Your Mac's
+Threadbear needs updating to read that"; offline, that the Mac needs to be
+online. Changes by hand need no runner.

@@ -133,6 +133,15 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   }
   if (isObject(rec.needs)) {
     const next = Array.isArray(rec.needs.next) ? rec.needs.next : undefined;
+    // Why each row is suggested: strings beside rows they can sit under, else nothing.
+    const notes = rec.needs.nextNotes;
+    if (!next || !Array.isArray(notes) || notes.length !== next.length || !notes.every((n) => typeof n === 'string') || !notes.some((n) => n)) delete rec.needs.nextNotes;
+    // Rows started in a new thread: only well-formed ones, for rows the card has.
+    if (rec.needs.carried !== undefined) {
+      const kept = Array.isArray(rec.needs.carried) && next ? rec.needs.carried.filter((c: unknown) => isObject(c) && Number.isInteger(c.index) && typeof c.text === 'string' && next[c.index as number] === c.text && typeof c.threadId === 'string' && c.threadId) : [];
+      if (kept.length) rec.needs.carried = kept;
+      else delete rec.needs.carried;
+    }
     if (!next || next.length < 2 || rec.needs.nextPick !== 'one') {
       delete rec.needs.nextPick;
       delete rec.needs.nextSuggested;
@@ -219,6 +228,10 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   if (rec.outsideAt !== undefined && typeof rec.outsideAt !== 'string') rec.outsideAt = '';
   return before !== undefined && JSON.stringify(rec) !== before;
 }
+
+// A follow-up on the card that was started in a new thread
+// (threads.carryOn), so a repeat gives back that thread. Cleared with the card.
+type CarriedRow = { index: number; text: string; threadId: string };
 
 export type ThreadRecord = {
   id: string;
@@ -493,7 +506,7 @@ export type ThreadRecord = {
   // its turn.completed and which of its asks he has ticked.
   // (A record from 11 to 13 Nov 2026 may also hold `open`, the agent's own
   // lines for the done card: nothing reads it now.)
-  needs?: { seq: number; needs: NeedsWho; asks?: Ask[]; ticked?: number[]; resolved?: number[]; afterJobs?: string[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number };
+  needs?: { seq: number; needs: NeedsWho; asks?: Ask[]; ticked?: number[]; resolved?: number[]; afterJobs?: string[]; next?: string[]; nextNotes?: string[]; nextPick?: 'one'; nextSuggested?: number; carried?: CarriedRow[] };
   // Set when the folder, account or Codex session mode changes, or the record had to be
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set

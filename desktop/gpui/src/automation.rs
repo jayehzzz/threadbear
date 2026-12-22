@@ -1391,6 +1391,29 @@ fn step(
                     .ok_or_else(|| format!("ask {n} has no Something else box on screen"))?;
                 return Ok(json!(format!("ok {x} {y}")));
             }
+            // `morePoint`: where follow-up n's (1-based) ⋯ is, the same way.
+            if let Some(n) = cmd["morePoint"].as_u64() {
+                window.render_frame(cx);
+                let id = format!("follow-up-more-{}", (n as usize).wrapping_sub(1));
+                let (x, y) = window
+                    .find_all(SharedString::from(id))
+                    .into_iter()
+                    .find(|e| e.visible())
+                    .and_then(|e| whole_point(e.visible_bounds()))
+                    .ok_or_else(|| format!("follow-up {n} has no ⋯ on screen"))?;
+                return Ok(json!(format!("ok {x} {y}")));
+            }
+            // `notePoint`: where a note's pill (its row id) is, the same way.
+            if let Some(row) = cmd["notePoint"].as_str() {
+                window.render_frame(cx);
+                let (x, y) = window
+                    .find_all(SharedString::from(format!("note-pill-{row}")))
+                    .into_iter()
+                    .find(|e| e.visible())
+                    .and_then(|e| whole_point(e.visible_bounds()))
+                    .ok_or_else(|| format!("note {row} has no pill on screen"))?;
+                return Ok(json!(format!("ok {x} {y}")));
+            }
             composer
                 .update(cx, |c, cx| c.decide(cmd, window, cx))
                 .map(|s| json!(s))

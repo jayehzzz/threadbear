@@ -1334,8 +1334,8 @@ impl Threadbear {
             }
             Command::ToggleFrameRate => self.toggle_frame_rate(window, cx),
             Command::About => self.show_about(window, cx),
-            Command::RestartToUpdate => self.restart_to_update(cx),
-            Command::RestartApp => self.restart_app(cx),
+            Command::RestartToUpdate => self.restart_to_update(window, cx),
+            Command::RestartApp => self.restart_app(window, cx),
             // Help's replay of the tour can be skipped (tour.rs).
             Command::TakeTheTour => self.tour_start(true, window, cx),
             Command::SetUpThreadbear => self.hello_start(window, cx),

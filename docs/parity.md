@@ -24,6 +24,7 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Pressing a reply button | `buttons.press` | Yes | Yes | Yes | Yes |
 | A message's reply buttons | `buttons.list` | Yes | Yes | Yes | Yes |
 | The slash command list | `threads.commands` | Yes | Yes | Yes | Yes |
+| Starting a done-card follow-up in a new thread | `threads.carryOn` | Yes | Yes | Yes | Yes |
 | Design reviews | `reviews.list` | Yes | Yes | Yes | Yes |
 | Reading a design review | `reviews.get` | Yes | Yes | Yes | Yes |
 | Answering a design review | `reviews.respond` | Yes | Yes | Yes | Yes |
@@ -146,6 +147,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Needs you or done | `turn.needs` | Yes | Yes | Yes |
 | Needs-you card | `turn.asks` | Yes | Yes | Yes |
 | Done card's follow-ups | `turn.next` | Yes | Yes | Yes |
+| Why each done-card follow-up is suggested, the line under its row | `turn.nextNotes` | Yes | Yes | Yes |
 | Done card's pick-one follow-up mode | `turn.nextPick` | Yes | Yes | Yes |
 | Done card's recommended follow-up | `turn.nextSuggested` | Yes | Yes | Yes |
 | Another lab's review ledger | `turn.review` | Yes | Yes | Yes |

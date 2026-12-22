@@ -84,9 +84,9 @@ the backend; an older draining runner (no `creationGuard`) that asks
 `drain.projects` `find` gets the project as Full threads are told it, with
 no ceiling, since it would tell it to its threads as it is.
 
-With the Memory vault experiment on, sessions also carry vault memory, and a
-project joined mid-session sends its vault memory with the next message;
-`runner/src/experiments/memoryVault.md` says what goes and when.
+Sessions also carry vault memory, and a project joined mid-session sends
+its vault memory with the next message; settings.md, "Memory vault", says
+what goes and when.
 
 **The librarian** is the runner's own background job that keeps projects
 up to date, on the small model (`models.*`, feature `projects`, inside the
@@ -318,6 +318,29 @@ read the same ones; the runner follows the table and keeps a copy in
 `tasks.json` in the data dir, which is the store itself with sync off or a
 backend before 122. The app only talks to its runner.
 
+From API 160 the runner follows only what changed: `sync:projectTasksSince
+{ key, runnerId, since? }` answers `{ tasks, newest?, more? }`, every task
+without `since`, else those written at or after it, oldest first. Every
+write stamps the row with Convex's time (`changedMs`, never sent out). The
+runner asks again from just past `newest`. A write's time is when it
+started, so one that started first can land second: 60 seconds after
+hearing writes it reads once more, in a query of its own, from before them
+(60 seconds before `newest` after every task), and only that answer moves
+where the next one starts. So a change is two reads of its row, not the
+whole list. `more` (more changed than one
+answer holds) sends it back to every task; twice in a row, or on the answer
+of every task (more tasks than one answer holds), and it stays on every
+task until it restarts. It reads every task when it starts, which is
+how anything gone from Convex goes from its copy: only the runner deletes
+its tasks (the main key acting for it could too, which nothing does, and
+this runner wouldn't hear it until it restarts). Ids it deleted are ignored
+from then on, as an answer on its way can still hold one. A Convex row
+heard while its own change was on its way is taken once that lands unless
+it's older, even at the rev of a refused write's answer (a scrub keeps the
+rev): the live query ends on the latest copy. Until some row has a time it stays on every task. Against an older
+backend it follows `sync:projectTasks`, the whole list, and moves over on
+its next 30-second check once the backend reaches 160.
+
 An explicit task reference in a desktop message is ordinary Markdown text,
 `[#41 Short title](task:t_1234567890)`. The ID after `task:` is the task
 tool's full ID. Numbers alone can repeat across projects. Readers without
@@ -439,7 +462,14 @@ drops it from the row; when the model changes nothing, it writes the row
 back as it is once the model has answered, so the row stops asking.
 `tasks.json` keeps the ids it has filled (`autoFillHeard`, for 7 days), so a
 restart, a later snapshot or an older runner writing the row back as it
-heard it doesn't fill one twice. An older runner leaves `autoFill` alone,
+heard it doesn't fill one twice. A fill still running when the runner stops
+is listed too (`autoFillRunning`, each id with the fields still to fill), and
+starts again when its row is first heard after the next start, on Convex's
+copy, for those fields less any the model filled before it stopped, any set
+elsewhere meanwhile (no longer in the row's `autoFill`, or changed) and any
+a change made here, still on its way, sets. A model answering while the
+runner hands over leaves it listed. A row heard while a change made here
+is still on its way isn't filled for the fields that change sets. An older runner leaves `autoFill` alone,
 and `sync:putProjectTasks` takes it back from one.
 
 Until the model answers (or gives up after 90 s), each task the runner
@@ -795,8 +825,11 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
   schedules stay the runner's own file as before.
   From backend API 48 a runner reads the table once with
   `sync:schedulesSince` and then only the rows written since, plus the ids
-  gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
-  newest row it heard. A claim doesn't count as a write for this. An older
+  gone (`scheduleGone`, kept a day): after the whole table from 10 seconds
+  before it, then from just past the newest row heard, and 10 seconds after
+  hearing rows once more from before them, for a write that started first
+  and landed second. So a change is two reads of its row. A claim doesn't
+  count as a write for this. An older
   runner goes on using `sync:schedules`.
 - **Checks**. A schedule's `check` is a
   shell command run first, in its folder, each time it's due

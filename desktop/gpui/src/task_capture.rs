@@ -29,8 +29,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use threadbear_core::project_tasks::{Priority, ProjectTask, Status, WorkKind};
 use threadbear_core::task_capture::{
-    captured_task, due_label, guess_project, priority_for_key, rank_choices, suggested_projects,
-    today, DuePreset, NaiveDate, ProjectWords, PRIORITY_ROWS,
+    captured_task_with_details, due_label, guess_project, priority_for_key, rank_choices,
+    suggested_projects, today, DuePreset, NaiveDate, ProjectWords, PRIORITY_ROWS,
 };
 
 // The row supplies the space above Save and the dialog supplies it below.
@@ -192,6 +192,9 @@ pub(crate) struct TaskCapture {
     /// The thread it was opened for (a row's Track as Task…): the new task
     /// is linked to it.
     thread_id: Option<String>,
+    /// Details that came with the box, not typed in it: a done card
+    /// follow-up's reason. Saved as the task's details, shown under the box.
+    details: Option<String>,
     /// The ⌘-held keys were on show when it last drew.
     hints_shown: bool,
 }
@@ -294,6 +297,7 @@ impl TaskCapture {
             saving: false,
             error: None,
             thread_id: None,
+            details: None,
             hints_shown: false,
         }
     }
@@ -833,7 +837,7 @@ impl TaskCapture {
         let tags = parse_tags(&tags.join(","));
         // Long text saves straight away with a rough title; the runner
         // writes a better one in the background.
-        let task = captured_task(&typed);
+        let task = captured_task_with_details(&typed, self.details.as_deref());
         let list = self.list.clone().unwrap_or_else(|| "Backlog".to_owned());
         let saved_to = if self.is_auto(Picker::List) {
             "Saved".to_owned()
@@ -917,6 +921,8 @@ impl TaskCapture {
                             this.priority = None;
                             this.due = None;
                             this.kind = None;
+                            this.thread_id = None;
+                            this.details = None;
                         }
                     }
                     Err(error) => this.error = Some(error.message),
@@ -1518,6 +1524,21 @@ impl Render for TaskCapture {
                 )
                 .child(Textarea::new(&self.body).disabled(self.saving)),
             )
+            .when_some(self.details.clone(), |el, details| {
+                el.child(
+                    tipped_as(
+                        div()
+                            .id("task-capture-details")
+                            .w_full()
+                            .text_size(px(style::size::SMALL))
+                            .line_height(px(15.))
+                            .text_color(style::secondary_label(cx))
+                            .child(details),
+                        "Saved as the task's details",
+                        Role::GenericContainer,
+                    ),
+                )
+            })
             .when_some(self.error.clone(), |el, error| {
                 el.child(div().text_color(cx.theme().danger).child(error))
             })
@@ -1550,10 +1571,13 @@ impl Render for TaskCapture {
 }
 
 impl Threadbear {
+    /// Save as task on a done card follow-up: its words in the box, the
+    /// agent's reason for it (`why`) as the task's details.
     pub(crate) fn capture_follow_up(
         &mut self,
         thread_id: &str,
         text: &str,
+        why: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1567,7 +1591,17 @@ impl Threadbear {
             .map(|p| p.id.clone())
             .collect();
         let projects = suggested_projects(&projects, None, |id| self.live_project(id), 12);
-        self.show_task_capture(text, projects, None, window, cx);
+        // Its words as the card shows them, links as their words.
+        let details = why
+            .map(threadbear_core::chips::link_words)
+            .map(|w| w.trim().to_owned())
+            .filter(|w| !w.is_empty());
+        if let Some(form) = self.show_task_capture_linked(text, projects, None, None, window, cx) {
+            form.update(cx, |form, cx| {
+                form.details = details;
+                cx.notify();
+            });
+        }
     }
 
     /// The user's tasks an agent finished in this thread, lowest number
@@ -1699,6 +1733,7 @@ impl Threadbear {
         self.show_task_capture_linked(text, projects, None, Some(thread_id), window, cx);
     }
 
+    /// Opens the box; the form it opened, or None when it didn't.
     fn show_task_capture_linked(
         &mut self,
         text: &str,
@@ -1707,9 +1742,9 @@ impl Threadbear {
         thread_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Entity<TaskCapture>> {
         if !self.task_workspace_on() || window.has_active_dialog(cx) {
-            return;
+            return None;
         }
         let app = cx.weak_entity();
         let view = cx.new(|cx| {
@@ -1760,5 +1795,6 @@ impl Threadbear {
             body.update(cx, |s, cx| s.focus(window, cx));
             crate::web_panels::keyboard_to_app(window);
         });
+        Some(opened)
     }
 }

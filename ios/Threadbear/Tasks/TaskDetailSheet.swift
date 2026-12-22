@@ -95,7 +95,7 @@ struct TaskDetailSheet: View {
                 local.tick(task)
             }
             ForEach(TaskStatusPick.allCases, id: \.self) { pick in
-                Button { local.change(task, pick.edits) } label: {
+                Button { local.pick(task, pick) } label: {
                     if pick.isCurrent(for: task) { Label(pick.title, systemImage: "checkmark") } else { Text(pick.title) }
                 }
             }

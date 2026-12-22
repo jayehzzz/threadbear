@@ -382,6 +382,14 @@ object Turns {
         return start
     }
 
+    /**
+     * What the done card is keyed on (its ticks, its asked-about rows, its
+     * sent state): the last message that isn't a runner's note. Starting a
+     * follow-up in a new thread notes it on this thread, which mustn't clear
+     * the card's ticks (the iPhone's Turns.doneCardSeq).
+     */
+    fun doneCardSeq(messages: List<PhoneMessage>): Int? = messages.lastOrNull { it.role != Role.NOTE }?.seq
+
     fun lastShown(messages: List<PhoneMessage>): PhoneMessage? = messages.lastOrNull { it.role != Role.NOTE && (it.role != Role.TOOL || isStep(it)) }
 
     internal fun isStep(m: PhoneMessage): Boolean = when (m.role) {

@@ -18,15 +18,17 @@
  * Why can a restart change what the backend shows for a tool that already went
  * up whole? The catch-up note (`bodyHeads`) holds the head back only for tools
  * still open and bodies still queued, so a restart re-reads from there with a
- * fresh collector. What that collector learned before the head is gone: which
+ * fresh collector. What that collector learned before the head is gone: the
  * background jobs it saw start, and which tools it already sent at a turn's
- * end. A re-read body that differs replaces the one the backend had.
+ * end. A re-read body that differs replaces the one the backend had, except
+ * that the backend keeps a full body over an 'output of an earlier command'
+ * stand-in (a runner decides that reason when the tool is called, so it comes
+ * over a full body only from one that forgot the job).
  *
  * Three parts decide it: the open tools (an item's call, its diffs, the
  * reasoning before it, waiting for its answer), the safe jobs (background
- * commands this collector saw start, whose later reads may go up), and the
- * head (the seq before the earliest thing still needed, lowered by
- * `bodyHeads` for bodies still queued).
+ * commands this collector saw start, whose later reads may go up), and the head (the seq before the earliest thing still needed,
+ * lowered by `bodyHeads` for bodies still queued).
  *
  * Laws (proposed from the comments in `src/full-sync.ts`, `src/sync.ts`
  * catchUpBodies and `src/withhold.ts`):
@@ -54,14 +56,19 @@
  * over the open tools, held reasoning and safe jobs. Law 2 and law 3's rows
  * are relations between runs of the real collector, and law 3's head comes
  * from the same model; the driver plays sync.ts's part (the queue, the sent
- * prefix, `bodyHeads`' lowering for queued bodies, `resume`).
+ * prefix, `bodyHeads`' lowering for queued bodies, `resume`) and the
+ * backend's (one row per seq, a full body kept over a job stand-in).
  *
  * Limits:
  * - Law 3 allows two differences the code accepts today. A tool sent at a
  *   turn's end before the crash keeps that body when its late answer comes
- *   after the head ("Nothing to read again for it"). A read of a job started
- *   before the head comes up withheld 'output of an earlier command', and
- *   replaces a fuller body the backend had: safe jobs aren't in the note.
+ *   after the head ("Nothing to read again for it"), even if a diff of a
+ *   secret file came in between and the stand-in hadn't gone up. A read of a
+ *   job started before the head whose full body hadn't reached the backend
+ *   by the crash comes up withheld: the restart knows only jobs since its head.
+ * - The 500-job cap is past these histories' sixteen steps
+ *   (full-sync.test.ts); the backend's rule is a model here, and
+ *   full-sync.test.ts runs the real one.
  * - A thread with no note goes forward only, so the save point is never
  *   before the thread's first event.
  * - The driver stands in for sync.ts's `bodyHeads`, `catchUpBodies` and
@@ -88,7 +95,11 @@ const THREAD = 't1';
 //   ls, npm run dev (in the background): nothing to withhold
 //   cat .env: names a secret file; printenv: prints the environment
 //   read-job: reads job1's output (BashOutput); kill-job stops it (KillShell)
-const COMMANDS = ['ls', 'bg', 'cat-env', 'printenv', 'read-job', 'kill-job'] as const;
+//   bg-secret: a background start naming a secret file (cat .env): withheld,
+//     so its job is seen to start but not safely
+//   cat-task: reads a job's output file (/tasks/<id>.output): withheld by the
+//     static rule as 'output of an earlier command'
+const COMMANDS = ['ls', 'bg', 'cat-env', 'printenv', 'read-job', 'kill-job', 'bg-secret', 'cat-task'] as const;
 type Command = (typeof COMMANDS)[number];
 // `other`: an event full sync has nothing to do with (a message from Mike).
 const KINDS = ['reasoning', 'call', 'diff', 'result', 'text', 'turn', 'other'] as const;
@@ -110,6 +121,9 @@ type BodiesHistory = {
   sentAtCrash: number;
   // Events delivered again: after event i, the one at dupes[i] (mod i+1), if any.
   dupes: number[];
+  // The bodies sent before the crash came from an older runner that took a
+  // secret background start and a job's output file for plain commands.
+  oldRunner: boolean;
 };
 
 const stepArb: fc.Arbitrary<Step> = fc.record({
@@ -128,6 +142,7 @@ const historyArb: fc.Arbitrary<BodiesHistory> = fc.record({
   sentAtSave: fc.nat({ max: 16 }),
   sentAtCrash: fc.nat({ max: 16 }),
   dupes: fc.array(fc.integer({ min: -1, max: 20 }), { maxLength: 16 }),
+  oldRunner: fc.boolean(),
 });
 
 type Plan = {
@@ -142,6 +157,7 @@ type Plan = {
   sentAtCrash: number;
   // Redeliveries: after event i (1-based), the events listed again.
   again: number[][];
+  oldRunner: boolean;
 };
 
 const ITEMS = ['a', 'b'];
@@ -156,6 +172,8 @@ function eventOf(step: Step, seq: number): PersistedEvent {
       const c = step.command;
       const input =
         c === 'bg' ? { command: 'npm run dev', run_in_background: true }
+        : c === 'bg-secret' ? { command: 'cat .env', run_in_background: true }
+        : c === 'cat-task' ? { command: 'cat /private/tmp/x/tasks/abc.output' }
         : c === 'cat-env' ? { command: 'cat .env' }
         : c === 'printenv' ? { command: 'printenv' }
         : c === 'read-job' ? { bash_id: 'job1' }
@@ -191,14 +209,18 @@ function resolve(h: BodiesHistory): Plan {
   const events = h.steps.map((s, i) => eventOf(s, i + 1));
   const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
   const crash = clamp(h.crashAt, 1, n);
-  const save = clamp(h.saveAt, 1, crash);
+  // After an upgrade the note is from before the first call the newer runner
+  // judges differently: a body the older one sent before its head is never
+  // read again (a limit), so those histories aren't this law's.
+  const changed = h.steps.findIndex((st) => st.kind === 'call' && (st.command === 'bg-secret' || st.command === 'cat-task'));
+  const save = clamp(h.saveAt, 1, h.oldRunner && changed >= 0 ? Math.min(crash, Math.max(1, changed)) : crash);
   const sentAtSave = clamp(h.sentAtSave, 0, save);
   const sentAtCrash = clamp(h.sentAtCrash, sentAtSave, crash);
   const again = events.map((_, i) => {
     const d = h.dupes[i];
     return d === undefined || d < 0 ? [] : [1 + (d % (i + 1))];
   });
-  return { events, steps: h.steps, crash, save, sentAtSave, sentAtCrash, again };
+  return { events, steps: h.steps, crash, save, sentAtSave, sentAtCrash, again, oldRunner: h.oldRunner };
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +228,7 @@ function resolve(h: BodiesHistory): Plan {
 // ---------------------------------------------------------------------------
 
 type Body = Record<string, unknown>;
-type ModelTool = { seq: number; from: number; input: Record<string, unknown>; command: Command; withheld?: string; diffs: [string, unknown][]; reasoning?: string; early?: true };
+type ModelTool = { seq: number; from: number; input: Record<string, unknown>; command: Command; withheld?: string; unknownJob?: true; diffs: [string, unknown][]; reasoning?: string; early?: true };
 
 // Rules, each from the comments in full-sync.ts (BodyCollector) and withhold.ts:
 // - reasoning is held until a tool call, assistant text or the turn's end
@@ -217,7 +239,9 @@ type ModelTool = { seq: number; from: number; input: Record<string, unknown>; co
 // - a command naming a secret file is 'secret file', one printing the
 //   environment 'environment' (withholdReason); a read of a job's output is
 //   'output of an earlier command' unless a background command that could go
-//   up was answered with that job's id earlier; stopping a job reads nothing
+//   up was answered with that job's id earlier, marked `unknownJob` when no
+//   background command was answered with it at all; stopping a job reads
+//   nothing; a job's output file is 'output of an earlier command', unmarked
 // - a diff of an open tool is kept by path, the latest per path; one of a
 //   secret file withholds the tool from then on (withholdPath)
 // - a result closes its tool, with its text, `ok` unless it says false, and
@@ -231,6 +255,7 @@ function modelRun(plan: Plan): { perEvent: Body[][]; heads: number[] } {
   const open = new Map<string, ModelTool>();
   let held: { seq: number; text: string } | undefined;
   let safeJob = false;
+  let startedJob = false;
   const take = () => {
     const r = held;
     held = undefined;
@@ -238,7 +263,7 @@ function modelRun(plan: Plan): { perEvent: Body[][]; heads: number[] } {
   };
   const finish = (o: ModelTool, answer?: Body): Body =>
     o.withheld
-      ? { threadId: THREAD, seq: o.seq, from: o.from, withheld: true, reason: o.withheld }
+      ? { threadId: THREAD, seq: o.seq, from: o.from, withheld: true, reason: o.withheld, ...(o.unknownJob ? { unknownJob: true } : {}) }
       : { threadId: THREAD, seq: o.seq, from: o.from, ...(answer ?? {}), input: o.input, ...(o.diffs.length ? { diffs: o.diffs.map(([path, hunks]) => ({ path, hunks })) } : {}), ...(o.reasoning ? { reasoning: o.reasoning } : {}) };
   const perEvent: Body[][] = [];
   const heads: number[] = [];
@@ -255,8 +280,9 @@ function modelRun(plan: Plan): { perEvent: Body[][]; heads: number[] } {
       case 'call': {
         const r = take();
         const c = step.command;
-        const withheld = c === 'cat-env' ? 'secret file' : c === 'printenv' ? 'environment' : c === 'read-job' && !safeJob ? 'output of an earlier command' : undefined;
-        const tool: ModelTool = { seq: e.seq, from: r?.seq ?? e.seq, input: (e as { input: Record<string, unknown> }).input, command: c, diffs: [], ...(withheld ? { withheld } : {}), ...(r ? { reasoning: r.text } : {}) };
+        const withheld = c === 'cat-env' || c === 'bg-secret' ? 'secret file' : c === 'printenv' ? 'environment' : c === 'cat-task' || (c === 'read-job' && !safeJob) ? 'output of an earlier command' : undefined;
+        const unknownJob = c === 'read-job' && !startedJob;
+        const tool: ModelTool = { seq: e.seq, from: r?.seq ?? e.seq, input: (e as { input: Record<string, unknown> }).input, command: c, diffs: [], ...(withheld ? { withheld } : {}), ...(unknownJob ? { unknownJob: true as const } : {}), ...(r ? { reasoning: r.text } : {}) };
         open.set(item, tool);
         break;
       }
@@ -264,7 +290,10 @@ function modelRun(plan: Plan): { perEvent: Body[][]; heads: number[] } {
         const o = open.get(item);
         if (!o) break;
         const d = e as { path: string; hunks: unknown };
-        if (step.secretPath) o.withheld = 'secret file';
+        if (step.secretPath) {
+          o.withheld = 'secret file';
+          delete o.unknownJob;
+        }
         const at = o.diffs.findIndex(([p]) => p === d.path);
         if (at >= 0) o.diffs[at] = [d.path, d.hunks];
         else o.diffs.push([d.path, d.hunks]);
@@ -275,7 +304,10 @@ function modelRun(plan: Plan): { perEvent: Body[][]; heads: number[] } {
         if (!o) break;
         open.delete(item);
         const r = e as { text?: string; ok?: boolean; truncated?: boolean; images?: unknown[] };
-        if (!o.withheld && o.command === 'bg' && r.text?.includes('ID: job1')) safeJob = true;
+        // A start answered as failed started nothing, whatever id it quotes.
+        const started = (o.command === 'bg' || o.command === 'bg-secret') && r.ok !== false && r.text?.includes('ID: job1');
+        if (started) startedJob = true;
+        if (started && !o.withheld) safeJob = true;
         out.push(finish(o, { text: r.text ?? '', ok: r.ok !== false, ...(r.truncated ? { truncated: true } : {}), ...(r.images?.length ? { images: r.images.length } : {}) }));
         break;
       }
@@ -331,18 +363,36 @@ function liveRun(plan: Plan): { emitted: Emitted[]; perEvent: RawBody[][] } {
 }
 
 // The backend's rows, as sync:appendBodies leaves them: one per seq, the last
-// one sent (a body that differs replaces the row).
+// one sent (a body that differs replaces the row), except that a full body
+// with its answer stays over a stand-in marked `unknownJob`, a read of a job
+// its runner lost track of. The mark isn't stored.
 function backendOf(bodies: RawBody[]): Record<string, unknown> {
-  const rows: Record<string, unknown> = {};
-  for (const b of bodies) rows[String(b.seq)] = strip(b);
+  const rows: Record<string, Record<string, unknown>> = {};
+  for (const b of bodies) {
+    const had = rows[String(b.seq)];
+    if (had && !had.withheld && had.ok !== undefined && b.withheld && b.unknownJob) continue;
+    const { unknownJob: _mark, ...row } = strip(b);
+    rows[String(b.seq)] = row;
+  }
   return rows;
+}
+
+// What an older runner sent for the same events: it took a background start
+// naming a secret file for a plain one, and a job's output file for a plain read.
+function olderRun(plan: Plan): RawBody[][] {
+  const c = new BodyCollector();
+  return plan.events.map((e, i) => {
+    const st = plan.steps[i]!;
+    const older = st.kind === 'call' && st.command === 'bg-secret' ? eventOf({ ...st, command: 'bg' }, e.seq) : st.kind === 'call' && st.command === 'cat-task' ? eventOf({ ...st, command: 'ls' }, e.seq) : e;
+    return c.see(THREAD, older);
+  });
 }
 
 // A crash and restart, as sync.ts runs them: the note saved after event
 // `save` is the collector's head lowered to just before each body still
 // queued (bodyHeads); bodies up to `sentAtCrash` reached the backend; the
 // next start resumes at the note's head and reads every later event.
-function crashRun(plan: Plan, perEvent: RawBody[][]): { rows: Record<string, unknown>; head: number; collectorHead: number | undefined } {
+function crashRun(plan: Plan, perEvent: RawBody[][]): { rows: Record<string, unknown>; head: number; collectorHead: number | undefined; sentFull: string[] } {
   const before = new BodyCollector();
   let head = 0;
   let collectorHead: number | undefined;
@@ -354,11 +404,13 @@ function crashRun(plan: Plan, perEvent: RawBody[][]): { rows: Record<string, unk
       for (const b of perEvent.slice(plan.sentAtSave, plan.save).flat()) head = Math.min(head, (b.from ?? b.seq) - 1);
     }
   });
-  const sent = perEvent.slice(0, plan.sentAtCrash).flat();
+  const sent = (plan.oldRunner ? olderRun(plan) : perEvent).slice(0, plan.sentAtCrash).flat();
   const after = new BodyCollector();
   after.resume(THREAD, head);
   const replayed = plan.events.filter((e) => e.seq > head).flatMap((e) => after.see(THREAD, e));
-  return { rows: backendOf([...sent, ...replayed]), head, collectorHead };
+  // Seqs whose full body with its answer reached the backend before the crash.
+  const had = backendOf(sent) as Record<string, { withheld?: true; ok?: boolean }>;
+  return { rows: backendOf([...sent, ...replayed]), head, collectorHead, sentFull: Object.keys(had).filter((seq) => !had[seq]!.withheld && had[seq]!.ok !== undefined) };
 }
 
 function observationOf(observations: ReadonlyArray<Observation>, checkpoint: string): unknown {
@@ -539,20 +591,17 @@ oracleProperty({
 
 type CatchUpExpected = { earlyAllowed: number[]; jobReads: number[]; head: number };
 
-const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
-  oracleProperty({
-  id,
+oracleProperty({
+  id: 'sync-bodies-catch-up-matches-live',
   owns: ['src/full-sync.ts#BodyCollector.see', 'src/full-sync.ts#BodyCollector.head', 'src/full-sync.ts#BodyCollector.resume'],
   law: {
     statement:
-      "For every event stream, note save point, crash point and point the sends had reached, the collector's head is the seq before the earliest thing still needed (a tool not yet sent at a turn's end, held reasoning), else the last event, and the backend rows after the restart resumes at the saved head and reads every later event equal the live run's rows under every seq.",
+      "For every event stream, note save point, crash point and point the sends had reached, the collector's head is the seq before the earliest thing still needed (a tool not yet sent at a turn's end, held reasoning), else the last event, and the backend rows after the restart resumes at the saved head and reads every later event equal the live run's rows under every seq; a full body that reached the backend is never replaced by a job stand-in.",
     authority: AUTHORITY,
-    limits: keepsSafeJobs
-      ? "Allows one difference: a tool sent early at a turn that ended before the crash may keep its early body. The driver plays bodyHeads and catchUpBodies."
-      : "Allows two differences: a tool sent early at a turn that ended before the crash may keep its early body; a job-output read may come up withheld 'output of an earlier command' after a restart, as safe jobs aren't in the note. The driver plays bodyHeads and catchUpBodies.",
+    limits: "Allows two differences: a tool sent early at a turn that ended before the crash may keep its early body; a read of a job started before the head whose full body had not reached the backend by the crash may come up withheld 'output of an earlier command'. The driver plays bodyHeads, catchUpBodies and appendBodies' keeping of a full body.",
   },
   histories: commonHistories(
-    ['open-at-crash', 'queued-at-save', 'reasoning-held', 'early-late-answer', 'job-read-across-restart'],
+    ['open-at-crash', 'queued-at-save', 'reasoning-held', 'early-late-answer', 'job-read-across-restart', 'full-kept-over-stand-in', 'secret-kept-withheld', 'older-runner-replaced', 'early-stub-replaced'],
     [
       {
         // A tool open across the crash: the head must hold back to its call.
@@ -577,9 +626,55 @@ const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
         build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('turn'), step('text'), step('result', 0)], crashAt: 2, saveAt: 2, sentAtSave: 2, sentAtCrash: 0 }),
       },
       {
+        // Started before the head, read after the restart: nothing full went up for it.
         name: 'job-read-across-restart',
         enters: ['job-read-across-restart'],
         build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('result', 0), step('call', 1, 'read-job'), step('result', 1)], crashAt: 2, saveAt: 2, sentAtSave: 2, sentAtCrash: 2 }),
+      },
+      {
+        // Started before the head, read and sent whole before the crash: the
+        // restart's stand-in for it leaves the backend's full body (as an
+        // older runner's would).
+        name: 'job-read-replayed',
+        enters: ['full-kept-over-stand-in'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('result', 0), step('call', 1, 'read-job'), step('result', 1)], crashAt: 4, saveAt: 2, sentAtSave: 2, sentAtCrash: 4 }),
+      },
+      {
+        // A background start sent early at its turn's end, its answer (with the
+        // job's id) and a read of the job after the note: the restart never
+        // learns the job.
+        name: 'early-start-late-answer-then-read',
+        enters: ['full-kept-over-stand-in'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('turn'), step('result', 0), step('call', 1, 'read-job'), step('result', 1)], crashAt: 5, saveAt: 2, sentAtSave: 2, sentAtCrash: 5 }),
+      },
+      {
+        // An older runner sent a secret background start, and a read of its
+        // job, whole; the newer one, reading again from before the start,
+        // withholds both, unmarked, and they replace what went up.
+        name: 'classifier-changed',
+        enters: ['older-runner-replaced'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'bg-secret'), step('result', 0), step('call', 1, 'read-job'), step('result', 1)], crashAt: 4, saveAt: 1, sentAtSave: 0, sentAtCrash: 4, oldRunner: true }),
+      },
+      {
+        // The static rule for a job's output file, newer than the runner that
+        // sent it whole: its stand-in replaces that.
+        name: 'static-job-output-rule',
+        enters: ['older-runner-replaced'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'cat-task'), step('result', 0)], crashAt: 2, saveAt: 1, sentAtSave: 0, sentAtCrash: 2, oldRunner: true }),
+      },
+      {
+        // A read of a job sent early with no answer yet (its input only), then
+        // a restart from before the read: the marked stand-in replaces that
+        // stub, as a stub served as the tool's output would say nothing.
+        name: 'early-stub-then-restart',
+        enters: ['early-stub-replaced'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('result', 0), step('call', 1, 'ls'), step('call', 0, 'read-job'), step('turn'), step('result', 0), step('result', 1)], crashAt: 5, saveAt: 4, sentAtSave: 4, sentAtCrash: 5, oldRunner: false }),
+      },
+      {
+        // Sent early, then a diff of .env: the stand-in that went up stays.
+        name: 'secret-after-early-across-restart',
+        enters: ['secret-kept-withheld'],
+        build: (base) => ({ ...base, steps: [step('call', 0, 'bg'), step('diff', 0, 'ls', false), step('turn'), step('diff', 0, 'ls', true), step('result', 0)], crashAt: 5, saveAt: 3, sentAtSave: 3, sentAtCrash: 5 }),
       },
     ],
   ),
@@ -610,7 +705,27 @@ const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
     const answeredLate = (seq: number) => plan.steps.some((s, i) => i + 1 > plan.crash && s.kind === 'result' && s.item === plan.steps[seq - 1]!.item);
     if (expected.earlyAllowed.some(answeredLate)) r.add('early-late-answer');
     // A background start answered before the head, and a read of its job after it.
-    if (expected.jobReads.some((seq) => seq > head) && plan.steps.some((s, i) => s.kind === 'result' && i + 1 <= head && plan.steps.slice(0, i).some((c) => c.kind === 'call' && c.command === 'bg' && c.item === s.item))) r.add('job-read-across-restart');
+    const startedBeforeHead = plan.steps.some((s, i) => s.kind === 'result' && i + 1 <= head && plan.steps.slice(0, i).some((c) => c.kind === 'call' && c.command === 'bg' && c.item === s.item));
+    const sentFull = (observationOf(trace, 'sentFull') as string[] | undefined) ?? [];
+    if (expected.jobReads.some((seq) => seq > head && !sentFull.includes(String(seq))) && startedBeforeHead) r.add('job-read-across-restart');
+    // A job read the restart withholds, over its full body the backend has.
+    const restarted = (observationOf(trace, 'restarted') as Record<string, { withheld?: true }> | undefined) ?? {};
+    if (expected.jobReads.some((seq) => seq > head && sentFull.includes(String(seq)) && restarted[String(seq)] && !restarted[String(seq)]!.withheld)) {
+      const c = new BodyCollector();
+      c.resume(THREAD, head);
+      if (plan.events.filter((e) => e.seq > head).flatMap((e) => c.see(THREAD, e)).some((b) => b.reason === 'output of an earlier command' && expected.jobReads.includes(b.seq))) r.add('full-kept-over-stand-in');
+    }
+    // Sent early, then withheld by a diff of a secret file: still withheld after.
+    const live = (observationOf(trace, 'live') as Record<string, { reason?: string }> | undefined) ?? {};
+    const early = (observationOf(trace, 'early') as Record<string, { withheld?: true }> | undefined) ?? {};
+    if (Object.entries(early).some(([seq, b]) => !b.withheld && live[seq]?.reason === 'secret file' && (restarted[seq] as { reason?: string } | undefined)?.reason === 'secret file')) r.add('secret-kept-withheld');
+    // A body an older runner sent whole, withheld after the restart.
+    if (plan.oldRunner) {
+      const older = backendOf(olderRun(plan).slice(0, plan.sentAtCrash).flat()) as Record<string, { withheld?: true }>;
+      if (Object.entries(older).some(([seq, b]) => !b.withheld && restarted[seq]?.withheld)) r.add('older-runner-replaced');
+    }
+    // An early stub (no answer) of a job read after the head, replaced by its stand-in.
+    if (Object.entries(early).some(([seq, b]) => Number(seq) > head && !b.withheld && expected.jobReads.includes(Number(seq)) && restarted[seq]?.withheld)) r.add('early-stub-replaced');
     return r;
   },
   driver: (plan, observe) => {
@@ -624,7 +739,8 @@ const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
         for (const b of bodies) if (b.input !== undefined || b.withheld) early[String(b.seq)] ??= strip(b);
       });
       observe('early', early);
-      const { rows, head, collectorHead } = crashRun(plan, perEvent);
+      const { rows, head, collectorHead, sentFull } = crashRun(plan, perEvent);
+      observe('sentFull', sentFull);
       observe('collectorHead', collectorHead);
       observe('head', head);
       observe('restarted', rows);
@@ -639,17 +755,39 @@ const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
     const live = observationOf(observations, 'live') as Record<string, unknown>;
     const restarted = observationOf(observations, 'restarted') as Record<string, unknown>;
     const early = observationOf(observations, 'early') as Record<string, unknown>;
+    const sentFull = observationOf(observations, 'sentFull') as string[];
     for (const seq of new Set([...Object.keys(live), ...Object.keys(restarted)])) {
       const want = live[seq];
       const got = restarted[seq];
       if (differs(seq, LAW, got, want) === undefined) continue;
-      if (got !== undefined && expected.earlyAllowed.includes(Number(seq)) && differs(seq, LAW, got, early[seq]) === undefined) continue;
-      if (!keepsSafeJobs && got !== undefined && expected.jobReads.includes(Number(seq)) && (got as { reason?: string }).reason === 'output of an earlier command') continue;
+      // Sent early, and its call before the head: nothing reads it again.
+      if (got !== undefined && expected.earlyAllowed.includes(Number(seq)) && Number(seq) <= (observationOf(observations, 'head') as number) && differs(seq, LAW, got, early[seq]) === undefined) continue;
+      // A read of a job the restart never saw start, whose full body hadn't gone up.
+      const stoodIn = (got as { reason?: string } | undefined)?.reason === 'output of an earlier command' && !(want as { withheld?: true } | undefined)?.withheld;
+      if (stoodIn && expected.jobReads.includes(Number(seq)) && !sentFull.includes(seq)) continue;
       return violation(`row ${seq}`, `after the restart the backend holds ${JSON.stringify(got)} where the live run left ${JSON.stringify(want)}`, LAW, { actual: got, expected: want });
     }
     return pass;
   },
   calibrations: [
+    {
+      name: 'rejects a job read withheld over what went up live',
+      law: 'catch-up matches live',
+      history: { constructed: 'job-read-replayed' },
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'restarted' ? { ...o, value: { ...(o.value as Record<string, unknown>), '3': { threadId: THREAD, seq: 3, withheld: true, reason: 'output of an earlier command' } } } : o)),
+    },
+    {
+      name: 'rejects an early stub kept over the stand-in',
+      law: 'catch-up matches live',
+      history: { constructed: 'early-stub-then-restart' },
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'restarted' ? { ...o, value: { ...(o.value as Record<string, unknown>), '4': { threadId: THREAD, seq: 4, input: { bash_id: 'job1' } } } } : o)),
+    },
+    {
+      name: 'rejects an older runner\'s leak kept',
+      law: 'catch-up matches live',
+      history: { constructed: 'classifier-changed' },
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'restarted' ? { ...o, value: { ...(o.value as Record<string, unknown>), '3': { threadId: THREAD, seq: 3, text: 'output 4. Command running in background with ID: job1', ok: true, input: { bash_id: 'job1' } } } } : o)),
+    },
     {
       name: 'rejects a body lost with the queue',
       law: 'catch-up matches live',
@@ -658,14 +796,3 @@ const catchUpLaw = (id: string, keepsSafeJobs: boolean) =>
     },
   ],
 });
-
-catchUpLaw('sync-bodies-catch-up-matches-live', false);
-
-// Open: the same law without the job-read allowance fails on today's code, so
-// it registers only with THREADBEAR_ORACLE_OPEN_LAWS=1. Smallest case: a
-// background start answered with its job's id (seq 1-2), the note saved and
-// the runner restarted at seq 2, then a read of that job (seq 3-4): the live
-// run sends its output, the restarted one withholds it, as the collector's
-// safe jobs aren't in the note.
-if (process.env.THREADBEAR_ORACLE_OPEN_LAWS === '1') catchUpLaw('sync-bodies-catch-up-keeps-safe-jobs', true);
-

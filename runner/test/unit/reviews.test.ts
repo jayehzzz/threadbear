@@ -409,6 +409,18 @@ test('recommended marks the agent\'s pick, and must name an option that can be p
   assert.throws(()=>h.runner.createReview(thread.id,{...input,recommended:'D'}),/reference/);
 });
 
+test('suggested without questions is the recommended pick', () => {
+  const {h,thread,input}=fixture();
+  const mark=(id:string)=>input.options.map(o=>o.id===id?{...o,suggested:true}:o);
+  const {review}=h.runner.createReview(thread.id,{...input,options:mark('B')});
+  assert.equal(review.recommended,'B');
+  assert.ok(review.options.every(o=>!o.suggested));
+  assert.equal(h.runner.createReview(thread.id,{...input,recommended:'B',options:mark('B')}).review.recommended,'B');
+  assert.throws(()=>h.runner.createReview(thread.id,{...input,recommended:'A',options:mark('B')}),/different options/);
+  assert.throws(()=>h.runner.createReview(thread.id,{...input,options:input.options.map(o=>o.reference?o:{...o,suggested:true})}),/at most one/);
+  assert.throws(()=>h.runner.createReview(thread.id,{...input,options:mark('D')}),/reference/);
+});
+
 test('several picks, none, and a reply go to the agent in the order of the options', () => {
   const {h,thread,input}=fixture();
   const {review}=h.runner.createReview(thread.id,input);

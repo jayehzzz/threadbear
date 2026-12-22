@@ -124,7 +124,7 @@ SHA-256 (`boxKeyHash`).
   save runs again on `awake`, Box mode).
 - **The Machines page** (`convex/viewer.ts`) leaves out a box's
   `bootTokenHash`, `boxKeyHash` and `sealedThreadKey`, and any `sealed`.
-- **Internal.** `boxes:authorize` (an action's gate), `storeCloudToken`,
+- **Internal.** `lib:authorize` (an action's gate), `storeCloudToken`,
   `newBox` and `insertBox` (a thread's box row), `storeBootToken`,
   `peekBoot` (the exchange's read), `claimBoot` (its one step) and `report` (what the service saw
   of the provider, as the machine's `server` events; `FAILED` names its

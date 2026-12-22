@@ -57,7 +57,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// `queued`: with the runner offline, a3 already has two messages
     /// waiting for it, for the screenshots.
     /// `tasks`: the Mac has the Tasks experiment on, so the Inbox offers the Tasks page, with its own sample tasks.
-    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false, diagrams: Bool = false, code: Bool = false, runners: Bool = false, queued: Bool = false, many: Bool = false, loginMoved: Bool = false, notes: Bool = false, tasks: Bool = false) {
+    public init(now: Date = .now, turnDelay: Duration = .seconds(2), runnerOnline: Bool = true, listDelay: Duration = .zero, pictures: Bool = false, long: Bool = false, secret: Bool = false, diagrams: Bool = false, code: Bool = false, runners: Bool = false, queued: Bool = false, many: Bool = false, loginMoved: Bool = false, notes: Bool = false, tasks: Bool = false, done: Bool = false) {
         let sample = Self.sample(now: now)
         threadsById = Dictionary(uniqueKeysWithValues: sample.threads.map { ($0.threadId, $0) })
         messagesById = sample.messages
@@ -78,6 +78,11 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 threadsById[thread.thread.threadId] = thread.thread
                 messagesById[thread.thread.threadId] = thread.messages
             }
+        }
+        if done {
+            let thread = Self.doneThread(now: now)
+            threadsById[thread.thread.threadId] = thread.thread
+            messagesById[thread.thread.threadId] = thread.messages
         }
         if long {
             let thread = Self.longThread(now: now)
@@ -117,6 +122,13 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             let pressing = taskList.filter { TaskFilters.isPressing($0, today: today) }
             let late = pressing.contains { TaskDates.findDueDay($0.due).map { $0 < today } ?? false }
             runnerList[0].taskBadge = pressing.isEmpty ? nil : PhoneTaskBadge(count: pressing.count, tone: late ? "red" : "amber")
+            // And the views' pills (API 164), as from an Overdue view in
+            // red and a Pressing one in amber.
+            let overdue = pressing.filter { TaskDates.findDueDay($0.due).map { $0 < today } ?? false }
+            runnerList[0].taskBadges = [PhoneTaskBadgeCount(color: "red", count: overdue.count, view: "Overdue"),
+                                        PhoneTaskBadgeCount(color: "amber", count: pressing.count, view: "Pressing")].filter { $0.count > 0 }
+            // One an agent says it finished, for the Tasks page's "Agent finished".
+            runnerList[0].agentFinished = [PhoneAgentFinished(taskId: "t_work9", threadId: "th_presents")]
         }
         if runners {
             runnerList += [PhoneRunner(runnerId: "mini", name: "Mac mini", version: "0.1.0", lastSeenAt: now, placed: true,
@@ -342,7 +354,8 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// `-ThreadbearNotes`: a thread with each kind of pill on a line
     /// (NoteRow): a hibernate note and a warning with the runner's card, a
     /// login move read from its sentence, a schedule's check, a wake after
-    /// two sub-agents finished and an archive ("notes").
+    /// two sub-agents finished, a usage limit's switch with Move to… and an
+    /// archive ("notes").
     private static func notesThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
         let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
         let thread = PhoneThread(threadId: "notes", title: "Watch the release build", cwd: "~/code/garden-planner",
@@ -360,6 +373,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             NoteFact(label: "Judged by", value: "Opus"),
             NoteFact(label: "Why", value: "Only a status update on a background check"),
         ])
+        // The runner's card for a usage limit's switch (shared/cases/note-cards.json).
+        let outOf = NoteCard(kind: "model", warning: true, headline: "Out of Claude", detail: "now on Gemini Neon", facts: [
+            NoteFact(label: "From", value: "Claude Opus 5.5"),
+            NoteFact(label: "To", value: "Gemini Neon"),
+            NoteFact(label: "Claude back", value: "Thu 24 Dec, 2:36 pm"),
+        ], full: "Your Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.")
         let messages = [
             PhoneMessage(seq: 1, role: .user, text: "Watch the release build and tell me when 1.2 is out.", turn: "n1", at: ago(70)),
             PhoneMessage(seq: 2, role: .note, text: "Didn't run the worktree's setup (npm ci): its patch or a script it runs changed since it was checked.", noteCard: setup, at: ago(69)),
@@ -370,7 +389,32 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             PhoneMessage(seq: 7, role: .note, text: "Moved to alex@home.example: alex@work.example hit its 5-hour limit, back at 6:10 pm.", at: ago(37)),
             PhoneMessage(seq: 8, role: .assistant, text: "Release 1.2 is out, and the store listing and notes match it.", turn: "n3",
                          wokeBy: [WokeTask(kind: "agent", description: "Check the store listing"), WokeTask(kind: "agent", description: "Read the release notes")], at: ago(33)),
-            PhoneMessage(seq: 9, role: .note, text: "Archived by Quiet inbox: it finished with nothing for you, and Opus judged you didn't need to see it.", noteCard: archived, at: ago(32)),
+            PhoneMessage(seq: 9, role: .note, text: "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm.", noteCard: outOf, at: ago(32.5)),
+            PhoneMessage(seq: 10, role: .note, text: "Archived by Quiet inbox: it finished with nothing for you, and Opus judged you didn't need to see it.", noteCard: archived, at: ago(32)),
+        ]
+        return (thread, messages)
+    }
+
+    /// `-ThreadbearDone`: a finished turn with three follow-ups of different
+    /// lengths, each with why the agent suggests it ("thread/done" story,
+    /// as the seeded `story_dark_mode` on Android and the web).
+    private static func doneThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
+        let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
+        let thread = PhoneThread(threadId: "darkmode", title: "Add dark mode to the dashboard", cwd: "~/code/dashboard",
+                                 poolId: "main", modelInUse: "opus", effortInUse: "high",
+                                 preview: "Added. Colours come from the asset catalogue, so they follow the system setting.",
+                                 lastActivityAt: ago(15),
+                                 next: ["Check chart contrast in light and dark mode",
+                                        "Add a manual theme toggle in Settings so people can override the system appearance",
+                                        "Ship it to the beta testers"],
+                                 nextNotes: ["The line chart greys were picked by eye and never measured against the dark background",
+                                             "Two beta testers asked for it, and the dashboard follows the system setting only",
+                                             "Builds and passes its tests, but nobody has opened it on a real phone yet"],
+                                 needs: "nothing")
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Add dark mode to the dashboard.", turn: "dm1", at: ago(20)),
+            PhoneMessage(seq: 2, role: .tool, text: "Update dashboard theme tokens and colour assets", toolKind: "edit", turn: "dm1", at: ago(17)),
+            PhoneMessage(seq: 3, role: .assistant, text: "Added. Colours come from the asset catalogue, so they follow the system setting automatically.", turn: "dm1", at: ago(15)),
         ]
         return (thread, messages)
     }
@@ -1253,6 +1297,11 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 let runner = s.runnerList.first { $0.runnerId == thread.runnerId }
                 let ctx = ModelPickerContext.forThread(thread, runner: runner, accounts: Self.sampleAccounts)
                 s.threadsById[threadId] = ctx.applyingOptimistic(change, to: thread)
+            case let .taskNotFinished(taskId):
+                for i in s.runnerList.indices {
+                    s.runnerList[i].agentFinished?.removeAll { $0.taskId == taskId && $0.threadId == threadId }
+                    if s.runnerList[i].agentFinished?.isEmpty == true { s.runnerList[i].agentFinished = nil }
+                }
             case let .taskClosing(taskId, on):
                 guard var strip = s.threadsById[threadId]?.doneTasks, let i = strip.closes.firstIndex(where: { $0.taskId == taskId }) else { return }
                 strip.closes[i].on = on
@@ -1406,6 +1455,45 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return String(commandId)
     }
 
+    /// As the runner does it (threads.carryOn): the row's words, then a line
+    /// pointing back, in a new thread on the same runner, folder and login.
+    public func carryOn(threadId: String, index: Int, text: String) async throws -> String {
+        guard let source = lock.withLock({ threadsById[threadId] }) else { throw TransportError.server("No such thread.") }
+        guard let next = source.next, next.indices.contains(index), next[index] == text else {
+            throw TransportError.server("That follow-up isn't on the card any more.")
+        }
+        let id = UUID().uuidString.lowercased()
+        let why = source.nextNote(index).map { " Why: \($0)." } ?? ""
+        let message = text + "\n\n(Carried on from \"\(source.title)\", thread \(threadId.prefix(8)).\(why) Use read_thread on it for the context.)"
+        let commandId = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[commandId] = CommandStatus(state: .pending) }
+        Task {
+            try? await Task.sleep(for: startDelay)
+            mutate { s in
+                s.threadsById[id] = PhoneThread(
+                    threadId: id,
+                    runnerId: source.runnerId,
+                    title: String(text.prefix(48)),
+                    cwd: source.cwd,
+                    accountId: source.accountId,
+                    provider: source.provider,
+                    poolId: source.poolId,
+                    model: source.model,
+                    effort: source.effort,
+                    status: .running,
+                    lastActivityAt: .now,
+                    working: "Bear with me"
+                )
+                s.append(id, role: .user, text: message, origin: "phone")
+                // The source keeps its card, with a note under it naming the new one.
+                s.append(threadId, role: .note, text: "Started a new thread from a follow-up: \"\(text)\".")
+                s.commands[commandId] = CommandStatus(state: .done, threadId: id)
+            }
+            runTurn(id, reply: newThreadReply, after: newThreadTurn)
+        }
+        return String(commandId)
+    }
+
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
     public func setViewing(apnsToken: String, threadId: String, open: Bool) async throws {}
 
@@ -1552,6 +1640,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                         poolId: "main", modelInUse: "sonnet", effortInUse: "medium",
                         preview: "Removed six flags nothing reads any more.", lastActivityAt: ago(190),
                         next: ["Delete the flags dashboard once nobody opens it", "Remove the flag helpers too"],
+                        nextNotes: ["Two people opened it this week, so it isn't dead yet", "Nothing calls them now, but they're still exported"],
                         looseEnds: [PhoneLooseEnd(kind: "uncommitted", text: "2 files it changed in api aren't committed"),
                                     PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")],
                         doneTasks: PhoneDoneTasks(closes: [.init(taskId: "t_flags", number: 7, title: "Remove the old feature flags", on: false)])),

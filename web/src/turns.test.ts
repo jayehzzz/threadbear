@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fold, gapLabel, splitTurns, workedTitle, type Item, type TurnMessage } from './turns.ts';
+import { doneCardSeq, fold, gapLabel, splitTurns, workedTitle, type Item, type TurnMessage } from './turns.ts';
 
 let seq = 0;
 const at = (s: number) => new Date(Date.UTC(2026, 10, 3, 9, 0, s)).toISOString();
@@ -115,4 +115,13 @@ test('folding follows the shared cases', () => {
 
 test("a divider whose times won't parse says Moments later, never NaN", () => {
   assert.equal(gapLabel({ seq: 1, from: '', to: '2026-11-23T08:00:00Z', wokeBy: [], runnerWake: 'Codex answered' }), 'Moments later · Codex answered');
+});
+
+test("a Done card is its last message that isn't a note, so a note after it keeps its ticks", () => {
+  const note = (text: string): TurnMessage => ({ seq: ++seq, role: 'note', text, at: at(9) });
+  const reply = said('Done.', 5);
+  assert.equal(doneCardSeq([user('go', 0), reply]), reply.seq);
+  assert.equal(doneCardSeq([user('go', 0), reply, note('Started a new thread'), note('Another')]), reply.seq);
+  assert.equal(doneCardSeq([note('only a note')]), undefined);
+  assert.equal(doneCardSeq([]), undefined);
 });

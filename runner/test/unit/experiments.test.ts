@@ -20,6 +20,9 @@ test('experiments: each has a unique id, a landing date, a title and the schedul
     // schedule_message's id: book the check-in with it when the
     // experiment lands, and put the id here.
     assert.ok(/^[0-9a-f]{8}$/.test(x.reminder), `${x.id}: reminder is the id of the schedule that asks the user whether to turn it on for everyone`);
+    // A made-up one is no schedule: virtualRunners carried 00000000 for a
+    // month and nobody was ever asked (the fork-aware council, 20 Dec 2026).
+    assert.ok(!/^(.)\1{7}$/.test(x.reminder), `${x.id}: reminder ${x.reminder} is a placeholder, not a schedule's id; book the check-in with schedule_message`);
   }
 });
 

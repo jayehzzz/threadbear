@@ -32,9 +32,8 @@ export function callerAuthInfo(caller: Caller): AuthInfo {
   };
 }
 
-// Tool arguments over 1 MB are refused (413) before they're parsed. That's
-// also the most a held call may carry, and it keeps a burst of big calls from
-// exhausting the 384 MB heap.
+// Tool arguments over 1 MB are refused (413) before they're parsed, which
+// keeps a burst of big calls from exhausting the 384 MB heap.
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
 
 export function createMcpEndpoint(gateway: Gateway, log: Logger = silentLogger): McpHttpHandler {

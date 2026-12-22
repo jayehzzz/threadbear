@@ -32,19 +32,12 @@ import type { Logger } from './log.ts';
 import type { Confirm, Hole, Refusal, UploadState } from './archive-index.ts';
 import { ARCHIVE_FORMAT, firstOwnSeq } from './archive-format.ts';
 import { SCRUB_RULES_VERSION } from './redaction.ts';
-import { BACKFILL_SHARE } from './archive-limits.ts';
+import { BACKFILL_SHARE, MAX_BLOCK, MAX_EVENT } from './archive-limits.ts';
 
 // About this much text a file (a turn is about 90 KB of events; a file holds many).
 const CHUNK_CHARS = 1024 * 1024;
 // A file is at most this: under a runner key's 10 MiB an upload.
 const MAX_FILE = 9 * 1024 * 1024 + 512 * 1024;
-// A piece compressed bigger than this goes as a note.
-const MAX_BLOCK = 9 * 1024 * 1024;
-// What one event may put in Convex, compressed: past it the rest of it is
-// a note (archive-index.ts chunk). With a stretch closing past MAX_FILE
-// bytes, a stretch is at most about three files, far under MAX_PARTS
-// (archive-format.ts), which the backend takes.
-const MAX_EVENT = 16 * 1024 * 1024;
 // A thread being worked on goes this long after its first text waiting at
 // the most: another computer sees a turn within a few minutes of it, and a
 // few short turns close together go as one file, not a file each.
@@ -209,6 +202,8 @@ class AtLimit extends Error {
 }
 // A thread's own problem: it's left an hour, the rest go on.
 class ThreadFault extends Error {}
+/** A call to the index refused because it was stopped on purpose (a handover, closing, switched off), not lost. */
+export class IndexStopped extends Error {}
 
 export class ArchiveUploader {
   private deps: {
@@ -338,7 +333,11 @@ export class ArchiveUploader {
         await this.pass();
       } while (this.again && !this.closed);
     } catch (e) {
-      this.failed(e);
+      // The index stopped on purpose under the look (a handover, closing,
+      // switched off): not a failure, and no backoff. What an answer cut
+      // off may have changed is read again.
+      if (e instanceof IndexStopped) this.marks = undefined;
+      else this.failed(e);
     } finally {
       this.busy = false;
     }

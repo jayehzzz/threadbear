@@ -66,9 +66,12 @@ export const MAX_MACHINE_TRIES = 3;
 // someone to look at it by then regardless.
 export const MACHINE_WAIT_MS = 6 * 60 * 60_000;
 // deploy.mjs's exit when its checks went to a check host and no check step
-// failed there (the host too full, or busy past check-remote.sh's limit):
-// the host's trouble, so tried again like a sleep, with the same limit
-// (deploy-steps.mjs, ChecksUnavailable).
+// failed there (the host too full, busy past check-remote.sh's limit, or out
+// of reach): the host's trouble, so tried again like a sleep, and for as
+// long as a sick machine is (MACHINE_WAIT_MS), not just a few tries: since
+// 21 Dec an update waits for an unreachable host rather than run its checks
+// here, and a host off for a quarter of an hour mustn't fail the commit and
+// start a fix thread (deploy-steps.mjs, ChecksUnavailable).
 const UNAVAILABLE_EXIT = 69;
 // deploy-backend.mjs could not read migrations:done before deploying.
 const BACKFILL_STATUS_EXIT = 74;
@@ -109,7 +112,19 @@ export type UpdateStatus = {
   // can't follow GitHub's, GitHub's been out of reach for a while, or the
   // runner has been hours behind. Goes in the heartbeat too (sync.ts).
   followProblem?: string;
+  // idle, while main's build waits for a check host (docs/protocol/updates.md,
+  // "Runner updates"): since when, when it stops waiting and fails, and the
+  // hosts runner.json names, as deploy.mjs reads them (checkHostsFrom).
+  hostWait?: { since: string; until: string; hosts: string[] };
 };
+
+// The check hosts runner.json names, as deploy-steps.mjs's checkHostsFrom
+// reads them for the update's checks.
+function checkHostNames(home: string): string[] {
+  const json = readJsonSync<{ checkHost?: unknown; checkHosts?: unknown }>(path.join(home, 'runner.json'));
+  const h = Array.isArray(json?.checkHosts) ? json.checkHosts : [json?.checkHost];
+  return h.filter((x): x is string => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._@-]*$/.test(x));
+}
 
 // tree is what a release of main would hold (RELEASE_PATHS); buildTree is
 // the whole of runner/ (tests, scripts, configs too), everything a build
@@ -712,7 +727,10 @@ export class RunnerUpdater {
   private releaseBuilt?: string;
   // The tree whose builds the Mac slept through (or no check host could
   // check), and how many in a row.
-  private slept?: { tree: string; tries: number };
+  // hostsSince: when a try at this tree first found no check host to run
+  // its checks; from then on, sleeps included, it waits as long as a sick
+  // machine would (MACHINE_WAIT_MS), as a host can be away for a while.
+  private slept?: { tree: string; tries: number; hostsSince?: number };
   private busy = false;
   private stopped = false;
   private unwatch?: () => void;
@@ -792,6 +810,10 @@ export class RunnerUpdater {
     if (this.launcherKey) out.launcherKey = this.launcherKey;
     if (this.followsOrigin) out.followsOrigin = true;
     if (this.followProblem) out.followProblem = this.followProblem;
+    const since = this.slept?.hostsSince;
+    if (this.state === 'idle' && since !== undefined) {
+      out.hostWait = { since: new Date(since).toISOString(), until: new Date(since + MACHINE_WAIT_MS).toISOString(), hosts: checkHostNames(this.deps.home) };
+    }
     if (this.state !== 'off') out.logFile = updateLogPath(this.deps.home);
     return out;
   }
@@ -1014,16 +1036,24 @@ export class RunnerUpdater {
       // Counted per build tree, as failedAlready keys a failure, so a commit
       // that only fixes a test starts its own count (Codex, 9 Nov).
       const builds = main.buildTree ?? main.tree;
-      const tries = !result.ok && (result.slept || result.unavailable) ? (this.slept?.tree === builds ? this.slept.tries : 0) + 1 : 0;
-      this.slept = tries ? { tree: builds, tries } : undefined;
+      const now = this.deps.clock.now();
+      const before = this.slept?.tree === builds ? this.slept : undefined;
+      const tries = !result.ok && (result.slept || result.unavailable) ? (before?.tries ?? 0) + 1 : 0;
+      const hostsSince = !result.ok && result.unavailable ? (before?.hostsSince ?? now) : before?.hostsSince;
+      // Another transient failure (a deploy already running) says nothing
+      // either way, so the count and the wait carry on past it (Gemini's
+      // review, 21 Dec 2026). Anything else starts afresh.
+      const neither = !result.ok && result.transient && !result.slept && !result.unavailable;
+      if (!neither) this.slept = tries ? { tree: builds, tries, ...(hostsSince !== undefined ? { hostsSince } : {}) } : undefined;
+      const hostsAway = tries > 0 && hostsSince !== undefined && now - hostsSince < MACHINE_WAIT_MS;
       if (!result.ok) {
         const activation = this.recoverActivation(release.id);
         if (activation) {
           if (activation === 'staged') this.state = this.deps.pendingRestart() ? 'waiting' : 'idle';
           return decision;
         }
-        if (result.transient && tries < MAX_SLEPT_TRIES) {
-          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}) });
+        if (result.transient && (tries < MAX_SLEPT_TRIES || hostsAway)) {
+          log.info('could not build main now; trying again later', { error: result.error, ...(tries ? { sleptTries: tries } : {}), ...(hostsSince !== undefined ? { noCheckHostSince: new Date(hostsSince).toISOString() } : {}) });
           this.state = 'idle';
           return decision;
         }
@@ -1049,8 +1079,8 @@ export class RunnerUpdater {
           ? `${result.error} (this machine ${trouble} in all ${machineTries} tries at this commit, so this may be a real failure)`
           : !tries
           ? result.error
-          : !result.ok && result.unavailable
-            ? `${result.error} (no check host could run the checks in all ${tries} tries at this commit)`
+          : hostsSince !== undefined
+            ? `${result.error} (no check host could run the checks in ${tries} tries over ${hours(now - (hostsSince ?? now))} at this commit)`
             : `${result.error} (the Mac slept through all ${tries} tries at this commit, so this may be a real failure)`;
         result = { ...result, error };
         this.state = 'failed';

@@ -114,7 +114,7 @@ private struct TaskListRow: View {
         .modifier(TickSwipe(task: t, actions: actions))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(t.title)
-        .accessibilityValue(TaskQuietLine.spoken(line, today: actions.today, projectTitle: store.projectTitle))
+        .accessibilityValue(TaskQuietLine.spoken(line, today: actions.today, projectTitle: store.projectTitle, finished: actions.finished(line.task)))
         .accessibilityHint("Opens the task")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { actions.open(t) }

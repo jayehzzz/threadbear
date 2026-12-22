@@ -8,6 +8,15 @@
 // Measured on text bytes.
 export const BACKFILL_SHARE = 0.65;
 
+// A piece compressed bigger than this goes up as a note, and isn't in a
+// segment (archive-index.ts pieceFate, for chunk and the build alike).
+export const MAX_BLOCK = 9 * 1024 * 1024;
+// What one event may put in Convex, compressed: past it the rest of it is
+// a note, and in no segment either. With a stretch closing past
+// archive-upload.ts's MAX_FILE bytes, a stretch is at most about three
+// files, far under MAX_PARTS (archive-format.ts), which the backend takes.
+export const MAX_EVENT = 16 * 1024 * 1024;
+
 // The archive's limits as convex/archive.ts textLimits and setLimits answer, in bytes.
 export type ArchiveLimits = { text: number; isDefault: boolean; textTotal: number; min: number; max: number };
 

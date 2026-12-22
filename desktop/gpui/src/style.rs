@@ -5,6 +5,7 @@
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use threadbear_core::task_views::BadgeColor;
 
 // The window's zoom (TextZoom in Theme.swift): ⌘= and ⌘- scale everything
 // together, like a browser's zoom. Every point size in the window goes through
@@ -1352,6 +1353,30 @@ pub fn failed_text(cx: &App) -> Hsla {
 /// `Theme.needsYou` and NSColor.systemOrange.
 pub fn needs_you_text(cx: &App) -> Hsla {
     pick(cx, srgb(1., 0.62, 0.04, 1.), srgb(0.7, 0.33, 0., 1.))
+}
+
+/// The blue Tasks badge's, NSColor.systemBlue: fixed, never the accent
+/// (which can be any colour, red or orange included).
+pub fn badge_blue(cx: &App) -> Hsla {
+    pick(cx, rgb_hsla(0x0a84ff), rgb_hsla(0x007aff))
+}
+
+/// A Tasks badge's fill: red and amber as a task row's overdue and due today, and
+/// a fixed blue, not the accent.
+pub fn badge_fill(color: BadgeColor, cx: &App) -> Hsla {
+    match color {
+        BadgeColor::Red => failed_text(cx),
+        BadgeColor::Amber => needs_you_text(cx),
+        BadgeColor::Blue => badge_blue(cx),
+    }
+}
+
+/// The count's colour on that fill.
+pub fn badge_ink(color: BadgeColor) -> Hsla {
+    match color {
+        BadgeColor::Amber => gpui_kit::black(),
+        BadgeColor::Red | BadgeColor::Blue => gpui_kit::white(),
+    }
 }
 
 /// `Theme.errorBackground`: behind a failed turn's message.

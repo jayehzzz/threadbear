@@ -90,7 +90,7 @@ fi
 # through), which scripts/git-hooks/install.sh puts in the shared
 # .git/hooks: one copy there serves the main checkout and every worktree.
 if [ -f "$ROOT/scripts/git-hooks/install.sh" ]; then
-  bash "$ROOT/scripts/git-hooks/install.sh"
+  env -u THREADBEAR_HOOKS_FROM bash "$ROOT/scripts/git-hooks/install.sh"
 fi
 
 # docs/experiments.md merges line by line (.gitattributes' merge=lines,

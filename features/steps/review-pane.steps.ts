@@ -7,13 +7,20 @@ import { Then, When } from '@cucumber/cucumber';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-type Pane = { review: string; status: string; option?: string | null; recommended?: string | null; shot: number; marks: boolean; picked: string[]; showing: boolean; page: boolean; error?: string | null };
+type Tray = { questions: string[]; send: string };
+type Pane = { review: string; status: string; option?: string | null; recommended?: string | null; shot: number; marks: boolean; picked: string[]; showing: boolean; page: boolean; error?: string | null; tray?: Tray | null };
 const pane = (d: Dump) => (d as { reviewPane?: Pane | null }).reviewPane ?? null;
 const box = (d: Dump) => d.composer as { reviewPicks?: string[]; reviewAt?: string };
 
 // The bar's tooltips (review_window/pane.rs).
 const MARKS_ON = "Hide the agent's marks. One still shows while you point at its note";
 const MARKS_OFF = "Show the agent's marks on the pictures";
+const TRAY_SEND = 'Send every answer and your note';
+// The ⋯ menu's rows: a kit menu item is named by its title and detail.
+const TRAY_MENU: Record<string, string> = {
+  'None of these': 'None of these  ·  Tell the agent none of them work',
+  'Decide later': 'Decide later  ·  Answer the rest now, this one later',
+};
 
 Then('the review is beside the thread on option {string}', async function (this: ThreadbearWorld, id: string) {
   await this.until(`the review beside the thread on ${id}, its page in sight`, (d) => pane(d)?.option === id && pane(d)?.showing === true, 20_000);
@@ -134,4 +141,44 @@ Then('the dock widths are back to how they were', async function (this: Threadbe
   } catch (error) {
     assert.fail(`${(error as Error).message.split('\n')[0]}; before=${JSON.stringify(before)}, last=${JSON.stringify(last)}`);
   }
+});
+
+Then('the answer tray says {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  let seen: string[] | undefined;
+  try {
+    await this.until(`the tray saying ${first} and ${second}`, (d) => JSON.stringify(seen = pane(d)?.tray?.questions) === JSON.stringify([first, second]));
+  } catch (error) {
+    assert.fail(`${(error as Error).message.split('\n')[0]}; the tray said ${JSON.stringify(seen)}`);
+  }
+});
+
+Then('the answer tray\'s Send says {string}', async function (this: ThreadbearWorld, words: string) {
+  let seen: string | undefined;
+  try {
+    await this.until(`Send saying ${words}`, (d) => (seen = pane(d)?.tray?.send) === words);
+  } catch (error) {
+    assert.fail(`${(error as Error).message.split('\n')[0]}; it said ${JSON.stringify(seen)}`);
+  }
+});
+
+When('I choose {string} for {string} in the answer tray', async function (this: ThreadbearWorld, choice: string, question: string) {
+  await this.until('the answer tray', (d) => pane(d)?.tray != null);
+  const before = JSON.stringify(pane(await this.app.dump())?.tray?.questions);
+  await this.app.do({ cmd: 'click', tip: `None of these, or decide later, for ${question}` });
+  const title = TRAY_MENU[choice];
+  assert.ok(title, `no row ${choice} on the tray's menu`);
+  await this.until(`the menu's ${choice}`, async () => {
+    try {
+      await this.app.do({ cmd: 'click', title });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  await this.until(`the tray changing from ${before}`, (d) => JSON.stringify(pane(d)?.tray?.questions) !== before);
+});
+
+When('I press Send in the answer tray', async function (this: ThreadbearWorld) {
+  await this.until('Send ready', (d) => pane(d)?.tray?.send === 'Send');
+  await this.app.do({ cmd: 'click', tip: TRAY_SEND });
 });

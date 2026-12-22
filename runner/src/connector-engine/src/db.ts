@@ -1,5 +1,5 @@
-// state/connectors.sqlite: the call log, approvals, pending OAuth sign-ins
-// and local mode's one-time admin sign-in codes. node:sqlite on Node 26 (older Nodes cut text at a NUL).
+// state/connectors.sqlite: the call log, pending OAuth sign-ins and local
+// mode's one-time admin sign-in codes. node:sqlite on Node 26 (older Nodes cut text at a NUL).
 
 import { createHash } from "node:crypto";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -7,15 +7,9 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 const ARGS_LOG_LIMIT = 16 * 1024;
 const CALL_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
-export type Decision =
-  | "allow"
-  | "deny"
-  | "approved"
-  | "declined"
-  | "expired";
-
-// Decisions that came from an "ask" rule: the "sends" view.
-const ASK_DECISIONS: readonly Decision[] = ["approved", "declined", "expired"];
+// What new rows say. Rows from before approvals were removed (21 Dec 2026)
+// can also say "approved", "declined" or "expired".
+type Decision = "allow" | "deny";
 
 export type CallRecord = {
   id: number;
@@ -26,8 +20,7 @@ export type CallRecord = {
   tool: string;
   argsJson: string | null;
   argsSha256: string | null;
-  decision: Decision;
-  approvalId: string | null;
+  decision: string;
   durationMs: number | null;
   ok: number | null;
   error: string | null;
@@ -42,29 +35,10 @@ export type NewCall = {
   tool: string;
   args?: unknown;
   decision: Decision;
-  approvalId?: string | null;
   durationMs?: number | null;
   ok?: boolean | null;
   error?: string | null;
   resultBytes?: number | null;
-};
-
-type ApprovalStatus = "pending" | "approved" | "declined" | "expired" | "ran";
-
-export type ApprovalRecord = {
-  id: string;
-  agent: string;
-  upstream: string;
-  tool: string;
-  upstreamTool: string;
-  argsJson: string;
-  status: ApprovalStatus;
-  note: string | null;
-  tailscaleLogin: string | null;
-  createdAt: number;
-  expiresAt: number;
-  decidedAt: number | null;
-  ranAt: number | null;
 };
 
 const SCHEMA = `
@@ -78,6 +52,7 @@ CREATE TABLE IF NOT EXISTS calls (
   argsJson TEXT,
   argsSha256 TEXT,
   decision TEXT NOT NULL,
+  -- Only old rows have one: approvals are gone.
   approvalId TEXT,
   durationMs INTEGER,
   ok INTEGER,
@@ -87,23 +62,6 @@ CREATE TABLE IF NOT EXISTS calls (
 CREATE INDEX IF NOT EXISTS calls_ts ON calls (ts);
 CREATE INDEX IF NOT EXISTS calls_agent_ts ON calls (agent, ts);
 CREATE INDEX IF NOT EXISTS calls_decision_ts ON calls (decision, ts);
-
-CREATE TABLE IF NOT EXISTS approvals (
-  id TEXT PRIMARY KEY,
-  agent TEXT NOT NULL,
-  upstream TEXT NOT NULL,
-  tool TEXT NOT NULL,
-  upstreamTool TEXT NOT NULL,
-  argsJson TEXT NOT NULL,
-  status TEXT NOT NULL,
-  note TEXT,
-  tailscaleLogin TEXT,
-  createdAt INTEGER NOT NULL,
-  expiresAt INTEGER NOT NULL,
-  decidedAt INTEGER,
-  ranAt INTEGER
-);
-CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, expiresAt);
 
 CREATE TABLE IF NOT EXISTS oauth_states (
   state TEXT PRIMARY KEY,
@@ -122,6 +80,9 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Held calls waiting for approval, which Connectors no longer has.
+DROP TABLE IF EXISTS approvals;
 `;
 
 function sha256(text: string): string {
@@ -170,7 +131,6 @@ export type CallFilter = {
   agent?: string;
   upstream?: string;
   decision?: string;
-  sendsOnly?: boolean;
   limit?: number;
 };
 
@@ -193,8 +153,8 @@ export class Store {
     const result = this.db
       .prepare(
         `INSERT INTO calls (ts, agent, tailscaleLogin, upstream, tool, argsJson, argsSha256,
-           decision, approvalId, durationMs, ok, error, resultBytes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           decision, durationMs, ok, error, resultBytes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         call.ts ?? Date.now(),
@@ -206,7 +166,6 @@ export class Store {
         argsJson,
         argsSha256,
         call.decision,
-        call.approvalId ?? null,
         call.durationMs ?? null,
         call.ok === undefined || call.ok === null ? null : call.ok ? 1 : 0,
         call.error ? truncateUtf8(call.error, 2048) : null,
@@ -230,21 +189,10 @@ export class Store {
       where.push("decision = ?");
       params.push(filter.decision);
     }
-    if (filter.sendsOnly) {
-      where.push(`decision IN (${ASK_DECISIONS.map(() => "?").join(", ")})`);
-      params.push(...ASK_DECISIONS);
-    }
     const sql = `SELECT * FROM calls ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
       ORDER BY ts DESC, id DESC LIMIT ?`;
     params.push(filter.limit ?? 200);
     return this.db.prepare(sql).all(...params) as unknown as CallRecord[];
-  }
-
-  /** The call log's row for an approved call's run, once that run has ended. */
-  approvedRun(approvalId: string): CallRecord | undefined {
-    return this.db
-      .prepare("SELECT * FROM calls WHERE decision = 'approved' AND approvalId = ? ORDER BY id DESC LIMIT 1")
-      .get(approvalId) as CallRecord | undefined;
   }
 
   lastCallByAgent(): Map<string, number> {
@@ -259,106 +207,6 @@ export class Store {
       .prepare(`SELECT DISTINCT ${column} AS value FROM calls WHERE ${column} IS NOT NULL ORDER BY 1`)
       .all() as { value: string }[];
     return rows.map((row) => row.value);
-  }
-
-  // Approvals
-
-  insertApproval(record: ApprovalRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO approvals (id, agent, upstream, tool, upstreamTool, argsJson, status, note,
-           tailscaleLogin, createdAt, expiresAt, decidedAt, ranAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        record.id,
-        record.agent,
-        record.upstream,
-        record.tool,
-        record.upstreamTool,
-        record.argsJson,
-        record.status,
-        record.note,
-        record.tailscaleLogin,
-        record.createdAt,
-        record.expiresAt,
-        record.decidedAt,
-        record.ranAt,
-      );
-  }
-
-  getApproval(id: string): ApprovalRecord | undefined {
-    return this.db.prepare("SELECT * FROM approvals WHERE id = ?").get(id) as
-      | ApprovalRecord
-      | undefined;
-  }
-
-  /**
-   * Moves a pending, unexpired approval to approved or declined. An
-   * approved call gets a new expiresAt: the time by which it has to run.
-   */
-  decideApproval(
-    id: string,
-    status: "approved" | "declined",
-    note: string | null,
-    now: number,
-    runBy?: number,
-  ): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE approvals SET status = ?, note = ?, decidedAt = ?, expiresAt = COALESCE(?, expiresAt)
-         WHERE id = ? AND status = 'pending' AND expiresAt > ?`,
-      )
-      .run(status, note, now, runBy ?? null, id, now);
-    return result.changes === 1;
-  }
-
-  /** Claims an approved, unexpired call to run. True for exactly one caller. */
-  claimApprovalRun(id: string, now: number): boolean {
-    const result = this.db
-      .prepare(
-        `UPDATE approvals SET status = 'ran', ranAt = ?
-         WHERE id = ? AND status = 'approved' AND expiresAt > ?`,
-      )
-      .run(now, id, now);
-    return result.changes === 1;
-  }
-
-  /**
-   * Swaps the full arguments for the redacted, truncated copy once an
-   * approval no longer needs them to run.
-   */
-  scrubApprovalArgs(id: string, args: unknown): void {
-    this.db
-      .prepare("UPDATE approvals SET argsJson = ? WHERE id = ?")
-      .run(argsForLog(args).argsJson, id);
-  }
-
-  /**
-   * Marks pending approvals past their expiry, and approved calls nobody ran
-   * in time, as expired, and returns them. An approved one keeps decidedAt
-   * (when it was approved), so it can be told apart afterwards.
-   */
-  expireApprovals(now: number): ApprovalRecord[] {
-    const due = this.db
-      .prepare(`SELECT * FROM approvals WHERE status IN ('pending', 'approved') AND expiresAt <= ?`)
-      .all(now) as unknown as ApprovalRecord[];
-    const update = this.db.prepare(
-      `UPDATE approvals SET status = 'expired',
-         decidedAt = CASE WHEN status = 'pending' THEN ? ELSE decidedAt END
-       WHERE id = ? AND status = ? AND expiresAt <= ?`,
-    );
-    return due
-      .filter((record) => update.run(now, record.id, record.status, now).changes === 1)
-      .map((record) => ({ ...record, status: "expired" as const, decidedAt: record.decidedAt ?? now }));
-  }
-
-  pendingApprovals(now: number): ApprovalRecord[] {
-    return this.db
-      .prepare(
-        `SELECT * FROM approvals WHERE status = 'pending' AND expiresAt > ? ORDER BY createdAt DESC`,
-      )
-      .all(now) as unknown as ApprovalRecord[];
   }
 
   // OAuth sign-in states: single use, bound to one upstream.
@@ -395,16 +243,13 @@ export class Store {
 
   // Pruning
 
-  prune(now: number): { calls: number; approvals: number; states: number } {
+  prune(now: number): { calls: number; states: number } {
     const cutoff = now - CALL_RETENTION_MS;
     const calls = this.db.prepare("DELETE FROM calls WHERE ts < ?").run(cutoff).changes;
-    const approvals = this.db
-      .prepare(`DELETE FROM approvals WHERE status != 'pending' AND createdAt < ?`)
-      .run(cutoff).changes;
     const states = this.db.prepare("DELETE FROM oauth_states WHERE expiresAt <= ?").run(now).changes;
     this.db.prepare("DELETE FROM login_codes WHERE expiresAt <= ?").run(now);
     this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('lastPrune', ?)").run(String(now));
-    return { calls: Number(calls), approvals: Number(approvals), states: Number(states) };
+    return { calls: Number(calls), states: Number(states) };
   }
 
   lastPrune(): number | undefined {

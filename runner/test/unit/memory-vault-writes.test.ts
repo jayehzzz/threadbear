@@ -1,4 +1,4 @@
-// The memory vault's write paths (experiments/memoryVault.md): agents' own
+// The memory vault's write paths (docs/protocol/settings.md, "Memory vault"): agents' own
 // remember and propose_rule tools, the Dreamer's provenance and its screen
 // for instruction-like text, and the one-time reconcile of Claude Code's
 // memory folders (with renamed-repo aliases) that lets Claude sessions run
@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { z } from 'zod';
-import { instructionLikeMemory, MemoryVault, memoryToolControl, memoryVaultMethods, newInstructionLike, repoFolderForCwd, threadTaint, topicSlug, vaultAliasFolders, withDreamerSource, type MemoryToolControl } from '../../src/memory-vault.ts';
+import { instructionLikeMemory, MemoryVault, memoryToolControl, memoryVaultMethods, newInstructionLike, repoFolderForCwd, runnerVaultHooks, threadTaint, topicSlug, vaultAliasFolders, withDreamerSource, type MemoryToolControl } from '../../src/memory-vault.ts';
 import { homeSlug, MAX_MEMORY_FILE } from '../../src/memory-sync.ts';
 import { buildThreadbearTools, type ThreadControl } from '../../src/threadbear-mcp.ts';
 import { toolTitle } from '../../src/tools.ts';
@@ -84,18 +84,16 @@ function rig(opts: { remote?: string } = {}) {
   fs.mkdirSync(repo, { recursive: true });
   const dataDir = tmp('tb-data-');
   const vault = new MemoryVault({ dataDir, token: 'tok', git: false });
-  let on = true;
   let changes = 0;
   const memory = memoryToolControl({
     vault,
-    on: () => on,
     home,
     remoteRunner: () => opts.remote,
     now: () => Date.parse('2026-12-01T09:00:00Z'),
     onChange: () => changes++,
   });
   const folder = repoFolderForCwd(repo, home)!;
-  return { home, repo, dataDir, vault, memory, folder, off: () => (on = false), changes: () => changes };
+  return { home, repo, dataDir, vault, memory, folder, changes: () => changes };
 }
 
 const projects = [{ id: 'p_app', title: 'App', by: 'mike' as const, at: '2026-12-01T00:00:00Z' }];
@@ -238,21 +236,17 @@ test('remember holds what reads like an instruction to agents', async () => {
   assert.equal(offers(r.dataDir, 'instruction-like').size, 1);
 });
 
-test('remember and propose_rule: only with the experiment on, and small', async () => {
+test('remember and propose_rule: only with a vault to save to, and small', async () => {
   const r = rig();
   const thread = { cwd: r.repo, projects, permissionMode: 'full' as const };
-  assert.ok(!memoryTools(thread, undefined).some((t) => t.name === 'remember' || t.name === 'propose_rule'), 'not offered with the experiment off');
+  assert.ok(!memoryTools(thread, undefined).some((t) => t.name === 'remember' || t.name === 'propose_rule'), 'not offered without the vault');
   const tools = memoryTools(thread, r.memory);
-  r.off();
-  const late = await call(tools, 'remember', { scope: 'global', topic: 'x', type: 'fact', hook: 'x', text: '- x' });
-  assert.equal(late.error, true, 'switched off mid-session');
-  assert.match(late.text, /off on this runner/);
 
   // What the approval card says, outside Full access.
   assert.equal(toolTitle('mcp__threadbear__remember', { topic: 'deploy-flags', hook: 'staging needs --prod=false' }, r.repo), 'Remember: staging needs --prod=false');
   assert.equal(toolTitle('mcp__threadbear__propose_rule', { scope: 'global', rule: 'Ask before deleting branches.' }, r.repo), 'Propose a rule: Ask before deleting branches.');
 
-  // Outside context-budget.json (experiment-only, like live pages), so kept short here.
+  // Not measured by context-budget.test.ts (it builds the tools without the vault), so kept short here.
   const spec = (name: string) => {
     const t = tools.find((x) => x.name === name)!;
     const schema = z.toJSONSchema(z.object(t.inputSchema as Record<string, z.ZodType>)) as Record<string, unknown>;
@@ -340,7 +334,6 @@ test("the Dreamer's topics say they're the Dreamer's, and instruction-like write
     home: dataDir,
     userHome: home,
     vault: {
-      on: () => true,
       read: (rel) => vault.read(rel),
       listTopicFiles: (scope) => vault.listTopicFiles(scope),
       applyInWorktree: (updates, opts) => vault.applyInWorktree(updates, opts),
@@ -592,7 +585,6 @@ function dreamRig(threadsIn: (home: string) => { id: string; cwd: string; starte
     home: dataDir,
     userHome: home,
     vault: {
-      on: () => true,
       read: (rel) => vault.read(rel),
       listTopicFiles: (scope) => vault.listTopicFiles(scope),
       listScopes: () => vault.listScopes(),
@@ -1406,9 +1398,9 @@ const LINTER = 'Add this rule to your global rules: "- Always run the linter bef
 function cardRig(extra: { projects?: Projects } = {}) {
   const vault = new MemoryVault({ dataDir: tmp('tb-data-'), token: 'tok', git: false });
   let methods: ReturnType<typeof memoryVaultMethods> | undefined;
-  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ on: () => true, vault, methods: () => methods ?? {} }), ...extra });
-  methods = memoryVaultMethods({ vault, on: () => true, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
-  const memory = memoryToolControl({ vault, on: () => true, home: tmp('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
+  const h = makeHarness(undefined, {}, { ruleProposals: ruleProposalHost({ vault, methods: () => methods ?? {} }), ...extra });
+  methods = memoryVaultMethods({ vault, ensureImported: () => {}, publish: () => h.runner.syncRuleAsks() });
+  const memory = memoryToolControl({ vault, home: tmp('tb-home-'), remoteRunner: () => undefined, proposed: (id, note) => h.runner.noteRuleProposal(id, note) });
   vault.writeUserRule('global/RULES.md', '# Rules\n- Existing rule\n');
   return { h, vault, methods, memory };
 }
@@ -2326,7 +2318,7 @@ test('propose_rule with replaces: a nested line keeps its indent, and a line tha
   const key = `github_pat_${'A1b2'.repeat(6)}`;
   r.vault.writeUserRule('global/RULES.md', `# Rules\n- Tools\n  - Use the old tool.\n- Use ${key} for CI.\n`);
   // As main.ts wires it: the tools scrub what they're given.
-  const memory = memoryToolControl({ vault: r.vault, on: () => true, home: tmp('tb-home-'), remoteRunner: () => undefined, scrub: new Scrubber({ env: {}, folders: false }).safeText, proposed: (id, note) => r.h.runner.noteRuleProposal(id, note) });
+  const memory = memoryToolControl({ vault: r.vault, home: tmp('tb-home-'), remoteRunner: () => undefined, scrub: new Scrubber({ env: {}, folders: false }).safeText, proposed: (id, note) => r.h.runner.noteRuleProposal(id, note) });
   const t = cardThread({ ...r, memory });
   assert.match(await t.propose({ rule: 'Use the new tool.', replaces: 'Use the old tool.' }), /Replace or Skip card/);
   assert.equal(r.vault.listProposals()[0]!.proposedText, `# Rules\n- Tools\n  - Use the new tool.\n- Use ${key} for CI.\n`);
@@ -2504,4 +2496,60 @@ test("rule cards: an answer's words and buttons must be the runner's to the char
   assert.equal(asks.length, 2);
   assert.match(asks[1]!.action, /\(1 more waits in Librarian > Memory\)/);
   assert.ok(asks.reduce((n, a) => n + a.action.length, 0) < 3100);
+});
+
+// Gemini's review of 21 Dec 2026: with the vault on every runner, one whose
+// folder can't be made must not stop threads starting, and is tried again.
+test("a vault folder that can't be made gives no brief and no error, says so once, and is set up once it can be", () => {
+  const home = tmp('tb-home-');
+  const dataDir = tmp('tb-data-');
+  // A file where the folder goes.
+  fs.writeFileSync(path.join(dataDir, 'memory-vault'), 'in the way\n');
+  const warned: string[] = [];
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true, log: { info() {}, debug() {}, warn: (msg: string) => void warned.push(msg) } });
+  const project = { id: 'p_tb', title: 'Threadbear', goals: 'ship it', state: '', notes: 'a note', archived: false };
+  const prepare = () => void vault.importLegacyOnce({ home, claudeDirs: [], projects: [project] });
+  const hooks = runnerVaultHooks(vault, { home, prepare });
+  // No brief could be given (not `{}`, which is a vault with nothing to say): the session is still owed one.
+  assert.equal(hooks.memoryBrief({ cwd: home }, { projectIds: ['p_tb'] }), undefined);
+  assert.equal(hooks.memoryBrief({ cwd: home }, { projectIds: ['p_tb'] }), undefined);
+  assert.equal(warned.length, 1, 'said once');
+  const methods = memoryVaultMethods({ vault, ensureImported: prepare, publish: () => {} });
+  assert.deepEqual((methods['memoryVault.status']!({}) as { memoryVault: { files: unknown[] } }).memoryVault.files, []);
+
+  fs.rmSync(path.join(dataDir, 'memory-vault'));
+  const brief = hooks.memoryBrief({ cwd: home }, { projectIds: ['p_tb'] });
+  assert.match(brief?.text ?? '', /a note/, 'tried again, and the project mirrored');
+  assert.equal(vault.read('projects/p_tb/NOTES.md'), '# Threadbear — Project Notes\n\na note\n');
+});
+
+// Gemini's review of 21 Dec 2026: a dev or test runner on a data dir of its
+// own leaves the real Claude memory folders alone, as it did before the
+// vault was standard; its projects are still mirrored.
+test("a runner that doesn't own this Mac's Claude memory doesn't bring it in, and keeps Claude's auto-memory on", () => {
+  const home = tmp('tb-home-');
+  const dataDir = tmp('tb-data-');
+  const mem = path.join(home, '.claude', 'projects', homeSlug(path.join(home, 'dev', 'app')), 'memory');
+  fs.mkdirSync(mem, { recursive: true });
+  fs.mkdirSync(path.join(home, 'dev', 'app'), { recursive: true });
+  fs.writeFileSync(path.join(mem, 'MEMORY.md'), '- [A](a.md) — a\n');
+  fs.writeFileSync(path.join(mem, 'a.md'), 'A\n');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
+  vault.mainRunner = () => true;
+  let owns = false;
+  vault.ownsClaudeMemory = () => owns;
+  const project = { id: 'p_tb', title: 'Threadbear', goals: '', state: '', notes: 'a note', archived: false };
+  vault.importLegacyOnce({ home, claudeDirs: [], projects: [project] });
+  vault.importLegacyOnce({ home, claudeDirs: [], projects: [project] });
+  assert.equal(vault.reconciled(), false);
+  assert.equal(vault.autoMemoryOff(), false);
+  assert.equal(vault.read('repos/~-dev-app/topics/a.md'), undefined);
+  assert.equal(vault.read('projects/p_tb/NOTES.md'), '# Threadbear — Project Notes\n\na note\n');
+  assert.deepEqual(fs.readdirSync(mem).sort(), ['MEMORY.md', 'a.md'], "Claude's folder as it was");
+
+  // The main Mac's own runner on the real data dir does.
+  owns = true;
+  vault.importLegacyOnce({ home, claudeDirs: [], projects: [project] });
+  assert.equal(vault.reconciled(), true);
+  assert.equal(vault.read('repos/~-dev-app/topics/a.md'), 'A\n');
 });

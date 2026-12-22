@@ -6,11 +6,14 @@ import Foundation
 // shared/cases/task-views.json runs through this copy and the website's
 // (web/src/task-views.ts).
 //
-// What this version can't read is kept as it came, so saving a list loses
-// nothing, and is ignored when matching: an entry of `filter.all` that is
-// neither a clause nor an or-group (`{ "any": [clause, ...] }`), a clause
-// with a field or op it doesn't know, and a clause or group inside a group.
-// A value it doesn't know matches nothing.
+// The filter joins its entries with "and" (`{ "all": [...] }`) or "or"
+// (`{ "any": [...] }`; a non-empty `any` wins over `all` beside it), and an
+// entry is a clause or a group of clauses joined either way. What this
+// version can't read is kept as it came, so saving a list loses nothing, and
+// is ignored when matching: an entry that is neither a clause nor a group, a
+// clause with a field or op it doesn't know, a group with no clause it
+// knows, and a clause or group inside a group. A value it doesn't know
+// matches nothing.
 
 /// One saved view. (`TaskView` is the list's own logic.)
 public struct SavedTaskView: Codable, Sendable, Hashable {
@@ -21,10 +24,15 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
     /// "pressing": what the Tasks badge counts, and `filter` is unused. Any
     /// other value matches nothing.
     public var builtin: String?
-    /// Its entries as they came: clauses, or-groups or something newer.
+    /// `filter.all`'s entries as they came: clauses, groups or something
+    /// newer. Not the filter when `any` (in `filterExtra`) is a non-empty
+    /// list: `entries` is.
     public var filter: [JSONValue]
-    /// The rest of `filter`, kept.
+    /// The rest of `filter` (an "or" filter's `any` too), kept.
     public var filterExtra: [String: JSONValue]
+    /// Whether `filter.all` came as a list. An "or" filter comes with no
+    /// `all`, and is written back that way.
+    var hadAll: Bool
     /// A sort or grouping this version doesn't know is left out, as on the Mac.
     public var sort: TaskSort?
     public var group: TaskGroup?
@@ -40,15 +48,20 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
         guard Self.isOptionalText(o["prompt"]), Self.isOptionalText(o["builtin"]) else { return nil }
         var filterExtra: [String: JSONValue] = [:]
         var all: [JSONValue] = []
+        var hadAll = false
         switch o["filter"] {
         case nil: break
         case let .object(f)?:
             switch f["all"] {
             case nil: break
-            case let .array(entries)?: all = entries
-            default: return nil
+            case let .array(entries)?:
+                all = entries
+                hadAll = true
+            default:
+                // A non-empty `any` is the filter whatever `all` holds, and that `all` is kept as it came.
+                guard case let .array(any)? = f["any"], !any.isEmpty else { return nil }
             }
-            filterExtra = f.filter { $0.key != "all" }
+            filterExtra = hadAll ? f.filter { $0.key != "all" } : f
         default: return nil
         }
         self.id = id
@@ -57,6 +70,7 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
         builtin = o["builtin"]?.string
         filter = all
         self.filterExtra = filterExtra
+        self.hadAll = hadAll
         sort = o["sort"]?.string.flatMap(TaskSort.init(rawValue:))
         group = o["group"]?.string.flatMap(TaskGroup.init(rawValue:))
         extra = o.filter { !Self.known.contains($0.key) }
@@ -77,7 +91,7 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
         if let prompt { o["prompt"] = .string(prompt) }
         if let builtin { o["builtin"] = .string(builtin) }
         var f = filterExtra
-        f["all"] = .array(filter)
+        if hadAll || f["any"] == nil { f["all"] = .array(filter) }
         o["filter"] = .object(f)
         if let sort { o["sort"] = .string(sort.rawValue) }
         if let group { o["group"] = .string(group.rawValue) }
@@ -102,19 +116,32 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
         return items.compactMap(Self.init(json:))
     }
 
-    /// Whether a task shows in it: every entry it can read holds, a group
-    /// when one of its clauses does. A filter with nothing it can read shows
-    /// every task. `timeZone` at `now` turns times into days.
+    /// The filter's entries and how they join: a non-empty `any` list
+    /// whatever `all` holds, else `all`.
+    var entries: (join: ViewJoin, entries: [JSONValue]) {
+        if case let .array(any)? = filterExtra["any"], !any.isEmpty { return (.any, any) }
+        return (.all, filter)
+    }
+
+    /// Whether a task shows in it: the entries it can read joined the
+    /// filter's way, a group's clauses joined the group's. A filter with
+    /// nothing it can read shows every task, whichever way it joins.
+    /// `timeZone` at `now` turns times into days.
     public func matches(_ task: PhoneTask, status: TaskStatus, now: Date, timeZone: TimeZone = .current) -> Bool {
         if let builtin {
             return builtin == Self.pressing && TaskFilters.isPressing(task, today: TaskDay(date: now, timeZone: timeZone), timeZone: timeZone)
         }
         let clock = ViewClock(now: now, timeZone: timeZone)
-        return filter.allSatisfy { entry in
-            if let clause = ViewClause(json: entry) { return clause.holds(task, status, clock) }
-            guard let group = ViewClause.readGroup(entry), !group.isEmpty else { return true }
-            return group.contains { $0.holds(task, status, clock) }
+        let holds = { (c: ViewClause) in c.holds(task, status, clock) }
+        let (join, entries) = entries
+        // Each entry it can read: a clause, or a group with a clause it knows.
+        let known = entries.compactMap { entry -> Bool? in
+            if let clause = ViewClause(json: entry) { return holds(clause) }
+            guard let group = ViewClause.readGroup(entry), !group.clauses.isEmpty else { return nil }
+            return group.join == .any ? group.clauses.contains(where: holds) : group.clauses.allSatisfy(holds)
         }
+        if known.isEmpty { return true }
+        return join == .any ? known.contains(true) : !known.contains(false)
     }
 
     /// Done and dropped tasks show in a view that asks for them by status.
@@ -124,12 +151,15 @@ public struct SavedTaskView: Codable, Sendable, Hashable {
     public var showsAgentAdded: Bool { asks(for: .addedBy, ["agent", "librarian"]) }
 
     private func asks(for field: ViewClause.Field, _ words: [String]) -> Bool {
-        let clauses = filter.flatMap { entry in ViewClause(json: entry).map { [$0] } ?? ViewClause.readGroup(entry) ?? [] }
+        let clauses = entries.entries.flatMap { entry in ViewClause(json: entry).map { [$0] } ?? ViewClause.readGroup(entry)?.clauses ?? [] }
         return clauses.contains { c in
             c.field == field && !c.isNot && c.values.contains { v in words.contains { ViewDays.same(v, $0) } }
         }
     }
 }
+
+/// How a filter or a group joins: "and" (`all`, every entry holds) or "or" (`any`, one is enough).
+enum ViewJoin { case all, any }
 
 /// One condition of a filter, read from its JSON.
 struct ViewClause {
@@ -154,11 +184,14 @@ struct ViewClause {
         self.values = values
     }
 
-    /// An or-group's clauses, ignored ones left out; nil when the entry isn't
-    /// a group. A clause comes first, as on the Mac.
-    static func readGroup(_ json: JSONValue) -> [ViewClause]? {
-        guard ViewClause(json: json) == nil, case let .array(any)? = json["any"] else { return nil }
-        return any.compactMap(ViewClause.init(json:))
+    /// A group's clauses, ignored ones (and groups inside it) left out, and
+    /// how they join, read as a filter is; nil when the entry isn't a group.
+    /// A clause comes first, as on the Mac.
+    static func readGroup(_ json: JSONValue) -> (join: ViewJoin, clauses: [ViewClause])? {
+        guard ViewClause(json: json) == nil else { return nil }
+        if case let .array(any)? = json["any"], !any.isEmpty { return (.any, any.compactMap(ViewClause.init(json:))) }
+        if case let .array(all)? = json["all"] { return (.all, all.compactMap(ViewClause.init(json:))) }
+        return nil
     }
 
     func holds(_ t: PhoneTask, _ status: TaskStatus, _ clock: ViewClock) -> Bool {

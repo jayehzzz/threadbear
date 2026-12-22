@@ -3,11 +3,13 @@
 // (ArchiveIndex.confirm), the periods each cause touches, and `ze`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { ArchiveIndex, isLeftOutNote, leftOutNote, type Confirm } from '../../src/archive-index.ts';
+import { MAX_BLOCK, MAX_EVENT } from '../../src/archive-limits.ts';
 import { buildDir, buildExit, formatBuild, SegmentBuild, type BuildResult, type PeriodBuilt } from '../../src/archive-build.ts';
 import { partsReader, SegmentReader, segmentTokens } from '../../src/archive-segment.ts';
 import { firstOwnSeq } from '../../src/archive-format.ts';
@@ -46,14 +48,28 @@ function open(o: { values?: string[]; holdMs?: number; dbFile?: string; threadsD
   const known = new KnownValues({ env: {}, folders: false });
   known.adopt(o.values ?? []);
   const clock = o.clock ?? { t: NOW };
-  const index = new ArchiveIndex({
+  // As the worker's: a piece its scrub masked a known value in says so
+  // (`vm`, the newest epoch), which a rebuild keeps it by (S1b).
+  let masked = 0;
+  const index: ArchiveIndex = new ArchiveIndex({
     dbFile,
     threadsDir,
     holdMs: o.holdMs ?? 0,
     clock: () => clock.t,
     now: () => clock.t,
-    scrub: o.scrub ?? ((t) => redactSecrets(known.mask(t)).text),
-    mask: (t, b, a) => known.maskBetween(t, b, a),
+    scrub:
+      o.scrub ??
+      ((t) => {
+        const m = known.mask(t);
+        if (m !== t) masked = index.valuesEpoch();
+        return redactSecrets(m).text;
+      }),
+    maskSpans: (t, b, a) => known.maskSpans(t, b, a),
+    maskedBy: () => {
+      const e = masked;
+      masked = 0;
+      return e;
+    },
   });
   index.noteValues(known.values());
   const catchUp = (id: string) => {
@@ -223,14 +239,14 @@ type Built = { r: BuildResult; dir: string; keep: string; buildGen: number };
 // A build as the worker runs it, a slice of `sliceMs` at a time (0: one piece
 // of work a slice), `between` after each; the segments kept to read back.
 // `atEnd`: after the last slice, before the end's check (finish).
-function build(index: ArchiveIndex, dbFile: string, o: { at?: number; now?: number; nums?: Record<string, number>; sliceMs?: number; between?: (slice: number) => void; atEnd?: () => void } = {}): Built {
+function build(index: ArchiveIndex, dbFile: string, o: { at?: number; now?: number; nums?: Record<string, number>; sliceMs?: number; between?: (slice: number) => void; atEnd?: () => void; limits?: { maxBlock: number; maxEvent: number } } = {}): Built {
   const periods = o.at !== undefined ? [periodOf(plan(o.now ?? NOW), o.at)] : index.dirtyPeriods(o.now ?? NOW);
   const snap = index.buildSnapshot(periods);
   if ('wait' in snap) throw new Error(`held for ${snap.wait} ms`);
   for (const p of snap.periods) for (const t of p.threads) t.num ??= (o.nums ?? NUMS)[t.id];
   const keep = path.join(tmpDir(), 'kept');
   const dir = buildDir(dbFile);
-  const b = new SegmentBuild(index, snap, { dir, runnerId: 'laptop000001' });
+  const b = new SegmentBuild(index, snap, { dir, runnerId: 'laptop000001', ...(o.limits ? { limits: o.limits } : {}) });
   for (let i = 0; ; i++) {
     const r = b.step(o.sliceMs ?? 1000);
     if (r && 'ready' in r) {
@@ -594,6 +610,14 @@ test('once the upload has done what was owed (redo, again), the days of all a bu
   assert.deepEqual(dirty(o.index), [], 'nothing cleared: nothing touched');
 });
 
+test("S4b: a build left to its own limits takes the ones the upload gives chunk (archive-upload.ts: MAX_BLOCK and MAX_EVENT)", () => {
+  const o = busy();
+  const snap = o.index.buildSnapshot(o.index.dirtyPeriods(NOW));
+  assert.ok(!('wait' in snap));
+  const b = new SegmentBuild(o.index, snap, { dir: buildDir(o.dbFile), runnerId: 'r' });
+  assert.deepEqual((b as unknown as { limits: unknown }).limits, { maxBlock: MAX_BLOCK, maxEvent: MAX_EVENT });
+});
+
 test('a --keep folder loosened during the build is refused as the files go in', { skip: process.platform === 'win32' && 'file modes are POSIX only; Windows has no 0600/0700' }, () => {
   const o = busy();
   const snap = o.index.buildSnapshot(o.index.dirtyPeriods(NOW));
@@ -820,4 +844,302 @@ test("tb archive build's exit code when every period it gave up was only stale: 
   assert.match(formatBuild(r), /periods changed while it ran \(a UTC midnight or a month end\): run it again for them/);
   assert.equal(buildExit({ ...r, gaveUp: [...r.gaveUp!, { t0: 0, t1: 1, why: 'changed' }] }), 1);
   assert.match(formatBuild({ buildSeq: 1, periods: [], kept: '/k' }), /the kept files are as the build ended: anything withheld since isn't taken out of them/);
+});
+
+test('S1: a build applies the spans a row keeps whether or not it is known clean, stamps it clean by the values known now alone, and masks a wider value learned later whole', async () => {
+  // Another value known throughout, so there's something to be clean of.
+  const W = 'Wd6nT2xQ8pL4vR9mK3zH';
+  const first = open({ values: [W] });
+  const OCT = Date.UTC(2026, 9, 1);
+  const wide = `orgpart-${SECRET}-tailpart`;
+  new Thread(first.threadsDir, A).add(OCT, user(`plain ${SECRET} words`), user(`connect ${wide} now`));
+  first.catchUp(A);
+  // Learned after it went in: masked as it went up, then forgotten (its .env gone).
+  first.known.adopt([W, SECRET]);
+  first.index.noteValues(first.known.values());
+  first.index.chunk(A, 0, 2, { maxChars: 1 << 30, maxBlock: 9 << 20 });
+  first.index.confirm([{ id: A, through: 2, rev: 1 }]);
+  first.index.close();
+  const { index, dbFile, known } = open({ dbFile: first.dbFile, threadsDir: first.threadsDir, values: [W] });
+  index.scanNext();
+  const one = build(index, dbFile, { at: OCT });
+  let seg = await reader(one.keep, OCT);
+  assert.deepEqual(await hits(seg, SECRET.toLowerCase()), [], 'kept masked');
+  assert.deepEqual(await hits(seg, 'plain'), ['1:1']);
+  assert.deepEqual(await hits(seg, 'tailpart'), ['1:2'], 'Convex holds it so too');
+  assert.equal(periodsOf(one.r)[0]!.masked, 0, 'known clean of every value known now, so not masked: the kept spans applied all the same');
+  // A wider value, holding the one masked: found in the text as it went in, masked whole, and not stamped clean.
+  known.adopt([W, wide]);
+  index.noteValues(known.values());
+  const three = build(index, dbFile, { at: OCT });
+  seg = await reader(three.keep, OCT);
+  assert.deepEqual([await hits(seg, 'orgpart'), await hits(seg, 'tailpart'), await hits(seg, 'connect')], [[], [], ['1:2']]);
+  const ze = index.db.prepare('SELECT ze FROM rows ORDER BY id').all().map((r) => r.ze as number);
+  assert.equal(ze[0], three.buildGen, 'none known now in it: stamped clean, its kept spans or not');
+  assert.ok(ze[1]! < three.buildGen, 'the wider one in it: not');
+});
+
+test('S1b: a build after a rebuild masks a value known as its piece went in and one learned since, both forgotten since', async () => {
+  const L = 'Lq3vN8kT5wX2rM7pB4zJ';
+  const first = open({ values: [SECRET] });
+  const OCT = Date.UTC(2026, 9, 1);
+  new Thread(first.threadsDir, A).add(OCT, user(`plain ${SECRET} words`), user(`later ${L} here`), user('other text'));
+  first.catchUp(A);
+  // L learned after it went in: masked as it went up.
+  first.known.adopt([SECRET, L]);
+  first.index.noteValues(first.known.values());
+  first.index.chunk(A, 0, 3, { maxChars: 1 << 30, maxBlock: 9 << 20 });
+  first.index.confirm([{ id: A, through: 3, rev: 1 }]);
+  // Built again, both forgotten (their .env gone).
+  first.index.db.prepare("UPDATE meta SET value = 'old' WHERE key = 'format'").run();
+  first.index.close();
+  const { index, dbFile, catchUp } = open({ dbFile: first.dbFile, threadsDir: first.threadsDir, values: [] });
+  catchUp(A);
+  index.scanNext();
+  const b = build(index, dbFile, { at: OCT });
+  const seg = await reader(b.keep, OCT);
+  assert.deepEqual([await hits(seg, SECRET.toLowerCase()), await hits(seg, L.toLowerCase())], [[], []]);
+  assert.deepEqual([await hits(seg, 'plain'), await hits(seg, 'later'), await hits(seg, 'other')], [['1:1'], ['1:2'], ['1:3']]);
+});
+
+const OCT4 = Date.UTC(2026, 9, 1);
+const sentWords = (z: Uint8Array | null) => (z ? zlib.inflateRawSync(z).toString('utf8') : '');
+
+test('S4b: a piece too big to go up (10 MiB of text in one) is sent as a note and is in no segment; the rest of its thread is', async () => {
+  const { index, threadsDir, catchUp, dbFile } = open({ scrub: (x) => x });
+  const big = `zebrafinch ${'abcdefghij klmnopqrst '.repeat(500_000)} hummingbird`;
+  assert.ok(big.length > 10 * 1024 * 1024);
+  new Thread(threadsDir, A).add(OCT4, call('r1', 'Bash', { command: 'cat swallowtail' }), result('r1', big));
+  catchUp(A);
+  held(index, [{ id: A, through: 2, rev: 1 }]);
+  const sent = index.chunk(A, 0, 2, { maxChars: 1 << 30, maxBlock: MAX_BLOCK, maxEvent: MAX_EVENT })!;
+  assert.match(sentWords(sent.blocks.find((b) => b.seq === 2)!.z), /too big for one archive file/);
+  const { keep } = build(index, dbFile);
+  const seg = await reader(keep, OCT4);
+  assert.deepEqual(await hits(seg, 'swallowtail'), ['1:1']);
+  for (const word of ['zebrafinch', 'hummingbird', 'klmnopqrst']) assert.deepEqual(await hits(seg, word), [], word);
+});
+
+test("S4b: an event of whole pieces, one too big, one cut short and the rest after it: the build indexes exactly the pieces chunk sends whole", async () => {
+  const { index, threadsDir, catchUp, dbFile } = open({ scrub: (x) => x });
+  // Regions of about a piece each: plain lines (they compress well), random ones (they don't), plain again.
+  const rnd = (i: number) => {
+    let x = (i * 2654435761) >>> 0;
+    let out = '';
+    for (let k = 0; k < 60; k++) {
+      x = (x * 1103515245 + 12345) >>> 0;
+      out += String.fromCharCode(97 + (x >>> 16) % 26);
+    }
+    return out;
+  };
+  const lines: string[] = [];
+  for (const [mark, n, random] of [['mka', 30_000, false], ['mkb', 20_000, true], ['mkc', 30_000, false], ['mkd', 30_000, false], ['mke', 30_000, false]] as const) {
+    for (let i = 0; i < n; i++) lines.push(random ? `${mark}${i} ${rnd(i)} ${rnd(i + 7)}` : `${mark}${i} line of the log ${i % 50}`);
+  }
+  fs.mkdirSync(path.join(threadsDir, A, 'blobs'), { recursive: true });
+  fs.writeFileSync(path.join(threadsDir, A, 'blobs', 'log.txt'), lines.join('\n'));
+  new Thread(threadsDir, A).add(OCT4, call('r1', 'Bash', { command: 'cat log' }), { type: 'tool.result', itemId: 'r1', ok: true, text: lines[0], truncated: true, blobPath: '/x/log.txt', images: [] }, user('afterwards kingfisher'));
+  catchUp(A);
+  held(index, [{ id: A, through: 3, rev: 1 }]);
+  const n = (index.db.prepare('SELECT n FROM threads WHERE id = ?').get(A) as { n: number }).n;
+  const pieces = index.db.prepare('SELECT id, length(z) AS zb FROM rows WHERE id BETWEEN ? AND ? ORDER BY id').all(n * 2 ** 32 + 2 * 256, n * 2 ** 32 + 2 * 256 + 255) as { id: number; zb: number }[];
+  assert.ok(pieces.length >= 5, `${pieces.length} pieces`);
+  // Limits between the plain pieces' size and the random one's, and an event cap that trips part way.
+  // (About 160 KB a plain piece compressed, 350 KB one holding the random lines.)
+  const plain = pieces.filter((p) => p.zb < 250_000).map((p) => p.zb);
+  assert.ok(plain.length >= 3 && plain.length < pieces.length, pieces.map((p) => p.zb).join());
+  const maxBlock = Math.max(...plain) + 1;
+  const maxEvent = plain[0]! + plain[1]! + 1000 + Math.floor(plain[2]! / 2);
+  const sent = index.chunk(A, 0, 3, { maxChars: 1 << 30, maxBlock, maxEvent })!;
+  // The event after one cut short starts afresh: sent whole.
+  assert.equal(sentWords(sent.blocks.find((b) => b.seq === 3)!.z), 'afterwards kingfisher');
+  const fate = (piece: number) => {
+    const b = sent.blocks.find((x) => x.seq === 2 && x.piece === piece);
+    if (!b) return 'rest';
+    const t = sentWords(b.z);
+    return /too big for one archive file/.test(t) ? 'tooBig' : /more than the archive takes of one event/.test(t) ? 'cut' : 'whole';
+  };
+  const fates: string[] = pieces.map((p) => fate(p.id % 256));
+  for (const f of ['whole', 'tooBig', 'cut', 'rest']) assert.ok(fates.includes(f), `${f} in ${fates.join()}`);
+  const { keep } = build(index, dbFile, { limits: { maxBlock, maxEvent } });
+  const seg = await reader(keep, OCT4);
+  for (const [k, p] of pieces.entries()) {
+    const raw = index.rowText(p.id)!.raw;
+    const marks = raw.match(/\bmk[a-e]\d+\b/g)!;
+    const word = marks[Math.floor(marks.length / 2)]!;
+    assert.deepEqual(await hits(seg, word), fates[k] === 'whole' ? ['1:2'] : [], `piece ${p.id % 256} (${fates[k]}): ${word}`);
+  }
+  assert.deepEqual(await hits(seg, 'kingfisher'), ['1:3'], 'and indexed');
+});
+
+test('S4b with S1b: two pieces of a kept event made one as it goes in again (no clean place for a value across their cut) take their fate as one piece: too big, sent as a note and in no segment', async () => {
+  const V = 'Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5';
+  const noise = (n: number, seed: string) => {
+    let out = '';
+    for (let i = 0; out.length < n; i++) out += crypto.createHash('sha256').update(`${seed}${i}`).digest('base64').replace(/[^A-Za-z0-9]/g, '');
+    return out.slice(0, n);
+  };
+  const first = open({ values: [SECRET] });
+  fs.mkdirSync(path.join(first.threadsDir, A, 'blobs'), { recursive: true });
+  fs.writeFileSync(path.join(first.threadsDir, A, 'blobs', 'b.txt'), `${SECRET} small`);
+  new Thread(first.threadsDir, A).add(OCT4, call('r1', 'Bash', { command: 'cat swallowtail' }), { type: 'tool.result', itemId: 'r1', ok: true, text: 'x', truncated: true, blobPath: '/x/b.txt', images: [] }, user('afterwards kingfisher'));
+  first.catchUp(A);
+  first.index.db.prepare("UPDATE meta SET value = 'old' WHERE key = 'format'").run();
+  first.index.close();
+  const { index, catchUp, dbFile } = open({ dbFile: first.dbFile, threadsDir: first.threadsDir, values: [SECRET, V] });
+  // Its blob's text as kept: two pieces, V across their cut in a run with no space.
+  const was = index.db.prepare('SELECT id, kind, tool, ts FROM kept_text WHERE seq = 2').get() as { id: string; kind: string; tool: string | null; ts: number };
+  index.db.prepare('DELETE FROM kept_text WHERE seq = 2').run();
+  for (const [i, text] of [`alphabird ${noise(1000, 'a')}${V.slice(0, 8)}`, `${V.slice(8)}${noise(1000, 'b')} omegabird`].entries()) {
+    index.db.prepare('INSERT INTO kept_text(id, seq, piece, count, kind, tool, ts, vm, note, bad, text) VALUES (?, 2, ?, 2, ?, ?, ?, 0, 0, 0, ?)').run(was.id, i, was.kind, was.tool, was.ts, zlib.deflateRawSync(text));
+  }
+  catchUp(A);
+  const n = (index.db.prepare('SELECT n FROM threads WHERE id = ?').get(A) as { n: number }).n;
+  const rows = index.db.prepare('SELECT id, length(z) AS zb FROM rows WHERE id BETWEEN ? AND ? ORDER BY id').all(n * 2 ** 32 + 2 * 256, n * 2 ** 32 + 2 * 256 + 255) as { id: number; zb: number }[];
+  assert.equal(rows.length, 1, 'made one');
+  held(index, [{ id: A, through: 3, rev: 1 }]);
+  // The one piece just over the limit.
+  const limits = { maxBlock: rows[0]!.zb - 1, maxEvent: MAX_EVENT };
+  const sent = index.chunk(A, 0, 3, { maxChars: 1 << 30, ...limits })!;
+  assert.match(sentWords(sent.blocks.find((b) => b.seq === 2)!.z), /too big for one archive file/);
+  const { keep } = build(index, dbFile, { limits });
+  const seg = await reader(keep, OCT4);
+  for (const word of ['alphabird', 'omegabird']) assert.deepEqual(await hits(seg, word), [], word);
+  assert.deepEqual(await hits(seg, 'kingfisher'), ['1:3']);
+});
+
+test('S4b: a fate is decided on the text as sent: a value learned since, masked longer, takes a piece past what a reader takes, so neither sends nor indexes it', async () => {
+  const V = 'kq7Zp2Wx';
+  const { index, threadsDir, catchUp, dbFile, known } = open({ scrub: (x) => x });
+  // Under the length a reader takes as it went in (4,194,304), past it with each value masked as [REDACTED].
+  const text = `kestrel ${`${V} abcdefgh `.repeat(222_000)}`;
+  assert.ok(text.length < 4 * 1024 * 1024 && text.length + 2 * 222_000 > 4 * 1024 * 1024);
+  new Thread(threadsDir, A).add(OCT4, call('r1', 'Bash', { command: 'cat osprey' }), result('r1', text));
+  catchUp(A);
+  held(index, [{ id: A, through: 2, rev: 1 }]);
+  known.adopt([V]);
+  index.noteValues([V]);
+  const sent = index.chunk(A, 0, 2, { maxChars: 1 << 30, maxBlock: MAX_BLOCK, maxEvent: MAX_EVENT })!;
+  assert.match(sentWords(sent.blocks.find((b) => b.seq === 2)!.z), /too big for one archive file/);
+  const { keep } = build(index, dbFile);
+  const seg = await reader(keep, OCT4);
+  assert.deepEqual(await hits(seg, 'osprey'), ['1:1']);
+  assert.deepEqual(await hits(seg, 'kestrel'), [], 'as sent: a note');
+});
+
+test('S4b: a row whose spans would not read (UNREADABLE) is all masked to both callers: its fate taken on "[REDACTED]", whole though its own text is past the limit, and none of its words indexed', async () => {
+  const noise = (n: number) => {
+    let out = '';
+    for (let i = 0; out.length < n; i++) out += crypto.createHash('sha256').update(`u${i}`).digest('base64').replace(/[^A-Za-z0-9]/g, '');
+    return out.slice(0, n);
+  };
+  for (const first of ['build', 'chunk'] as const) {
+    const { index, threadsDir, catchUp, dbFile } = open({ scrub: (x) => x });
+    new Thread(threadsDir, A).add(OCT4, user('osprey words'), user(`kingfisher ${noise(4000)}`));
+    catchUp(A);
+    held(index, [{ id: A, through: 2, rev: 1 }]);
+    const n = (index.db.prepare('SELECT n FROM threads WHERE id = ?').get(A) as { n: number }).n;
+    const id = n * 2 ** 32 + 2 * 256;
+    index.db.prepare("UPDATE rows SET spans = 'not json' WHERE id = ?").run(id);
+    const zb = (index.db.prepare('SELECT length(z) AS zb FROM rows WHERE id = ?').get(id) as { zb: number }).zb;
+    // Its own text too big for a file; "[REDACTED]" isn't.
+    const limits = { maxBlock: zb - 1, maxEvent: MAX_EVENT };
+    const chunked = () => {
+      const sent = index.chunk(A, 0, 2, { maxChars: 1 << 30, ...limits })!;
+      assert.equal(sentWords(sent.blocks.find((b) => b.seq === 2)!.z), '[REDACTED]', first);
+    };
+    if (first === 'chunk') chunked();
+    const { keep } = build(index, dbFile, { limits });
+    if (first === 'build') chunked();
+    const seg = await reader(keep, OCT4);
+    assert.deepEqual(await hits(seg, 'kingfisher'), [], first);
+    assert.deepEqual(await hits(seg, 'redacted'), ['1:2'], `${first}: whole, as sent`);
+    assert.deepEqual(await hits(seg, 'osprey'), ['1:1']);
+  }
+});
+
+test("S4b: a thread's first number touches the days Convex holds of it but those of the build numbering it; a changed number touches them all; one left out of a build with none leaves its period clean", () => {
+  const { index, threadsDir, catchUp } = open();
+  const NOV = Date.UTC(2026, 10, 15);
+  const t = new Thread(threadsDir, A);
+  t.add(OCT4, user('alpha october'));
+  t.add(NOV, user('alpha november'));
+  catchUp(A);
+  held(index, [{ id: A, through: 2, rev: 1 }]);
+  const P = periodOf(plan(NOW), OCT4);
+  const Q = periodOf(plan(NOW), NOV);
+  assert.notDeepEqual(P, Q);
+  clean(index);
+  // Left out of P's build with no number: nothing touched, P goes clean.
+  index.noteNums([], { building: { ids: new Set([A]), periods: [P] } });
+  assert.deepEqual(dirty(index), []);
+  // Numbered inside Q's build: P, built without it, is touched; Q, indexing it now, isn't.
+  index.noteNums([{ threadId: A, num: 1 }], { building: { ids: new Set([A]), periods: [Q] } });
+  assert.deepEqual(dirty(index), ['2026-10-01']);
+  clean(index);
+  // The same number again: nothing.
+  index.noteNums([{ threadId: A, num: 1 }]);
+  index.confirm([{ id: A, through: 2, rev: 1, num: 1 }]);
+  assert.deepEqual(dirty(index), []);
+  // A changed number (Convex cleared it and numbered it again): every day, a build's own too.
+  index.noteNums([{ threadId: A, num: 7 }], { building: { ids: new Set([A]), periods: [Q] } });
+  assert.deepEqual(dirty(index), ['2026-10-01', '2026-11-01']);
+  clean(index);
+  index.confirm([{ id: A, through: 2, rev: 1, num: 8 }]);
+  assert.deepEqual(dirty(index), ['2026-10-01', '2026-11-01']);
+  // A first number from a marks read, outside any build: all it holds.
+  const C = '33333333-cccc-4000-8000-000000000003';
+  new Thread(threadsDir, C).add(OCT4, user('charlie words'));
+  catchUp(C);
+  held(index, [{ id: C, through: 1, rev: 1 }]);
+  clean(index);
+  index.confirm([{ id: C, through: 1, rev: 1, num: 3 }]);
+  assert.deepEqual(dirty(index), ['2026-10-01']);
+  // Numbered in a build of the newest period, the one with no end yet: that one spared too.
+  const D = '44444444-dddd-4000-8000-000000000004';
+  const LATE = NOW - 3_600_000;
+  const R = periodOf(plan(NOW), LATE);
+  assert.equal(R.t1, null);
+  const d = new Thread(threadsDir, D);
+  d.add(OCT4, user('delta october'));
+  d.add(LATE, user('delta now'));
+  catchUp(D);
+  held(index, [{ id: D, through: 2, rev: 1 }]);
+  clean(index);
+  index.noteNums([{ threadId: D, num: 4 }], { building: { ids: new Set([D]), periods: [R] } });
+  assert.deepEqual(dirty(index), ['2026-10-01']);
+});
+
+test("S4b: a moved-in thread's first number touches only the days of what this runner holds: not its earlier period's, the other runner's", () => {
+  const { index, threadsDir, catchUp } = open();
+  const SEP = Date.UTC(2026, 8, 10);
+  const t = new Thread(threadsDir, A);
+  t.add(SEP, user('theirs before'), user('theirs again'));
+  t.add(OCT4, { type: 'system.note', text: 'Moved from the laptop' }, user('mine after'));
+  catchUp(A);
+  held(index, [{ id: A, through: 4, rev: 1 }]);
+  assert.equal(firstOwnSeq(index.uploadState().find((x) => x.id === A)!.movedIn), 3);
+  clean(index);
+  index.noteNums([{ threadId: A, num: 1 }]);
+  assert.deepEqual(dirty(index), ['2026-10-01']);
+  // Nor past what Convex holds of it.
+  const B2 = '44444444-dddd-4000-8000-000000000004';
+  const b = new Thread(threadsDir, B2);
+  b.add(OCT4, user('held'));
+  b.add(Date.UTC(2026, 10, 15), user('not sent yet'));
+  catchUp(B2);
+  held(index, [{ id: B2, through: 1, rev: 1 }]);
+  clean(index);
+  index.noteNums([{ threadId: B2, num: 2 }]);
+  assert.deepEqual(dirty(index), ['2026-10-01']);  // Nor past what this runner sent, though Convex's mark is further (another's text, or before a rebuild).
+  const E = '55555555-eeee-4000-8000-000000000005';
+  const e = new Thread(threadsDir, E);
+  e.add(OCT4, user('sent'));
+  e.add(Date.UTC(2026, 10, 15), user('not by us'));
+  catchUp(E);
+  index.noteSent(E, 1);
+  index.confirm([{ id: E, through: 2, rev: 1 }]);
+  clean(index);
+  index.noteNums([{ threadId: E, num: 5 }]);
+  assert.deepEqual(dirty(index), ['2026-10-01']);
 });

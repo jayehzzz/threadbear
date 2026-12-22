@@ -383,7 +383,14 @@ export async function seedConvex(url: string, key: string, opts: { empty?: boole
           needs: 'nothing',
           next: [
             'Check chart contrast in light and dark mode',
-            'Add a manual theme toggle in Settings',
+            'Add a manual theme toggle in Settings so people can override the system appearance',
+            'Ship it to the beta testers',
+          ],
+          // The reason line under each row (API 163).
+          nextNotes: [
+            'The line chart greys were picked by eye and never measured against the dark background',
+            'Two beta testers asked for it, and the dashboard follows the system setting only',
+            'Builds and passes its tests, but nobody has opened it on a real phone yet',
           ],
           preview: 'Added. Colours come from the asset catalogue, so they follow the system setting.',
           createdAt: iso(90),
@@ -438,6 +445,7 @@ export async function seedConvex(url: string, key: string, opts: { empty?: boole
       'thread/needs-you': 'story_needs_you',
       'thread/running': 'story_running',
       'thread/review': 'story_review',
+      'thread/done': 'story_dark_mode',
     });
   }
 

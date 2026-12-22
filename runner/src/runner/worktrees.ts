@@ -844,6 +844,10 @@ export const worktreesPart = {
         .flatMap((c) => c.split(/\s+/).map((tok) => tok.replace(/^['"]|['"]$/g, '').replace(/^\.\//, '')).filter(Boolean));
       const allRebasedFiles = [...new Set([...changedFiles, ...mainChangedFiles])];
       const modifiedCheckFiles = allRebasedFiles.filter((f) => commandTargets.some((t) => f === t || path.posix.basename(f) === t));
+      // The repo's shared git hooks, which tb land puts in once this lands
+      // (main-hooks.ts) and git then runs for every checkout: said on the
+      // card, as the files line can leave them out (reviews, 21 Dec 2026).
+      const modifiedHooks = allRebasedFiles.filter((f) => f.startsWith('scripts/git-hooks/'));
       const count = Number(countStr) || 0;
       const commits = count > 10 && logLines ? `${logLines}\n… and ${count - 10} more` : (logLines ?? '');
       const filesSummary = changedFiles.length > 15
@@ -851,6 +855,7 @@ export const worktreesPart = {
         : changedFiles.join(', ');
       const flags: string[] = [];
       if (modifiedCheckFiles.length) flags.push(`modifies ${modifiedCheckFiles.slice(0, 2).join(', ')}`);
+      if (modifiedHooks.length) flags.push('changes git hooks');
       if (params.allowFormat) flags.push('--allow-format');
       const title = `Land ${w.branch} (${short}) onto main${flags.length ? ` (${flags.join(', ')})` : ''}`;
       const input: Record<string, unknown> = {
@@ -863,7 +868,14 @@ export const worktreesPart = {
         ...(setup ? { setup } : {}),
         ...(params.full ? { full: true } : {}),
         ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
-        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which Threadbear runs during landing.` } : {}),
+        ...(modifiedCheckFiles.length || modifiedHooks.length
+          ? {
+              warning: [
+                ...(modifiedCheckFiles.length ? [`Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which Threadbear runs during landing.`] : []),
+                ...(modifiedHooks.length ? [`It changes ${modifiedHooks.join(', ')}: git hooks that git runs in every checkout of this repo once they're installed.`] : []),
+              ].join(' '),
+            }
+          : {}),
         note: check
           ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout, then moves main to ${short}.`
           : `Moves main to ${short}.`,

@@ -7,17 +7,15 @@ import type { Server as HttpServer } from "node:http";
 import { bodyLimit } from "hono/body-limit";
 import { serve } from "@hono/node-server";
 
-import { Approvals, HOLD_MS } from "./approvals.ts";
 import { type Config, loadConfig, loadSearchConfig } from "./config.ts";
 import { Csrf } from "./csrf.ts";
 import { Store } from "./db.ts";
-import { Gateway, type GatewayDeps } from "./gateway.ts";
+import { Gateway } from "./gateway.ts";
 import type { GoogleEndpoints } from "./google/account.ts";
 import { AdminSessions, createApp } from "./http.ts";
 import { type Layout, ensureLayout } from "./layout.ts";
 import { type Logger, consoleLogger, errorMessage } from "./log.ts";
 import { createMcpEndpoint } from "./mcp.ts";
-import { type Notifier, createNtfyNotifier } from "./notify.ts";
 import { type Mode, type Settings, loadSettings } from "./settings.ts";
 import { createGuardedFetch } from "./ssrf.ts";
 import { TokenStore } from "./tokens.ts";
@@ -26,16 +24,13 @@ import { sweepUploads } from "./uploads.ts";
 import { VERSION } from "./version.ts";
 
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const EXPIRE_INTERVAL_MS = 60_000;
 // On shutdown, how long running tool calls get to finish before connections
-// are cut. Held calls answer at once with their approval id.
+// are cut.
 const DRAIN_MS = 3_000;
 
 export type ServerOptions = {
   localAgent?: (token: string) => import("./config.ts").AgentConfig | undefined;
-  panel?: (token: string, manager: UpstreamManager, approvals: Approvals) => Response;
-  canResume?: GatewayDeps["canResume"];
-  onHeld?: (record: import("./db.ts").ApprovalRecord) => void;
+  panel?: (token: string, manager: UpstreamManager) => Response;
   layout: Layout;
   config?: Config;
   // Read from the layout's settings.json (and the environment) unless given.
@@ -46,11 +41,9 @@ export type ServerOptions = {
   host?: string;
   publicUrl?: string;
   ownerName?: string;
-  holdMs?: number;
   // Tests only: lets upstreams and OAuth servers live on 127.0.0.1.
   allowLoopbackUpstreams?: boolean;
   log?: Logger;
-  notify?: Notifier;
   connectTimeoutMs?: number;
   debugMcp?: boolean;
   // Tailscale mode: logins allowed on the admin pages.
@@ -67,7 +60,6 @@ export type RunningServer = {
   settings: Settings;
   port: number;
   manager: UpstreamManager;
-  approvals: Approvals;
   store: Store;
   gateway: Gateway;
   close(): Promise<void>;
@@ -77,7 +69,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const layout = options.layout;
   const config =
     options.config ??
-    loadConfig(layout, { allowLoopbackHttp: options.allowLoopbackUpstreams });
+    loadConfig(layout, { allowLoopbackHttp: options.allowLoopbackUpstreams, log: options.log ?? consoleLogger });
   const settings =
     options.settings ??
     loadSettings(layout.settingsFile, process.env, {
@@ -122,7 +114,6 @@ function run(
   const log = options.log ?? consoleLogger;
   const layout = options.layout;
   const { publicUrl, host, mode } = settings;
-  const approvals = new Approvals(store, { log });
   const fetchGuarded = createGuardedFetch({ allowLoopback: options.allowLoopbackUpstreams });
   const manager = new UpstreamManager(config.upstreams, {
     layout,
@@ -136,20 +127,13 @@ function run(
     googleEndpoints: options.googleEndpoints,
     googleApiBase: options.googleApiBase,
   });
-  const notify = options.notify ?? createNtfyNotifier({ topicFile: layout.ntfyTopic, log });
   const search = loadSearchConfig(layout);
   if (search.error) log.warn(search.error);
   const gateway = new Gateway({
     config,
     manager,
-    approvals,
     store,
-    notify,
-    canResume: options.canResume,
-    onHeld: options.onHeld,
-    publicUrl,
     ownerName: settings.ownerName,
-    holdMs: options.holdMs ?? HOLD_MS,
     search,
     log,
     maxCallsInFlightPerAgent: options.maxCallsInFlightPerAgent,
@@ -162,13 +146,12 @@ function run(
   });
   const adminLogins = settings.adminLogins;
   if (mode === "tailscale" && adminLogins.length === 0) {
-    log.warn("adminLogins is empty in settings.json, so the admin and approval pages refuse everyone");
+    log.warn("adminLogins is empty in settings.json, so the admin pages refuse everyone");
   }
   let closing = false;
   const app = createApp({
     config,
     store,
-    approvals,
     manager,
     gateway,
     mcp,
@@ -192,7 +175,7 @@ function run(
     const panel = options.panel;
     app.post("/runner/connectors", bodyLimit({ maxSize: 16384 }), async (c) => {
       if (closing) return c.body(null, 503);
-      return panel(await c.req.text(), manager, approvals);
+      return panel(await c.req.text(), manager);
     });
   }
 
@@ -202,7 +185,7 @@ function run(
   const prune = () => {
     try {
       const removed = store.prune(Date.now());
-      log.info(`pruned ${removed.calls} calls, ${removed.approvals} approvals, ${removed.states} sign-in states`);
+      log.info(`pruned ${removed.calls} calls, ${removed.states} sign-in states`);
       // Expired uploads go too. A new upload sweeps as well; this catches a quiet gateway.
       sweepUploads(layout.uploadsDir, Date.now());
     } catch (error) {
@@ -212,8 +195,6 @@ function run(
   prune();
   const pruneTimer = setInterval(prune, PRUNE_INTERVAL_MS);
   pruneTimer.unref();
-  const expireTimer = setInterval(() => approvals.expireDue(), EXPIRE_INTERVAL_MS);
-  expireTimer.unref();
 
   ready(app);
   manager.start();
@@ -227,18 +208,13 @@ function run(
     settings,
     port,
     manager,
-    approvals,
     store,
     gateway,
     async close() {
       clearInterval(pruneTimer);
-      clearInterval(expireTimer);
-      // New /mcp requests get a 503, held calls answer now with their
-      // approval id (so the agent can still await it after the restart),
-      // long polls (wait_for_mail) as if their wait ran out, and other
-      // running calls get a moment to finish.
+      // New /mcp requests get a 503, long polls (wait_for_mail) answer as if
+      // their wait ran out, and other running calls get a moment to finish.
       closing = true;
-      approvals.release();
       gateway.stopLongPolls();
       await gateway.drain(options.drainMs ?? DRAIN_MS);
       // Let the last responses reach the wire before connections are cut.

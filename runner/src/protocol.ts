@@ -947,6 +947,11 @@ export type EventBody =
   // runner turn finished with queued messages left to answer.
   | { type: 'assistant.text'; itemId: string; text: string; summary?: true; givesWay?: true; narration?: true; final?: true; part?: number }
   | { type: 'reasoning'; itemId: string; text: string }
+  // The agent's harness saying in its reply that the login ran out (Antigravity's
+  // "⚠ Third-party quota reached. ... Resets in 77h19m34s."), in place of the
+  // assistant.text it streamed as: kept for debugging, never shown, as the
+  // pool's note says it (docs/protocol/events.md).
+  | { type: 'usage.banner'; itemId: string; text: string }
   | { type: 'tool.call'; itemId: string; name: string; kind: ToolKind; title: string; input: Record<string, unknown> }
   | {
       type: 'tool.result';
@@ -1000,6 +1005,9 @@ export type EventBody =
       asks?: OpenAsk[];
       // With needs "nothing": end_turn's suggested follow-ups.
       next?: string[];
+      // Why each of `next` is suggested, the muted line under its row: parallel
+      // to it, "" for a row without one, only when one has a why.
+      nextNotes?: string[];
       // "one" when the follow-ups are mutually exclusive directions to choose between; absent means "any" (multi-pick).
       nextPick?: 'one';
       // Index into `next` of the agent's recommendation when nextPick is "one".
@@ -1021,8 +1029,9 @@ export type EventBody =
   // backend gets (sync.ts toMessageDoc), so another Mac, the phone and the
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
-  // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  // someone's own (restart.ts). startedThreadId: a follow-up on the done
+  // card was started in this new thread (threads.carryOn), for the app to link.
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean; startedThreadId?: string }
   | { type: 'error'; message: string; loginNotice?: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
@@ -1155,6 +1164,17 @@ export type Schedule = {
 // itself (the resume after a restart), or a schedule (schedules.ts).
 // How a message one thread's agent sends another starts (threadbear-mcp.ts).
 // The app parses it into a card; the runner knows it isn't from Mike.
+// The Done card's "Start it in a new thread" (threads.carryOn,
+// docs/protocol/connection.md): the backend API that carries it to another
+// runner (a `create` with `carryOn`, and phone:carryOn), its refusal when the
+// row isn't on the card any more, and the longest row text a command takes.
+export const CARRY_ON_API_VERSION = 166;
+export const CARRY_ON_GONE = "That follow-up isn't on the card any more.";
+// A follow-up's thread still on a draining runner: refused as `busy` until it
+// has moved (round-two review, 21 Dec 2026), here, on a forward and from a phone.
+export const CARRY_ON_MOVING = "This thread is moving to the updated runner. Try again in a moment.";
+export const CARRY_ON_TEXT_MAX = 2000;
+
 export const AGENT_MESSAGE_PREFIX = '[Sent by the agent in the thread ';
 // How the `then` of a thread's own move_thread starts: the agent's note to
 // itself for after the move, which the app also draws as a card.
@@ -1215,7 +1235,7 @@ export type WatchView = {
   until: string;
   person?: string;
   photo?: string;
-  sources: { kind: 'slack' | 'email' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
+  sources: { kind: 'slack' | 'email' | 'chat' | 'github' | 'thread'; label: string; url?: string; threadId?: string; status?: string; checkedAt?: string; condition?: string; directMessage?: true }[];
   stopped?: true;
   undo?: true;
 };

@@ -605,10 +605,23 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   await checkEditReq;
   sh(w.path, `git reset --hard ${head}`);
 
+  // 1c. A change to the shared git hooks is said on the card too: git runs
+  // them in every checkout once tb land puts them in (reviews, 21 Dec 2026).
+  commit(w.path, { 'scripts/git-hooks/pre-push': '#!/bin/sh\n# threadbear-pre-push 9\nexit 0\n' }, 'Edit a hook');
+  const hookEditHead = sh(w.path, 'git rev-parse HEAD');
+  const hookEditReq = h.runner.requestLand(thread.id, { commit: hookEditHead });
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 3, 'hook-edit card');
+  const cardHook = h.events(thread.id).filter((e) => e.type === 'approval.requested')[2] as { approvalId: string; title: string; input: Record<string, unknown> };
+  assert.match(cardHook.title, /changes git hooks/);
+  assert.match(String(cardHook.input.warning), /scripts\/git-hooks\/pre-push: git hooks/);
+  h.runner.respondApproval({ threadId: thread.id, approvalId: cardHook.approvalId, decision: 'deny' });
+  await hookEditReq;
+  sh(w.path, `git reset --hard ${head}`);
+
   // 2. TOCTOU: worktree becomes dirty while the card is open -> allow refuses without running landRun.
   const toctouReq = h.runner.requestLand(thread.id, { commit: head });
-  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 3, 'third card');
-  const card2 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[2] as { approvalId: string };
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 4, 'third card');
+  const card2 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[3] as { approvalId: string };
   write(w.path, { 'sneaky.txt': 'edited while waiting\n' });
   h.runner.respondApproval({ threadId: thread.id, approvalId: card2.approvalId, decision: 'allow' });
   const toctou = await toctouReq;
@@ -620,8 +633,8 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   // 3. Approve cleanly -> runs tb land --expect-commit <head> --expect-base <main> --full without a thread key and records action.run.
   const mainBeforeOk = sh(main, 'git rev-parse refs/heads/main');
   const okReq = h.runner.requestLand(thread.id, { commit: head, full: true });
-  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 4, 'fourth card');
-  const card3 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[3] as { approvalId: string };
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 5, 'fourth card');
+  const card3 = h.events(thread.id).filter((e) => e.type === 'approval.requested')[4] as { approvalId: string };
   h.runner.respondApproval({ threadId: thread.id, approvalId: card3.approvalId, decision: 'allow' });
   const ok = await okReq;
   assert.equal(ok.ok, true);
@@ -633,8 +646,8 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
 
   // 3b. Finding #15: if main moves while the card is open (or edits check.sh before the card), requestLand catches both.
   const mainMoveReq = h.runner.requestLand(thread.id, { commit: head });
-  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 5, 'fifth card');
-  const cardMove = h.events(thread.id).filter((e) => e.type === 'approval.requested')[4] as { approvalId: string };
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 6, 'fifth card');
+  const cardMove = h.events(thread.id).filter((e) => e.type === 'approval.requested')[5] as { approvalId: string };
   commit(main, { 'check.sh': '#!/bin/sh\necho from-main\n' }, 'Main edits check.sh');
   h.runner.respondApproval({ threadId: thread.id, approvalId: cardMove.approvalId, decision: 'allow' });
   const mainMoveRes = await mainMoveReq;
@@ -644,8 +657,8 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   // Next card sees main's check.sh edit since merge-base and warns in title + warning.
   trust.trustCurrent([path.join(main, '.threadbear/patches/checks.ts')]);
   const mainCheckReq = h.runner.requestLand(thread.id, { commit: head });
-  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 6, 'sixth card');
-  const cardMainCheck = h.events(thread.id).filter((e) => e.type === 'approval.requested')[5] as { approvalId: string; title: string; input: Record<string, unknown> };
+  await until(() => h.events(thread.id).filter((e) => e.type === 'approval.requested').length === 7, 'sixth card');
+  const cardMainCheck = h.events(thread.id).filter((e) => e.type === 'approval.requested')[6] as { approvalId: string; title: string; input: Record<string, unknown> };
   assert.match(cardMainCheck.title, /modifies check\.sh/);
   assert.match(String(cardMainCheck.input.warning), /check\.sh/);
   h.runner.respondApproval({ threadId: thread.id, approvalId: cardMainCheck.approvalId, decision: 'deny' });
@@ -659,7 +672,7 @@ test('requestLand refuses untrusted patches without executing them, blocks .thre
   const patchRes = await h.runner.requestLand(thread.id, { commit: patchHead });
   assert.equal(patchRes.ok, false);
   assert.match(patchRes.text, /\.threadbear\//);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'approval.requested').length, 6, 'no card shown for .threadbear/ changes');
+  assert.equal(h.events(thread.id).filter((e) => e.type === 'approval.requested').length, 7, 'no card shown for .threadbear/ changes');
   sh(w.path, 'git tag -d main');
   sh(w.path, `git reset --hard ${head}`);
 

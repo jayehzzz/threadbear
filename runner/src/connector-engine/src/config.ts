@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import { z } from "zod";
 
+import { type Logger, silentLogger } from "./log.ts";
 import { SEPARATORS } from "./naming.ts";
 import { isLoopbackHost } from "./settings.ts";
 
@@ -115,11 +116,14 @@ const agentSchema = z.strictObject({
 });
 
 // Only the runner can supply a per-session visibility choice. It does
-// not alter the policy for a direct call or a pending approval.
-export type AgentConfig = z.infer<typeof agentSchema> & { omitFromList?: string; inThread?: boolean };
+// not alter the policy for a direct call.
+export type AgentConfig = z.infer<typeof agentSchema> & { omitFromList?: string };
 
+// "ask" used to hold a call for the owner's approval. Approvals are gone, so
+// a policy.json that still says "ask" loads, and reads it as "deny": an old
+// file never gets wider access than it had.
 const actionSchema = z.enum(["allow", "ask", "deny"]);
-export type PolicyAction = z.infer<typeof actionSchema>;
+export type PolicyAction = "allow" | "deny";
 
 const policyRuleSchema = z.strictObject({
   tool: z.string().min(1),
@@ -129,14 +133,14 @@ const policyRuleSchema = z.strictObject({
   ifArgs: z.array(z.string().min(1)).optional(),
 });
 
-export type PolicyRule = z.infer<typeof policyRuleSchema>;
+export type PolicyRule = Omit<z.infer<typeof policyRuleSchema>, "action"> & { action: PolicyAction };
 
 const policySchema = z.strictObject({
   default: actionSchema.default("allow"),
   rules: z.array(policyRuleSchema).default([]),
 });
 
-export type Policy = z.infer<typeof policySchema>;
+export type Policy = { default: PolicyAction; rules: PolicyRule[] };
 
 export type Config = {
   upstreams: UpstreamConfig[];
@@ -147,6 +151,8 @@ export type Config = {
 export type ConfigOptions = {
   // Lets tests use http://127.0.0.1 upstreams. Never set in production.
   allowLoopbackHttp?: boolean;
+  // Hears a policy.json that still says "ask".
+  log?: Logger;
 };
 
 function fail(file: string, error: z.ZodError | string): never {
@@ -222,10 +228,15 @@ function parseAgents(raw: unknown, file = "agents.json"): AgentConfig[] {
   return result.data;
 }
 
-function parsePolicy(raw: unknown, file = "policy.json"): Policy {
+function parsePolicy(raw: unknown, file = "policy.json", log: Logger = silentLogger): Policy {
   const result = policySchema.safeParse(raw);
   if (!result.success) fail(file, result.error);
-  return result.data;
+  const { data } = result;
+  if (data.default === "ask" || data.rules.some((rule) => rule.action === "ask")) {
+    log.warn(`${file} still uses "ask", which Connectors no longer has, so those calls are denied. Change each "ask" to "allow" or "deny".`);
+  }
+  const action = (value: z.infer<typeof actionSchema>): PolicyAction => (value === "ask" ? "deny" : value);
+  return { default: action(data.default), rules: data.rules.map((rule) => ({ ...rule, action: action(rule.action) })) };
 }
 
 function readJson(path: string): unknown {
@@ -306,6 +317,6 @@ export function loadConfig(
   return {
     upstreams: parseUpstreams(readJson(upstreamsFile), options, upstreamsFile),
     agents: parseAgents(readJson(agentsFile), agentsFile),
-    policy: parsePolicy(readJson(policyFile), policyFile),
+    policy: parsePolicy(readJson(policyFile), policyFile, options.log),
   };
 }

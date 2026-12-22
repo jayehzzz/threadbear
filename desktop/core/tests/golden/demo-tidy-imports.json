@@ -29,7 +29,7 @@
       "inGroup" : false,
       "kind" : "asks",
       "seq" : 4,
-      "text" : "open, nothing needed, next: Turn on the lint rule that sorts imports",
+      "text" : "open, nothing needed, next: Turn on the lint rule that sorts imports (why: Nothing stops new files …",
       "turn" : "turn_1"
     }
   ],
@@ -63,7 +63,7 @@
       "inGroup" : false,
       "kind" : "asks",
       "seq" : 4,
-      "text" : "open, nothing needed, next: Turn on the lint rule that sorts imports",
+      "text" : "open, nothing needed, next: Turn on the lint rule that sorts imports (why: Nothing stops new files …",
       "turn" : "turn_1"
     }
   ]

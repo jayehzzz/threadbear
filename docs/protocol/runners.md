@@ -88,10 +88,13 @@ because the runner disappeared. It may have acted before the crash.
   `remoteThreads.updated`. Until then the list is what was last heard.
   With a backend of API 29 it watches two smaller things instead:
   `sync:otherRunnersList` (the runners, which heartbeats re-run) and
-  `sync:threadIndexSince` with, per runner, the newest `updatedMs` it has
-  heard (absent at first, for all of that runner's rows). Each answer moves
-  that on and it subscribes again, so a re-run reads only rows written since,
-  tombstones (`deleted`, kept a day) included. Watching again after a stop
+  `sync:threadIndexSince` with, per runner, an `updatedMs` to read from
+  (absent at first, for all of that runner's rows), then just past the
+  newest it heard. A row's time is when its write started, so one can land
+  after a later one: 10 seconds after hearing rows it reads once more, in a
+  query of its own, from before them (10 seconds before the newest after all
+  of them). So a re-run reads only rows written since, tombstones
+  (`deleted`, kept a day) included, and a change is two reads of its row. Watching again after a stop
   starts from all rows. The app sees the same `RemoteThreads` either way:
 
 ```ts
@@ -417,7 +420,28 @@ only way the app opens another runner's thread.
   backend from before API 136 would drop both and that runner take the
   thread as the user's own, so this runner refuses an agent's create through
   one; `by: "agent"` with no `starter` is refused by the backend and by that
-  runner. A runner from before API 136 ignores both until it updates. `remoteThreads.logins { runnerId }` gives that runner's
+  runner. A runner from before API 136 ignores both until it updates.
+  A follow-up started in a new thread (`threads.carryOn`, or
+  `phone:carryOn` from the phone and the website) is a `create` naming the
+  source thread (the command's `threadId`, so it goes to the runner that has
+  it and fails `THREAD_ELSEWHERE` once it has moved) with `text: ""` and
+  `carryOn: { threadId, index, text }`, `text` being the row's (backend API
+  166; `convex/relay.ts` and `phone:carryOn` keep only a thread id of at
+  most 64 characters, a non-negative integer index and text of at most 2,000
+  characters, with nothing else a create can carry). That runner runs it
+  through its own `threads.carryOn`, which checks the row and picks the
+  folder, login and the rest from the source thread, so the command carries
+  none of them. A repeat for the same row answers with the thread already
+  made. A thread still on a runner that's handing over is refused (busy,
+  "This thread is moving to the updated runner. Try again in a moment.")
+  until it has moved. A virtual runner's box takes none: the main Mac and the backend refuse
+  it before it's queued. An agent's mark (`by: "agent"`) is kept, so that
+  runner refuses it. The row's text sits inside `carryOn` and the top-level text
+  is empty so that a runner from before 166, which doesn't know `carryOn`,
+  refuses the create ("nothing to send") rather than starting a plain thread
+  from the row in its default folder. The main Mac sends one only to a
+  backend of 166 or later.
+  `remoteThreads.logins { runnerId }` gives that runner's
   logins for the pickers, from the backend's `accounts` rows (no pools;
   `defaults.cwd` is the folder of its newest thread). Since API 101 it also
   gives `usagePools?: Pool[]`, that runner's effective pools from its

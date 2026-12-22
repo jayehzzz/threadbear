@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { RpcServer } from '../../src/rpc.ts';
 import { RunnerClient } from '../../src/client.ts';
-import { RpcError } from '../../src/protocol.ts';
+import { CARRY_ON_MOVING, ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { patiently } from '../helpers/patience.ts';
@@ -755,6 +755,8 @@ test('every request about a thread reaches the draining runner that has it', asy
   }
   // Only this connection's own subscription list; nothing to pass on.
   named.delete('threads.unsubscribe');
+  // Refused until the thread has moved, below.
+  named.delete('threads.carryOn');
   assert.ok(named.has('patches.trust') && named.has('actions.run'), [...named].join(', '));
   const calls: string[] = [];
   const remote = { owns: (id: string) => id === 'away-3', call: async (_id: string, method: string) => { calls.push(method); return {}; }, summaries: () => [], search: async () => [] };
@@ -765,6 +767,11 @@ test('every request about a thread reaches the draining runner that has it', asy
     await c.call('hello', { client: 'threadbear-mac' });
     for (const method of named) await c.call(method, { threadId: 'away-3' }).catch((e) => assert.fail(`${method}: ${e.message}`));
     assert.deepEqual(calls.sort(), [...named].sort());
+    // Starting a follow-up in a new thread waits for the thread to move
+    // (round-two review): the draining runner makes no threads.
+    calls.length = 0;
+    await assert.rejects(c.call('threads.carryOn', { threadId: 'away-3', index: 0, text: 'Ship it' }), (e: { code: number; message: string }) => e.code === ErrorCode.busy && e.message === CARRY_ON_MOVING);
+    assert.deepEqual(calls, []);
   } finally {
     c.close();
     await server.close();

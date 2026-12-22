@@ -173,6 +173,10 @@ export class CallerGate {
     // A CLI started ahead of a new thread is for the app's new-thread page
     // (runner/warm-start.ts): a thread neither starts one nor takes the app's.
     if (method === 'threads.warm') throw new RpcError(ErrorCode.notAllowed, "Starting a CLI ahead of a new thread is the app's to do.");
+    // A follow-up started in a new thread is Mike's own thread (no
+    // startedBy, so it neither nests nor goes in the quiet inbox): a thread
+    // asking would pass for him, Full access or not. Agents have create_thread.
+    if (method === 'threads.carryOn') throw new RpcError(ErrorCode.notAllowed, "Starting a follow-up in a new thread is the user's to do, from the follow-up's menu on the Done card. To start one yourself, use the create_thread tool.");
     // His pick in a design review is his writing in that thread: it lifts
     // outside content's hold there and reads as his latest word, on this
     // runner or another (runner/reviews.ts, byOwner). Never a thread's,

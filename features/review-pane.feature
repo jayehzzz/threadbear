@@ -86,15 +86,49 @@ Feature: A design review beside its thread
     When I press the pen on the review's bar
     Then the agent's marks are showing in the review beside the thread
 
+  # Tabbed comparisons (multiReview): with TB_MOCK_REVIEW_TABS the demo review
+  # asks two questions, "Account" (A and B) and "Fallback" (C, and D for
+  # reference). A row's ⋯ shows on the row on show (or under the pointer).
+  # Mike's pick, 21 Dec: an answer tray along the bottom, a row a
+  # question, a note and its own Send, in place of tabs and chips on the box.
   @review.tabs
-  Scenario: Two questions share a single review draft
+  Scenario: A thumbnail in the answer tray shows that option, and picks nothing
+    When I press "Compare 4 images"
+    And I show "C · Account pools" in the review beside the thread
+    Then the review is beside the thread on option "C"
+    And the answer tray says "Account · Pick one" and "Fallback · Pick one"
+
+  @review.tabs
+  Scenario: The ring on a thumbnail picks it, and the pick stays off the message box
     When I press "Compare 4 images"
     And I tick "B · One picker" in the review beside the thread
-    Then the message box holds the pick "B · Account · One picker"
-    When I press "Go to Fallback"
-    Then the review is beside the thread on option "C"
-    When I tick "C · Account pools" in the review beside the thread
-    Then the message box holds both "B · Account · One picker" and "C · Fallback · Account pools"
-    When I press "Send the answers with your message"
+    Then the answer tray says "Account · One picker" and "Fallback · Pick one"
+    And the message box holds no picks
+
+  @review.tabs
+  Scenario: A row's menu says None of these, or Decide later
+    When I press "Compare 4 images"
+    And I show "C · Account pools" in the review beside the thread
+    And I choose "None of these" for "Fallback" in the answer tray
+    Then the answer tray says "Account · Pick one" and "Fallback · None of these"
+    When I choose "Decide later" for "Fallback" in the answer tray
+    Then the answer tray says "Account · Pick one" and "Fallback · Decide later"
+
+  @review.tabs
+  Scenario: Send waits until every question has an answer
+    When I press "Compare 4 images"
+    Then the answer tray's Send says "Answer 2 more"
+    When I tick "B · One picker" in the review beside the thread
+    Then the answer tray's Send says "Answer 1 more"
+    When I show "C · Account pools" in the review beside the thread
+    And I choose "Decide later" for "Fallback" in the answer tray
+    Then the answer tray's Send says "Send"
+
+  @review.tabs
+  Scenario: Both answers go as one reply from the tray
+    When I press "Compare 4 images"
+    And I tick "B · One picker" in the review beside the thread
+    And I tick "C · Account pools" in the review beside the thread
+    And I press Send in the answer tray
     Then the transcript shows my message "Review: Account picker"
     And the review beside the thread is closed

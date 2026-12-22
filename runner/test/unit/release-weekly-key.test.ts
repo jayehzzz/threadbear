@@ -265,15 +265,19 @@ test("the release key signs instead until forks have the check, when the weekly 
 
 // From 29 Nov to 1 Dec 2026 no release went out: named by Perth's day, the
 // weekly key waited for UTC's to match, and main only settled after that.
-test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async () => {
+test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async (t) => {
   const w = world();
   readyToDelegate(w);
-  // A moment whose local day isn't UTC's, if this machine has one: 23:30
-  // UTC east of Greenwich, 00:30 UTC west, a day or two back.
-  const off = new Date().getTimezoneOffset();
-  if (off === 0) return;
-  const d = new Date(Date.now() - 2 * 24 * 60 * 60_000);
-  const at = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), off < 0 ? 23 : 0, 30);
+  // Exercise the Perth morning even on a check host running in UTC.
+  const originalZone = process.env.TZ;
+  t.after(() => {
+    if (originalZone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalZone;
+  });
+  process.env.TZ = 'Australia/Perth';
+  const morning = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+  const at = morning.setUTCHours(23, 30, 0, 0);
+  assert.notEqual(morning.getDate(), morning.getUTCDate());
   // Committed a couple of hours before, so main has settled by then.
   fs.writeFileSync(path.join(w.mike, 'b.txt'), 'Newer work');
   git(w.mike, 'add', 'b.txt');

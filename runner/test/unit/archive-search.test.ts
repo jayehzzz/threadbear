@@ -63,7 +63,7 @@ function setup(values: string[] = []) {
     dbFile: path.join(home, 'archive-search', 'index.db'),
     threadsDir,
     scrub: (t) => redactSecrets(known.mask(t)).text,
-    mask: (t, b, a) => known.maskBetween(t, b, a),
+    maskSpans: (t, b, a) => known.maskSpans(t, b, a),
   });
   return { home, threadsDir, index, known };
 }

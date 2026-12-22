@@ -655,9 +655,9 @@ test('pictures go to the CLI where their [Picture N] markers are, the rest befor
   state.close!();
 });
 
-// The memory vault's one store (experiments/memoryVault.md): once Claude's
+// The memory vault's one store (docs/protocol/settings.md, "Memory vault"): once Claude's
 // memory folders are reconciled into it, sessions run with Claude Code's own
-// auto-memory off; until then, and with the experiment off, nothing changes.
+// auto-memory off; until then, and on any other runner, nothing changes.
 test("sessions turn Claude Code's auto-memory off only when the memory vault says so", (t) => {
   const inherited = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
   delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;

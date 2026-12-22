@@ -61,7 +61,11 @@ echo "fake 0 0 $f 0% /"
   // A built target is many GiB and these are tiny, so du goes by whether one
   // has a build in it.
   fs.writeFileSync(path.join(bin, 'du'), '#!/bin/bash\nif [ -f "$2/debug/out" ]; then echo "6000000 $2"; else echo "100 $2"; fi\n', { mode: 0o755 });
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home') };
+  // remote.sh prepends Node's directory. Keep the host's df and cargo
+  // ahead of any installed alongside the real Node.
+  const node = path.join(bin, 'node');
+  fs.symlinkSync(process.execPath, node);
+  const env = { ...process.env, THREADBEAR_NODE: node, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home') };
   const left = () => fs.readdirSync(base).filter((n) => /^target(-|$)/.test(n)).sort();
   const trim = (own = 'aaa') => spawnSync('/bin/bash', [TRIM, own], { cwd: base, env, encoding: 'utf8', timeout: STUCK });
   return { root, bin, base, env, left, trim };
@@ -464,13 +468,7 @@ mkdir -p "$dest/desktop/scripts"
 cp -R "$source/desktop/scripts/shared-cargo" "$dest/desktop/scripts/"
 `, { mode: 0o755 });
   // The first run makes this checkout's folders; then its target gets an old-style build in it.
-  // remote.sh puts node's folder first on PATH. Where node sits beside a
-  // real cargo (Homebrew's /opt/homebrew/bin), that cargo came before the
-  // fake one below, so node goes in a folder of its own (teodorboev's fork).
-  const nodeDir = path.join(h.root, 'node-bin');
-  fs.mkdirSync(nodeDir);
-  fs.symlinkSync(process.execPath, path.join(nodeDir, 'node'));
-  const env = { ...h.env, THREADBEAR_NODE: path.join(nodeDir, 'node') };
+  const { env } = h;
   // A host each: the fake ssh runs here, so a run's in-use marker keeps the
   // last run's turn lock open.
   const run = (where: string, ...cmd: string[]) => spawnSync('/bin/bash', [path.join(SCRIPTS, 'remote.sh'), where, '--', ...cmd], { env, encoding: 'utf8', timeout: STUCK });

@@ -16,6 +16,17 @@ const backup = path.join(root, 'last-good.json');
 const report = path.join(root, 'history.md');
 const options = { cwd: runner, encoding: 'utf8', stdio: 'pipe' } as const;
 
+// A busy runner can take a while to answer; one slow reply shouldn't skip the whole check.
+function tb(...args: string[]): string {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return execFileSync(process.execPath, ['bin/tb', ...args], { ...options, timeout: 40_000 });
+    } catch (error) {
+      if (attempt >= 2 || (error as NodeJS.ErrnoException).code !== 'ETIMEDOUT') throw error;
+    }
+  }
+}
+
 function writeAtomic(file: string, text: string) {
   const temp = file + '.' + process.pid;
   fs.writeFileSync(temp, text, { mode: 0o600 });
@@ -25,7 +36,7 @@ function writeAtomic(file: string, text: string) {
 function check() {
   const old = fs.existsSync(stateFile) ? fs.readFileSync(stateFile, 'utf8') : '';
   const catalog: { models: { model: string; effortLevels?: string[] }[] } = JSON.parse(
-    execFileSync(process.execPath, ['bin/tb', 'accounts', 'codex-main', '--json'], { ...options, timeout: 20_000 }));
+    tb('accounts', 'codex-main', '--json'));
   const models = [...new Set(catalog.models.filter(m => !m.effortLevels?.length || m.effortLevels.includes('low')).map(m => m.model))];
   let state: ReturnType<typeof startWatch>;
   try {
@@ -50,7 +61,7 @@ function check() {
     alert = runWatchStep(root, state, job, suite, (round, file) => {
       const cfg = loadConfig(process.env, { readOnly: true });
       const status: { clis: { provider: string; path: string }[] } = JSON.parse(
-        execFileSync(process.execPath, ['bin/tb', 'rpc', 'clis.list', '{}'], { ...options, timeout: 15_000 }));
+        tb('rpc', 'clis.list', '{}'));
       const binary = status.clis.find(c => c.provider === 'codex')?.path;
       if (!binary) throw new Error('No Codex CLI reported by the runner');
       const env = { ...process.env, CODEX_HOME: cfg.codexMainDir, THREADBEAR_CODEX_PATH: binary };

@@ -287,11 +287,12 @@ const FAQ = [
   // docs/guide.md, "Accounts, pools and Usage".
   ["Can I use more than one Claude or Codex account?",
     "Yes, I've got a few myself. <a href=\"/docs/accounts\">Sign each login in to a folder of its own</a> and Threadbear groups them into pools. A new thread starts on the login whose weekly limit resets soonest, so you use up what would otherwise go to waste. When that login gets close to its limit the thread moves to another one with room and carries on from where it was, and if they're all full it waits and carries on by itself once a limit resets."],
-  // The Mac sleeps as its settings say unless the keepAwake experiment is on (runner/src/
-  // keep-awake.ts, off by default). If that goes on for everyone, this answer has to change.
+  // While a thread works the Mac stays awake (runner/src/keep-awake.ts, on unless
+  // runner.json's keepAwake is false, Settings > General > Sleep; docs/guide.md,
+  // "Keeping the Mac awake"). Once it's asleep nothing runs.
   // A new thread from the phone waits for the first Mac unless you pick another (docs/guide.md).
   ["What happens when my Mac's asleep?",
-    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep (Threadbear won't keep it awake unless you turn on <a href=\"/docs/experiments\">that experiment</a>), and anything you send from your phone waits for it to wake up. If you want work to keep going, a second Mac, a Linux server or a Windows PC can be an always-on machine, and you can pick it when you start a thread from your phone."],
+    "You can still read all your threads on your phone and the website, because they're synced to your Convex deployment. The agents run on your Mac though, so they can't do anything while it's asleep, and anything you send from your phone waits for it to wake up. Threadbear does <a href=\"/docs/changing-threadbear#keeping-the-mac-awake\">keep it awake while a thread is working</a>, so a long turn isn't cut off halfway. If you want work to keep going, a second Mac, a Linux server or a Windows PC can be an always-on machine, and you can pick it when you start a thread from your phone."],
   ["Do I need the phone app?",
     "No, the desktop app does everything on its own. The iPhone and Android apps and the browser links are for when you're away from your desk."],
   // runner/src/sync.ts mirrors this; docs/on-your-mac.md has the full list. Full sync starts off

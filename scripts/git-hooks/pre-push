@@ -1,5 +1,5 @@
 #!/bin/sh
-# threadbear-pre-push 2
+# threadbear-pre-push 3
 #
 # Git's pre-push hook for this repo: refuses a push of main to origin made by
 # hand, and says how main moves instead (docs/thread-worktrees.md, "A hand
@@ -9,11 +9,12 @@
 # worktree skips the check and the queue, and puts on GitHub's main what
 # this Mac's main doesn't have.
 #
-# worktree-setup.sh copies this file into the shared .git/hooks, so it runs
-# for the main checkout and every worktree, whoever runs git: an agent of
-# any kind, or a person's shell. The line above is how setup knows its own
-# hook from someone else's, and the number how it knows a newer copy from an
-# older one (raise it with any change here).
+# scripts/git-hooks/install.sh copies main's committed copy of this file
+# into the shared .git/hooks (from worktree-setup.sh, and after main moves),
+# so it runs for the main checkout and every worktree, whoever runs git: an
+# agent of any kind, or a person's shell. The line above is how it knows its
+# own hook from someone else's. The number is only for older copies of
+# install.sh, which read it; there's no need to raise it.
 #
 # `tb land` and the runner's own pushes never run it: their git runs no
 # hooks at all (runner/src/safe-git.ts pins core.hooksPath). Plain git that

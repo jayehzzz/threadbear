@@ -1,5 +1,5 @@
 // HTTP routes. /mcp takes per-agent bearer tokens; /health is open. Who
-// may use the admin, approval and OAuth callback pages depends on the mode:
+// may use the admin and OAuth callback pages depends on the mode:
 //   tailscale  requests that came through `tailscale serve`, which adds
 //              Tailscale-User-Login, from a login in adminLogins. They
 //              come from loopback with publicUrl's Host, so a DNS-rebinding
@@ -22,9 +22,8 @@ import type { McpHttpHandler } from "@modelcontextprotocol/server";
 import { Hono, type Context } from "hono";
 import { getCookie, setCookie } from "hono/cookie";
 
-import { SETUP_SCRIPT_HASH, adminPage, approvalGroupPage, approvalPage, callsPage, connectPage, messagePage } from "./admin.ts";
+import { SETUP_SCRIPT_HASH, adminPage, callsPage, connectPage, messagePage } from "./admin.ts";
 import { upstreamsFor } from "./access.ts";
-import { type Approvals, MAX_GROUP_SIZE } from "./approvals.ts";
 import type { Config } from "./config.ts";
 import type { Csrf } from "./csrf.ts";
 import type { Store } from "./db.ts";
@@ -32,7 +31,7 @@ import type { Gateway } from "./gateway.ts";
 import { type Logger, errorMessage, silentLogger } from "./log.ts";
 import { callerAuthInfo } from "./mcp.ts";
 import { readSecretFile, writeSecretFile } from "./secretFiles.ts";
-import { MAX_ATTACHMENT_BYTES, UploadError, readUpload, saveUpload } from "./uploads.ts";
+import { MAX_ATTACHMENT_BYTES, UploadError, saveUpload } from "./uploads.ts";
 import type { Mode } from "./settings.ts";
 import { type SetupSummary, setupSteps } from "./setup.ts";
 import { checkUrl } from "./ssrf.ts";
@@ -54,7 +53,6 @@ const MAX_FLASHES = 100;
 export type AppDeps = {
   config: Config;
   store: Store;
-  approvals: Approvals;
   manager: UpstreamManager;
   gateway: Gateway;
   mcp: McpHttpHandler;
@@ -63,7 +61,7 @@ export type AppDeps = {
   csrf: Csrf;
   publicUrl: string;
   mode: Mode;
-  // Tailscale mode: logins that may use the admin and approval pages.
+  // Tailscale mode: logins that may use the admin pages.
   // Anyone else on the tailnet (a shared node, another user) gets a 403.
   adminLogins: readonly string[];
   // Local mode: the port the pages answer on, and the sign-in cookie.
@@ -133,7 +131,7 @@ export class AdminSessions {
 
 /** Where /admin/login may send the browser: only our own admin pages. */
 function safeNext(next: string | undefined): string {
-  if (!next || !/^\/(?:admin|approvals)(?:[/?]|$)/.test(next) || next.includes("\\")) return "/admin";
+  if (!next || !/^\/admin(?:[/?]|$)/.test(next) || next.includes("\\")) return "/admin";
   return next;
 }
 
@@ -176,8 +174,7 @@ function contentSecurityPolicy(allowLoopback = false): string {
   // The one script is the setup checklist's poll, allowed by its hash, and
   // it only fetches from this origin.
   return (
-    // img-src data: is for the attachments on an email's approval page.
-    `default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src '${SETUP_SCRIPT_HASH}'; connect-src 'self'; ` +
+    `default-src 'none'; style-src 'unsafe-inline'; script-src '${SETUP_SCRIPT_HASH}'; connect-src 'self'; ` +
     `form-action ${formAction.join(" ")}; frame-ancestors 'none'`
   );
 }
@@ -387,7 +384,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
       const path = c.req.method === "GET" ? c.req.path : "/admin";
       // Any link can choose the path, and this is a command to paste into
       // a shell, so only a plain one goes in it.
-      const command = /^\/(?:admin|approvals)(?:\/[A-Za-z0-9_.:-]+)*$/.test(path) ? `connectors open ${path}` : "connectors open";
+      const command = /^\/admin(?:\/[A-Za-z0-9_.:-]+)*$/.test(path) ? `connectors open ${path}` : "connectors open";
       return htmlResponse(
         c,
         messagePage(
@@ -406,7 +403,6 @@ export function createApp(deps: AppDeps): Hono<Env> {
   const adminOnly = deps.mode === "local" ? localOnly : tailnetOnly;
   app.use("/admin", adminOnly);
   app.use("/admin/*", adminOnly);
-  app.use("/approvals/*", adminOnly);
   app.use("/oauth/*", adminOnly);
 
   if (deps.mode === "local") {
@@ -504,8 +500,6 @@ export function createApp(deps: AppDeps): Hono<Env> {
           upstreams: upstreamsFor(agent, deps.config.upstreams).map((upstream) => upstream.id),
           lastCall: lastCalls.get(agent.id),
         })),
-        pending: deps.approvals.pending(),
-        agentTitles: new Map(deps.config.agents.map((agent) => [agent.id, agent.title])),
         flash,
         csrf: csrfFor(c),
       }),
@@ -521,7 +515,6 @@ export function createApp(deps: AppDeps): Hono<Env> {
   });
 
   app.get("/admin/calls", (c) => {
-    const sends = c.req.query("view") === "sends";
     const filter = {
       agent: c.req.query("agent") || undefined,
       upstream: c.req.query("upstream") || undefined,
@@ -530,8 +523,7 @@ export function createApp(deps: AppDeps): Hono<Env> {
     return htmlResponse(
       c,
       callsPage({
-        calls: deps.store.calls({ ...filter, sendsOnly: sends, limit: 200 }),
-        sends,
+        calls: deps.store.calls({ ...filter, limit: 200 }),
         filter,
         options: {
           agents: deps.store.distinctCallValues("agent"),
@@ -624,88 +616,10 @@ export function createApp(deps: AppDeps): Hono<Env> {
     }
   });
 
-  // Several calls approved with one press. The form names the calls its page
-  // showed and its CSRF token covers that exact list, so a call that came in
-  // after the page loaded can't be swept up: it stays waiting, on the admin
-  // page this lands on. decide() still refuses any that were decided or
-  // expired in the meantime.
-  app.post("/approvals/batch", async (c) => {
-    const form = await c.req.parseBody();
-    const list = typeof form.ids === "string" ? form.ids : "";
-    const fields = await checkCsrf(c, `approvals:${list}`);
-    if (!fields || !list) return c.text("Bad or missing CSRF token\n", 403);
-    const action = fields.action;
-    if (action !== "approve" && action !== "deny") return c.text("Choose approve or deny\n", 400);
-    const ids = list.split(",");
-    const decided = ids.filter(
-      (id) => deps.approvals.decide(id, action === "approve" ? "approved" : "declined", fields.note).ok,
-    ).length;
-    const skipped = ids.length - decided;
-    const text =
-      (action === "approve"
-        ? `Approved ${decided} ${decided === 1 ? "call" : "calls"}. The agent runs each one when it next checks.`
-        : `Declined ${decided} ${decided === 1 ? "call" : "calls"}.`) +
-      (skipped ? ` ${skipped} had already been answered or had expired, so ${skipped === 1 ? "it" : "they"} didn't change.` : "");
-    return c.redirect(`/admin?flash=${flashes.put(text, false, now())}`, 303);
-  });
-
-  // So a held email's approval page can show the attached screenshots.
-  const uploads = (id: string) => (deps.uploadsDir ? readUpload(deps.uploadsDir, id, now()) : undefined);
-
-  app.get("/approvals/:id", (c) => {
-    const record = deps.approvals.get(c.req.param("id"));
-    if (!record) return htmlResponse(c, messagePage("Not found", "There's no approval with that id."), 404);
-    const agentTitle = deps.gateway.agent(record.agent)?.title ?? record.agent;
-    const upstreamTitle = deps.manager.get(record.upstream)?.config.title ?? record.upstream;
-    const waiting = record.status === "pending" ? deps.approvals.waitingWith(record) : [record];
-    if (waiting.length > 1 && waiting.length <= MAX_GROUP_SIZE) {
-      return htmlResponse(
-        c,
-        approvalGroupPage({
-          records: waiting,
-          agentTitle,
-          upstreamTitle,
-          csrf: csrfFor(c),
-          batchCsrf: csrfFor(c)(`approvals:${waiting.map((call) => call.id).join(",")}`),
-          uploads,
-        }),
-      );
-    }
-    return htmlResponse(
-      c,
-      approvalPage({
-        record,
-        agentTitle,
-        upstreamTitle,
-        csrf: csrfFor(c)(`approval:${record.id}`),
-        now: now(),
-        tooManyToGroup: waiting.length > 1 ? waiting.length : undefined,
-        uploads,
-      }),
-    );
-  });
-
-  app.post("/approvals/:id", async (c) => {
-    const id = c.req.param("id");
-    const fields = await checkCsrf(c, `approval:${id}`);
-    if (!fields) return c.text("Bad or missing CSRF token\n", 403);
-    const action = fields.action;
-    if (action !== "approve" && action !== "deny") return c.text("Choose approve or deny\n", 400);
-    const before = deps.approvals.get(id);
-    const others = before?.status === "pending" ? deps.approvals.waitingWith(before).filter((call) => call.id !== id) : [];
-    const result = deps.approvals.decide(id, action === "approve" ? "approved" : "declined", fields.note);
-    if (!result.ok && result.reason === "not_found") {
-      return htmlResponse(c, messagePage("Not found", "There's no approval with that id."), 404);
-    }
-    // On to the next one like it, so answering one doesn't lose the rest.
-    const next = result.ok ? (others[0]?.id ?? id) : id;
-    return c.redirect(`/approvals/${encodeURIComponent(next)}`, 303);
-  });
-
   app.notFound((c) => c.text("Not found\n", 404));
   app.onError((error, c) => {
     log.error(`${c.req.method} ${c.req.path}: ${errorMessage(error)}`);
-    // The route pattern, not the path, so approval ids and the like stay out.
+    // The route pattern, not the path, so ids and the like stay out.
     return c.text("Something went wrong\n", 500);
   });
 

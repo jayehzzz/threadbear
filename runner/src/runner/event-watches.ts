@@ -3,7 +3,7 @@
 // Poll callbacks must still own the exact revision before they can wake it.
 import { randomUUID } from 'node:crypto';
 import { LEAST } from '../access.ts';
-import { watchRequest, editWatchSources, type EventWatch, type WatchSource } from '../event-watch.ts';
+import { watchRequest, editWatchSources, isPersonSource, type EventWatch, type WatchSource } from '../event-watch.ts';
 import { experimentOn } from '../experiments.ts';
 import { mailWatchStatus, type Email } from '../mail-watch.ts';
 import type { Runner, ThreadState } from '../runner.ts';
@@ -24,10 +24,15 @@ export function listWatchWaits(rec: ThreadRecord): Wait[] {
   }] : []);
 }
 
+// A chat source matches any message in its chat: the email watcher's
+// command hands on only other people's messages in one-to-one chats, and
+// marks them with `source`, so an email can never stand in for one.
 function matchesEmail(watch: EventWatch, mail: Email): boolean {
-  if (!mail.from || !mail.threadId) return false;
-  const sender = (mail.from.match(/^[^<>]*<([^<>]+)>\s*$/)?.[1] ?? mail.from).trim().toLowerCase();
+  if (!mail.threadId) return false;
   if (mail.date && Date.parse(mail.date) < Date.parse(watch.since)) return false;
+  if (mail.source) return watch.sources.some(s => s.kind === 'chat' && s.chatId === mail.threadId);
+  if (!mail.from) return false;
+  const sender = (mail.from.match(/^[^<>]*<([^<>]+)>\s*$/)?.[1] ?? mail.from).trim().toLowerCase();
   return watch.sources.some(s => s.kind === 'email' && s.mailThreadId === mail.threadId &&
     (!s.account || s.account === mail.account) && s.from.toLowerCase() === sender);
 }
@@ -69,14 +74,14 @@ export const eventWatchesPart = {
         if (!target || target.archived || target.id === id || !this.threads.has(target.id)) throw new Error('Choose another open thread on this runner.');
         return { ...s, label: target.title, threadId: target.id, seq: target.lastSeq };
       }
-      if (s.kind === 'email') {
-        if (!mailWatchStatus(this.cfg.home).on || this.models?.isPrivateFolder?.(st.rec.cwd)) throw new Error('Email watches require an enabled email watcher and a non-private folder.');
-        if (s.url && !/^https:\/\/mail\.google\.com\//.test(s.url)) throw new Error('Use a Gmail conversation link or omit the link.');
+      if (s.kind === 'email' || s.kind === 'chat') {
+        if (!mailWatchStatus(this.cfg.home).on || this.models?.isPrivateFolder?.(st.rec.cwd)) throw new Error('Email and chat watches require an enabled email watcher and a non-private folder.');
+        if (s.kind === 'email' && s.url && !/^https:\/\/mail\.google\.com\//.test(s.url)) throw new Error('Use a Gmail conversation link or omit the link.');
       } else if (s.kind === 'github') return { ...s, url: runLink(s) };
       else if (!isWatchSourceValid(s)) throw new Error('Use a Slack thread permalink or DM conversation link and member ID.');
       return s;
     });
-    if (sources.some(s => s.kind === 'email' || s.kind === 'slack') && !req.person) throw new Error('Give the name of the sender.');
+    if (sources.some(isPersonSource) && !req.person) throw new Error('Give the name of the sender.');
     const by = this.authorityNow(id);
     delete turn.watchMail;
     turn.stagedWatch = { id: randomUUID(), phase: 'watching', title: req.title, until, since: this.isoNow(), sources,
@@ -125,10 +130,10 @@ export const eventWatchesPart = {
       if (turn?.stagedWatch && !turn.watchMail && matchesEmail(turn.stagedWatch, mail) && !this.models?.isPrivateFolder?.(cwd)) {
         // A check can finish while the agent is writing its last sentence.
         // Retain the match on the turn only, until it actually hibernates.
-        turn.watchMail = { revision: turn.stagedWatch.id, text };
+        turn.watchMail = { revision: turn.stagedWatch.id, text, ...(mail.source ? { source: mail.source } : {}) };
       }
       if (!w || !isCurrent(this, st, w) || !matchesEmail(w, mail) || this.models?.isPrivateFolder?.(cwd) || !this.eventWatchesEnabled()) continue;
-      if (this.wakeForMail(id, text, 'Email')) matches.push({ id, title });
+      if (this.wakeForMail(id, text, 'Email', mail.source)) matches.push({ id, title });
     }
     return matches;
   },

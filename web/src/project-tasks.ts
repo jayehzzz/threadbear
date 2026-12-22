@@ -176,6 +176,87 @@ export function followUpTitle(text: string): string {
   return words.slice(0, TASK_TITLE_MAX);
 }
 
+// Why each follow-up is suggested (a thread's nextNotes, API 163), one per
+// row of `next`, the muted line under it: a row past the end, or with
+// anything but a string, has "" and no line; notes past the rows are dropped.
+export function followUpNotes(count: number, notes: readonly unknown[] | undefined): string[] {
+  return Array.from({ length: count }, (_, i) => {
+    const n = notes?.[i];
+    return typeof n === 'string' ? n.trim() : '';
+  });
+}
+
+// Start it in a new thread on a Done card's follow-up (phone:carryOn, API
+// 166): a backend before it has no such mutation, so the item shows only
+// from 166.
+const CARRY_ON_API_VERSION = 166;
+export const canCarryOn = (apiVersion: number | undefined) => apiVersion !== undefined && apiVersion >= CARRY_ON_API_VERSION;
+
+// A thread's runner may start one from it: not one thread's box on a
+// virtual runner (phone:carryOn refuses those). Reads runner rows' `box`,
+// which Convex doesn't send yet (absent is not a box); nothing until the
+// runners have loaded.
+export function mayCarryOnFrom(runners: readonly { runnerId: string; box?: boolean }[] | undefined, runnerId: string | undefined): boolean {
+  return !!runners && !!runnerId && !runners.some((r) => r.runnerId === runnerId && r.box === true);
+}
+
+// A Done card's ticked or asked-about rows, for the card (its seq) they
+// were made on.
+export type RowMarks = { seq?: number; set: Set<number> };
+// What starting a row in a new thread took off it, to give back if the
+// start fails.
+export type TakenRow = { card?: number; index: number; ticked: boolean; explained: boolean };
+
+// A row being started in a new thread comes off the ticks and asks as it's
+// sent, so the next message can't hand the same work to this agent while
+// the start is on its way (or no longer watched). Only marks on this card
+// count; the rest stay as they are.
+export function takeRow(ticked: RowMarks, explained: RowMarks, card: number | undefined, index: number): { ticked: RowMarks; explained: RowMarks; taken: TakenRow } {
+  const off = (m: RowMarks) => {
+    if (m.seq !== card || !m.set.has(index)) return { marks: m, had: false };
+    const set = new Set(m.set);
+    set.delete(index);
+    return { marks: { ...m, set }, had: true };
+  };
+  const t = off(ticked);
+  const e = off(explained);
+  return { ticked: t.marks, explained: e.marks, taken: { card, index, ticked: t.had, explained: e.had } };
+}
+
+// A failed start gives a mark back (`had`), only while its card is still
+// the current one and only on its row. On a pick-one card a tick goes back
+// only when nothing else has been picked since.
+export function giveBackRow(marks: RowMarks, had: boolean, taken: TakenRow, current: number | undefined, pickOne: boolean): RowMarks {
+  if (!had || current !== taken.card) return marks;
+  if (marks.seq !== taken.card) return { seq: taken.card, set: new Set([taken.index]) };
+  if (marks.set.has(taken.index) || (pickOne && marks.set.size)) return marks;
+  return { ...marks, set: new Set([...marks.set, taken.index]) };
+}
+
+// The message a Done card sends, as the Mac's (desktop/core composer.rs
+// follow_up_message): the ticked rows (one on its own, several as a list),
+// then the ones to explain as a question (one quoted, several as a list),
+// then anything else typed, each part a blank line apart.
+export function followUpMessage(follow: readonly string[], explain: readonly string[], extra: string): string {
+  const parts: string[] = [];
+  if (follow.length) parts.push(follow.length === 1 ? follow[0]! : follow.map((f) => `- ${f}`).join('\n'));
+  if (explain.length === 1) parts.push(`What do you mean by "${explain[0]}"? Please explain.`);
+  else if (explain.length) parts.push(`What do you mean by these? Please explain.\n${explain.map((f) => `- ${f}`).join('\n')}`);
+  const more = extra.trim();
+  if (more) parts.push(more);
+  return parts.join('\n\n');
+}
+
+// Save as task's details for a follow-up, as link words: why it was
+// suggested when the title holds the whole row, the whole row then why when
+// the title had to be cut, and the whole row when there's no why.
+export function followUpDetails(text: string, why = ''): string {
+  const row = linkWords(text).trim();
+  const reason = linkWords(why).trim();
+  if (!reason) return row;
+  return followUpTitle(text) === cleanTitle(row) ? reason : `${row}\n\n${reason}`;
+}
+
 // A task on its way: shown at once as a row with no number, until the live
 // list has the one the server made (`id`, once it answers).
 export type Adding = { key: string; title: string; id?: string };

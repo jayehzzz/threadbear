@@ -14,6 +14,44 @@ Feature: Reading a thread
     And my message "Uploads start again from zero" comes before the reply "Uploads now pick up"
 
   @transcript.workedfor
+  Scenario: An agent changing a login stays visible outside the folded work
+    Given an agent changed the login in "Fix the calendar sync"
+    When I open the thread "Fix the calendar sync"
+    Then the note starting "Login changed" shows the pill "Login changed by an agent"
+    When I open the note starting "Login changed"
+    Then the note starting "Login changed" is open and lists "Who"
+    And the note starting "Login changed" is open and lists "When"
+
+  @transcript.note
+  Scenario: A usage limit's switch is one amber note, never the provider's words
+    Given the pool moved "Draft the newsletter" on when its Claude ran out
+    When I open the thread "Draft the newsletter"
+    Then the note starting "Out of Claude" shows the pill "Out of Claude now on Gemini Neon"
+    And the note starting "Out of Claude" is a warning
+    And the transcript doesn't show "Third-party quota"
+    When I open the note starting "Out of Claude"
+    Then the note starting "Out of Claude" is open and lists "From"
+    And the note starting "Out of Claude" is open and lists "Claude back"
+    When I click the note's Move to…
+    And I click "Opus 5.5" in the model picker
+    Then the thread is now on "Opus 5.5"
+
+  @transcript.note
+  Scenario: A pinned thread stopped at its quota gets the same amber note, with Move to…
+    Given "Draft the podcast notes" stopped at its Claude quota, not carrying on by itself
+    When I open the thread "Draft the podcast notes"
+    Then the note starting "Out of Claude" shows the pill "Out of Claude back Thu 2:36 pm"
+    And the note starting "Out of Claude" is a warning
+    And the transcript shows no error
+    And the transcript doesn't show "Third-party quota"
+    When I open the note starting "Out of Claude"
+    Then the note starting "Out of Claude" is open and lists "Model"
+    And the note starting "Out of Claude" is open and lists "Claude back"
+    When I click the note's Move to…
+    And I click "Opus 5.5" in the model picker
+    Then the thread is now on "Opus 5.5"
+
+  @transcript.workedfor
   Scenario: What the agent did is folded into one line
     When I open the thread "Make uploads resume after a crash"
     Then the agent's work is folded into a line saying "Worked for 2m 14s"

@@ -366,4 +366,15 @@ struct TaskPageTests {
         #expect(badge.count == counts[.pressing])
         #expect(badge.tone == "red")
     }
+
+    /// docs/protocol/task-workspace.md, "The Tasks badge": the views' pills (API 164).
+    @Test func theViewsBadgesDecodeAndStackRedAmberBlue() throws {
+        let json = #"[{"runnerId":"m","name":"Mac","lastSeenAt":"2026-12-21T00:00:00.000Z","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"},"taskBadges":[{"color":"blue","count":5,"view":"Needs you","new":1},{"color":"green","count":1,"view":"G"},{"color":"red","count":2,"view":"Overdue"},{"color":"amber","count":0,"view":"None"}]},{"runnerId":"o","name":"Old","lastSeenAt":"2026-12-21T00:00:00.000Z","taskBadge":{"count":1,"tone":"amber"}}]"#
+        let runners = try JSONDecoder().decode([PhoneRunner].self, from: Data(json.utf8))
+        let pills = PhoneTaskBadgeCount.pills(try #require(runners[0].taskBadges))
+        #expect(pills.map(\.color) == ["red", "blue"])
+        #expect(PhoneTaskBadgeCount.spoken(pills) == "2 in Overdue, 5 in Needs you")
+        #expect(runners[1].taskBadges == nil)
+        #expect(PhoneTaskBadgeCount.pills([]).isEmpty)
+    }
 }

@@ -76,7 +76,7 @@ pub struct NoteView {
     pub headline: String,
     /// The quieter words after it: "until 11:37 am", "now claude-3".
     pub detail: Option<String>,
-    /// The note's whole sentence, for the box.
+    /// The explanation for the box. For a switch, the facts already say who changed what.
     pub full: String,
     /// What the sentence names, label over value in the box.
     pub facts: Vec<NoteFact>,
@@ -550,9 +550,130 @@ fn inbox(t: &str) -> Option<NoteView> {
     None
 }
 
+// Read only the first line. The next can explain a handoff or a fallback.
+fn switch_note(t: &str) -> Option<NoteView> {
+    let (head, rest) = first_line(t).split_once(" by ")?;
+    let kind = match head {
+        "Login changed" => NoteKind::Login,
+        "Model changed" => NoteKind::Model,
+        _ => return None,
+    };
+    let (source, rest) = rest.split_once(" on ")?;
+    let (when, change) = rest.split_once(": ")?;
+    let (from, to) = change.split_once(" → ")?;
+    let who = match source {
+        "the pool" => "Pool".to_owned(),
+        "this thread’s agent" => "This thread’s agent".to_owned(),
+        "an agent" => "Agent".to_owned(),
+        _ => format!(
+            "Agent in thread {}",
+            source.strip_prefix("an agent in thread ")?
+        ),
+    };
+    let detail = if source == "the pool" {
+        "by the pool"
+    } else {
+        "by an agent"
+    };
+    let explanation = t.split_once('\n').map_or("", |(_, extra)| extra.trim());
+    Some(with_facts(
+        view(
+            kind,
+            NoteTone::Info,
+            head,
+            Some(detail.to_owned()),
+            explanation,
+        ),
+        vec![
+            fact("From", from),
+            fact("To", to),
+            fact("Who", &who),
+            fact("When", when),
+        ],
+    ))
+}
+
+/// A usage limit's switch (runner place-notes.ts `outOfNote`), the one amber
+/// pill Mike picked on 21 Dec 2026 (notes-mockups/quota-switch/A-one-pill):
+/// "Out of Claude: now on Gemini Neon.", the sentence for the box, "Model: A
+/// → B." (or "Login: …") and "Claude back: <when>.", a line each. A model
+/// change keeps the cpu, a login's the key, both amber. A pinned thread
+/// that stopped (`stoppedOutOfNote`) says "Out of Claude: back Thu 2:36
+/// pm." and names only where it is ("Model: Claude Opus 5.5.").
+fn out_of(t: &str) -> Option<NoteView> {
+    let mut lines = t.split('\n').map(str::trim).filter(|l| !l.is_empty());
+    let head = lines.next()?;
+    let (what, detail) = head.trim_end_matches('.').split_once(": ")?;
+    let mut login = false;
+    let mut changed = false;
+    let mut facts = vec![];
+    let mut said: Vec<&str> = vec![];
+    for line in lines {
+        let change = line
+            .strip_prefix("Model: ")
+            .map(|rest| (false, "Model", rest))
+            .or_else(|| {
+                line.strip_prefix("Login: ")
+                    .map(|rest| (true, "Login", rest))
+            });
+        if let Some((is_login, label, rest)) = change {
+            changed = true;
+            login = is_login;
+            // A switch's "A → B"; a pinned thread's stop names only where it is.
+            if let Some((from, to)) = rest.split_once(" → ") {
+                facts.push(fact("From", from));
+                facts.push(fact("To", to));
+            } else {
+                facts.push(fact(label, rest));
+            }
+        } else if let Some((label, when)) = line
+            .split_once(" back: ")
+            .filter(|(label, _)| label.chars().count() <= HEADLINE_CHARS)
+        {
+            facts.push(fact(&format!("{label} back"), when));
+        } else {
+            said.push(line);
+        }
+    }
+    // Only the runner's: it always names the model or login ("Out of disk
+    // space: ..." from anything else isn't a usage limit).
+    if !changed {
+        return None;
+    }
+    let kind = if login {
+        NoteKind::Login
+    } else {
+        NoteKind::Model
+    };
+    Some(with_facts(
+        view(
+            kind,
+            NoteTone::Warning,
+            what,
+            Some(detail.to_owned()),
+            &said.join("\n"),
+        ),
+        facts,
+    ))
+}
+
+/// The amber pill a usage limit's switch leaves (`out_of`), whose box offers
+/// the model picker to move the thread again.
+pub fn is_out_of_note(view: &NoteView) -> bool {
+    view.tone == NoteTone::Warning
+        && matches!(view.kind, NoteKind::Model | NoteKind::Login)
+        && view.headline.starts_with("Out of ")
+}
+
 fn login(t: &str) -> Option<NoteView> {
     use NoteKind::Login;
     use NoteTone::*;
+    if t.starts_with("Out of ") {
+        return out_of(t);
+    }
+    if t.starts_with("Login changed by ") || t.starts_with("Model changed by ") {
+        return switch_note(t);
+    }
     // "Moved to <login>: <old> hit its 5-hour limit, back at 6:10 pm."
     // (pools.ts `moveLogin`). Not a folder move ("Moved to <path>. The
     // session carries on there.") or the default folder's.
@@ -564,6 +685,9 @@ fn login(t: &str) -> Option<NoteView> {
         if to.contains('/') || t.contains("The session carries on there") {
             return None;
         }
+        let (why, switched) = why
+            .split_once(" Switched by the pool on ")
+            .map_or((why, None), |(reason, when)| (reason, Some(when)));
         let (from, reason) = match why.find(" hit ") {
             Some(at) => (&why[..at], &why[at + 1..]),
             None => ("", why),
@@ -584,6 +708,10 @@ fn login(t: &str) -> Option<NoteView> {
                 &format!("{} back", if from.is_empty() { "Old login" } else { from }),
                 back,
             ));
+        }
+        if let Some(when) = switched {
+            facts.push(fact("Who", "Pool"));
+            facts.push(fact("When", when));
         }
         return Some(with_facts(v, facts));
     }

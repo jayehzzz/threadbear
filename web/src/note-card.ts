@@ -10,7 +10,7 @@
 // sentence in the box. Tests: node --test web/src/note-card.test.ts
 import { gapParts, type TurnGap } from './turns.ts';
 
-const NOTE_KINDS = ['hibernate', 'wake', 'later', 'archive', 'inbox', 'schedule', 'login', 'folder', 'outside', 'lifted', 'saved', 'other'] as const;
+const NOTE_KINDS = ['hibernate', 'wake', 'later', 'archive', 'inbox', 'schedule', 'login', 'folder', 'outside', 'lifted', 'saved', 'model', 'other'] as const;
 // 'message' is a schedule's message to the thread (scheduleView), drawn here
 // from the message itself: no note row carries it, so a card that says it
 // draws as "other" like any kind this page doesn't know.
@@ -19,7 +19,9 @@ type NoteFact = { label: string; value: string };
 
 // As the backend sends it on a note row. A kind this page doesn't know yet
 // draws as "other".
-export type NoteCard = { kind: (typeof NOTE_KINDS)[number]; warning?: boolean; headline: string; detail?: string; facts?: NoteFact[] };
+// `full` (API 165): what the box says when it isn't the whole note, maybe
+// nothing (a usage limit's "Out of …" note's sentence alone).
+export type NoteCard = { kind: (typeof NOTE_KINDS)[number]; warning?: boolean; headline: string; detail?: string; facts?: NoteFact[]; full?: string };
 
 export type NoteView = {
   kind: NoteKind;
@@ -54,7 +56,7 @@ export function noteView(text: string, card?: NoteCard): NoteView {
     const kind = known === 'outside' && headline === 'Hold lifted' ? 'lifted' : known;
     const detail = card.detail?.trim() ? clip(card.detail, DETAIL_CHARS) : undefined;
     const facts = (card.facts ?? []).map((f) => ({ label: f.label.trim(), value: f.value.trim() })).filter((f) => f.label && f.value);
-    return finish({ kind, warning: !!card.warning || warns, headline, detail, full, facts });
+    return finish({ kind, warning: !!card.warning || warns, headline, detail, full: typeof card.full === 'string' ? card.full.trim() : full, facts });
   }
   const plain = line.replace(/\.+$/, '').trim();
   const colon = line.indexOf(': ');
@@ -73,6 +75,12 @@ function finish(v: Omit<NoteView, 'opens'>): NoteView {
   const pill = v.detail ? `${v.headline} ${v.detail}` : v.headline;
   const sentence = v.full.replace(/\.+$/, '').trim();
   return { ...v, opens: v.facts.length > 0 || sentence !== pill };
+}
+
+// The amber note a usage limit's switch leaves ("Out of Claude · now on
+// Gemini Neon"): the Mac's is_out_of_note.
+export function isOutOfNote(view: Pick<NoteView, 'kind' | 'warning' | 'headline'>): boolean {
+  return view.warning && (view.kind === 'model' || view.kind === 'login') && view.headline.startsWith('Out of ');
 }
 
 // A button in a note's opened box, bottom right, as the Mac's note_buttons
@@ -112,7 +120,9 @@ export function lastSleepNoteSeq(rows: readonly { seq: number; role: string; tex
 // woke it or put it to sleep again; Show schedules on a schedule's note or
 // message;
 // Should've shown me on Quiet inbox's archive note while it's still
-// archived; Open Usage on a login's note. Only a box that opens has any.
+// archived; Open Usage on a login's note and a usage limit's. Only a box
+// that opens has any. The Mac's Move to… on a usage limit's note opens its
+// model picker, which this page hasn't got for a thread, so it's left out.
 export function noteButtons(view: NoteView, seq: number, now: NoteThreadNow): NoteButton[] {
   if (!view.opens) return [];
   const out: NoteButton[] = [];
@@ -124,7 +134,7 @@ export function noteButtons(view: NoteView, seq: number, now: NoteThreadNow): No
   if (view.kind === 'archive' && view.headline.includes('Quiet inbox') && now.archived && now.canSayShouldHaveShown) {
     out.push({ id: 'shouldHaveShown', label: "Should've shown me", tip: 'Bring it back, and teach Quiet inbox to show threads like this', sends: true });
   }
-  if (view.kind === 'login') out.push({ id: 'usage', label: 'Open Usage', tip: 'See how much room each login has left' });
+  if (view.kind === 'login' || isOutOfNote(view)) out.push({ id: 'usage', label: 'Open Usage', tip: 'See how much room each login has left' });
   return out;
 }
 

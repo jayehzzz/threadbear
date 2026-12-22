@@ -1,5 +1,5 @@
 // Data model and diff helpers for the Memory Vault browser panel
-// (`memoryVault` experiment, desktop/gpui/src/memory_vault.rs).
+// (desktop/gpui/src/memory_vault.rs).
 use crate::inbox::parse_ms;
 use serde_json::Value;
 
@@ -131,6 +131,8 @@ impl DreamerStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryVaultStatus {
+    /// Always true from a runner since 21 Dec 2026, when the vault became
+    /// standard; an older one sends false with its `memoryVault` experiment off.
     pub enabled: bool,
     pub files: Vec<VaultFile>,
     pub proposals: Vec<VaultProposal>,

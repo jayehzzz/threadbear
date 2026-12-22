@@ -31,6 +31,69 @@ export function shortWhen(t: number, timeZone: string): string {
   return `${day}, ${time}`;
 }
 
+// Keep the reason and the pool's timestamp together, including on a
+// scheduled thread that had to use a different login from the start.
+export function poolLoginNote(to: string, why: string, now: number): string {
+  const when = shortWhen(now, Intl.DateTimeFormat().resolvedOptions().timeZone);
+  return `Moved to ${to}: ${why} Switched by the pool on ${when}.`;
+}
+
+// The one amber note a usage limit's switch leaves, where the turn that ran
+// out stopped (Mike picked design A on 21 Dec 2026:
+// ~/dev/me/misc/notes-mockups/quota-switch/A-one-pill.html). Before, Google's
+// own "Third-party quota reached" was the reply and a grey "Model changed"
+// pill said only "claude-opus-5-5 is unavailable on Gemini". Its lines:
+//
+//   Out of Claude: now on Gemini Neon.
+//   Your Google login ran out of its Claude allowance (…). The pool carried on with Gemini Neon on the same login.
+//   Model: Claude Opus 5.5 → Gemini Neon.
+//   Claude back: Thu 24 Dec, 2:36 pm.
+//
+// "Login:" in place of "Model:" when the pool moved login. Every app reads
+// them back by these words (note-card.ts outOf, note_view.rs out_of): the
+// first line is the pill, the second the box's sentence, the rest its facts.
+export type OutOfNote = {
+  // What ran out: "Claude", "Fable", or "room" for a whole login.
+  what: string;
+  // What the thread is on now: the model on the same login, else the login.
+  now: string;
+  // Why, then what the pool did, in a sentence or two.
+  said: string;
+  change: { login: boolean; from: string; to: string };
+  back?: { label: string; at: number };
+};
+
+export function outOfNote(n: OutOfNote, timeZone: string): string {
+  const lines = [
+    `Out of ${n.what}: now on ${n.now}.`,
+    n.said,
+    `${n.change.login ? 'Login' : 'Model'}: ${n.change.from} → ${n.change.to}.`,
+  ];
+  if (n.back) lines.push(`${n.back.label} back: ${shortWhen(n.back.at, timeZone)}.`);
+  return lines.join('\n');
+}
+
+// A pinned thread that ran out and won't carry on by itself: no move, so
+// the pill says when it's back ("Out of Claude: back Thu 2:36 pm.") and the
+// facts name only where it is ("Model: Claude Opus 5.5.").
+export type StoppedOutOfNote = {
+  what: string;
+  said: string;
+  on: { login: boolean; name: string };
+  // `short`: the pill's time ("Thu 2:36 pm", usage.ts resetTime).
+  back?: { label: string; at: number; short: string };
+};
+
+export function stoppedOutOfNote(n: StoppedOutOfNote, timeZone: string): string {
+  const lines = [
+    `Out of ${n.what}: ${n.back ? `back ${n.back.short}` : 'stopped'}.`,
+    n.said,
+    `${n.on.login ? 'Login' : 'Model'}: ${n.on.name}.`,
+  ];
+  if (n.back) lines.push(`${n.back.label} back: ${shortWhen(n.back.at, timeZone)}.`);
+  return lines.join('\n');
+}
+
 type Who = 'mike' | 'agent' | 'threadbear';
 
 function byWho(who: Who): string {

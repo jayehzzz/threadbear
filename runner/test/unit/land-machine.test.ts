@@ -461,18 +461,24 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
   const termFile = path.join(root, 'term.seen');
   const helperPidFile = path.join(root, 'helper.pid');
   const helperScript = path.join(root, 'spawn-setsid.mjs');
+  // The check runs at background priority, so on a loaded Mac starting the
+  // node helper can take seconds: a 1 s limit killed the wrapper before it
+  // ever spawned the helper (bruce, 21 Dec). The limit leaves room for that,
+  // and the helper outlives the SIGKILL at limit + 5 s.
+  const limitMs = 5_000;
+  const helperMs = limitMs + 6_000;
   fs.writeFileSync(
     helperScript,
     [
       'import { spawn } from "node:child_process";',
       'import fs from "node:fs";',
-      `const h = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8500)"], { detached: true, stdio: ["ignore", "ignore", 2] });`,
+      `const h = spawn(process.execPath, ["-e", "setTimeout(() => {}, ${helperMs})"], { detached: true, stdio: ["ignore", "ignore", 2] });`,
       `fs.writeFileSync(${JSON.stringify(helperPidFile)}, String(h.pid));`,
       'h.unref();',
     ].join('\n'),
   );
   const before = { ...landLimits };
-  Object.assign(landLimits, { checkMaxMs: 1_000, checkWallMaxMs: 15_000 });
+  Object.assign(landLimits, { checkMaxMs: limitMs, checkWallMaxMs: 30_000 });
   let helperPid = 0;
   try {
     const cmd =
@@ -485,7 +491,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
 
     let guardPgid = 0;
     let wrapperPid = 0;
-    for (let i = 0; i < 300; i++) {
+    for (let i = 0; i < 600; i++) {
       if (fs.existsSync(pgidFile) && fs.existsSync(wrapperPidFile) && fs.existsSync(helperPidFile)) {
         const g = Number(fs.readFileSync(pgidFile, 'utf8').trim());
         const wp = Number(fs.readFileSync(wrapperPidFile, 'utf8').trim());
@@ -518,7 +524,7 @@ test('a setsid helper holding stderr open keeps the guard PGID reserved until ti
     // Wait until timeout SIGTERM actually reaches the process group, then verify
     // the guard is still alive (reserving PGID until SIGKILL fires at +5s).
     let termSeen = false;
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       if (fs.existsSync(termFile)) {
         termSeen = true;
         break;

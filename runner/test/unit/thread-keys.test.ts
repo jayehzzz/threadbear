@@ -252,6 +252,20 @@ test('a thread lowered to Ask loses it at once: the mode is read at each call', 
   }
 });
 
+test('a model change over a thread connection names the calling thread', async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  const other = thread(h, 'full');
+  const c = await as(url, token, me.id);
+  try {
+    await c.call('threads.update', { threadId: other.id, model: 'sonnet' });
+    assert.ok(h.events(other.id).some(e => e.type === 'system.note' && e.login && e.text.includes(`an agent in thread ${me.id.slice(0, 8)}`)));
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
 // Codex's review, 19 Nov: a Full access thread could ask another runner for
 // a token page, approve it with an account of its own and send the code.
 test("a Full access thread can't make a year-long token, here or on another runner", async () => {

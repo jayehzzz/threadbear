@@ -20,7 +20,7 @@ use std::time::Instant;
 use threadbear_core::juice;
 use threadbear_core::left_bar::Button as LeftButton;
 use threadbear_core::shortcuts::ShortcutCommand;
-use threadbear_core::task_badge::Tone;
+use threadbear_core::task_views::BadgeColor;
 use threadbear_core::updates::NextVersion;
 
 /// The left bar's width: room for a name under each icon (set when the
@@ -37,6 +37,8 @@ const NAMED_WIDTH: f32 = 56.;
 const NAMED_HEIGHT: f32 = 44.;
 /// The icon's part of a named button, which its count, dot and star sit on.
 const NAMED_ICON_HEIGHT: f32 = 24.;
+/// Above a named button's icon.
+const NAMED_TOP: f32 = 2.5;
 /// Between the bar's buttons, and what's left under the last one.
 const GAP: f32 = 4.;
 /// Between named buttons: enough that each name reads as its own icon's, not
@@ -78,9 +80,10 @@ pub(crate) struct RailButton {
     /// more than its name: Tasks' tip carries its counts.
     pub(crate) aria: Option<String>,
     pub(crate) badge: Option<usize>,
-    /// The count's colour, for Tasks' (`task_badge.rs`). None is the
-    /// rail's usual grey outline.
-    pub(crate) tone: Option<Tone>,
+    /// Tasks' badges in place of `badge` (`task_badge.rs`): each colour's
+    /// count, red, amber then blue, only those over 0. Stacked down the
+    /// icon's corner, over the button without moving anything in it.
+    pub(crate) stack: Vec<(BadgeColor, usize)>,
     pub(crate) dot: bool,
     pub(crate) quiet_dot: bool,
     /// Small accent blue star in the bottom-right corner when something inside
@@ -111,7 +114,7 @@ impl RailButton {
             tip: title.into(),
             aria: None,
             badge: None,
-            tone: None,
+            stack: Vec::new(),
             dot: false,
             quiet_dot: false,
             star: false,
@@ -345,13 +348,20 @@ fn corner(badge: Option<usize>, dot: bool, quiet_dot: bool) -> Corner {
 }
 
 /// The small accent star at an icon's bottom-right corner, when something
-/// inside needs action.
-fn star(named: bool, cx: &App) -> Div {
+/// inside needs action: bottom-left beside a stack of Tasks badges, which
+/// come down the right.
+fn star(named: bool, left: bool, cx: &App) -> Div {
     div()
         .absolute()
         // Clear of the name under it.
         .bottom(px(if named { 1. } else { -1. }))
-        .right(px(-2.))
+        .map(|s| {
+            if left {
+                s.left(px(-2.))
+            } else {
+                s.right(px(-2.))
+            }
+        })
         .size(px(12.))
         .rounded_full()
         .bg(cx.theme().background)
@@ -365,6 +375,145 @@ fn star(named: bool, cx: &App) -> Div {
         )
 }
 
+/// A count pill's height, and how far above the icon's top it sits.
+const PILL: f32 = 14.;
+const PILL_TOP: f32 = -2.;
+/// A short window's stacked pills: smaller, and overlapping by their rings,
+/// so three stay within the 32 pt button.
+const SHORT_PILL: f32 = 12.;
+/// How far a pill pokes out past the icon's right edge: a lone count's, and
+/// a named button's stack, a little further out so the third pill only
+/// grazes the end of the name under the icon.
+const PILL_OUT: f32 = 3.;
+const NAMED_STACK_OUT: f32 = 10.;
+
+/// Where each of `count` stacked pills sits, down from the icon's top, and
+/// how tall: in a named button 1 pt apart (their rings touching) down past
+/// the name's right end if there are three; on a bare one overlapping by
+/// their rings, the last ending inside the button.
+fn stack_places(count: usize, named: bool) -> Vec<(f32, f32)> {
+    let (size, step) = if named {
+        (PILL, PILL - 1.)
+    } else {
+        (SHORT_PILL, SHORT_PILL - 2.)
+    };
+    (0..count)
+        .map(|i| (PILL_TOP + step * i as f32, size))
+        .collect()
+}
+
+/// Tasks' badges, red, amber then blue down the icon's corner, each popping
+/// in when it turns up as a lone count does.
+fn stack_pills(
+    key: &SharedString,
+    stack: &[(BadgeColor, usize)],
+    named: bool,
+    cx: &mut Context<Threadbear>,
+) -> Vec<AnyElement> {
+    // Every colour, shown or not, so one that comes back pops in again.
+    let pops: Vec<(BadgeColor, Option<Instant>)> = BadgeColor::ALL
+        .into_iter()
+        .map(|c| {
+            let shown = stack.iter().any(|(s, _)| *s == c);
+            (c, turned_up(format!("badge-{key}-{}", c.wire()), shown))
+        })
+        .collect();
+    let places = stack_places(stack.len(), named);
+    // Drawn bottom first, so each sits over the ring of the one below and
+    // red, the top one, is whole.
+    stack
+        .iter()
+        .zip(places)
+        .rev()
+        .map(|((color, count), (top, size))| {
+            let pop = pops
+                .iter()
+                .find(|(c, _)| c == color)
+                .and_then(|(_, at)| *at);
+            let pill_key: SharedString = format!("{key}-{}", color.wire()).into();
+            let out = if named { NAMED_STACK_OUT } else { PILL_OUT };
+            count_pill(&pill_key, *count, Some(*color), (top, out, size), pop, cx)
+        })
+        .collect()
+}
+
+/// A count at an icon's top-right corner, `top` down from it, `out` past
+/// its right edge and `size` tall: grey in an outline, or filled in a Tasks badge's colour and ringed
+/// in the bar's colour to cut it from the icon and the pill under it. It
+/// rolls to a new number (row_motion.rs), as the Swift badge does, and
+/// grows in when it has just turned up (`pop`).
+fn count_pill(
+    key: &SharedString,
+    count: usize,
+    color: Option<BadgeColor>,
+    (top, out, size): (f32, f32, f32),
+    pop: Option<Instant>,
+    cx: &mut Context<Threadbear>,
+) -> AnyElement {
+    let reduce = cx.reduce_motion();
+    let pop_length = if reduce {
+        juice::POP_REDUCED
+    } else {
+        juice::POP
+    };
+    let background = cx.theme().background;
+    let text_size = if size < PILL { 8. } else { 9. };
+    let text = crate::row_motion::rolling(&format!("rail-{key}"), count, size - 2., reduce, |n| {
+        div()
+            .child(if n > 99 {
+                "99+".to_string()
+            } else {
+                n.to_string()
+            })
+            .into_any_element()
+    });
+    // Grey, not accent: a count of what's there, not an alarm.
+    let (fill, ring, ink) = match color {
+        Some(c) => (style::badge_fill(c, cx), background, style::badge_ink(c)),
+        None => (background, style::hairline(cx), style::secondary_text(cx)),
+    };
+    let pill = div()
+        .absolute()
+        .top(px(top))
+        .right(px(-out))
+        .min_w(px(size))
+        .h(px(size))
+        .px(px(size / 4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(ring)
+        .text_size(px(text_size))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink)
+        .child(text);
+    match pop {
+        // Turning up: it grows from a fifth of its size about its middle,
+        // drawn smaller rather than scaled (GPUI can't scale a box).
+        Some(at) => pill
+            .with_animation(
+                SharedString::from(format!("rail-badge-pop-{key}-{at:?}")),
+                Animation::new(pop_length),
+                move |pill, t| {
+                    let (scale, opacity) = juice::pop_in(pop_length.mul_f32(t), reduce);
+                    let grow = size * (1. - scale) / 2.;
+                    pill.top(px(top + grow))
+                        .right(px(-out + grow))
+                        .min_w(px(size * scale))
+                        .h(px(size * scale))
+                        .px(px(size / 4. * scale))
+                        .text_size(px(text_size * scale))
+                        .opacity(opacity)
+                },
+            )
+            .into_any_element(),
+        None => pill.into_any_element(),
+    }
+}
+
 /// `ActivityButton`: an icon, the hover square, a lit square for the view on
 /// show, and a count or a dot in the corner.
 fn rail_button(
@@ -376,7 +525,6 @@ fn rail_button(
     let hover_fill = style::sidebar_hover(cx);
     let active_fill = style::primary_opacity(cx, 0.08);
     let background = cx.theme().background;
-    let separator = style::hairline(cx);
     let dot_color = if button.dot {
         style::accent(cx)
     } else {
@@ -428,7 +576,7 @@ fn rail_button(
                 s.w(px(NAMED_WIDTH))
                     .h(px(NAMED_HEIGHT))
                     .flex_col()
-                    .pt(px(2.5))
+                    .pt(px(NAMED_TOP))
             } else {
                 s.size(px(BUTTON)).justify_center()
             }
@@ -468,76 +616,31 @@ fn rail_button(
     let badge_pop = turned_up(format!("badge-{badge_key}"), badge_shown);
     let dot_pop = turned_up(format!("dot-{badge_key}"), shows == Corner::Dot);
     if let Corner::Count(badge) = shows {
-        // Grey, not accent: a count of what's there, not an alarm. It rolls
-        // to a new number (row_motion.rs), as the Swift badge does.
-        let text = crate::row_motion::rolling(
-            &format!("rail-{}", badge_key),
+        icon = icon.child(count_pill(
+            &badge_key,
             badge,
-            12.,
-            cx.reduce_motion(),
-            |n| {
-                div()
-                    .child(if n > 99 {
-                        "99+".to_string()
-                    } else {
-                        n.to_string()
-                    })
-                    .into_any_element()
-            },
-        );
-        // Amber and red fill the pill, ringed in the bar's colour to cut it
-        // from the icon; grey keeps the outline.
-        let (fill, ring, ink) = match button.tone {
-            Some(tone @ (Tone::Amber | Tone::Red)) => (
-                crate::task_badge::tone_color(tone, cx),
-                background,
-                if tone == Tone::Red {
-                    gpui_kit::white()
-                } else {
-                    gpui_kit::black()
-                },
-            ),
-            _ => (background, separator, secondary),
-        };
-        let pill = div()
+            None,
+            (PILL_TOP, PILL_OUT, PILL),
+            badge_pop,
+            cx,
+        ));
+    }
+    // Tasks' badges go over the whole button, the name too, laid where the
+    // icon is: they move and pad nothing.
+    let stack = (!button.stack.is_empty() && !button.dot).then(|| {
+        div()
             .absolute()
-            .top(px(-2.))
-            .right(px(-3.))
-            .min_w(px(14.))
-            .h(px(14.))
-            .px(px(3.5))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(fill)
-            .border_1()
-            .border_color(ring)
-            .text_size(px(9.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ink)
-            .child(text);
-        icon = match badge_pop {
-            // Turning up: it grows from a fifth of its size about its middle,
-            // drawn smaller rather than scaled (GPUI can't scale a box).
-            Some(at) => icon.child(pill.with_animation(
-                SharedString::from(format!("rail-badge-pop-{badge_key}-{at:?}")),
-                Animation::new(pop_length),
-                move |pill, t| {
-                    let (scale, opacity) = juice::pop_in(pop_length.mul_f32(t), reduce);
-                    let grow = 14. * (1. - scale) / 2.;
-                    pill.top(px(-2. + grow))
-                        .right(px(-3. + grow))
-                        .min_w(px(14. * scale))
-                        .h(px(14. * scale))
-                        .px(px(3.5 * scale))
-                        .text_size(px(9. * scale))
-                        .opacity(opacity)
-                },
-            )),
-            None => icon.child(pill),
-        };
-    } else if shows == Corner::Dot {
+            .top(px(if named { NAMED_TOP } else { 0. }))
+            .left(px(if named {
+                (NAMED_WIDTH - BUTTON) / 2.
+            } else {
+                0.
+            }))
+            .w(px(BUTTON))
+            .h(px(if named { NAMED_ICON_HEIGHT } else { BUTTON }))
+            .children(stack_pills(&badge_key, &button.stack, named, cx))
+    });
+    if shows == Corner::Dot {
         let dot = div()
             .absolute()
             .top(px(1.))
@@ -564,7 +667,7 @@ fn rail_button(
         };
     }
     if button.star {
-        icon = icon.child(star(named, cx));
+        icon = icon.child(star(named, !button.stack.is_empty(), cx));
     }
     let name = button.label.map(|label| {
         div()
@@ -578,6 +681,7 @@ fn rail_button(
     // Its key beside it while ⌘ is held (`shortcutHint`).
     el.child(icon)
         .children(name)
+        .children(stack)
         .children(crate::key_hints::hint(button.hint, button.hint_placement))
         .into_any_element()
 }
@@ -718,7 +822,7 @@ impl Threadbear {
                 },
                 cx,
             );
-            views.push(self.with_task_badge_popover(tasks, cx));
+            views.push(self.with_tasks_menu(tasks, cx));
         }
         if self.schedules_supported && shows(self, LeftButton::Scheduled, cx) {
             let mut button = view_button(
@@ -1241,8 +1345,13 @@ impl Threadbear {
             json!({ "title": "Threads", "badge": self.inbox_count(cx), "active": mode == SidebarMode::Inbox }),
         ];
         if self.task_workspace_on() {
-            let badge = self.task_badge_summary(&self.task_badge_rules());
-            activity.push(json!({"title":"Tasks","active":mode==SidebarMode::Tasks,"dot":self.has_unread_tasks(),"badge":badge.total,"tone":badge.tone}));
+            // Each colour a view holds: its count (0 too) and the view's name.
+            let badges: Vec<serde_json::Value> = self
+                .task_badges()
+                .iter()
+                .map(|b| json!({ "color": b.color.wire(), "count": b.count, "view": b.view_name }))
+                .collect();
+            activity.push(json!({"title":"Tasks","active":mode==SidebarMode::Tasks,"dot":self.has_unread_tasks(),"badges":badges}));
         }
         if self.schedules_supported {
             activity.push(json!({ "title": "Scheduled", "badge": self.scheduled.active_count(), "active": mode == SidebarMode::Scheduled }));
@@ -1319,7 +1428,9 @@ impl Threadbear {
 
 #[cfg(test)]
 mod corner_tests {
-    use super::{corner, names_fit, Corner};
+    use super::{
+        corner, names_fit, stack_places, Corner, BUTTON, NAMED_HEIGHT, NAMED_ICON_HEIGHT, NAMED_TOP,
+    };
 
     fn plain(size: f32) -> f32 {
         size
@@ -1380,5 +1491,23 @@ mod corner_tests {
         assert_eq!(corner(Some(0), false, true), Corner::Dot);
         assert_eq!(corner(Some(0), false, false), Corner::Nothing);
         assert_eq!(corner(None, false, false), Corner::Nothing);
+    }
+
+    #[test]
+    fn three_tasks_badges_stack_inside_the_button_in_either_layout() {
+        // Named: down the right edge, ending inside the 44 pt button, past
+        // the icon and over the name's end.
+        let named = stack_places(3, true);
+        let (last_top, last_size) = named[2];
+        assert!(NAMED_TOP + last_top + last_size <= NAMED_HEIGHT);
+        assert!(NAMED_TOP + last_top + last_size > NAMED_TOP + NAMED_ICON_HEIGHT);
+        assert!(named.windows(2).all(|w| w[1].0 + 1. >= w[0].0 + w[0].1));
+        // Bare: overlapping, the last ending inside the 32 pt button.
+        let bare = stack_places(3, false);
+        let (last_top, last_size) = bare[2];
+        assert!(last_top + last_size <= BUTTON);
+        // The first sits where a lone count does.
+        assert_eq!(named[0].0, bare[0].0);
+        assert!(stack_places(0, true).is_empty());
     }
 }

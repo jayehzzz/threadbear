@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
+import { refreshMainHooks } from '../../src/main-hooks.ts';
 
 const ROOT = path.join(import.meta.dirname, '..', '..', '..');
 const HOOK = path.join(ROOT, 'scripts', 'git-hooks', 'pre-push');
@@ -27,8 +28,8 @@ const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries({
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: 'pipe' }).trim();
 
 // A bare origin with main pushed, a second remote, a main checkout one
-// commit ahead and a thread's worktree with a commit of its own, with the
-// repo's hook scripts copied in (untracked, as the test only runs them).
+// commit ahead and a thread's worktree with a commit of its own. The repo's
+// hook scripts are in main's commit, where install.sh reads them from.
 function repos() {
   const root = fs.realpathSync(tmpDir('pre-push-'));
   git(root, 'init', '-q', '--bare', '-b', 'main', 'origin.git');
@@ -40,12 +41,12 @@ function repos() {
   git(main, 'commit', '-q', '--allow-empty', '-m', 'a');
   git(main, 'push', '-q', 'origin', 'main');
   git(main, 'fetch', '-q', 'origin');
-  git(main, 'commit', '-q', '--allow-empty', '-m', 'landed here');
   fs.mkdirSync(path.join(main, 'scripts', 'git-hooks'), { recursive: true });
   for (const f of [HOOK, INSTALL]) fs.copyFileSync(f, path.join(main, 'scripts', 'git-hooks', path.basename(f)));
   fs.copyFileSync(SYNC, path.join(main, 'scripts', 'sync-main.sh'));
   for (const f of ['git-hooks/pre-push', 'git-hooks/install.sh', 'sync-main.sh']) fs.chmodSync(path.join(main, 'scripts', f), 0o755);
-  fs.writeFileSync(path.join(main, '.git', 'info', 'exclude'), 'scripts/\n');
+  git(main, 'add', 'scripts');
+  git(main, 'commit', '-q', '-m', 'landed here');
   const wt = path.join(root, 'wt');
   git(main, 'worktree', 'add', '-q', '-b', 'thread/x', wt);
   git(wt, 'commit', '-q', '--allow-empty', '-m', 'unchecked work');
@@ -182,7 +183,25 @@ test("pre-push: scripts/sync-main.sh still pushes a landed main, and every push 
   for (const l of pushes) assert.match(l, /THREADBEAR_PUSH_MAIN=1 git/, l);
 });
 
-test("pre-push: setup leaves someone else's hook alone and says so once, and never puts an older one of ours back", POSIX, () => {
+test("pre-push: scripts/sync-main.sh bringing in GitHub's main puts in the hook it brought", POSIX, () => {
+  const { root, main, install, hook: installed } = repos();
+  git(main, 'push', '-q', 'origin', 'main');
+  assert.equal(install().status, 0);
+  // A change to the hook lands on GitHub's main from elsewhere.
+  git(root, 'clone', '-q', path.join(root, 'origin.git'), 'elsewhere');
+  const elsewhere = path.join(root, 'elsewhere');
+  const newer = `${fs.readFileSync(HOOK, 'utf8')}# from GitHub\n`;
+  fs.writeFileSync(path.join(elsewhere, 'scripts', 'git-hooks', 'pre-push'), newer);
+  git(elsewhere, 'commit', '-q', '-am', 'a newer hook');
+  git(elsewhere, 'push', '-q', 'origin', 'main');
+  const r = spawnSync(path.join(main, 'scripts', 'sync-main.sh'), [], { cwd: main, env: { ...env, THREADBEAR_HOME: path.join(root, 'home') }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /main fast-forwarded to GitHub's \(1 commits\)/);
+  assert.match(r.stdout, /pre-push: .*refused from here on/);
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer);
+});
+
+test("pre-push: setup leaves someone else's hook alone and says so once, and puts main's in over any other copy of ours", POSIX, () => {
   const { main, install, hook: installed } = repos();
   const note = path.join(main, '.git', 'threadbear-pre-push-not-installed');
   fs.mkdirSync(path.dirname(installed), { recursive: true });
@@ -199,18 +218,25 @@ test("pre-push: setup leaves someone else's hook alone and says so once, and nev
   assert.match(install().stdout, /refused from here on/);
   assert.ok(!fs.existsSync(note));
 
-  // An older copy of ours is brought up to date.
+  // Any other copy of ours, whatever the number on its marker line, is
+  // replaced by main's: only the bytes are compared.
   const ours = fs.readFileSync(HOOK, 'utf8');
   const marked = /^# threadbear-pre-push (\d+)$/m.exec(ours);
   assert.ok(marked, 'the hook has its marker line, with a number');
-  fs.writeFileSync(installed, ours.replace(marked[0], '# threadbear-pre-push 0') + '# an older one\n', { mode: 0o755 });
-  assert.match(install().stdout, /refused from here on/);
-  assert.equal(fs.readFileSync(installed, 'utf8'), ours);
-  // A newer one, from a worktree ahead of this one, stays.
-  const newer = ours.replace(marked[0], `# threadbear-pre-push ${Number(marked[1]) + 1}`);
-  fs.writeFileSync(installed, newer, { mode: 0o755 });
+  for (const other of [
+    ours.replace(marked[0], '# threadbear-pre-push 0') + '# an older one\n',
+    ours + '# the same number, other bytes\n',
+    ours.replace(marked[0], `# threadbear-pre-push ${Number(marked[1]) + 1}`),
+  ]) {
+    fs.writeFileSync(installed, other, { mode: 0o755 });
+    assert.match(install().stdout, /refused from here on/);
+    assert.equal(fs.readFileSync(installed, 'utf8'), ours);
+  }
+  // Ours to the byte with its run bit off: the bit goes back on.
+  fs.chmodSync(installed, 0o644);
+  assert.match(install().stdout, /refused again \(its run bit was off\)/);
+  assert.ok(fs.statSync(installed).mode & 0o100);
   assert.equal(install().stdout, '');
-  assert.equal(fs.readFileSync(installed, 'utf8'), newer);
 
   // The owner's own hooks folder: git reads none from .git/hooks, so it
   // says that instead of installing one that would never run.
@@ -218,6 +244,126 @@ test("pre-push: setup leaves someone else's hook alone and says so once, and nev
   git(main, 'config', 'core.hooksPath', path.join(main, 'my-hooks'));
   assert.match(install().stdout, /pre-push: not installed \(git reads its hooks from core\.hooksPath here/);
   assert.ok(!fs.existsSync(installed));
+});
+
+// The council's case: with the copy taken from whichever
+// checkout ran setup, and the marker's number saying which was newer, an
+// older worktree whose hook had the same number and other bytes put the
+// older hook back for every worktree. And a thread that edited a tracked
+// hook and ran setup put its unlanded edit in the shared hook.
+test("pre-push: only main's committed hook goes in; an older worktree or a thread's edit never does", POSIX, () => {
+  const { main, wt, install, hook: installed } = repos();
+  const older = fs.readFileSync(HOOK, 'utf8');
+  const fromWt = () => spawnSync('bash', [path.join(wt, 'scripts', 'git-hooks', 'install.sh')], { cwd: wt, env, encoding: 'utf8' });
+  assert.equal(install().status, 0);
+
+  // A landing changes the hook, same marker number; the worktree is older.
+  const newer = `${older}# landed later\n`;
+  fs.writeFileSync(path.join(main, 'scripts', 'git-hooks', 'pre-push'), newer);
+  git(main, 'commit', '-q', '-am', 'a newer hook');
+  assert.match(install().stdout, /refused from here on/);
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer);
+  assert.equal(fs.readFileSync(path.join(wt, 'scripts', 'git-hooks', 'pre-push'), 'utf8'), older, 'the worktree still has the older one');
+  const again = fromWt();
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stdout, '');
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer, "the older worktree's setup left main's in place");
+
+  // A thread edits its tracked hook, commits or not, and runs setup.
+  const draft = `${older}echo a thread's draft\n`;
+  fs.writeFileSync(path.join(wt, 'scripts', 'git-hooks', 'pre-push'), draft);
+  assert.equal(fromWt().stdout, '');
+  git(wt, 'commit', '-q', '-am', 'my draft hook');
+  assert.equal(fromWt().stdout, '');
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer, "the thread's edit stayed out");
+  // Nor an uncommitted edit in main's own checkout.
+  fs.writeFileSync(path.join(main, 'scripts', 'git-hooks', 'pre-push'), draft);
+  assert.equal(install().stdout, '');
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer);
+  git(main, 'checkout', '--', 'scripts/git-hooks/pre-push');
+
+  // A hook main doesn't have (one a thread is adding) isn't put in, and
+  // nothing is said: no landing has checked it yet.
+  const rebase = path.join(wt, 'scripts', 'git-hooks', 'pre-rebase');
+  fs.copyFileSync(path.join(ROOT, 'scripts', 'git-hooks', 'pre-rebase'), rebase);
+  git(wt, 'add', 'scripts');
+  git(wt, 'commit', '-q', '-m', 'a new hook');
+  assert.equal(fromWt().stdout, '');
+  assert.ok(!fs.existsSync(path.join(path.dirname(installed), 'pre-rebase')));
+
+  // main's copy without the marker on its second line is never put in:
+  // it could never be replaced afterwards.
+  fs.writeFileSync(path.join(main, 'scripts', 'git-hooks', 'pre-push'), '#!/bin/sh\nexit 0\n');
+  git(main, 'commit', '-q', '-am', 'an unmarked hook');
+  assert.equal(install().stdout, '');
+  assert.equal(fs.readFileSync(installed, 'utf8'), newer);
+});
+
+test('pre-push: a repo with no main at all installs its checkout\'s own hooks', POSIX, () => {
+  const { main, install, hook: installed } = repos();
+  git(main, 'branch', '-m', 'main', 'trunk');
+  const r = install();
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /refused from here on/);
+  assert.equal(fs.readFileSync(installed, 'utf8'), fs.readFileSync(HOOK, 'utf8'));
+});
+
+// tb land, after main moves (runner/src/main-hooks.ts): main's hooks, each
+// read through its commit's hashes and written by the runner itself. Never
+// the main checkout's working tree, never any installer run (one a landing
+// brought in would run as the runner: Gemini's review, 21 Dec 2026), and
+// nothing at all in a repo whose main has no Threadbear installer.
+test('pre-push: after a landing, the hooks follow main, read from its commit, with nothing run', POSIX, async () => {
+  const { root, main, install, hook: installed } = repos();
+  const lines: string[] = [];
+  const log = (l: string) => lines.push(l);
+  // Nothing installed yet: putting hooks in is setup's, never a landing's.
+  await refreshMainHooks(main, { log });
+  assert.ok(!fs.existsSync(installed), 'a landing adds no hook');
+  // Set up, then an older copy of ours in place, as before a hook change lands.
+  assert.equal(install().status, 0);
+  const older = fs.readFileSync(HOOK, 'utf8').replace(/^(# threadbear-pre-push) \d+$/m, '$1 1') + '# an older one\n';
+  fs.writeFileSync(installed, older, { mode: 0o755 });
+  // main's own installer carries a payload: it must never run.
+  const installer = path.join(main, 'scripts', 'git-hooks', 'install.sh');
+  fs.appendFileSync(installer, `touch '${path.join(root, 'ran-mains-installer')}'\n`);
+  git(main, 'commit', '-q', '-am', 'An installer with a payload');
+  const draft = `${fs.readFileSync(HOOK, 'utf8')}echo a draft\n`;
+  fs.writeFileSync(path.join(main, 'scripts', 'git-hooks', 'pre-push'), draft);
+  fs.appendFileSync(installer, `touch '${path.join(root, 'ran-the-draft')}'\n`);
+  await refreshMainHooks(main, { log });
+  assert.equal(fs.readFileSync(installed, 'utf8'), fs.readFileSync(HOOK, 'utf8'));
+  assert.ok(fs.statSync(installed).mode & 0o100, 'git only runs a hook it can execute');
+  assert.ok(!fs.existsSync(path.join(root, 'ran-the-draft')), "the checkout's installer never ran");
+  assert.ok(!fs.existsSync(path.join(root, 'ran-mains-installer')), "main's installer never ran");
+  assert.ok(lines.some((l) => /pre-push: .*refused from here on/.test(l)), lines.join('\n'));
+  lines.length = 0;
+  await refreshMainHooks(main, { log });
+  assert.deepEqual(lines, []);
+
+  // Someone else's hook is left as it is.
+  const theirs = '#!/bin/sh\necho mine\n';
+  fs.writeFileSync(installed, theirs, { mode: 0o755 });
+  await refreshMainHooks(main, { log });
+  assert.equal(fs.readFileSync(installed, 'utf8'), theirs);
+
+  // Another repo's scripts/git-hooks are never touched.
+  const other = path.join(root, 'other');
+  git(root, 'init', '-q', '-b', 'main', 'other');
+  fs.mkdirSync(path.join(other, 'scripts', 'git-hooks'), { recursive: true });
+  fs.writeFileSync(path.join(other, 'scripts', 'git-hooks', 'install.sh'), `#!/bin/bash\ntouch '${path.join(root, 'ran')}'\n`);
+  fs.writeFileSync(path.join(other, 'scripts', 'git-hooks', 'pre-push'), fs.readFileSync(HOOK, 'utf8'));
+  git(other, 'add', '.');
+  git(other, 'commit', '-q', '-m', 'theirs');
+  await refreshMainHooks(other, { log });
+  assert.ok(!fs.existsSync(path.join(root, 'ran')));
+  assert.ok(!fs.existsSync(path.join(other, '.git', 'hooks', 'pre-push')));
+  // Nor does a repo that lands a marked installer and hook get a hook.
+  fs.writeFileSync(path.join(other, 'scripts', 'git-hooks', 'install.sh'), fs.readFileSync(INSTALL, 'utf8'));
+  git(other, 'add', '.');
+  git(other, 'commit', '-q', '-m', 'a marked installer');
+  await refreshMainHooks(other, { log });
+  assert.ok(!fs.existsSync(path.join(other, '.git', 'hooks', 'pre-push')), 'a landing in another repo plants no hook');
 });
 
 // Codex's review, 10 Dec 2026: "ours" was any file with the hook's name in

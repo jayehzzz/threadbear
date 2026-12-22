@@ -57,6 +57,11 @@ export type QueueEntry = {
   ordinaryAt?: string;
   // tb land pushes main to GitHub once this lands (worktrees.ts, pushMain).
   push?: boolean;
+  // Its tb found no check host set (LandOptions.checkHere): checked by
+  // itself, on its own machine, and never put in another holder's group,
+  // whose check would go to that holder's hosts (Codex's and Gemini's
+  // reviews, 21 Dec 2026).
+  here?: boolean;
   // The most landings it may be checked with. Each failed check of a group
   // halves it for everyone in that group, so a failure is narrowed down in a
   // few checks rather than one by one.

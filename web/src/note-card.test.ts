@@ -1,7 +1,7 @@
 // node --test web/src/note-card.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clip, gapView, isSleepNote, lastSleepNoteSeq, noteButtons, noteTime, noteView, scheduleView, type NoteThreadNow } from './note-card.ts';
+import { clip, gapView, isOutOfNote, isSleepNote, lastSleepNoteSeq, noteButtons, noteTime, noteView, scheduleView, type NoteThreadNow } from './note-card.ts';
 
 test('a note with a card draws what the runner read', () => {
   const v = noteView('Hibernating until the "Stanley interview recording ready" check fires, or 11:37 am at the latest.', {
@@ -176,6 +176,31 @@ test("Open Usage on a login note, Show schedules on a schedule's message, nothin
   assert.deepEqual(ids('Moved to /x: the folder.', { kind: 'folder', headline: 'Moved folder', detail: '/x', facts: [{ label: 'To', value: '/x' }] }, 1, asleep), []);
   assert.deepEqual(noteButtons(scheduleView('Check CI', 'Every 30 minutes', undefined, 'Look again.'), 9, asleep).map((b) => b.id), ['schedules'], "a schedule's message shows the schedules, never Wake now");
   assert.deepEqual(noteButtons(gapView({ seq: 1, from: '2026-12-18T10:00:00Z', to: '2026-12-18T10:06:00Z', wokeBy: [{ kind: 'agent', description: 'A' }, { kind: 'shell', description: 'B' }] }), 1, asleep), []);
+});
+
+test("a usage limit's switch: amber, its sentence in the box, Open Usage", () => {
+  const text = "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm.";
+  const said = "Your Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.";
+  const card = {
+    kind: 'model',
+    warning: true,
+    headline: 'Out of Claude',
+    detail: 'now on Gemini Neon',
+    facts: [
+      { label: 'From', value: 'Claude Opus 5.5' },
+      { label: 'To', value: 'Gemini Neon' },
+      { label: 'Claude back', value: 'Thu 24 Dec, 2:36 pm' },
+    ],
+    full: said,
+  } as const;
+  const v = noteView(text, card);
+  assert.equal(v.kind, 'model');
+  assert.equal(v.warning, true);
+  assert.equal(v.full, said, 'the box says the sentence, not the raw note');
+  assert.ok(isOutOfNote(v));
+  assert.deepEqual(ids(text, card, 1, asleep), ['usage']);
+  assert.equal(noteView('Model changed by the pool.', { kind: 'model', headline: 'Model changed', full: '' }).full, '', 'an empty full keeps the box to its facts');
+  assert.equal(isOutOfNote(noteView('Model changed by the pool.', { kind: 'model', headline: 'Model changed' })), false);
 });
 
 test('the last note that put the thread to sleep or woke it, read from its words as the Mac does', () => {

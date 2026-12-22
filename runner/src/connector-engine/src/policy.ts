@@ -51,23 +51,6 @@ function ruleMatches(rule: PolicyRule, input: PolicyInput): boolean {
 }
 
 /**
- * Whether some arguments could make this tool "ask". A rule with ifArgs
- * might or might not apply, so an ask rule with ifArgs counts, and one with
- * another action is passed over.
- */
-export function mayAsk(policy: Policy, input: Omit<PolicyInput, "args">): boolean {
-  for (const rule of policy.rules) {
-    if (!ruleTargets(rule, input)) continue;
-    if (rule.ifArgs) {
-      if (rule.action === "ask") return true;
-      continue;
-    }
-    return rule.action === "ask";
-  }
-  return policy.default === "ask";
-}
-
-/**
  * Whether the policy refuses this tool whatever the arguments, so it can be
  * left out of the agent's tool list. A deny rule with ifArgs only covers
  * some calls, so the rules after it still decide the rest; an ifArgs rule

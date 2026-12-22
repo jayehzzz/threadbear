@@ -46,6 +46,60 @@ import Testing
         #expect(plain.text == "Hi.")
     }
 
+    @Test func aModelNoteIsItsOwnKind() {
+        let changed = NotePill(note: note("Model changed by Mike on Mon 21 Dec, 9:17 am.", card: NoteCard(kind: "model", headline: "Model changed", detail: "by Mike")))
+        #expect(changed.kind == .model)
+        #expect(!changed.isOutOf)
+    }
+
+    /// A usage limit's switch, as the runner sends it
+    /// (shared/cases/note-cards.json, "usage limit switches model on the
+    /// same Google login"): the box says only the sentence, as the pill
+    /// and the facts say the rest.
+    @Test func aUsageLimitsSwitchDecodesItsCardAndBoxWords() throws {
+        let text = "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm."
+        let sentence = "Your Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login."
+        let row: [String: Any] = [
+            "seq": 5, "role": "note", "text": text, "at": 1_800_000_000_000,
+            "noteCard": ["kind": "model", "warning": true, "headline": "Out of Claude", "detail": "now on Gemini Neon",
+                         "facts": [["label": "From", "value": "Claude Opus 5.5"], ["label": "To", "value": "Gemini Neon"],
+                                   ["label": "Claude back", "value": "Thu 24 Dec, 2:36 pm"]],
+                         "full": sentence],
+        ]
+        let message = try JSONDecoder().decode(PhoneMessage.self, from: JSONSerialization.data(withJSONObject: row))
+        #expect(message.noteCard?.kind == "model")
+        #expect(message.noteCard?.full == sentence)
+        let pill = NotePill(note: message)
+        #expect(pill.kind == .model)
+        #expect(pill.warning)
+        #expect(pill.isOutOf)
+        #expect(pill.pillText == "Out of Claude now on Gemini Neon")
+        #expect(pill.full == sentence)
+        #expect(pill.facts.map(\.label) == ["From", "To", "Claude back"])
+        #expect(pill.opens)
+        // A whole login's: the key, still out of room.
+        let login = NotePill(note: note(text, card: NoteCard(kind: "login", warning: true, headline: "Out of room", detail: "now on claude-3")))
+        #expect(login.kind == .login && login.isOutOf)
+    }
+
+    @Test func theCardsFullIsTheBoxsWords() {
+        let text = "Login changed by Mike on Mon 21 Dec, 9:17 am.\nIt had run out."
+        let facts = [NoteFact(label: "From", value: "claude-1"), NoteFact(label: "To", value: "claude-3")]
+        // Absent: the whole text, as before.
+        #expect(NotePill(note: note(text, card: NoteCard(kind: "login", headline: "Login changed", facts: facts))).full == text)
+        // Present: just that.
+        #expect(NotePill(note: note(text, card: NoteCard(kind: "login", headline: "Login changed", facts: facts, full: "It had run out."))).full == "It had run out.")
+        // Empty: no sentence in the box, only its facts, and it still opens for them.
+        let bare = NotePill(note: note(text, card: NoteCard(kind: "login", headline: "Login changed", facts: facts, full: "")))
+        #expect(bare.full == "")
+        #expect(bare.opens)
+        // Empty with nothing else to show: nothing to open.
+        #expect(!NotePill(note: note(text, card: NoteCard(kind: "login", headline: "Login changed", full: ""))).opens)
+        // Left out of the JSON when there's none, so an older phone's row is the same.
+        let encoded = try? JSONEncoder().encode(NoteCard(kind: "login", headline: "Login changed"))
+        #expect(encoded.map { String(decoding: $0, as: UTF8.self).contains("full") } == false)
+    }
+
     @Test func withoutACardTheSentenceGivesTheHeadline() {
         // A short first clause is the headline, the rest its detail.
         let moved = NotePill(note: note("Moved to claude-3: claude-1 hit its 5-hour limit, back at 6:10 pm."))

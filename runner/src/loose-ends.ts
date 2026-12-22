@@ -14,6 +14,9 @@ import type { BackgroundTask, LooseEnd, Schedule } from './protocol.ts';
 import { MAIN, type WorktreeRecord } from './worktrees.ts';
 import { untrustedGit } from './safe-git.ts';
 import { cutSafely } from './safe-cut.ts';
+import type { Highlight } from './highlights.ts';
+import { prStatus } from './github-pr.ts';
+import type { Gh } from './land-gate.ts';
 
 // Any repo a thread touched can be anyone's (a clone it just made, a folder
 // from a zip with its own .git/config), and these run by themselves when a
@@ -307,6 +310,39 @@ export function newestPr(list: Pull[]): Pr | undefined {
     isDraft: p.draft === true,
     headRefOid: typeof p.head?.sha === 'string' ? p.head.sha : undefined,
   };
+}
+
+// For end_turn (threadbear-mcp.ts, checkOpenPrs): the pull requests the
+// thread opened (`gh pr create`, in its Highlights) or pushed commits to a
+// branch of, still open on GitHub. On 21 Dec 2026 a thread ended Done with
+// the draft PR it had opened unmerged and the merge still Mike's to approve:
+// "why have you flagged this as done when that PR hasn't been merged?!".
+// No git here, only gh, from the temp folder: one GraphQL call for the PRs'
+// states, never cached (one merged a moment ago isn't open), and one REST
+// call a pushed branch. Any failure leaves
+// a PR out, so end_turn is never held up by gh.
+export type OpenPr = { url: string; title: string; draft: boolean };
+const MAX_PR_BRANCHES = 3;
+const DEFAULT_BRANCHES = new Set(['main', 'master', 'HEAD']);
+
+export async function openPrsOf(items: Highlight[], gh: Gh, byBranch: PrLookup = githubPr): Promise<OpenPr[]> {
+  const urls = new Set(items.filter((h) => h.kind === 'pr' && h.url && (h.how === 'created' || h.created)).map((h) => h.url!));
+  const branches = new Map<string, { repo: string; branch: string }>();
+  for (const h of items) {
+    if (h.kind === 'commit' && h.pushed && h.repo && h.branch && !DEFAULT_BRANCHES.has(h.branch)) branches.set(`${h.repo.toLowerCase()}#${h.branch}`, { repo: h.repo, branch: h.branch });
+  }
+  const found = await Promise.all(
+    [...branches.values()].slice(0, MAX_PR_BRANCHES).map(({ repo, branch }) => byBranch(repo, branch, repo.split('/')[0]).catch(() => undefined).then((pr) => (pr?.state === 'OPEN' ? `https://github.com/${repo}/pull/${pr.number}` : undefined))),
+  );
+  for (const url of found) if (url) urls.add(url);
+  if (!urls.size) return [];
+  const states = await prStatus([...urls], gh, Date.now(), true).catch(() => ({}) as Awaited<ReturnType<typeof prStatus>>);
+  const out: OpenPr[] = [];
+  for (const url of urls) {
+    const s = states[url];
+    if (s?.state === 'open' || s?.state === 'draft') out.push({ url, title: s.title, draft: s.state === 'draft' });
+  }
+  return out;
 }
 
 // Background work the thread's CLI is still running (a shell, a monitor,

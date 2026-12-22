@@ -1,6 +1,6 @@
 // Plain-text log lines on stdout; launchd sends them to
-// ~/Library/Logs/connectors.log. Never pass a token, OAuth secret, tool
-// arguments or the ntfy topic to these functions.
+// ~/Library/Logs/connectors.log. Never pass a token, OAuth secret or tool
+// arguments to these functions.
 
 export type Logger = {
   info(message: string): void;

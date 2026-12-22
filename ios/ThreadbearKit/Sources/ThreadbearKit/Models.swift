@@ -307,6 +307,17 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
               next.indices.contains(idx) else { return nil }
         return idx
     }
+    /// Why the agent suggests each of `next` (backend API 163): one per row,
+    /// "" for a row without one, drawn muted under it. Absent from older
+    /// backends; read it through `nextNote(_:)`.
+    public var nextNotes: [String]?
+    /// The reason under follow-up row `index`, nil when there's none. A list
+    /// shorter than `next` leaves the rest without, and extras are ignored.
+    public func nextNote(_ index: Int) -> String? {
+        guard let next, next.indices.contains(index), let notes = nextNotes, notes.indices.contains(index) else { return nil }
+        let note = notes[index].trimmingCharacters(in: .whitespacesAndNewlines)
+        return note.isEmpty ? nil : note
+    }
     /// What the runner found still open on a thread whose last turn needs
     /// nothing (docs/protocol/threads.md, "Loose ends"; backend API 73), for the
     /// done card's "Still open" list. Nil when it hasn't checked, and from
@@ -352,7 +363,7 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         costUsd: Double? = nil, projects: [ProjectRef]? = nil, working: String? = nil,
         pendingApproval: PendingApproval? = nil, earliestSeq: Double? = nil,
         asks: [PhoneAsk]? = nil, asksSeq: Double? = nil, next: [String]? = nil,
-        nextPick: String? = nil, nextSuggested: Double? = nil,
+        nextPick: String? = nil, nextSuggested: Double? = nil, nextNotes: [String]? = nil,
         needs: String? = nil, pendingReviews: Double? = nil, waitingForRoom: PhoneWaitingForRoom? = nil,
         links: [PhoneLink]? = nil, asked: String? = nil, looseEnds: [PhoneLooseEnd]? = nil, doneTasks: PhoneDoneTasks? = nil, waitState: String? = nil, coordinatorProjectId: String? = nil
     ) {
@@ -392,6 +403,7 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         self.next = next
         self.nextPick = nextPick
         self.nextSuggested = nextSuggested
+        self.nextNotes = nextNotes
         self.needs = needs
         self.pendingReviews = pendingReviews
         self.waitingForRoom = waitingForRoom
@@ -1021,12 +1033,52 @@ extension Array: LossyListDecodable where Element: Decodable {
 }
 
 /// The Tasks button's count: `tone` is "red" when any is overdue, else "amber".
+/// A task of the user's an agent says it finished, and the thread whose Done
+/// card it waits on (backend API 161, phone:runners `agentFinished`).
+public struct PhoneAgentFinished: Codable, Sendable, Hashable {
+    public var taskId: String
+    public var threadId: String
+    public init(taskId: String, threadId: String) {
+        self.taskId = taskId
+        self.threadId = threadId
+    }
+}
+
 public struct PhoneTaskBadge: Codable, Sendable, Hashable {
     public var count: Int
     public var tone: String
     public init(count: Int, tone: String) {
         self.count = count
         self.tone = tone
+    }
+}
+
+/// One Tasks badge pill (backend API 164, runner/src/task-badge.ts
+/// taskBadges): the open tasks the saved view holding `color` matches, and
+/// that view's name (docs/protocol/task-workspace.md, "The Tasks badge").
+public struct PhoneTaskBadgeCount: Codable, Sendable, Hashable {
+    public var color: String
+    public var count: Int
+    public var view: String
+    public init(color: String, count: Int, view: String) {
+        self.color = color
+        self.count = count
+        self.view = view
+    }
+
+    /// The colours the pills stack in, top first.
+    public static let order = ["red", "amber", "blue"]
+
+    /// The pills a runner's `taskBadges` draws: each colour once, with a
+    /// count, red, amber then blue. A colour this version doesn't know is
+    /// left out.
+    public static func pills(_ badges: [PhoneTaskBadgeCount]) -> [PhoneTaskBadgeCount] {
+        order.compactMap { color in badges.first { $0.color == color }.flatMap { $0.count > 0 ? $0 : nil } }
+    }
+
+    /// What VoiceOver reads for the pills: each count and its view.
+    public static func spoken(_ pills: [PhoneTaskBadgeCount]) -> String {
+        pills.map { "\($0.count) in \($0.view)" }.joined(separator: ", ")
     }
 }
 
@@ -1052,6 +1104,17 @@ public struct PhoneRunner: Codable, Sendable, Hashable, Identifiable {
     /// Open tasks overdue, due today or urgent (backend API 148,
     /// runner/src/task-badge.ts), for the Tasks button. Nil when none is.
     public var taskBadge: PhoneTaskBadge?
+    /// The saved views' badges (backend API 164): a pill per view holding a
+    /// colour. Empty when none counts anything; nil from a runner before,
+    /// which shows `taskBadge` instead.
+    public var taskBadges: [PhoneTaskBadgeCount]?
+    /// The open tasks an agent says it finished (backend API 161), for the
+    /// Tasks page's "Agent finished". Nil when none is.
+    public var agentFinished: [PhoneAgentFinished]?
+    /// One thread's box on a virtual runner: it runs that thread only, so
+    /// nothing new starts on it (phone:carryOn refuses). Absent from
+    /// backends that don't say, which offer the start and let it refuse.
+    public var box: Bool?
 
     public init(runnerId: String, name: String, version: String? = nil, lastSeenAt: Date, draining: Bool? = nil, placed: Bool? = nil, main: Bool? = nil, usagePools: [PhoneUsagePool]? = nil, defaults: PhoneRunnerDefaults? = nil) {
         self.runnerId = runnerId
@@ -1235,6 +1298,23 @@ public enum BackendCompatibility {
     /// Should've shown me button in an archive note's box. Older backends
     /// refuse the extra field, so the phone doesn't offer the button.
     public static let shouldHaveShownAPIVersion = 156
+    /// From 161 a runner lists the tasks an agent says it finished, and
+    /// phone:update's taskClosing takes `settle` (the user says it isn't).
+    /// Older backends refuse settle, so the phone doesn't send it.
+    public static let agentFinishedAPIVersion = 161
+    /// From 166 `phone:carryOn` starts a done card follow-up in a new thread
+    /// of its own (Start it in a new thread in the row's menu). Older
+    /// backends don't know it, so the phone doesn't offer it.
+    public static let carryOnAPIVersion = 166
+
+    /// Whether a done card row offers Start it in a new thread: from 166,
+    /// and not on a thread's box on a virtual runner, which starts nothing
+    /// new. Nor before the thread's runner is listed, as it may be a box.
+    /// `fake` is the demo's sample threads.
+    public static func offersCarryOn(apiVersion: Int?, fake: Bool = false, runner: PhoneRunner?) -> Bool {
+        guard fake || (apiVersion ?? 0) >= carryOnAPIVersion, let runner else { return false }
+        return runner.box != true
+    }
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {
@@ -1639,6 +1719,9 @@ public enum ThreadChange: Sendable, Hashable {
     /// The done card's Tasks strip (backend API 145): tick or untick a task
     /// that closes with the thread.
     case taskClosing(taskId: String, on: Bool)
+    /// The user says a task an agent finished isn't (backend API 161): the
+    /// runner drops its note, and nothing else changes.
+    case taskNotFinished(taskId: String)
 
     var json: JSONValue {
         switch self {
@@ -1654,6 +1737,7 @@ public enum ThreadChange: Sendable, Hashable {
         case let .star(on): ["star": .bool(on)]
         case let .settings(change): change.json
         case let .taskClosing(taskId, on): ["taskClosing": ["taskId": .string(taskId), "on": .bool(on)]]
+        case let .taskNotFinished(taskId): ["taskClosing": ["taskId": .string(taskId), "on": false, "settle": true]]
         }
     }
 }

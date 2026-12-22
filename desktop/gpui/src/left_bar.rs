@@ -40,26 +40,19 @@ impl Threadbear {
         rules.set(button, show);
         self.settings.saved.left_bar = (rules != Rules::default()).then_some(rules);
         // Its own popover goes with it, or would float beside nothing.
-        if show != Show::Always {
-            match button {
-                Button::Tasks => self.tasks.badge_popover = None,
-                Button::Updates => self.updates_panel.popover = false,
-                _ => {}
-            }
+        if show != Show::Always && button == Button::Updates {
+            self.updates_panel.popover = false;
         }
         self.save_settings_soon(cx);
         cx.notify();
     }
 
     /// Whether the button's accent dot or star is lit: what Only When It
-    /// Needs Me waits for. Tasks counts its badge too (the rules Mike ticked)
+    /// Needs Me waits for. Tasks counts its badges too (the views holding them)
     /// and Updates its green Restart to Update, which isn't the dot.
     pub(crate) fn left_bar_needs_you(&self, button: Button) -> bool {
         match button {
-            Button::Tasks => {
-                self.has_unread_tasks()
-                    || self.task_badge_summary(&self.task_badge_rules()).total > 0
-            }
+            Button::Tasks => self.has_unread_tasks() || self.tasks_badge_showing(),
             Button::Librarian => self.memory_vault.proposal_count() > 0,
             Button::Recipes => self
                 .recipes
@@ -81,7 +74,7 @@ impl Threadbear {
     fn left_bar_open(&self, button: Button, cx: &App) -> bool {
         let page = |mode: SidebarMode| self.mode == mode;
         match button {
-            Button::Tasks => page(SidebarMode::Tasks) || self.tasks.badge_popover.is_some(),
+            Button::Tasks => page(SidebarMode::Tasks),
             Button::Scheduled => page(SidebarMode::Scheduled),
             Button::Projects => page(SidebarMode::Projects),
             Button::Librarian => page(SidebarMode::Librarian),
@@ -107,7 +100,7 @@ impl Threadbear {
     }
 
     /// A button's right-click menu: its rule, and the whole bar's.
-    fn left_bar_menu_rows(&self, button: Button) -> Vec<MenuRow> {
+    pub(crate) fn left_bar_menu_rows(&self, button: Button) -> Vec<MenuRow> {
         let now = self.left_bar_rules().get(button);
         let mut rows = vec![MenuRow::heading(button.label())];
         for show in Show::ALL {
@@ -187,7 +180,6 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tasks.badge_popover = None;
         self.updates_panel.popover = false;
         let focus = cx.focus_handle();
         window.focus(&focus, cx);

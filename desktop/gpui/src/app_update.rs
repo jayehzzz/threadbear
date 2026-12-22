@@ -16,7 +16,7 @@
 // Quitting swaps the staged bundle in, so the next launch is the new app; a
 // launch that finds one staged (the app was killed rather than quit) swaps it
 // in and starts again. Restart to Update, in the app menu and the Updates
-// panel, does it now, and the app does it by itself once nothing typed would
+// panel, checks for busy terminals first. The app does it by itself once nothing typed would
 // be lost and nothing under way cut off, then puts back the list and the
 // thread he had open: straight away while Mike's in another app, and with the
 // app in front once he hasn't touched it for five seconds.
@@ -27,6 +27,8 @@
 // thread's scroll place comes with it (`restore_state`). Mike keeps this app
 // in front, so its updates never went in until he clicked (12 Nov); he'd
 // rather it went in by itself, and with the handover it goes unseen.
+mod restart_warning;
+
 use crate::app::Threadbear;
 use crate::installed;
 use gpui_kit::*;
@@ -92,6 +94,8 @@ pub(crate) struct AppUpdater {
     /// it's the installed app.
     pub(crate) disabled: Option<String>,
     restarting: bool,
+    /// Manual update only. The old window still takes input until handover.
+    approved_terminals: Option<Vec<crate::terminal::TerminalWork>>,
     /// The restart under way is one the app chose by itself, not Restart to
     /// Update: a handover's go waits for what that would have waited for.
     pub(crate) auto_restart: bool,
@@ -1356,30 +1360,19 @@ impl Threadbear {
         }
     }
 
-    /// Restart to Update: quit (which swaps the staged bundle in) and open the
-    /// app again. Only the installed app: a scripted one showing a made-up
-    /// update would otherwise quit and open Mike's.
-    pub(crate) fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        if self.updater.staged.is_some() && self.updater.running.is_some() && !self.updater.preview
-        {
-            self.restart_for_update(false, cx);
-        }
-    }
-
     /// Restart the app as it is, onto the staged build if there is one: a
     /// web runtime whose Chromium failed to start can only be tried again in
     /// a new process (web_runtime.rs, `try_again`). Like Restart to Update,
     /// it hands over when the window's on screen, so the window stays and
     /// drafts go across. Only the installed app: any other would open the
     /// installed one in its place.
-    pub(crate) fn restart_app(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.updater.restarting || self.updater.preview || !installed::launch().installed {
             note("a restart was asked for, but this isn't the installed app, so it's left to you");
             return;
         }
         if self.updater.staged.is_some() {
-            note("restarting onto the staged build, for the web runtime");
-            self.restart_for_update(false, cx);
+            self.restart_to_update(window, cx);
             return;
         }
         note("restarting, for the web runtime");
@@ -1441,6 +1434,19 @@ impl Threadbear {
     /// (handover.rs), so the window never goes away. Otherwise, or if that
     /// can't start, the old way: quit, and open the app again.
     fn hand_over_or_relaunch(&mut self, in_background: bool, cx: &mut Context<Self>) {
+        // The deferred relaunch can also quit without a handover. Leave
+        // the staged build in place if more work arrived in the meantime.
+        if self.new_terminal_work(cx) {
+            self.updater.restarting = false;
+            self.updater.approved_terminals = None;
+            self.settings.saved.update_restore = None;
+            self.settings.save();
+            let _ = self.main_window.update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(crate::shell::RestartToUpdate), cx);
+            });
+            cx.notify();
+            return;
+        }
         let main = self.main_window;
         let spot = main
             .update(cx, |_, window, _| crate::handover::outgoing_spot(window))
@@ -1498,14 +1504,25 @@ impl Threadbear {
             .collect()
     }
 
-    /// Something a restart by itself would have waited for, started while a
-    /// handover's new copy loaded: it holds the go (handover.rs). Not words
-    /// in a message box, which go across in the drafts file, but what that
-    /// doesn't carry (`boxes_hold`); and nothing for a Restart to Update he
-    /// chose, which never waited for these.
-    pub(crate) fn handover_held(&self, windows: WindowsNow, cx: &App) -> bool {
+    fn new_terminal_work(&self, cx: &App) -> bool {
+        self.updater
+            .approved_terminals
+            .as_ref()
+            .is_some_and(|ids| crate::terminal::unapproved_terminal_busy(ids, cx))
+    }
+
+    /// Even a manual update waits for a newly busy shell while the new
+    /// window loads. Automatic updates also respect the other holds.
+    pub(crate) fn handover_held(&mut self, windows: WindowsNow, cx: &App) -> bool {
+        if self.new_terminal_work(cx) {
+            // The bundle has already been swapped. Retire the manual approval
+            // and wait for a safe automatic restart, including the idle delay.
+            self.updater.approved_terminals = None;
+            self.updater.auto_restart = true;
+        }
         self.updater.auto_restart
             && (windows.held
+                || (app_active() && idle_seconds() < rules::AUTO_RESTART_IDLE_SECONDS)
                 || windows.other_window_input
                 || self.boxes_hold(cx)
                 || self.under_way(cx)

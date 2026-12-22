@@ -13,7 +13,7 @@ import ThreadbearKit
 /// Mike picked the design for the Mac on 18 Dec 2026
 /// (~/dev/me/misc/notes-mockups/l3-facts-row.html); this is the Mac's
 /// desktop/gpui/src/rows/note.rs, with the buttons the phone has somewhere
-/// to go for (Wake now, Should've shown me: `NoteButton`) bottom right of
+/// to go for (Wake now, Should've shown me, Move to…: `NoteButton`) bottom right of
 /// the box. Before, a note was a line of small grey centred words. What
 /// the pill says is `NotePill`'s, in ThreadbearKit.
 struct NoteRow: View {
@@ -82,6 +82,8 @@ enum NoteStyle {
         // A schedule's message is the inbox's blue, as on the Mac.
         case .inbox, .message: dynamic(0x64B5FF, 0x1F6FD1)
         case .login: dynamic(0x30D158, 0x248A3D)
+        // Pink, as the Mac's model and speed notes.
+        case .model: dynamic(0xFF6FB5, 0xC2307A)
         case .folder: dynamic(0x4CC9F0, 0x0B7FA3)
         case .outside, .lifted: dynamic(0xFFA36C, 0xB35A1F)
         case .later, .archive, .saved, .other: dynamic(0xA1A1A6, 0x6E6E73)
@@ -105,6 +107,7 @@ enum NoteStyle {
         case .outside: "exclamationmark.shield"
         case .lifted: "lock.open"
         case .saved: "bookmark"
+        case .model: "cpu"
         case .other: "info.circle"
         }
     }

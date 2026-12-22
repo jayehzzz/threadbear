@@ -203,6 +203,15 @@ pub struct PrActivity {
     pub at: String,
     #[serde(default)]
     pub review: Option<String>,
+    /// Written by a GitHub App or bot account (folded to a line,
+    /// pr_activity.rs). An older runner doesn't say, so every entry from it
+    /// is a person's.
+    #[serde(default)]
+    pub bot: bool,
+    /// The author's picture, fetched only where `pr_pictures::picture_url`
+    /// allows; the first letter of their name otherwise.
+    #[serde(default)]
+    pub avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]

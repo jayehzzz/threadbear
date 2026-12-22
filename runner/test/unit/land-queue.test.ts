@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { land, landLimits, type LandTarget } from '../../src/worktrees.ts';
+import { checkHostSet, land, landLimits, type LandTarget } from '../../src/worktrees.ts';
 import { CARRY_MS, joinQueue, leaveQueue, queueDir, readEntry, readRunning, setRunning, waiting, waitingLine, writeEntry, type QueueEntry } from '../../src/land-queue.ts';
 import { PATCH, capture, commit, holdUntil, makeBranch, makeRepo, sh, startTb, until, write } from '../helpers/worktrees-harness.ts';
 
@@ -111,6 +111,84 @@ test('everyone waiting lands in one check, each branch moved to what landed', as
   assert.deepEqual(waiting(path.join(main, '.git')), [], 'nobody left in the line');
 });
 
+test('checkHostSet picks hosts as check.sh does', () => {
+  assert.equal(checkHostSet({}, {}), false);
+  assert.equal(checkHostSet({}, { checkHost: 'cloud' }), true);
+  assert.equal(checkHostSet({}, { checkHosts: ['cloud', 'tinker-desk'] }), true);
+  // The list wins over the single one, as in check.sh.
+  assert.equal(checkHostSet({}, { checkHosts: [], checkHost: 'cloud' }), false);
+  assert.equal(checkHostSet({}, { checkHost: '-oProxyCommand=x' }), false);
+  // Set in the environment, it wins, and set empty means none.
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: '' }, { checkHost: 'cloud' }), false);
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: 'cloud' }, {}), true);
+  // A split check's pair, as check-remote.sh takes it.
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: 'cloud+tinker-desk' }, {}), true);
+  // runner.json's entries are plain names, as check.sh reads them.
+  assert.equal(checkHostSet({}, { checkHosts: ['cloud+tinker-desk'] }), false);
+  assert.equal(checkHostSet({}, { checkHost: 'cloud,tinker-desk' }), false);
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: 'cloud+' }, {}), false);
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: 'a+b+c' }, {}), false);
+  assert.equal(checkHostSet({ THREADBEAR_CHECK_HOST: 'cloud,tinker-desk' }, {}), true);
+});
+
+// A fork with no check host (the fork-aware council, 20 Dec 2026): a failed
+// group is narrowed on a check host, so with none each landing is checked
+// by itself, here, one after another.
+test('with no check host, each waiting landing is checked by itself', async () => {
+  const { root, main } = makeRepo();
+  const [a, b, c] = branches(main, ['a', 'b', 'c']);
+  const check = slowCheck(root);
+  const capA = capture();
+  const first = land({ ...a, check }, { ...capA.opts, checkHere: true });
+  await until(() => fs.existsSync(path.join(root, 'checking')), "a's check");
+  const caps = [b, c].map(() => capture());
+  const rest = [b, c].map((t, i) => land({ ...t, check }, { ...caps[i].opts, checkHere: true }));
+  try {
+    await until(() => caps.every((cap) => cap.out.some((l) => l.startsWith('Waiting for another landing'))), 'the others waiting');
+  } finally {
+    write(root, { release: '' });
+  }
+  assert.equal(await first, 0, capA.err.join('\n'));
+  assert.deepEqual(await Promise.all(rest), [0, 0], caps.map((cap) => cap.err.join('\n')).join('\n'));
+  const checks = fs.readFileSync(path.join(root, 'checks'), 'utf8').trim().split('\n').map((l) => l.trim());
+  assert.equal(checks.length, 3, checks.join('\n'));
+  assert.equal(checks[0], 'a.txt');
+  const all = [capA, ...caps].map((cap) => cap.out.join('\n'));
+  for (const o of all) {
+    assert.match(o, /No check host is set, so this landing is checked by itself, on this machine\./);
+    assert.doesNotMatch(o, /in one check with|In the same check/);
+  }
+  for (const n of ['a', 'b', 'c']) assert.ok(fs.existsSync(path.join(main, `${n}.txt`)));
+  assert.deepEqual(waiting(path.join(main, '.git')), [], 'nobody left in the line');
+});
+
+// One with no check host waiting beside one with hosts (Codex's and
+// Gemini's reviews, 21 Dec 2026): whichever holds the lock next, the
+// no-host one is never put in a group, whose check would go to a host.
+test("a landing with no check host isn't put in another landing's group", async () => {
+  const { root, main } = makeRepo();
+  const [a, b, c] = branches(main, ['a', 'b', 'c']);
+  const check = slowCheck(root);
+  const first = land({ ...a, check }, capture().opts);
+  await until(() => fs.existsSync(path.join(root, 'checking')), "a's check");
+  const caps = [b, c].map(() => capture());
+  // c, with hosts, first in the line, so it holds the lock next.
+  const cLands = land({ ...c, check }, caps[1].opts);
+  await until(() => caps[1].out.some((l) => l.startsWith('Waiting for another landing')), 'c waiting');
+  const rest = [land({ ...b, check }, { ...caps[0].opts, checkHere: true }), cLands];
+  try {
+    await until(() => caps.every((cap) => cap.out.some((l) => l.startsWith('Waiting for another landing'))), 'the others waiting');
+    assert.ok(waiting(path.join(main, '.git')).some((e) => e.branch === b.branch && e.here), 'its entry says so');
+  } finally {
+    write(root, { release: '' });
+  }
+  assert.equal(await first, 0);
+  assert.deepEqual(await Promise.all(rest), [0, 0], caps.map((cap) => cap.err.join('\n')).join('\n'));
+  const checks = fs.readFileSync(path.join(root, 'checks'), 'utf8').trim().split('\n');
+  assert.equal(checks.length, 3, checks.join('\n'));
+  for (const o of caps.map((cap) => cap.out.join('\n'))) assert.doesNotMatch(o, /in one check with|In the same check/);
+});
+
 test('a real group check records every entry id and identifies each member as being checked', async () => {
   const { root, main } = makeRepo();
   const [a, b, c] = branches(main, ['a', 'b', 'c']);
@@ -167,7 +245,9 @@ if test -f b.txt; then touch '${root}/group-checking'; ${holdUntil(`${root}/grou
     p.on('error', () => {});
     return p;
   });
-  const env = { THREADBEAR_HOME: path.join(root, 'no-runner'), THREADBEAR_THREAD_ID: undefined };
+  // A check host named, as only then are landings checked together (this
+  // check.sh never goes to it).
+  const env = { THREADBEAR_HOME: path.join(root, 'no-runner'), THREADBEAR_THREAD_ID: undefined, THREADBEAR_CHECK_HOST: 'group-host' };
   try {
     await until(() => [0, 1].every((i) => fs.existsSync(path.join(root, `held-${i}`))), 'the others waiting');
     const tb = startTb(['land'], b.path, env);

@@ -19,9 +19,10 @@ import Testing
                     snoozedUntil: snoozedUntil, snoozedUntilRestart: untilRestart, archivedAt: archived ? now : nil)
     }
 
-    func buttons(_ note: PhoneMessage, in messages: [PhoneMessage]? = nil, _ thread: PhoneThread, newBackend: Bool = true) -> [NoteButton] {
+    func buttons(_ note: PhoneMessage, in messages: [PhoneMessage]? = nil, _ thread: PhoneThread, newBackend: Bool = true,
+                 canMove: Bool = true) -> [NoteButton] {
         NoteButton.buttons(for: NotePill(note: note), note: note, in: messages ?? [note], thread: thread,
-                           now: now, canSayShouldHaveShown: newBackend)
+                           now: now, canSayShouldHaveShown: newBackend, canMove: canMove)
     }
 
     @Test func wakeNowWhileItSleeps() {
@@ -69,11 +70,44 @@ import Testing
         #expect(buttons(byMike, thread(archived: true)).isEmpty)
     }
 
+    /// A usage limit's switch ("Out of Claude: now on Gemini Neon."), as
+    /// the runner's card for it (shared/cases/note-cards.json).
+    func outOf(kind: String = "model", headline: String = "Out of Claude", warning: Bool = true) -> PhoneMessage {
+        note(6, "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance. The pool carried on with Gemini Neon.\nModel: Claude Opus 5.5 → Gemini Neon.",
+             card: NoteCard(kind: kind, warning: warning, headline: headline, detail: "now on Gemini Neon",
+                            facts: [NoteFact(label: "From", value: "Claude Opus 5.5"), NoteFact(label: "To", value: "Gemini Neon")],
+                            full: "Your Google login ran out of its Claude allowance. The pool carried on with Gemini Neon."))
+    }
+
+    @Test func moveToOnAUsageLimitsSwitch() {
+        // A model's allowance or a whole login's, asleep or not.
+        #expect(buttons(outOf(), thread()) == [.moveTo])
+        #expect(buttons(outOf(kind: "login"), thread()) == [.moveTo])
+        #expect(buttons(outOf(kind: "login", headline: "Out of room"), thread(archived: true)) == [.moveTo])
+        // Not where the composer's chip can't change the model.
+        #expect(buttons(outOf(), thread(), canMove: false).isEmpty)
+        // Not a switch someone made, a plain login move, or a note that only
+        // starts the same.
+        let changed = note(6, "Model changed by Mike on Mon 21 Dec, 9:17 am.\nModel: Opus → Gemini Neon.",
+                           card: NoteCard(kind: "model", headline: "Model changed", detail: "by Mike", full: ""))
+        #expect(buttons(changed, thread()).isEmpty)
+        let moved = note(6, "Moved to claude-3: claude-1 hit its limit.", card: NoteCard(kind: "login", headline: "Moved to claude-3"))
+        #expect(buttons(moved, thread()).isEmpty)
+        #expect(buttons(outOf(warning: false), thread()).isEmpty)
+        #expect(buttons(outOf(kind: "other"), thread()).isEmpty)
+        #expect(buttons(outOf(kind: "folder"), thread()).isEmpty)
+        // A runner before the card: its sentence alone reads as other.
+        #expect(buttons(note(6, "Out of Claude: now on Gemini Neon."), thread()).isEmpty)
+    }
+
     @Test func eachButtonSendsItsChange() {
         #expect(NoteButton.wakeNow.change == .wake)
-        #expect(NoteButton.wakeNow.change.json == ["wake": true])
+        #expect(NoteButton.wakeNow.change?.json == ["wake": true])
         #expect(NoteButton.shouldHaveShown.change == .unarchiveWithVerdict(.shouldHaveShown))
-        #expect(NoteButton.shouldHaveShown.change.json == ["unarchive": true, "verdict": "shouldHaveShown"])
+        #expect(NoteButton.shouldHaveShown.change?.json == ["unarchive": true, "verdict": "shouldHaveShown"])
+        // Move to… opens the model picker instead, whose pick sends the change.
+        #expect(NoteButton.moveTo.change == nil)
+        #expect(NoteButton.moveTo.label == "Move to…")
         #expect(BackendCompatibility.shouldHaveShownAPIVersion == 156)
         // Plain words for VoiceOver, no em dashes.
         for button in NoteButton.allCases {
@@ -88,17 +122,20 @@ import Testing
     }
 
     /// The `-ThreadbearNotes` samples: the hibernating one's note has Wake
-    /// now and the Quiet inbox one Should've shown me, and each tap does
-    /// what it says.
+    /// now, the usage limit's switch Move to… and the Quiet inbox one
+    /// Should've shown me, and each tap does what it says.
     @Test func theSamplesShowThemAndTheFakeTakesThem() async throws {
         let fake = FakeBackend(now: now, turnDelay: .zero, notes: true)
-        for (id, button) in [("nap", NoteButton.wakeNow), ("notes", .shouldHaveShown)] {
+        for (id, shows) in [("nap", [NoteButton.wakeNow]), ("notes", [.moveTo, .shouldHaveShown])] {
             let d = try #require(try await detail(fake, id))
             let shown = d.messages.filter { $0.role == .note }.flatMap {
-                NoteButton.buttons(for: NotePill(note: $0), note: $0, in: d.messages, thread: d.thread, now: now, canSayShouldHaveShown: true)
+                NoteButton.buttons(for: NotePill(note: $0), note: $0, in: d.messages, thread: d.thread, now: now,
+                                   canSayShouldHaveShown: true, canMove: true)
             }
-            #expect(shown == [button])
-            _ = try await fake.update(threadId: id, change: button.change)
+            #expect(shown == shows)
+            for change in shows.compactMap(\.change) {
+                _ = try await fake.update(threadId: id, change: change)
+            }
         }
         #expect(try await detail(fake, "nap")?.thread.snoozedUntil == nil)
         #expect(try await detail(fake, "notes")?.thread.archivedAt == nil)

@@ -70,6 +70,7 @@ pub mod pending_updates;
 pub mod picture_zoom;
 pub mod pinned_panels;
 pub mod pools;
+pub mod pr_activity;
 pub mod pr_pictures;
 pub mod private_file;
 pub mod project_brief;

@@ -4,9 +4,9 @@
 // for it on 18 Nov after trying Capy, which opens PRs beside the chat rather
 // than sending you to the browser.
 //
-// Every gh call names the repo with -R and runs from the temp folder, never a
-// checkout, so no repo's own git config or hooks run under it (as
-// loose-ends.ts's githubPr). What's sent to GitHub is only what the person
+// Every gh call names the repo (with -R, or as a GraphQL variable) and runs
+// from the temp folder, never a checkout, so no repo's own git config or
+// hooks run under it (as loose-ends.ts's githubPr). What's sent to GitHub is only what the person
 // clicked: a merge, a close, a review, or the comment they typed.
 import os from 'node:os';
 import { gh as realGh, type Gh } from './land-gate.ts';
@@ -20,7 +20,17 @@ type CheckState = 'passed' | 'failed' | 'running' | 'pending' | 'skipped';
 type MergeMethod = 'rebase' | 'squash' | 'merge';
 export type PrFile = { path: string; from?: string; additions: number; deletions: number; hunks: Hunk[]; binary?: boolean };
 type PrCheck = { name: string; state: CheckState; url?: string; seconds?: number };
-type PrActivity = { kind: 'comment' | 'review'; author: string; body: string; at: string; review?: 'approved' | 'changes' | 'commented' | 'dismissed' };
+type PrActivity = {
+  kind: 'comment' | 'review';
+  author: string;
+  body: string;
+  at: string;
+  review?: 'approved' | 'changes' | 'commented' | 'dismissed';
+  /** Written by a GitHub App or bot account, so the app folds it to a line. */
+  bot?: boolean;
+  /** The author's picture on avatars.githubusercontent.com. */
+  avatar?: string;
+};
 export type PrView = {
   url: string;
   owner: string;
@@ -176,6 +186,60 @@ function prState(v: any): PrState {
   return v.isDraft ? 'draft' : 'open';
 }
 
+// What `gh pr view` doesn't say about a comment's author (only its login):
+// its picture and whether it's a bot, from one GraphQL read that also has
+// the repo's merge settings (as `gh repo view` gave them). The first and
+// last 100 of each, as a long PR's middle is mostly the same few authors.
+const AUTHOR = 'author{login avatarUrl(size:64) __typename}';
+const REPO_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){viewerPermission rebaseMergeAllowed squashMergeAllowed mergeCommitAllowed pullRequest(number:$number){comments(last:100){nodes{${AUTHOR}}} firstComments:comments(first:100){nodes{${AUTHOR}}} reviews(last:100){nodes{${AUTHOR}}} firstReviews:reviews(first:100){nodes{${AUTHOR}}}}}}`;
+type GhAuthorNode = { author?: { login?: string; avatarUrl?: string; __typename?: string } | null } | null;
+type GhAuthors = { nodes?: GhAuthorNode[] } | null;
+type GhRepo = {
+  viewerPermission?: string;
+  rebaseMergeAllowed?: boolean;
+  squashMergeAllowed?: boolean;
+  mergeCommitAllowed?: boolean;
+  pullRequest?: { comments?: GhAuthors; firstComments?: GhAuthors; reviews?: GhAuthors; firstReviews?: GhAuthors } | null;
+};
+type Author = { bot: boolean; avatar?: string };
+
+/** The repo part of the GraphQL answer, or nothing when it can't be read.
+ *  A part GitHub couldn't give (the PR, say) makes gh exit non-zero with
+ *  the rest still there, so what's there is used. */
+function readRepo(out: { stdout: string }): GhRepo | undefined {
+  try {
+    const repo = (JSON.parse(out.stdout) as { data?: { repository?: GhRepo | null } })?.data?.repository;
+    return repo && typeof repo === 'object' ? repo : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Each author login the read saw, with its picture and whether it's a bot. */
+function authorsOf(repo: GhRepo | undefined): Map<string, Author> {
+  const out = new Map<string, Author>();
+  const pr = repo?.pullRequest;
+  for (const list of [pr?.comments, pr?.firstComments, pr?.reviews, pr?.firstReviews])
+    for (const n of Array.isArray(list?.nodes) ? list.nodes : []) {
+      const a = n?.author;
+      if (!a || typeof a.login !== 'string' || !a.login) continue;
+      const author: Author = { bot: a.__typename === 'Bot' };
+      if (typeof a.avatarUrl === 'string' && a.avatarUrl.startsWith('https://')) author.avatar = a.avatarUrl;
+      out.set(a.login, author);
+    }
+  return out;
+}
+
+/** The entries with their author's picture and bot mark, by login: the two
+ *  reads can differ by a comment made between them, so never by position. */
+function withAuthors(list: PrActivity[], authors: Map<string, Author>): PrActivity[] {
+  return list.map((a) => {
+    const who = authors.get(a.author);
+    if (!who) return a;
+    return { ...a, bot: who.bot, ...(who.avatar ? { avatar: who.avatar } : {}) };
+  });
+}
+
 const VIEW_FIELDS = 'number,title,url,state,isDraft,author,headRefName,baseRefName,additions,deletions,changedFiles,body,createdAt,mergedAt,closedAt,mergedBy,reviewDecision,mergeable,statusCheckRollup,comments,reviews';
 
 /** A PR's files, from its whole diff. A big PR's diff is the slowest of
@@ -198,21 +262,19 @@ export async function fetchPr(ref: PrRef, gh: Gh = realGh, opts: { files?: boole
   const withFiles = opts.files !== false;
   const [viewOut, repoOut, files] = await Promise.all([
     run(gh, ['pr', 'view', n, '-R', R, '--json', VIEW_FIELDS]),
-    run(gh, ['repo', 'view', R, '--json', 'viewerPermission,rebaseMergeAllowed,squashMergeAllowed,mergeCommitAllowed']),
+    // Variables rather than names in the query's text: parsePrUrl allows
+    // only GitHub's name characters anyway.
+    run(gh, ['api', 'graphql', '-f', `query=${REPO_QUERY}`, '-f', `owner=${ref.owner}`, '-f', `name=${ref.repo}`, '-F', `number=${n}`]),
     withFiles ? fetchPrFiles(ref, gh) : undefined,
   ]);
   if (!viewOut.ok) throw new Error(failed(viewOut.stderr));
   const v = JSON.parse(viewOut.stdout);
-  let repo: any = {};
-  try {
-    if (repoOut.ok) repo = JSON.parse(repoOut.stdout);
-  } catch {
-    // Left out: no merge methods and no Merge, the rest still shows.
-  }
+  // Unreadable: no merge methods and no Merge, the rest still shows.
+  const repo = readRepo(repoOut);
   const methods: MergeMethod[] = [];
-  if (repo.rebaseMergeAllowed) methods.push('rebase');
-  if (repo.squashMergeAllowed) methods.push('squash');
-  if (repo.mergeCommitAllowed) methods.push('merge');
+  if (repo?.rebaseMergeAllowed) methods.push('rebase');
+  if (repo?.squashMergeAllowed) methods.push('squash');
+  if (repo?.mergeCommitAllowed) methods.push('merge');
   const state = prState(v);
   const pr: PrView = {
     url: String(v.url || `https://github.com/${R}/pull/${n}`),
@@ -231,10 +293,10 @@ export async function fetchPr(ref: PrRef, gh: Gh = realGh, opts: { files?: boole
     createdAt: String(v.createdAt ?? ''),
     review: ({ APPROVED: 'approved', CHANGES_REQUESTED: 'changes', REVIEW_REQUIRED: 'required' } as Record<string, string>)[String(v.reviewDecision ?? '')] ?? '',
     mergeable: v.mergeable === 'MERGEABLE' ? 'yes' : v.mergeable === 'CONFLICTING' ? 'conflicts' : 'unknown',
-    canMerge: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(String(repo.viewerPermission ?? '')) && (state === 'open' || state === 'draft'),
+    canMerge: ['ADMIN', 'MAINTAIN', 'WRITE'].includes(String(repo?.viewerPermission ?? '')) && (state === 'open' || state === 'draft'),
     mergeMethods: methods,
     checks: checks(Array.isArray(v.statusCheckRollup) ? v.statusCheckRollup : []),
-    activity: activity(v.comments, v.reviews),
+    activity: withAuthors(activity(v.comments, v.reviews), authorsOf(repo)),
     ...(files ?? { files: [], filesLater: true }),
   };
   if (v.mergedAt) pr.mergedAt = String(v.mergedAt);
@@ -405,8 +467,12 @@ function prStatusOf(v: GhGraphPr | null | undefined): PrStatus {
   };
 }
 
-/** Each PR's status by its URL as asked. A PR GitHub doesn't give is left out. */
-export async function prStatus(urls: string[], gh: Gh = realGh, now = Date.now()): Promise<Record<string, PrStatus>> {
+/**
+ * Each PR's status by its URL as asked. A PR GitHub doesn't give is left out.
+ * `fresh` asks GitHub even for one read lately: end_turn's open-PR check
+ * mustn't see a PR the agent has just merged as open (loose-ends.ts, openPrsOf).
+ */
+export async function prStatus(urls: string[], gh: Gh = realGh, now = Date.now(), fresh = false): Promise<Record<string, PrStatus>> {
   const out: Record<string, PrStatus> = {};
   const ask: { url: string; ref: PrRef; key: string }[] = [];
   const seen = new Set<string>();
@@ -415,7 +481,7 @@ export async function prStatus(urls: string[], gh: Gh = realGh, now = Date.now()
     if (!ref) continue;
     const key = `${repoArg(ref).toLowerCase()}#${ref.number}`;
     const hit = statusCache.get(key);
-    if (hit && now - hit.at < STATUS_TTL_MS) out[url] = hit.status;
+    if (hit && !fresh && now - hit.at < STATUS_TTL_MS) out[url] = hit.status;
     else if (!seen.has(key) && ask.length < STATUS_MAX) {
       seen.add(key);
       ask.push({ url, ref, key });

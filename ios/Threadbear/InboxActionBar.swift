@@ -21,9 +21,12 @@ struct InboxActionBar: View {
     var body: some View {
         let tasked = model.runners.filter { $0.taskWorkspace == true }
         let hasTasks = !tasked.isEmpty
-        // Open tasks overdue, due today or urgent (API 148) on the runner the
-        // Tasks page opens on (Tasks/TasksPage.swift): the main Mac, else the first.
+        // On the runner the Tasks page opens on (Tasks/TasksPage.swift): the
+        // main Mac, else the first. A pill per saved view holding a badge
+        // colour (API 164), else from a runner before, open tasks overdue,
+        // due today or urgent (API 148).
         let shown = tasked.first { $0.main == true } ?? tasked.first
+        let pills = shown?.taskBadges.map(PhoneTaskBadgeCount.pills)
         let pressing = shown?.taskBadge?.count ?? 0
         let late = shown?.taskBadge?.tone == "red"
         HStack(spacing: 0) {
@@ -32,7 +35,7 @@ struct InboxActionBar: View {
             HStack(spacing: 0) {
                 shortcut("Settings", symbol: "gearshape", action: settings)
                 if hasTasks {
-                    shortcut("Tasks", symbol: "checklist", count: pressing, late: late, action: tasks)
+                    shortcut("Tasks", symbol: "checklist", count: pressing, late: late, pills: pills, action: tasks)
                         .accessibilityHint("Your tasks, without starting a thread")
                 }
                 if model.hasProjectTasks {
@@ -53,7 +56,7 @@ struct InboxActionBar: View {
         .padding(.vertical, 8)
     }
 
-    private func shortcut(_ title: String, symbol: String, count: Int = 0, late: Bool = false, action: @escaping () -> Void) -> some View {
+    private func shortcut(_ title: String, symbol: String, count: Int = 0, late: Bool = false, pills: [PhoneTaskBadgeCount]? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
                 Image(systemName: symbol)
@@ -65,17 +68,29 @@ struct InboxActionBar: View {
                         // up and to the right, so it starts at the symbol's edge
                         // and grows away from it and never covers it. At its own
                         // size: the symbol's width cut "99+" short.
-                        if count > 0 {
+                        if let pills {
+                            // The views' pills, stacked red, amber, blue down
+                            // from the same point, a little over each other,
+                            // drawn over the label's end rather than moving it.
+                            if !pills.isEmpty {
+                                Color.clear
+                                    .frame(width: 0, height: 0)
+                                    .overlay(alignment: .topLeading) {
+                                        VStack(alignment: .leading, spacing: -5) {
+                                            ForEach(pills, id: \.color) { pill in
+                                                Self.pill(pill.count, fill: Self.fill(pill.color), dark: pill.color == "amber")
+                                            }
+                                        }
+                                        .fixedSize()
+                                        .offset(x: 1, y: -7)
+                                    }
+                                    .accessibilityHidden(true)
+                            }
+                        } else if count > 0 {
                             Color.clear
                                 .frame(width: 0, height: 0)
                                 .overlay(alignment: .bottomLeading) {
-                                    Text(count > 99 ? "99+" : "\(count)")
-                                        .font(.caption2.weight(.semibold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(late ? Color.white : Color.black)
-                                        .padding(.horizontal, 5)
-                                        .frame(minWidth: 18, minHeight: 18)
-                                        .background(late ? Color.red : Color.orange, in: Capsule())
+                                    Self.pill(count, fill: late ? Color.red : Color.orange, dark: !late)
                                         .fixedSize()
                                         .offset(x: 1, y: 11)
                                 }
@@ -93,8 +108,30 @@ struct InboxActionBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .accessibilityValue(count > 0 ? "\(count) overdue, due today or urgent" : "")
+        .accessibilityValue(pills.map(PhoneTaskBadgeCount.spoken) ?? (count > 0 ? "\(count) overdue, due today or urgent" : ""))
         .accessibilityShowsLargeContentViewer { Label(title, systemImage: symbol) }
+    }
+}
+
+extension InboxActionBar {
+    /// One count pill: white on red and blue, black on amber, as the Mac's.
+    static func pill(_ count: Int, fill: Color, dark: Bool) -> some View {
+        Text(count > 99 ? "99+" : "\(count)")
+            .font(.caption2.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(dark ? Color.black : Color.white)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(fill, in: Capsule())
+    }
+
+    /// A badge colour's fill: blue is the system blue, never the accent.
+    static func fill(_ color: String) -> Color {
+        switch color {
+        case "red": .red
+        case "amber": .orange
+        default: .blue
+        }
     }
 }
 

@@ -254,6 +254,44 @@ test('--quick stops at the first failing test file: failing alone too fails the 
   }
 });
 
+// A run that dies without naming a test file (node killed, a reporter lost)
+// isn't a test failing: the step runs once more before it fails (the
+// fork-aware council, 20 Dec 2026). Twice, it fails.
+test('a unit test run that dies without naming a file runs once more', () => {
+  const c = checkout();
+  try {
+    const one = { THREADBEAR_TEST_CONCURRENCY: '1' };
+    const dies = (times: number) => `import { test } from 'node:test';\nimport fs from 'node:fs';\n` +
+      `const mark = ${JSON.stringify(path.join(c.root, 'died'))};\n` +
+      `test('dies', () => { const n = fs.existsSync(mark) ? Number(fs.readFileSync(mark, 'utf8')) : 0; ` +
+      `if (n < ${times}) { fs.writeFileSync(mark, String(n + 1)); process.kill(process.ppid, 'SIGKILL'); process.kill(process.pid, 'SIGKILL'); } });\n`;
+    c.put('runner/test/unit/dies.test.ts', dies(1));
+    const once = run(c, ['--quick', '--fresh'], one);
+    assert.equal(once.status, 0, once.out);
+    assert.match(line(once.out, 'runner unit tests'), /^ok .*passed on a second run: the first failed, and said nothing of where it stopped/, once.out);
+    assert.equal(parseCheckTimes(once.out).steps.find((s) => s.name === 'runner unit tests')?.status, 'ok');
+
+    fs.rmSync(path.join(c.root, 'died'));
+    c.put('runner/test/unit/dies.test.ts', dies(2));
+    const twice = run(c, ['--quick', '--fresh'], one);
+    assert.equal(twice.status, 1, twice.out);
+    assert.match(line(twice.out, 'runner unit tests'), /^FAIL .*failed again on a second run/, twice.out);
+
+    // Dies once, then fails as a test does: the file is named for --only,
+    // so a group's narrowing runs just it (Codex's review, 21 Dec 2026).
+    fs.rmSync(path.join(c.root, 'died'));
+    c.put('runner/test/unit/dies.test.ts', `import { test } from 'node:test';\nimport fs from 'node:fs';\n` +
+      `const mark = ${JSON.stringify(path.join(c.root, 'died'))};\n` +
+      `test('dies', () => { if (!fs.existsSync(mark)) { fs.writeFileSync(mark, '1'); process.kill(process.ppid, 'SIGKILL'); process.kill(process.pid, 'SIGKILL'); } throw new Error('broken'); });\n`);
+    const broken = run(c, ['--quick', '--fresh'], one);
+    assert.equal(broken.status, 1, broken.out);
+    assert.match(line(broken.out, 'runner unit tests'), /^FAIL .*failed again on a second run/, broken.out);
+    assert.match(broken.out, /--only "runner unit tests=test\/unit\/dies\.test\.ts"/, broken.out);
+  } finally {
+    c.remove();
+  }
+});
+
 // Strip directories containing a real cargo so pick_cargo only sees the test's
 // shims and fallback binaries.
 const pathWithoutCargo = (...first: string[]) =>

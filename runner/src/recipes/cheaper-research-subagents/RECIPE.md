@@ -1,7 +1,7 @@
 ---
 name: Cheaper research subagents
 icon: 🪶
-description: Use smaller, faster models for read-only research and lookup subagents while keeping your top model for coding, debugging and architecture.
+description: Use smaller, faster models for read-only research subagents, keep your top model for the hard work, and on Fable plan and review while Opus builds.
 by: Mike
 when: In every thread
 color: #4f7fa8
@@ -17,9 +17,16 @@ of your weekly quota on work that never needed top-tier reasoning.
 With this on, agents pick a smaller, faster model for read-only research,
 exploration, web fetching and log or archive lookups, while keeping your main
 top model on subagents that write non-trivial code, debug tricky failures, audit
-security, review diffs or make architectural calls. If you ask for a specific
-model, they follow your pick. If that model is unavailable, they ask before
-using another one.
+security, review diffs or make architectural calls.
+
+When the thread itself runs on Fable, the dearest tier, Fable stops doing the
+building. It plans, makes the design calls and reviews what comes back, while
+subagents that write or change code run on Opus. Fable reads their diffs before
+calling the work done. On Opus or any other main model nothing changes.
+
+If you ask for a specific model, agents follow your pick: "Fable, you build
+this" means Fable builds. If that model is unavailable, they ask before using
+another one.
 
 ## What it sets up
 
@@ -53,10 +60,24 @@ I'll send a quick read-only lookup subagent on Haiku to check the release notes 
 Card: Streaming API is stable since v4.2
 Options: Thanks
 
+## Example 4
+
+Title: Fable plans, Opus builds
+
+You: Add CSV export to the reports page, with tests.
+
+I'm on Fable, so I'll plan this and hand the build to Opus. Plan: a `toCsv` helper beside the report table, an Export button in the toolbar, and tests for quoting commas and empty rows. An Opus subagent is writing it now.
+
+The diff is back. I reviewed it: the helper missed quotes inside cells, so I sent it back to the same subagent with that case, and the second pass handles it. Tests pass.
+
+Card: CSV export added to reports, reviewed and tested
+Options: Thanks
+
 ## Habit
 
 Choose the model separately for each subagent.
 
-- A user request for a model or tier is binding. “Use the top model” means keep the top model even for a trivial lookup. A named model wins even for complex work. If that choice is unavailable, ask before substituting.
-- Without a user choice, a tool that only inherits must keep the main model. Keep the top model for coding, debugging, security audits, diff reviews and architecture decisions.
-- Only when the user left the choice open and the tool supports it, select a smaller, faster model for read-only research, codebase exploration, web fetching, log or archive lookups.
+- A user's choice of model or tier is binding: “use the top model” keeps it even for a trivial lookup, and a named model wins even for complex work. If it's unavailable, ask before substituting.
+- Without a user choice, a tool that only inherits must keep the main model.
+- If you are Fable, you plan, make the design calls and review every diff before calling it done; subagents that write, fix or change code run on Opus. On any other main model, keep it for coding, debugging, security audits, diff reviews and architecture decisions.
+- Only when the choice is open and the tool allows it, pick a smaller, faster model for read-only research, codebase exploration, web fetching, log or archive lookups.

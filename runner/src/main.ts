@@ -2,7 +2,7 @@
 // scripts/install-runner.sh); tests run it with THREADBEAR_HOME and
 // THREADBEAR_PORT pointing at temp places.
 // First, so every process the runner starts on Windows has no console window.
-import { localDay, taskBadge } from './task-badge.ts';
+import { localDay, taskBadge, taskBadges, threadLive } from './task-badge.ts';
 import { Exposure, exposure, setExposure } from './patch-exposure.ts';
 import './win32-hide.ts';
 // Before any patch can run: patch trust reads files through its own copy of
@@ -55,18 +55,17 @@ import { askMethods, ThreadAsk } from './thread-ask.ts';
 import { AgentPluginsStore, agentPluginMethods, wrapStdioWithCwd, type RunnerMcpServer } from './agent-plugins.ts';
 import { MemorySync } from './memory-sync.ts';
 import { listMemoryAccess, setMemoryAccess, type MemoryAccessDeps } from './memory-access.ts';
-import { MemoryVault, mainCheckoutPath, memoryToolControl, memoryVaultMethods, runnerVaultHooks, VAULT_EXPERIMENT } from './memory-vault.ts';
+import { MemoryVault, mainCheckoutPath, memoryToolControl, memoryVaultMethods, runnerVaultHooks } from './memory-vault.ts';
 import { RULES_PATH, rulesForThread, VaultRules, writesGlobalRules } from './vault-rules.ts';
 import { ruleProposalHost } from './rule-cards.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
-import { ProjectTaskStore, drainTaskMethods, taskMethods, type TasksSource } from './project-tasks-store.ts';
+import { ProjectTaskStore, answerParseView, drainTaskMethods, taskMethods, type ReadView, type TasksSource } from './project-tasks-store.ts';
 import { fillTask, tagExamples } from './task-autofill.ts';
-import { listViewLists, parseView } from './task-views.ts';
+import { parseView, viewContext } from './task-views.ts';
 import { LivePagesStore, livePageMethods, wireLivePages, type HostedPage } from './live-pages-store.ts';
 import { Librarian, librarianMethods } from './librarian.ts';
-import { connectorAnswer } from './shared-panel.ts';
 import { SharedConnectors } from './shared-connectors.ts';
 import { ConnectorsMonitor, claudeSessionGateway, connectorsMethods, serviceState } from './connectors.ts';
 import { DEFAULT_RECIPES_FOLDER, Recipes, recipeMethods } from './recipes.ts';
@@ -534,7 +533,6 @@ async function main(): Promise<void> {
   });
   agentPlugins.syncSkills();
   const shared = new SharedConnectors({
-    active: (id) => !!runner?.threads.get(id)?.rt.turn,
     home: cfg.home,
     canUse: (id) => {
       const st = runner?.threads.get(id);
@@ -547,24 +545,6 @@ async function main(): Promise<void> {
         const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
         execFile(command, args, { timeout: 15_000 }, (err) => (err ? reject(new Error('Could not open the browser.')) : resolve()));
       });
-    },
-    ask: async (id, record, signal) => {
-      const st = runner.threads.get(id);
-      if (!st?.rt.turn) return 'expired';
-      const answer = await runner.requestApproval(st, st.rt.generation, {
-        name: 'mcp__threadbear_shared__' + record.tool,
-        title: record.tool.endsWith('send_message') ? 'Send this message once?' : 'Allow ' + record.tool + ' once?',
-        input: JSON.parse(record.argsJson),
-        signal,
-        canAlwaysAllow: false,
-        noReview: true,
-        reason: 'Shared connection · ' + record.upstream + ' · ' + record.upstreamTool,
-      });
-      if (answer.noApp && st.rt.turn && !signal.aborted) {
-        const page = shared.approvalPage(record.id);
-        if (page) runner.emit(st, { type: 'system.note', text: 'Review ' + record.tool + ' on the connector host at ' + page }, st.rt.turn.turnId);
-      }
-      return connectorAnswer(answer);
     },
     startSetup: (p) => runner.create({ text: p.text, title: p.title, worktree: false, startedBy: { kind: 'runner', label: 'Connectors', why: p.title } }).thread,
     askedDirs: () => runner.secrets.dirs(),
@@ -605,7 +585,7 @@ async function main(): Promise<void> {
     alwaysAsk: ALWAYS_ASK_TOOLS,
     neverAsk: NEVER_ASK_TOOLS,
     claudeMainDir: cfg.claudeMainDir,
-    autoMemoryOff: () => experimentOn(cfg.home, VAULT_EXPERIMENT) && memoryVault.autoMemoryOff(),
+    autoMemoryOff: () => memoryVault.autoMemoryOff(),
   });
   // The threadbear tools for an agent that isn't given them in-process.
   // What Codex and ACP agents get beside the tools: the rich blocks and
@@ -683,6 +663,17 @@ async function main(): Promise<void> {
     source: () => tasksSource(),
     projectExists: (id) => Boolean(projects.find(id)),
   });
+  // A saved view's sentence, read by the model (task-views.ts): for the
+  // Mac's tasks.parseView and the website's parseView command alike. A
+  // project in a private folder, and its tasks' titles, stay out of it.
+  const readView: ReadView = (text, current) => {
+    const isPrivate = (projectId: string) => projects.find(projectId)?.folders.some((f) => models.isPrivateFolder(f)) === true;
+    return parseView({
+      generate: (p) => models.generate(p),
+      log,
+      context: () => viewContext(projects.list(), taskStore.list({ all: true }), isPrivate),
+    }, text, current);
+  };
   // The Live pages list (live-pages-store.ts): this Mac's record of the HTML
   // pages it has shown or opened, with their web copies once sync is made.
   let hostedPages: () => Promise<HostedPage[] | undefined> = () => Promise.resolve(undefined);
@@ -704,6 +695,16 @@ async function main(): Promise<void> {
   });
   // The done card's Tasks strip for the phone and the website (sync.ts
   // doneTasks; docs/protocol/task-workspace.md, "On the phone and the website").
+  // The saved views' badges for the phones and the website (task-badge.ts
+  // taskBadges): each open task's status from what its threads on this
+  // runner are doing, as the Mac's list shows it.
+  const countTaskBadges = (views: readonly unknown[] | undefined) => {
+    if (!views) return undefined;
+    const tasks = taskStore.list();
+    const ids = [...new Set(tasks.flatMap((t) => (t.state === 'done' || t.state === 'dropped' ? [] : t.threadIds)))];
+    const states = new Map(ids.length ? runner.list(['inbox', 'snoozed', 'archived'], ids).map((t) => [t.id, threadLive(t.waitState)]) : []);
+    return taskBadges(views, tasks, (id) => states.get(id), Date.now());
+  };
   const doneTaskCard = {
     shown: (threadId: string) => taskStore.doneTasks(threadId),
     threads: () => taskStore.doneTaskThreads(),
@@ -712,6 +713,11 @@ async function main(): Promise<void> {
       if (!taskStore.workspace()) throw new Error('Tasks is off on this Mac.');
       taskStore.setClosing(taskId, on, threadId);
     },
+    settle: (threadId: string, taskId: string) => {
+      if (!taskStore.workspace()) throw new Error('Tasks is off on this Mac.');
+      taskStore.settleClosing(taskId, threadId);
+    },
+    agentFinished: () => taskStore.agentFinished(),
   };
   // What the task tools drive: the new runner's tasks once this one hands over.
   // Words said aloud count only from a schedule runner.json lists now, on a
@@ -739,7 +745,7 @@ async function main(): Promise<void> {
   // The main Mac's full rules as synced to this runner (MemorySync.syncedGlobal), once memorySync is made.
   let syncedGlobal: () => string | undefined = () => undefined;
   const instructions = new InstructionsStore({ home: cfg.home, token, publish: (n) => runner.publish(n) });
-  // Unified git-backed Markdown Memory Vault (memory-vault.ts, memoryVault experiment),
+  // Unified git-backed Markdown Memory Vault (memory-vault.ts),
   // HMAC-keyed by the runner's startup token so direct filesystem edits cannot bypass gates.
   // A snapshot view a thread here names stays. Whether one none names is
   // unused only a runner holding every thread can say: not a draining one
@@ -763,7 +769,6 @@ async function main(): Promise<void> {
   memoryVault.mainRunner = () => vaultFollower !== undefined && !vaultFollower() && !draining;
   const memoryTools = memoryToolControl({
     vault: memoryVault,
-    on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
     home: os.homedir(),
     remoteRunner: () => {
       if (!vaultFollower) throw new Error('Threadbear is still starting up, so nothing was saved. Try again in a moment.');
@@ -774,8 +779,10 @@ async function main(): Promise<void> {
     // Its "Add this rule" card, on the turn's own card (rule-cards.ts).
     proposed: (threadId, note) => runner.noteRuleProposal(threadId, note),
   });
-  // remember and propose_rule, for sessions that start while the experiment is on.
-  const vaultTools = () => (experimentOn(cfg.home, VAULT_EXPERIMENT) ? memoryTools : undefined);
+  // remember and propose_rule, for every session but a box's: what one saved
+  // would wait in the box's own memory-offers/ and go with it, as a box runs
+  // no memory sync (and its key may not offer).
+  const vaultTools = () => (box ? undefined : memoryTools);
   // search_threads and read_thread's ranges, while archiveSearch is on (archive-search.ts).
   const archiveTools = () => (archiveSearch?.on() ? archiveSearch : undefined);
   // Not in box mode: its spawn gate (spawn-gate.ts) holds processes on the
@@ -796,37 +803,41 @@ async function main(): Promise<void> {
     followCheckout: readRelease()?.checkout,
     // The "Add this rule" card's Add and Skip: Librarian's own approve and
     // dismiss (memoryVaultMethods, made below), so it's the same path.
-    ruleProposals: ruleProposalHost({ on: () => experimentOn(cfg.home, VAULT_EXPERIMENT), vault: memoryVault, methods: () => methods }),
+    // Not in a box, which gets no memory tools, briefs or vault.
+    ...(box ? {} : { ruleProposals: ruleProposalHost({ vault: memoryVault, methods: () => methods }) }),
     // His own, then the habits of the recipes that are on (recipes.ts): both
     // are for every thread, and a change to either is news the same way.
     standingInstructions: () => [instructions.given().trim(), recipesHabits?.() ?? ''].filter(Boolean).join('\n\n'),
-    ...runnerVaultHooks(memoryVault, {
-      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
-      home: os.homedir(),
-      prepare: () =>
-        memoryVault.importLegacyOnce({
+    ...(box
+      ? {}
+      : runnerVaultHooks(memoryVault, {
           home: os.homedir(),
-          claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
-          projects: projects.forVault(),
-        }),
-      // The global rules by exactly one route per provider, topics whole for Codex and the injected ones (vault-rules.ts).
-      rules: (rec) =>
-        rulesForThread({
-          vaultRules,
-          vault: memoryVault,
-          home: os.homedir(),
-          provider: rec.provider ?? 'claude',
-          configDir: runner.safeAccounts().find((a) => a.id === rec.accountId)?.configDir,
-          env: rec.provider === 'opencode' ? { ...process.env, ...opencodeEnv() } : process.env,
-          syncedFull: syncedGlobal(),
-        }),
-    }),
+          prepare: () =>
+            memoryVault.importLegacyOnce({
+              home: os.homedir(),
+              claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
+              projects: projects.forVault(),
+            }),
+          // The global rules by exactly one route per provider, topics whole for Codex and the injected ones (vault-rules.ts).
+          rules: (rec) =>
+            rulesForThread({
+              vaultRules,
+              vault: memoryVault,
+              home: os.homedir(),
+              provider: rec.provider ?? 'claude',
+              configDir: runner.safeAccounts().find((a) => a.id === rec.accountId)?.configDir,
+              env: rec.provider === 'opencode' ? { ...process.env, ...opencodeEnv() } : process.env,
+              syncedFull: syncedGlobal(),
+            }),
+        })),
     projects,
     taskNews: (threadId, text) => taskStore.workspace() ? taskStore.threadBrief(threadId, text) : undefined,
-    taskWaitWhy: (threadId) => taskStore.waitingWhy(threadId),
+    taskWaitWhy: (threadId) => taskControl.waitingWhy?.(threadId),
     forgetTaskRowsWith: (threadId, gone) => {
       try {
-        taskStore.forgetClosingWith(threadId, gone);
+        // A kept thread's, once handing over: the notes are the new runner's.
+        if (draining) void taskControl.forgetClosingWith?.(threadId, gone);
+        else taskStore.forgetClosingWith(threadId, gone);
       } catch (e) {
         log.warn("couldn't put away an archived thread's task rows", { threadId, error: String(e) });
       }
@@ -1023,12 +1034,15 @@ async function main(): Promise<void> {
   runner.recheckWaitStates();
   runner.scheduleChecks = () => scheduler.localChecks();
   runner.pluginFolders = () => agentPlugins.sourceDirs();
-  const ensureVaultImported = () =>
+  // Never in a box, which keeps no vault (vaultTools).
+  const ensureVaultImported = () => {
+    if (box) return;
     memoryVault.importLegacyOnce({
       home: os.homedir(),
       claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
       projects: projects.forVault(),
     });
+  };
   // The librarian needs both the loaded projects and the recovered threads.
   const librarian = new Librarian({
     host: runner,
@@ -1040,7 +1054,6 @@ async function main(): Promise<void> {
     home: cfg.home,
     crossThread: { on: () => !box },
     vault: {
-      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
       read: (rel) => memoryVault.read(rel),
       listTopicFiles: (scope) => memoryVault.listTopicFiles(scope),
       listScopes: () => memoryVault.listScopes(),
@@ -1270,14 +1283,13 @@ async function main(): Promise<void> {
     if (scheduler.forMove(id).some((sc) => sc.check)) leftBehind.push("its schedules' shell checks");
     return { ...info, leftBehind };
   };
-  // Shared memory (memory-sync.ts, the sharedMemory & memoryVault experiments):
-  // the main Mac's global CLAUDE.md, memory folders and Memory Vault, on every runner.
+  // Shared memory (memory-sync.ts): the main Mac's global CLAUDE.md, memory
+  // folders and Memory Vault, on each other runner it has switched on
+  // (memory-access.ts).
   const memorySync = new MemorySync({
     home: os.homedir(),
     dataDir: cfg.home,
-    on: () => experimentOn(cfg.home, 'sharedMemory'),
     vault: {
-      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
       dir: memoryVault.dir,
       scan: () => {
         memoryVault.importLegacyOnce({
@@ -1295,7 +1307,6 @@ async function main(): Promise<void> {
       isVerified: (p) => memoryVault.isVerified(p),
       apply: (p, text) => memoryVault.applySynced(p, text),
       removed: (p) => memoryVault.removedThroughVault(p),
-      hasViews: () => memoryVault.hasViews(),
       removeViews: () => memoryVault.removeViews(),
       dropHistory: () => memoryVault.dropHistory(),
     },
@@ -1309,12 +1320,19 @@ async function main(): Promise<void> {
   });
   syncedGlobal = () => memorySync.syncedGlobal();
   // Keep each project's vault mirror in step (including clears/archives) whenever projects.json changes.
-  runner.onNotification((n) => {
-    if (n.method !== 'projects.updated' || !experimentOn(cfg.home, VAULT_EXPERIMENT)) return;
-    // As Full threads are told it (projects.ts, Brief ceilings): every
-    // session of the vault's reads these.
-    for (const p of projects.forVault()) memoryVault.syncProject(p);
-  });
+  // Not in a box, which keeps no vault; a vault that can't be written is said once (setupFailed).
+  if (!box) {
+    runner.onNotification((n) => {
+      if (n.method !== 'projects.updated') return;
+      // As Full threads are told it (projects.ts, Brief ceilings): every
+      // session of the vault's reads these.
+      try {
+        for (const p of projects.forVault()) memoryVault.syncProject(p);
+      } catch (e) {
+        memoryVault.setupFailed(e);
+      }
+    });
+  }
   // Made once the fixers are (below); the first heartbeats can come before.
   // Off with followMain, like the rest of following main.
   let reportedFailure: () => UpdateFailure | undefined = () => (cfg.followMain ? reportedOnDisk(cfg.home) : undefined);
@@ -1400,6 +1418,8 @@ async function main(): Promise<void> {
       ...(box ? {} : { yearToken: (accountId: string, p: { code?: string; check?: boolean; cancel?: boolean }) => runner.yearToken(accountId, p) }),
       // The main Mac's Use a reset for a login here that it has no twin of.
       useReset: (accountId: string) => runner.useReset(accountId),
+      // The website's saved views read in words (API 159): tasks.parseView's own checks and model.
+      ...(box ? {} : { parseView: (p: Record<string, unknown>) => answerParseView(taskStore, readView, p) }),
       // The main Mac's Use this Mac's Claude logins (login-share.ts): its
       // logins sealed to this runner's secrets key, set up in accounts/.
       // A box's login is its cloud token, so not there.
@@ -1412,6 +1432,8 @@ async function main(): Promise<void> {
               return runner.createAfterModelProbe({ ...p, id: box.secrets.threadId, cwd: box.cwd, accountId: 'claude-main' });
             },
             save: saveBox,
+            // A box runs its one thread: no follow-up starts another there.
+            startFollowUp: undefined,
           }
         : {}),
     },
@@ -1429,7 +1451,7 @@ async function main(): Promise<void> {
             saving: () => saveHold?.saving ?? false,
           },
         }
-      : { sample: machineSampler(cfg.home), schedules: scheduler, pools: sharedPools, memory: memorySync, sharedUsage: usage, taskWorkspace: () => taskStore.workspace(), taskBadge: () => taskBadge(taskStore.list(), localDay(new Date())), doneTasks: doneTaskCard }),
+      : { sample: machineSampler(cfg.home), schedules: scheduler, pools: sharedPools, memory: memorySync, sharedUsage: usage, taskWorkspace: () => taskStore.workspace(), taskBadge: () => taskBadge(taskStore.list(), localDay(new Date())), taskBadges: (views) => countTaskBadges(views), doneTasks: doneTaskCard }),
     // The sidebar's list carries what the relay has changed that the
     // backend's rows don't show yet (relay.ts overlay); made below.
     publish: (n) => {
@@ -1471,13 +1493,19 @@ async function main(): Promise<void> {
     const draining = peers.summaries(['inbox']).filter((t) => elsewhereInInbox({ ...t, unread: false }, now)).length;
     return draining + r.threads.filter((t) => online.has(t.runnerId) && elsewhereInInbox(t, now)).length;
   };
+  // The main Mac's own runner on the real data dir: the one that writes
+  // ~/.claude from the vault and brings Claude's memory folders into it. A dev
+  // or test runner on a data dir of its own, a copy of the real one, a box
+  // and a second runner leave both alone (vault-rules.ts writesGlobalRules).
+  const ownsRealClaude = () => writesGlobalRules({ dataDir: cfg.home, realDataDir: defaultHome(), box: Boolean(box), copyOfReal: Boolean(copyOfReal), secondRunner: sync.secondRunner() });
+  memoryVault.ownsClaudeMemory = ownsRealClaude;
   // The vault's RULES.md as ~/.claude/CLAUDE.md, on the main Mac's own runner
-  // only (vault-rules.ts, the memoryVault experiment).
+  // only (vault-rules.ts).
   vaultRules = new VaultRules({
     vault: memoryVault,
     dataDir: cfg.home,
     home: os.homedir(),
-    on: () => writesGlobalRules({ vaultOn: experimentOn(cfg.home, VAULT_EXPERIMENT), dataDir: cfg.home, realDataDir: defaultHome(), box: Boolean(box), copyOfReal: Boolean(copyOfReal), secondRunner: sync.secondRunner() }),
+    on: ownsRealClaude,
     sign: (text) => crypto.createHmac('sha256', token).update(`vault-rules\n${text}`, 'utf8').digest('hex'),
     log,
     onChange: () => runner.publish({ method: 'memoryVault.updated', params: {} }),
@@ -1698,7 +1726,7 @@ async function main(): Promise<void> {
     host: {
       matchWatchEmail: (email, text) => runner.matchWatchEmail(email, text),
       mailThreads: () => runner.mailThreads(),
-      wakeForMail: (id, text) => runner.wakeForMail(id, text),
+      wakeForMail: (id, text, source) => runner.wakeForMail(id, text, undefined, source),
       holdMail: (id, text, line) => runner.holdMail(id, text, line),
       passMail: (id, text, opts) => runner.passMail(id, text, opts),
       send: (threadId, text, why, o) => {
@@ -1944,6 +1972,7 @@ async function main(): Promise<void> {
     if (u.commit) out.commit = u.commit.slice(0, 7);
     if (u.subject) out.subject = u.subject;
     if (u.reason) out.reason = u.reason;
+    if (u.hostWait) out.hostWait = u.hostWait;
     if (u.launcherChanged) out.launcherChanged = true;
     if (u.launcherReason) out.launcherReason = u.launcherReason;
     if (u.checkout) out.checkout = u.checkout;
@@ -2017,33 +2046,13 @@ async function main(): Promise<void> {
     ...restartMethods(restarter),
     ...scheduleMethods(scheduler),
     ...projectMethods(projects),
-    ...taskMethods(taskStore, {
-      // A saved view's sentence, read by the model (task-views.ts). A
-      // project in a private folder, and its tasks' titles, stay out of it.
-      parseView: (text) => {
-        const isPrivate = (projectId: string) => projects.find(projectId)?.folders.some((f) => models.isPrivateFolder(f)) === true;
-        return parseView({
-          generate: (p) => models.generate(p),
-          log,
-          context: () => {
-            const tasks = taskStore.list({ all: true });
-            return {
-              projects: projects.list().filter((p) => !isPrivate(p.id)).map((p) => ({ id: p.id, title: p.title })),
-              lists: listViewLists(tasks.map((t) => t.list)),
-              tags: [...new Set(tasks.flatMap((t) => t.tags ?? []))].slice(0, 60),
-              tagExamples: tagExamples(tasks, (t) => [t.projectId, ...(t.projectIds ?? [])].some(isPrivate)),
-            };
-          },
-        }, text);
-      },
-    }),
+    ...taskMethods(taskStore, { parseView: readView }),
     ...livePageMethods(livePages, livePagesOn),
     ...drainProjectMethods(projects),
     ...drainTaskMethods(taskStore),
     ...librarianMethods(librarian),
     ...memoryVaultMethods({
       vault: memoryVault,
-      on: () => experimentOn(cfg.home, VAULT_EXPERIMENT),
       ensureImported: ensureVaultImported,
       dreamStatus: () => librarian.dreamStatus(),
       dreamNow: () => librarian.dreamSweep({ force: true }),
@@ -2457,12 +2466,10 @@ async function main(): Promise<void> {
     }
   };
   // Which computers get this Mac's memory (memory-access.ts): each other
-  // runner's switch in Settings > Runners, the main Mac's key only. With
-  // either memory experiment on here; without, the app shows no switch.
+  // runner's switch in Settings > Runners, the main Mac's key only.
   const memoryAccessDeps: MemoryAccessDeps = {
     apiVersion: () => sync.relaySource()?.apiVersion,
     ownerKey: () => sync.ownerKey(),
-    sharing: () => experimentOn(cfg.home, 'sharedMemory') || experimentOn(cfg.home, VAULT_EXPERIMENT),
     selfId: () => syncRunnerId,
     call: (kind, fn, args) => sync.ownerCall(kind, fn, args),
   };
@@ -3178,7 +3185,7 @@ async function main(): Promise<void> {
       connectors.stop();
       await shared.handover().catch(() => log.warn('Shared connectors did not shut down cleanly'));
       projects.freeze();
-      taskStore.freeze();
+      await taskStore.freeze();
       livePages.stop();
       webRuntimeUpdates.stop();
       updates.stop();

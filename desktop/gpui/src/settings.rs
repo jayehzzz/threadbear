@@ -66,6 +66,12 @@ pub struct Saved {
     /// `taskViewStarters`: the starter views have been made, so deleting
     /// them all doesn't bring them back.
     pub task_view_starters: Option<bool>,
+    /// `taskViewsBase`: the saved views as they were before this Mac first
+    /// changed them while they weren't synced (connecting, or the backend
+    /// not answering), kept until the backend's list is merged against it
+    /// (task_views.rs `take_server_task_views`), across a quit too.
+    #[serde(deserialize_with = "threadbear_core::task_views::read_list")]
+    pub task_views_base: Option<Vec<threadbear_core::task_views::TaskView>>,
     pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
     /// The Tasks page's sort. None is newest added first.
     pub task_sort: Option<threadbear_core::task_view::TaskSort>,
@@ -79,8 +85,10 @@ pub struct Saved {
     pub task_show_closed: Option<bool>,
     pub task_subtask_rows: Option<bool>,
     pub task_hide_agent_added: Option<bool>,
-    /// `taskBadge`: what the Tasks button's badge counts, rule to tone
-    /// (`task_badge::Rules`). None is overdue, due today and urgent.
+    /// `taskBadge`: what the old Tasks badge counted, rule to tone
+    /// (`task_badge::Rules`). Read only to move the retired built-in
+    /// Pressing view on (task_views.rs `move_old_pressing_on`); kept as it
+    /// was, never changed.
     pub task_badge: Option<threadbear_core::task_badge::Rules>,
     /// `leftBar`: which left-bar buttons show, and when (`left_bar::Rules`).
     /// None shows them all.

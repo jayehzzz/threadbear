@@ -53,7 +53,11 @@ claimed move as done, and one that never goes through ends at the thirty
 minutes. Older runners failed the move, or left
 it `claimed` until T restarted, so while the stepping stone is up
 `moveDone` and `moveFailed` still go through as they did before the
-machine.
+machine. A `moveFailed` that still doesn't land leaves the move to the
+backend's deadline. S shows a move its own `moveFailed` ended from the ended
+row (looked up by id once, `moves:move`, if the watch hasn't brought it), as
+the call answers the same for a move cancelled meanwhile, so a cancel never
+shows as failed.
 
 In the backend a move is a state machine (`convex/moveMachine.ts`,
 [machines.md](../machines.md)) on its own field, `moveState`; `state` stays
@@ -432,11 +436,20 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost`, `outside` or `elsewhere`,
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost`, `outside`, `elsewhere` or `startedThreadId`,
   or that is a move to or from Hibernating or the archive (`isPlaceNote` in
   runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed
-  login and nothing on the Mac said so, 13 Nov 2026). If a login is missing or
+  login and nothing on the Mac said so, 13 Nov 2026).
+  A `login` note also covers an agent changing the model. For an actual
+  change, even before a session starts, the runner names the agent's
+  thread when known and says when it happened. During handover,
+  `threads.update` can carry the originating `agentThreadId` alongside
+  `byAgent` for display only. A thread connection supplies its own identity.
+  Across machines, the relay passes just the agent attribution.
+  A pool switch adds the source and time to the existing note. Choosing
+  a login or model yourself adds no attribution note.
+  If a login is missing or
   a Codex login is refused, the runner adds a `loginNotice` to
   the `error` event. Only that runner-written notice goes up as a
   scrubbed note. The original error message stays local. The relay
@@ -450,12 +463,17 @@ the mirror back as state. The Mac app doesn't use it.
   app that asks the same way (API 79: the iPhone app and the website draw
   them as the Mac does; one built before can't read the role). From backend
   API 149 a note row also carries `noteCard`, what its pill shows: `{ kind,
-  warning?, headline, detail?, facts? }`, `kind` one of `hibernate`, `wake`,
-  `archive`, `inbox`, `schedule`, `login`, `folder`, `outside`, `saved` or
+  warning?, headline, detail?, facts?, full? }`, `kind` one of `hibernate`, `wake`,
+  `archive`, `inbox`, `schedule`, `login`, `folder`, `outside`, `saved`,
+  `model` (from API 165; "other" before) or
   `other` (its icon and colour), `warning: true` for the amber pill,
   `headline` the bold words, `detail` the quieter ones after them (already
   cut at 56 characters and "…"), and `facts` (`{ label, value }`) what the
-  box it opens into lists, label over value. The runner works it out from
+  box it opens into lists, label over value. `full` (API 165, sent only to
+  a backend of 165 or later) is what the box says when it isn't the note's
+  whole text, possibly nothing: a usage limit's "Out of …" note's sentence
+  alone, or a pool or agent switch's lines after its first; without it the
+  box shows the whole note. The runner works it out from
   the scrubbed words (runner/src/note-card.ts) as the desktop does from the
   sentence (note_view.rs), case for case (shared/cases/note-cards.json), and
   again from the text as it's scrubbed on the way up; the desktop goes on
@@ -662,7 +680,14 @@ the mirror back as state. The Mac app doesn't use it.
   96 KB of text, 48 KB of input, 64 KB of diffs, 32 KB of reasoning; `cut` says so),
   and scrubbed again in the mutation. Forward only: where each thread had got to is
   in `sync-sent.json` (`bodies`), and a start reads only threads past that, up to
-  20,000 events, then goes on from now. It's sent again only after a lost reply, and
+  20,000 events, then goes on from now. That catch-up knows only the background
+  jobs started since where it reads from, so a read of an earlier one comes up
+  withheld ('output of an earlier command') with `unknownJob: true` (API 162,
+  sent only to a backend of 162 or later, never stored): `sync:appendBodies`
+  keeps a full body that has its answer over a stand-in marked so. Any other
+  stand-in replaces one (a tool sent early whose later diff touches a secret
+  file, a start a newer runner judges unsafe, a job's output file), and a
+  marked one replaces an early body sent before its answer. It's sent again only after a lost reply, and
   an identical row writes nothing. `runner.status`'s `sync.full` is `{ bodies, bytes,
   withheld, unsent, pending, backendTooOld? }`, and `sync.use` is `{ sent, bodies, io,
   storage, since, warning? }`: bytes this runner sent in the last 30 days, the part

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
-import { ProjectTaskStore, drainTaskMethods, taskMethods, type ProjectTask, type TasksSource } from '../../src/project-tasks-store.ts';
+import { ProjectTaskStore, SINCE_OVERLAP_MS, answerParseView, drainTaskMethods, taskMethods, type ProjectTask, type TasksSource } from '../../src/project-tasks-store.ts';
 import { taskRouter } from '../../src/handover.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { taskLines } from '../../src/threadbear-mcp.ts';
@@ -11,21 +11,51 @@ import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 import { fillTask, tagExamples, weekendDue } from '../../src/task-autofill.ts';
-import { taskBadge, dueDay } from '../../src/task-badge.ts';
-import { buildViewSystem, listViewLists, parseView, readViewAnswer, type ViewParseDeps } from '../../src/task-views.ts';
+import { taskBadge, taskBadges, dueDay, statusOf, threadLive, type ThreadLive } from '../../src/task-badge.ts';
+import { matchesView, readMatchView, type ShownStatus, type ViewClock } from '../../src/task-view-match.ts';
+import { buildViewSystem, listViewLists, parseView, readCurrentView, readViewAnswer, viewContext, type ViewParseDeps } from '../../src/task-views.ts';
 
 // docs/protocol/projects.md, "Tasks".
 
 type Put = { tasks: { task: ProjectTask; baseRev?: number }[]; adopt?: boolean };
 
-// A stand-in for Convex's projectTasks table, with putProjectTasks' rev rule.
-function fakeConvex(opts: { apiVersion?: number } = {}) {
+// A stand-in for Convex's projectTasks table, with putProjectTasks' rev rule
+// and, from API 160, each row's write time for sync:projectTasksSince.
+function fakeConvex(opts: { apiVersion?: number; page?: number; wholeTruncated?: boolean } = {}) {
   const rows = new Map<string, ProjectTask>();
-  const listeners: ((v: unknown) => void)[] = [];
+  const changed = new Map<string, number>();
+  let now = 1_000_000;
+  // Twice the runner's overlap apart unless said, so it holds one write.
+  const stamp = (id: string, at?: number) => changed.set(id, at ?? (now += 2 * SINCE_OVERLAP_MS));
+  type Listener = { fn: string; args: Record<string, unknown>; onUpdate: (v: unknown) => void; onError: (e: Error) => void };
+  const listeners: Listener[] = [];
+  // Every subscription made, live or not, for answers and errors arriving late.
+  const every: Listener[] = [];
   const calls: Put[] = [];
   const deletes: string[][] = [];
+  // What the runner asked from (`since`), and how many tasks each answer held.
+  const asked: (number | undefined)[] = [];
+  const answered: number[] = [];
+  const subscribed: string[] = [];
   let failing = false;
-  const notify = () => listeners.forEach((l) => l([...rows.values()]));
+  const answer = (l: Listener) => {
+    if (l.fn !== 'sync:projectTasksSince') return [...rows.values()];
+    const since = l.args.since as number | undefined;
+    const time = (id: string) => changed.get(id) ?? -Infinity;
+    const all = [...rows.values()].filter((t) => since === undefined || time(t.id) >= since).sort((a, b) => time(a.id) - time(b.id));
+    // Bounded as takeBounded bounds it; a whole read never says more.
+    const more = since !== undefined && opts.page !== undefined && all.length > opts.page;
+    const tasks = more ? all.slice(0, opts.page) : all;
+    const times = tasks.map((t) => changed.get(t.id)).filter((x): x is number => x !== undefined);
+    answered.push(tasks.length);
+    // wholeTruncated: a whole read that stopped at its bounds (the main key's thousands).
+    const cut = more || (since === undefined && opts.wholeTruncated === true);
+    return { tasks, ...(times.length ? { newest: Math.max(...times) } : {}), ...(cut ? { more: true } : {}) };
+  };
+  // Deaf: nothing reaches the runner (asleep, a dead socket) until it hears
+  // again, when every live query answers as it stands, as on a reconnect.
+  let deaf = false;
+  const notify = () => deaf || [...listeners].forEach((l) => l.onUpdate(answer(l)));
   const source: TasksSource = {
     key: 'k',
     runnerId: 'r',
@@ -35,7 +65,7 @@ function fakeConvex(opts: { apiVersion?: number } = {}) {
         if (failing) throw new Error('offline');
         const ids = (args as unknown as { ids: string[] }).ids;
         deletes.push(ids);
-        for (const id of ids) rows.delete(id);
+        for (const id of ids) (rows.delete(id), changed.delete(id));
         queueMicrotask(notify);
         return ids;
       }
@@ -50,19 +80,38 @@ function fakeConvex(opts: { apiVersion?: number } = {}) {
         else {
           const rev = have ? have.rev + 1 : 1;
           rows.set(task.id, { ...task, rev });
+          stamp(task.id);
           out.push({ id: task.id, rev });
         }
       }
       queueMicrotask(notify);
       return out;
     },
-    subscribe: (_fn, _args, onUpdate) => {
-      listeners.push(onUpdate);
-      queueMicrotask(() => onUpdate([...rows.values()]));
-      return () => listeners.splice(listeners.indexOf(onUpdate), 1);
+    subscribe: (fn, args, onUpdate, onError) => {
+      const l: Listener = { fn, args, onUpdate, onError };
+      listeners.push(l);
+      every.push(l);
+      subscribed.push(fn);
+      if (fn === 'sync:projectTasksSince') asked.push(args.since as number | undefined);
+      queueMicrotask(() => !deaf && listeners.includes(l) && onUpdate(answer(l)));
+      return () => {
+        const i = listeners.indexOf(l);
+        if (i >= 0) listeners.splice(i, 1);
+      };
     },
   };
-  return { rows, calls, deletes, source, notify, fail: (f: boolean) => (failing = f) };
+  // A write made elsewhere (the phone), at Convex's time `at` if given.
+  const write = (task: ProjectTask, at?: number) => {
+    rows.set(task.id, task);
+    stamp(task.id, at);
+  };
+  // Where each live since query asks from.
+  const live = () => listeners.filter((l) => l.fn === 'sync:projectTasksSince').map((l) => l.args.since as number | undefined);
+  const hearing = (on: boolean) => {
+    deaf = !on;
+    notify();
+  };
+  return { rows, changed, calls, deletes, source, notify, write, answer, asked, answered, subscribed, listeners, every, live, hearing, fail: (f: boolean) => (failing = f) };
 }
 
 function make(opts: { source?: () => TasksSource | undefined; home?: string; on?: boolean; workspace?: boolean } = {}) {
@@ -183,6 +232,433 @@ test('local tasks go up to Convex once, then changes follow it both ways', async
   cx.notify();
   await settle();
   assert.equal(store.get(early.id)?.state, 'done');
+  store.stop();
+});
+
+test('on a backend of 160 the runner reads every task once, then only the ones that changed', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { store, clock } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  const made = ['One', 'Two', 'Three', 'Four', 'Five', 'Six'].map((title) => store.create({ projectId: 'p1', title, by: 'agent' }));
+  const [a, b] = made;
+  const c = made.at(-1);
+  await settle();
+  await store.flush();
+  await settle();
+  assert.equal(cx.asked[0], undefined, 'every task first');
+  assert.ok(!cx.subscribed.includes('sync:projectTasks'));
+  // Asked from just past the newest write it heard.
+  assert.equal(cx.asked.at(-1), cx.changed.get(c!.id)! + 1);
+  // The phone ticks one off: heard, and the rest stay.
+  const answersBefore = cx.answered.length;
+  cx.write({ ...cx.rows.get(b!.id)!, state: 'done', closedAt: new Date().toISOString(), rev: cx.rows.get(b!.id)!.rev + 1 });
+  cx.notify();
+  await settle();
+  assert.equal(store.get(b!.id)?.state, 'done');
+  assert.deepEqual(store.list({ projectId: 'p1' }).map((t) => t.id).sort(), made.map((t) => t.id).sort());
+  // Read by the ask already live, then on from just past it.
+  assert.deepEqual(cx.live(), [cx.changed.get(b!.id)! + 1]);
+  // A while later, read once more from before what it heard, then closed.
+  await movedOn(clock);
+  assert.deepEqual(cx.live(), [cx.changed.get(b!.id)! + 1]);
+  // Every answer since held that task and at most the newest one already
+  // heard (inside the overlap), not the whole list of six.
+  assert.ok(cx.answered.slice(answersBefore).every((n) => n <= 2), String(cx.answered.slice(answersBefore)));
+  // One deleted here isn't brought back by a later answer.
+  store.remove(a!.id);
+  await settle();
+  // A change on its own is one read of its row.
+  const oneChange = cx.answered.length;
+  cx.write({ ...cx.rows.get(c!.id)!, title: 'Three, renamed', rev: cx.rows.get(c!.id)!.rev + 1 });
+  cx.notify();
+  await settle();
+  await movedOn(clock);
+  assert.deepEqual(cx.answered.slice(oneChange), [1, 0, 1], 'its row, nothing from past it, and its row once more a while later');
+  assert.equal(store.get(a!.id), undefined);
+  assert.equal(store.get(c!.id)?.title, 'Three, renamed');
+  assert.equal(cx.listeners.length, 1, 'one live query at a time');
+  store.stop();
+  assert.equal(cx.listeners.length, 0);
+});
+
+test('a write that started before one the runner heard, and landed after it, is still heard', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { store, clock } = make({ source: () => cx.source });
+  store.start();
+  const a = store.create({ projectId: 'p1', title: 'One', by: 'agent' });
+  const b = store.create({ projectId: 'p1', title: 'Two', by: 'agent' });
+  await settle();
+  await store.flush();
+  await settle();
+  cx.write({ ...cx.rows.get(b.id)!, title: 'Two, later', rev: cx.rows.get(b.id)!.rev + 1 });
+  cx.notify();
+  await settle();
+  // Its time is five seconds before the newest heard.
+  cx.write({ ...cx.rows.get(a.id)!, title: 'One, landed late', rev: cx.rows.get(a.id)!.rev + 1 }, cx.changed.get(b.id)! - 5_000);
+  cx.notify();
+  await settle();
+  // The live ask is past it; the read a while after hearing b is not.
+  await movedOn(clock);
+  assert.equal(store.get(a.id)?.title, 'One, landed late');
+  assert.equal(store.get(b.id)?.title, 'Two, later');
+  store.stop();
+});
+
+test('until a task in Convex has a write time (rows from before 160), the runner keeps reading the whole list', async () => {
+  const offline = make();
+  const old = offline.store.create({ projectId: 'p1', title: 'From before', by: 'agent' });
+  const cx = fakeConvex({ apiVersion: 160 });
+  cx.rows.set(old.id, old);
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  assert.equal(store.get(old.id)?.title, 'From before');
+  assert.deepEqual(cx.asked, [undefined]);
+  // The first write anywhere gives it a time to go on from.
+  cx.write({ ...old, title: 'Written since', rev: old.rev + 1 });
+  cx.notify();
+  await settle();
+  assert.equal(store.get(old.id)?.title, 'Written since');
+  assert.equal(cx.asked.at(-1), cx.changed.get(old.id)! + 1);
+  store.stop();
+});
+
+test('against a backend before 160 the runner follows the whole list, as before', async () => {
+  const cx = fakeConvex({ apiVersion: 159 });
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  const t = store.create({ projectId: 'p1', title: 'One', by: 'agent' });
+  await settle();
+  await store.flush();
+  cx.write({ ...cx.rows.get(t.id)!, state: 'done', rev: cx.rows.get(t.id)!.rev + 1 });
+  cx.notify();
+  await settle();
+  assert.equal(store.get(t.id)?.state, 'done');
+  assert.deepEqual([...new Set(cx.subscribed)], ['sync:projectTasks']);
+  store.stop();
+});
+
+// Long enough for the follow to move past every write it has heard.
+async function movedOn(clock: FakeClock) {
+  for (let i = 0; i < 3; i++) {
+    clock.advance(SINCE_OVERLAP_MS);
+    await settle();
+  }
+}
+
+// Following what changed, with a store that has made `n` tasks and heard them back.
+async function following(cx: ReturnType<typeof fakeConvex>, n = 2, opts: { source?: TasksSource } = {}) {
+  const made = make({ source: () => opts.source ?? cx.source });
+  made.store.start();
+  const tasks = Array.from({ length: n }, (_, i) => made.store.create({ projectId: 'p1', title: `Task ${i + 1}`, by: 'agent' }));
+  await settle();
+  await made.store.flush();
+  await settle();
+  return { ...made, tasks };
+}
+const bumped = (cx: ReturnType<typeof fakeConvex>, id: string, change: Partial<ProjectTask>) => ({ ...cx.rows.get(id)!, ...change, rev: cx.rows.get(id)!.rev + 1 });
+
+test('a write that lands while the runner hears nothing (asleep) is heard once it hears again, however long that took', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { store, clock, tasks: [a, b] } = await following(cx);
+  cx.write(bumped(cx, b!.id, { title: 'Two, later' }));
+  cx.notify();
+  await settle();
+  // Deaf: a write stamped before b lands, unheard, and the wait runs out.
+  cx.hearing(false);
+  cx.write(bumped(cx, a!.id, { title: 'One, landed late' }), cx.changed.get(b!.id)! - 1);
+  await movedOn(clock);
+  cx.hearing(true);
+  await settle();
+  assert.equal(store.get(a!.id)?.title, 'One, landed late');
+  store.stop();
+});
+
+test("a task deleted here isn't brought back by an answer that was on its way before Convex deleted it", async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { store, tasks: [a, b] } = await following(cx);
+  // What the live query held just before the delete, arriving after it.
+  const stale = cx.answer(cx.listeners.at(-1)!);
+  store.remove(a!.id);
+  await settle();
+  assert.deepEqual(cx.deletes, [[a!.id]]);
+  cx.listeners.at(-1)!.onUpdate({ ...(stale as object), tasks: [cx.rows.get(b!.id) ?? b, { ...a!, rev: 9 }] });
+  await settle();
+  assert.equal(store.get(a!.id), undefined);
+  cx.write(bumped(cx, b!.id, { title: 'Two, renamed' }));
+  cx.notify();
+  await settle();
+  assert.equal(store.get(a!.id), undefined, 'and later answers, which never mention it, leave it gone');
+  assert.equal(store.get(b!.id)?.title, 'Two, renamed');
+  store.stop();
+});
+
+test("the phone's change heard while this runner's own change was on its way is taken once that lands, after the follow moved past it", async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  // Once armed, the next write lands in Convex but its answer waits.
+  let armed = false;
+  let hold: (() => void) | undefined;
+  const slow: TasksSource = {
+    ...cx.source,
+    post: async (kind, fn, args) => {
+      const out = await cx.source.post(kind, fn, args);
+      if (armed && fn === 'sync:putProjectTasks') {
+        armed = false;
+        await new Promise<void>((r) => (hold = r));
+      }
+      return out;
+    },
+  };
+  const { store, clock, tasks: [a, b] } = await following(cx, 2, { source: slow });
+  armed = true;
+  const flushed = (store.update(a!.id, { title: 'Mine' }), store.flush());
+  await settle();
+  assert.equal(cx.rows.get(a!.id)?.title, 'Mine', 'in Convex, its answer not back yet');
+  // The phone ticks it off; then a later write moves the follow past both.
+  cx.write(bumped(cx, a!.id, { state: 'done' }));
+  cx.notify();
+  await settle();
+  cx.write(bumped(cx, b!.id, { title: 'Later' }));
+  cx.notify();
+  await settle();
+  await movedOn(clock);
+  assert.ok(cx.live()[0]! > cx.changed.get(a!.id)!, 'the follow has moved past it');
+  hold!();
+  await flushed;
+  await settle();
+  assert.equal(store.get(a!.id)?.state, 'done');
+  assert.equal(store.get(a!.id)?.title, 'Mine');
+  assert.equal(store.get(a!.id)?.rev, cx.rows.get(a!.id)?.rev);
+  store.stop();
+});
+
+// A source whose next write, once armed, lands in Convex but answers only when let go.
+function slowWrites(cx: ReturnType<typeof fakeConvex>, fnName = 'sync:putProjectTasks') {
+  const ctl = { armed: false, release: undefined as (() => void) | undefined };
+  const source: TasksSource = {
+    ...cx.source,
+    post: async (kind, fn, args) => {
+      const out = await cx.source.post(kind, fn, args);
+      if (ctl.armed && fn === fnName) {
+        ctl.armed = false;
+        await new Promise<void>((r) => (ctl.release = r));
+      }
+      return out;
+    },
+  };
+  return { ctl, source };
+}
+
+test("Convex's copy of a change that landed, heard while it was on its way, is taken even at the same rev (its secrets scrubbed)", async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { ctl, source } = slowWrites(cx);
+  const { store, tasks: [a] } = await following(cx, 1, { source });
+  ctl.armed = true;
+  const flushed = (store.update(a!.id, { details: 'key hunter2' }), store.flush());
+  await settle();
+  // Convex keeps it scrubbed, at the rev the write gave it.
+  cx.write({ ...cx.rows.get(a!.id)!, details: 'key [redacted]' });
+  cx.notify();
+  await settle();
+  ctl.release!();
+  await flushed;
+  await settle();
+  assert.equal(store.get(a!.id)?.details, 'key [redacted]');
+  store.stop();
+});
+
+test('a task deleted while its write is on its way stays deleted, here and in Convex, and later writes still go', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { ctl, source } = slowWrites(cx);
+  const { store } = await following(cx, 1, { source });
+  ctl.armed = true;
+  const b = store.create({ projectId: 'p1', title: 'Short-lived', by: 'agent' });
+  const flushed = store.flush();
+  await settle();
+  assert.ok(cx.rows.has(b.id), 'in Convex, its answer not back yet');
+  store.remove(b.id);
+  await settle();
+  ctl.release!();
+  await flushed;
+  await settle();
+  await settle();
+  assert.equal(cx.rows.has(b.id), false, 'deleted in Convex after the write landed');
+  assert.equal(store.get(b.id), undefined);
+  const c = store.create({ projectId: 'p1', title: 'After', by: 'agent' });
+  await store.flush();
+  await settle();
+  assert.equal(cx.rows.get(c.id)?.title, 'After', 'writes still go');
+  store.stop();
+});
+
+test('a task deleted while the first upload is on its way is deleted in Convex too, not brought back', async () => {
+  const home = tmpDir();
+  const offline = make({ home });
+  const t = offline.store.create({ projectId: 'p1', title: 'Made offline', by: 'agent' });
+  const cx = fakeConvex({ apiVersion: 160 });
+  let release: (() => void) | undefined;
+  const slow: TasksSource = {
+    ...cx.source,
+    post: async (kind, fn, args) => {
+      const out = await cx.source.post(kind, fn, args);
+      if ((args as unknown as Put).adopt === true && !release) await new Promise<void>((r) => (release = r));
+      return out;
+    },
+  };
+  const { store } = make({ home, source: () => slow });
+  store.start();
+  await settle();
+  assert.ok(cx.rows.has(t.id), 'uploading');
+  store.remove(t.id);
+  release!();
+  await settle();
+  await settle();
+  assert.equal(cx.rows.has(t.id), false);
+  assert.equal(store.get(t.id), undefined);
+  store.stop();
+});
+
+// A copy heard while a write was out, at the rev of that write's conflict
+// answer: either can be the newer, as a scrub keeps the rev
+// (sync:scrubStoredBatch), and the task ends as Convex has it in both orders.
+test('a conflict answer newer than the copy heard meanwhile (a scrub between): the scrub, heard next, is kept', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  // Once armed, the next write waits before it reaches Convex. While paused,
+  // live answers wait too: the scrub's own comes after the write's answer.
+  let armed = false;
+  let go: (() => void) | undefined;
+  let paused: (() => void)[] | undefined;
+  const late: TasksSource = {
+    ...cx.source,
+    post: async (kind, fn, args) => {
+      if (armed && fn === 'sync:putProjectTasks') {
+        armed = false;
+        await new Promise<void>((r) => (go = r));
+      }
+      return cx.source.post(kind, fn, args);
+    },
+    subscribe: (fn, args, onUpdate, onError) => cx.source.subscribe(fn, args, (v) => (paused ? paused.push(() => onUpdate(v)) : onUpdate(v)), onError),
+  };
+  const { store, tasks: [a] } = await following(cx, 1, { source: late });
+  armed = true;
+  const flushed = (store.update(a!.id, { title: 'Mine' }), store.flush());
+  await settle();
+  // The phone's change, heard while this one waits; then Convex scrubs it, keeping its rev.
+  cx.write(bumped(cx, a!.id, { details: 'key hunter2' }));
+  cx.notify();
+  await settle();
+  paused = [];
+  cx.write({ ...cx.rows.get(a!.id)!, details: 'key [redacted]' });
+  cx.notify();
+  go!();
+  await flushed;
+  await settle();
+  const waiting = paused;
+  paused = undefined;
+  waiting.forEach((f) => f());
+  await settle();
+  assert.equal(store.get(a!.id)?.details, 'key [redacted]');
+  store.stop();
+});
+
+test('a conflict answer older than the copy heard meanwhile (a scrub after the refusal, heard first): that copy is kept', async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { ctl, source } = slowWrites(cx);
+  const { store, tasks: [a] } = await following(cx, 1, { source });
+  // The phone's change, not heard here yet: the write below is refused.
+  cx.write(bumped(cx, a!.id, { details: 'key hunter2' }));
+  ctl.armed = true;
+  const flushed = (store.update(a!.id, { title: 'Mine' }), store.flush());
+  await settle();
+  assert.ok(ctl.release, 'refused in Convex, its answer not back yet');
+  // Convex scrubs it, keeping its rev, and that's heard before the refusal; nothing after.
+  cx.write({ ...cx.rows.get(a!.id)!, details: 'key [redacted]' });
+  cx.notify();
+  await settle();
+  ctl.release!();
+  await flushed;
+  await settle();
+  assert.equal(store.get(a!.id)?.details, 'key [redacted]');
+  assert.equal(store.get(a!.id)?.rev, cx.rows.get(a!.id)?.rev);
+  store.stop();
+});
+
+test("more tasks than one whole read holds (the main key's thousands): it stays on the whole list, as before 160", async () => {
+  const cx = fakeConvex({ apiVersion: 160, wholeTruncated: true });
+  const { store, tasks: [a] } = await following(cx, 2);
+  assert.deepEqual([...new Set(cx.asked)], [undefined], 'never on to only what changed');
+  cx.write(bumped(cx, a!.id, { title: 'Heard on the whole list' }));
+  cx.notify();
+  await settle();
+  assert.equal(store.get(a!.id)?.title, 'Heard on the whole list');
+  assert.deepEqual([...new Set(cx.asked)], [undefined]);
+  store.stop();
+});
+
+test('more changed than one answer holds: every task again, and twice in a row the whole list from then on', async () => {
+  const cx = fakeConvex({ apiVersion: 160, page: 2 });
+  const { store, clock } = await following(cx, 1);
+  const burst = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      const t = { ...[...cx.rows.values()][0]!, id: `t_burst${String(cx.rows.size).padStart(4, '0')}`, title: `Burst ${cx.rows.size}`, rev: 1 };
+      cx.write(t);
+    }
+    cx.notify();
+  };
+  burst(3);
+  await settle();
+  assert.equal(store.list({ projectId: 'p1' }).length, 4, 'all heard, through a whole read');
+  const sinceWhole = cx.asked.lastIndexOf(undefined);
+  assert.ok(sinceWhole > 0, 'a whole read after the answer that said more');
+  assert.notEqual(cx.asked.at(-1), undefined, 'then on from what that read heard');
+  // Long after, once more: the same again.
+  clock.advance(10 * SINCE_OVERLAP_MS);
+  burst(3);
+  await settle();
+  assert.notEqual(cx.asked.at(-1), undefined);
+  // And straight away again: the whole list from now on.
+  burst(3);
+  await settle();
+  assert.equal(cx.asked.at(-1), undefined);
+  const asks = cx.asked.length;
+  cx.write(bumped(cx, 't_burst0001', { title: 'Seen on the whole list' }));
+  cx.notify();
+  await settle();
+  assert.equal(store.get('t_burst0001')?.title, 'Seen on the whole list');
+  assert.equal(cx.asked.length, asks, 'no more asks');
+  assert.equal(store.list({ projectId: 'p1' }).length, 10);
+  store.stop();
+});
+
+test("an answer or error from a query that's been replaced is ignored", async () => {
+  const cx = fakeConvex({ apiVersion: 160 });
+  const { store, tasks: [a] } = await following(cx);
+  const old = cx.every[0]!;
+  assert.ok(!cx.listeners.includes(old), 'the first, whole read, is replaced');
+  old.onError(new Error('late'));
+  old.onUpdate({ tasks: [] });
+  await settle();
+  assert.equal(cx.listeners.length, 1, 'still following');
+  cx.write(bumped(cx, a!.id, { title: 'Still heard' }));
+  cx.notify();
+  await settle();
+  assert.equal(store.get(a!.id)?.title, 'Still heard');
+  store.stop();
+});
+
+test('a backend updated to 160 while the runner follows the whole list moves it over on the next tick', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const cx = fakeConvex({ apiVersion: 159 });
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  assert.deepEqual(cx.subscribed, ['sync:projectTasks']);
+  cx.source.apiVersion = 160;
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(cx.subscribed.at(-1), 'sync:projectTasksSince');
+  assert.equal(cx.listeners.length, 1, 'the whole-list query dropped');
   store.stop();
 });
 
@@ -1178,9 +1654,16 @@ test("an agent's done on the user's task waits on the thread's done card for the
   assert.deepEqual(closing(asked.id, make({ workspace: true, home }).store), { threadId: 'th1', on: false, shelved: true });
   again.forgetClosingWith('th1');
   assert.deepEqual(closing(asked.id, again), { threadId: 'th1', on: false, shelved: true });
-  // The status they pick, even the one it has, says it isn't finished.
-  again.update(asked.id, { state: 'todo', by: 'you' });
+  // The phone and the website hear of it from the heartbeat, shelved or
+  // not; a ticked one is closed and isn't listed.
+  assert.deepEqual(again.agentFinished(), [{ taskId: asked.id, threadId: 'th1' }]);
+  // The status they pick, even the one it has, says it isn't finished:
+  // from the phone or the website, with the thread it waits on named.
+  assert.throws(() => again.settleClosing(asked.id, 'th9'), /isn't waiting on that task/);
+  assert.throws(() => again.settleClosing(mine.id, 'th1'), /isn't waiting on that task/);
+  assert.equal(again.settleClosing(asked.id, 'th1').state, 'todo');
   assert.equal(closing(asked.id, again), undefined);
+  assert.deepEqual(again.agentFinished(), []);
   // A tick that reaches the runner after the archive took the row (they
   // ticked, then archived at once) still closes the task; an untick has
   // nothing to open again.
@@ -1393,6 +1876,104 @@ test('the Tasks badge counts overdue, due-today and urgent open tasks once each,
   assert.equal(dueDay(at.toISOString()), '2026-12-24');
 });
 
+// docs/protocol/task-workspace.md, "The Tasks badge": a pill per view holding a colour.
+test('the Tasks badges count the open tasks each badge view matches, a task in two in both', () => {
+  let n = 0;
+  const t = (extra: Partial<ProjectTask>) => ({ id: 't' + ++n, number: n, projectId: 'p1', type: 'task', title: 'A task', state: 'todo', threadIds: [], order: n, by: 'you', rev: 1, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z', ...extra }) as ProjectTask;
+  const noon = new Date(2026, 11, 18, 12).getTime();
+  const today = '2026-12-18';
+  const live = new Map<string, ThreadLive>([['th_card', 'needsYou'], ['th_run', 'running']]);
+  const views = [
+    { id: 'v_needs1', name: 'Needs you', badge: 'blue', filter: { all: [{ field: 'status', op: 'is', values: ['needsYou'] }] } },
+    { id: 'v_press1', name: 'Pressing', badge: 'amber', filter: { all: [{ any: [{ field: 'due', op: 'is', values: ['overdue', 'today'] }, { field: 'priority', op: 'is', values: ['urgent'] }] }] } },
+    { id: 'v_late01', name: 'Overdue', badge: 'red', filter: { all: [{ field: 'due', op: 'is', values: ['overdue'] }] } },
+    { id: 'v_plain1', name: 'Up next', filter: { all: [{ field: 'list', op: 'is', values: ['Up next'] }] } },
+  ];
+  const tasks = [
+    t({ due: '2026-12-10' }), // overdue: red and amber
+    t({ due: today, threadIds: ['th_card'] }), // due today, its thread on a card: amber and blue
+    t({ priority: 'urgent', state: 'done' }), // closed: never counts
+    t({ due: '2026-12-01', state: 'dropped' }), // closed, even overdue
+    t({ type: 'question' }), // a question needs the user: blue
+    t({ owner: { kind: 'you' }, threadIds: ['th_run'] }), // on him but running: doing, not counted
+  ];
+  const got = taskBadges(views, tasks, (id) => live.get(id), noon);
+  assert.deepEqual(got, [
+    { color: 'red', count: 1, view: 'Overdue' },
+    { color: 'amber', count: 2, view: 'Pressing' },
+    { color: 'blue', count: 2, view: 'Needs you' },
+  ]);
+  // Only the colours with a count, still in red, amber, blue order.
+  assert.deepEqual(taskBadges(views, tasks.slice(4), (id) => live.get(id), noon), [{ color: 'blue', count: 1, view: 'Needs you' }]);
+  // A view whose filter it can't read all of: the unknown clause is ignored,
+  // in a group it never holds, and a group of only unknown ones is ignored.
+  const odd = [
+    { id: 'v_odd001', name: 'Odd', badge: 'red', filter: { all: [{ field: 'estimate', op: 'is', values: ['small'] }, { field: 'priority', op: 'is', values: ['urgent', 'someday'] }] } },
+    { id: 'v_odd002', name: 'Grouped', badge: 'amber', filter: { all: [{ any: [{ field: 'estimate', op: 'is', values: ['s'] }, { field: 'due', op: 'is', values: ['overdue'] }] }, { any: [{ field: 'mood', op: 'is', values: ['x'] }] }], mode: 'new' } },
+    { id: 'v_odd003', name: 'Green', badge: 'green', filter: { all: [] } },
+  ];
+  assert.deepEqual(taskBadges(odd, [t({ priority: 'urgent' }), t({ due: '2026-12-02' }), t({})], () => undefined, noon), [
+    { color: 'red', count: 1, view: 'Odd' },
+    { color: 'amber', count: 1, view: 'Grouped' },
+  ]);
+  // A second view with a colour already held is ignored; a long name is cut to 40.
+  const long = 'L'.repeat(50);
+  assert.deepEqual(
+    taskBadges([{ id: 'v_all001', name: long, badge: 'red', filter: { all: [] } }, { id: 'v_all002', name: 'Second', badge: 'red', filter: { all: [] } }], [t({}), t({})], () => undefined, noon),
+    [{ color: 'red', count: 2, view: 'L'.repeat(40) }],
+  );
+  // Badge views that count nothing: [] (the apps show no pill, not the old count).
+  assert.deepEqual(taskBadges(views, [t({ state: 'done', due: '2026-12-01' })], () => undefined, noon), []);
+  // No view holds a colour: no pills, so [] too.
+  assert.deepEqual(taskBadges([views[3]], tasks, (id) => live.get(id), noon), []);
+  assert.deepEqual(taskBadges([], tasks, (id) => live.get(id), noon), []);
+  // No views heard, or a list not yet moved onto badges (the retired
+  // Pressing still in it, no colour anywhere): left off, for the old badge.
+  assert.equal(taskBadges(undefined, tasks, () => undefined, noon), undefined);
+  const before = [{ id: 'v_press1', name: 'Pressing', builtin: 'pressing', filter: { all: [] } }, views[3]];
+  assert.equal(taskBadges(before, tasks, () => undefined, noon), undefined);
+  // Once a view holds a colour, a leftover Pressing counts as its old rule.
+  assert.deepEqual(taskBadges([{ ...before[0], badge: 'amber' }], tasks, () => undefined, noon), [{ color: 'amber', count: 2, view: 'Pressing' }]);
+  assert.deepEqual(taskBadge(tasks, today), { count: 2, tone: 'red' }, 'the old badge goes on as it was');
+});
+
+test("a task's status is raised by its threads, as the Mac's list shows it", () => {
+  const t = (extra: Partial<ProjectTask>) => ({ id: 't1', type: 'task', state: 'todo', threadIds: ['th1'], ...extra }) as ProjectTask;
+  const with_ = (live: ThreadLive | undefined) => () => live;
+  assert.equal(statusOf(t({}), with_('needsYou')), 'needsYou');
+  assert.equal(statusOf(t({}), with_('running')), 'doing');
+  assert.equal(statusOf(t({ state: 'waiting' }), with_('idle')), 'waiting');
+  assert.equal(statusOf(t({}), with_(undefined)), 'todo');
+  assert.equal(statusOf(t({ owner: { kind: 'you' } }), with_('idle')), 'needsYou');
+  assert.equal(statusOf(t({ type: 'question' }), with_('running')), 'doing');
+  assert.equal(statusOf(t({ state: 'done' }), with_('needsYou')), 'done');
+  assert.deepEqual(
+    (['card', 'review', 'needsYou', 'working', 'job', 'landing', 'done', 'hibernating', 'archived', undefined] as const).map(threadLive),
+    ['needsYou', 'needsYou', 'needsYou', 'running', 'running', 'running', 'idle', 'idle', 'idle', undefined],
+  );
+});
+
+// The website's and the Mac's saved view cases, through the runner's copy of
+// the matcher (task-view-match.ts), which the badges count with.
+test('the shared saved view cases', () => {
+  type Case = { name: string; view: unknown; task?: ProjectTask; status?: ShownStatus; now?: string; expect: unknown };
+  const file = path.join(import.meta.dirname, '../../..', 'shared/cases/task-views.json');
+  const { cases } = JSON.parse(fs.readFileSync(file, 'utf8')) as { cases: Case[] };
+  const clockAt = (now: string): ViewClock => {
+    const m = /([+-])(\d{2}):(\d{2})$/.exec(now);
+    return { nowMs: Date.parse(now), offsetMinutes: m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) : 0 };
+  };
+  let ran = 0;
+  for (const c of cases) {
+    if (!c.task) continue;
+    const view = readMatchView(c.view);
+    assert.ok(view, `${c.name}: the view reads`);
+    assert.equal(matchesView(view, c.task, c.status!, clockAt(c.now!)), c.expect, c.name);
+    ran++;
+  }
+  assert.ok(ran >= 200);
+});
+
 // docs/protocol/task-workspace.md, "Saved views (desktop)": tasks.parseView.
 test("a saved view's sentence becomes a filter the model can't stretch past the contract", async () => {
   const ctx = {
@@ -1465,6 +2046,7 @@ test("a saved view's sentence becomes a filter the model can't stretch past the 
   // Over the caps: 12 clauses of 20 values, a 40-character name cut at a word.
   answer = JSON.stringify({ name: 'A very long name for a view that keeps going on and on', filter: { all: Array.from({ length: 15 }, () => ({ field: 'title', op: 'is', values: Array.from({ length: 25 }, (_, i) => `w${i}`) })) } });
   const capped = (await parseView(deps, 'lots')).view!;
+  assert.ok('all' in capped.filter);
   assert.equal(capped.filter.all.length, 12);
   const first = capped.filter.all[0];
   assert.equal('values' in first ? first.values.length : 0, 20);
@@ -1507,16 +2089,214 @@ test('"or" between fields reads as a group inside all, checked like any clause, 
   assert.deepEqual(readViewAnswer({ name: 'W', filter: { all: [{ any: [due, urgent] }, weekend] } }, 'overdue or urgent, but only weekend ones', ctx).view?.filter, { all: [{ any: [due, urgent] }, weekend] });
   // Its clauses are checked as plain ones are, and a group keeps 6.
   const bad = { field: 'colour', op: 'is', values: ['red'] };
-  const checked = readViewAnswer({ name: 'U', filter: { all: [{ any: [bad, { ...urgent, values: ['urgent', 'critical'] }, due, ...Array.from({ length: 8 }, () => weekend)] }] } }, said, ctx).view?.filter.all[0];
-  assert.ok(checked && 'any' in checked);
+  const checkedFilter = readViewAnswer({ name: 'U', filter: { all: [{ any: [bad, { ...urgent, values: ['urgent', 'critical'] }, due, ...Array.from({ length: 8 }, () => weekend)] }] } }, said, ctx).view?.filter;
+  assert.ok(checkedFilter && 'all' in checkedFilter);
+  const checked = checkedFilter.all[0];
+  assert.ok('any' in checked);
   assert.deepEqual(checked.any.slice(0, 2), [urgent, due]);
   assert.equal(checked.any.length, 6);
   // One clause left is that clause; none, or not a list, is nothing; a group in a group doesn't hold up.
   assert.deepEqual(readViewAnswer({ name: 'U', filter: { all: [{ any: [urgent, { field: 'due', op: 'is', values: ['someday'] }] }, { any: 'x' }, { any: [{ any: [due, urgent] }] }, weekend] } }, said, ctx).view?.filter, { all: [urgent, weekend] });
-  // A whole filter of {"any": [...]} is read as that one group.
-  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [due, urgent] } }, said, ctx).view?.filter, { all: [{ any: [due, urgent] }] });
+  // A whole filter of {"any": [...]} is an "or" filter, written with no `all`.
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [due, urgent] } }, said, ctx).view?.filter, { any: [due, urgent] });
   // Nothing usable: no view.
   assert.deepEqual(readViewAnswer({ name: 'U', filter: { all: [{ any: ['x', { field: 'tag', op: 'is', values: ['cats'] }] }] }, unused: ['cats'] }, said, ctx), { unused: ['cats'], reason: 'Nothing in that could be made into a filter.' });
+});
+
+test('a mostly-"or" sentence reads as an any filter of and-groups; groups joining the filter\'s way are spread into it', () => {
+  const ctx = { projects: [{ id: 'p1', title: 'Threadbear' }], lists: listViewLists([]), tags: ['weekday', 'weekend'] };
+  const weekday = { field: 'tag', op: 'is', values: ['weekday'] };
+  const urgent = { field: 'priority', op: 'is', values: ['urgent'] };
+  const upNext = { field: 'list', op: 'is', values: ['Up next'] };
+  const bug = { field: 'kind', op: 'is', values: ['bug'] };
+  const said = 'tagged weekday, or urgent and on Up next';
+  const system = buildViewSystem(ctx);
+  assert.ok(system.includes('"tagged weekday, or urgent and on Up next" is any: [tag is [weekday], {"all": [priority is [urgent], list is [Up next]]}]'), 'the prompt shows an or filter of and-groups');
+  assert.match(system, /"has a due date" is due is \[any\]/, 'and how to say "has one"');
+  assert.match(system, /isNot \[none\]/);
+  // An "or" filter with an and-group, written with no `all` key.
+  const got = readViewAnswer({ name: 'Weekday or urgent next', filter: { any: [weekday, { all: [urgent, upNext] }] }, unused: [] }, said, ctx);
+  assert.deepEqual(got, { view: { name: 'Weekday or urgent next', filter: { any: [weekday, { all: [urgent, upNext] }] } }, unused: [] });
+  assert.ok(got.view && !('all' in got.view.filter));
+  // A non-empty any wins over an all beside it; an empty one is no "or".
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { all: [bug], any: [weekday, urgent] } }, said, ctx).view?.filter, { any: [weekday, urgent] });
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { all: [bug, urgent], any: [] } }, said, ctx).view?.filter, { all: [bug, urgent] });
+  // An and-group's clauses are checked like any; one left is that clause, a group in it doesn't hold up, and it keeps 6.
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [weekday, { all: [urgent, { field: 'kind', op: 'is', values: ['epic'] }] }, { all: [bug, { any: [urgent, upNext] }] }] } }, said, ctx).view?.filter, { any: [weekday, urgent, bug] });
+  const six = readViewAnswer({ name: 'U', filter: { any: [weekday, { all: Array.from({ length: 8 }, (_, i) => ({ field: 'title', op: 'is', values: [`w${i}`] })) }] } }, said, ctx).view?.filter;
+  assert.ok(six && 'any' in six);
+  const group = six.any[1];
+  assert.ok('all' in group && group.all.length === 6);
+  // A group joining the same way as its filter is spread into it, unless that
+  // would go past the 12: then it stays a group, which matches the same.
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [{ any: [weekday, urgent] }, { all: [bug, upNext] }] } }, said, ctx).view?.filter, { any: [weekday, urgent, { all: [bug, upNext] }] });
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { all: [{ all: [weekday, urgent] }, { any: [bug, upNext] }] } }, said, ctx).view?.filter, { all: [weekday, urgent, { any: [bug, upNext] }] });
+  const titles = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ field: 'title', op: 'is', values: [`t${from + i}`] }));
+  const spread = readViewAnswer({ name: 'U', filter: { any: [...titles(10), { any: titles(4, 10) }] } }, said, ctx).view?.filter;
+  assert.ok(spread && 'any' in spread);
+  assert.deepEqual(spread.any, [...titles(10), { any: titles(4, 10) }]);
+  // An "or" of one entry is no "or": written as all, a lone and-group spread.
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [weekday, { field: 'colour', op: 'is', values: ['red'] }] } }, said, ctx).view?.filter, { all: [weekday] });
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [{ all: [urgent, upNext] }] } }, said, ctx).view?.filter, { all: [urgent, upNext] });
+  // Nothing usable in an "or" filter: no view.
+  assert.deepEqual(readViewAnswer({ name: 'U', filter: { any: [{ field: 'tag', op: 'is', values: ['cats'] }, { all: ['x'] }] } }, said, ctx), { unused: [], reason: 'Nothing in that could be made into a filter.' });
+});
+
+test('with `current` a change can switch the open view to "or", and a view that comes back the same either way is not read', async () => {
+  const ctx = { projects: [], lists: listViewLists([]), tags: ['weekday'] };
+  let answer = '';
+  const calls: { system?: string; prompt: string }[] = [];
+  const deps: ViewParseDeps = { generate: async (p) => (calls.push(p), { ok: true as const, value: answer, model: 'opus' }), log: nullLogger, context: () => ctx };
+  const weekday = { field: 'tag', op: 'is' as const, values: ['weekday'] };
+  const urgent = { field: 'priority', op: 'is' as const, values: ['urgent'] };
+  const upNext = { field: 'list', op: 'is' as const, values: ['Up next'] };
+  // A list only the view's and-group names still counts as known.
+  const someday = { field: 'list', op: 'is' as const, values: ['Someday'] };
+  const andLine = { name: 'Mine', filter: { all: [weekday, urgent] } };
+  answer = JSON.stringify({ name: 'Mine', filter: { any: [weekday, urgent] }, sort: null, group: null, unused: [] });
+  assert.deepEqual(await parseView(deps, 'make it any of them', andLine), { view: { name: 'Mine', filter: { any: [weekday, urgent] } }, unused: [], changed: true });
+  assert.match(calls[0].system ?? '', /"make it any of these"/);
+  // An "or" view in, with an and-group naming a list no task is on.
+  const orLine = { name: 'Either', filter: { any: [weekday, { all: [urgent, someday] }] } };
+  answer = JSON.stringify({ name: 'Either', filter: { any: [weekday, { all: [urgent, someday] }, upNext] } });
+  assert.deepEqual(await parseView(deps, 'or on up next', orLine), { view: { name: 'Either', filter: { any: [weekday, { all: [urgent, someday] }, upNext] } }, unused: [], changed: true });
+  assert.ok(calls[1].prompt.includes(JSON.stringify(orLine)));
+  assert.equal(calls[1].system, buildViewSystem({ ...ctx, lists: [...ctx.lists, 'Someday'] }, true));
+  // Back as it was, written either way round, is no change.
+  answer = JSON.stringify({ name: 'Either', filter: { all: [], any: [weekday, { all: [urgent, someday] }] } });
+  assert.deepEqual(await parseView(deps, 'hmm', orLine), { unused: [], reason: "That didn't change anything in this view.", changed: true });
+  // Switching back to "and" spreads the and-group into the line.
+  answer = JSON.stringify({ name: 'Either', filter: { all: [weekday, { all: [urgent, someday] }] } });
+  assert.deepEqual((await parseView(deps, 'make it all of them', orLine)).view?.filter, { all: [weekday, urgent, someday] });
+});
+
+test('with `current` the model changes the open view: it sees the view, keeps the name, and every reply says changed', async () => {
+  const ctx = { projects: [{ id: 'p1', title: 'Threadbear' }], lists: listViewLists([]), tags: ['weekend'] };
+  let answer: string | undefined;
+  const calls: { system?: string; prompt: string }[] = [];
+  const deps: ViewParseDeps = {
+    generate: async (p) => (calls.push(p), answer === undefined ? { ok: false as const, reason: 'no-room' as const, message: 'out' } : { ok: true as const, value: answer, model: 'opus' }),
+    log: nullLogger,
+    context: () => ctx,
+  };
+  const due = { field: 'due', op: 'is' as const, values: ['overdue', 'today'] };
+  const urgent = { field: 'priority', op: 'is' as const, values: ['urgent'] };
+  // A tag no task has any more still stays on the view.
+  const old = { field: 'tag', op: 'is' as const, values: ['someday'] };
+  const current = { name: 'Due soon', filter: { all: [due, old] }, sort: 'due' as const };
+
+  // "also anything urgent": an or-group, checked like any clause; the name and sort stay.
+  answer = JSON.stringify({ name: 'Due soon', filter: { all: [{ any: [due, urgent] }, old] }, sort: 'due', group: null, unused: [] });
+  assert.deepEqual(await parseView(deps, 'also anything urgent', current), {
+    view: { name: 'Due soon', filter: { all: [{ any: [due, urgent] }, old] }, sort: 'due' },
+    unused: [],
+    changed: true,
+  });
+  assert.match(calls[0].prompt, /also anything urgent/);
+  assert.ok(calls[0].prompt.includes(JSON.stringify(current)), 'the view goes to the model as JSON in its own shape');
+  assert.match(calls[0].system ?? '', /"also X"/);
+  assert.equal(calls[0].system, buildViewSystem({ ...ctx, tags: ['weekend', 'someday'] }, true));
+
+  // No name, or one it can't use, keeps the view's; asking for one renames it.
+  answer = JSON.stringify({ filter: { all: [due] } });
+  assert.equal((await parseView(deps, 'drop the someday part', current)).view?.name, 'Due soon');
+  answer = JSON.stringify({ name: 'Overdue or today', filter: { all: [due, old] }, sort: 'due' });
+  assert.equal((await parseView(deps, 'call it overdue or today', current)).view?.name, 'Overdue or today');
+
+  // Every condition taken out is still a view.
+  answer = JSON.stringify({ name: 'Due soon', filter: { all: [] }, sort: 'due' });
+  assert.deepEqual((await parseView(deps, 'drop all of it', current)).view?.filter, { all: [] });
+
+  // The same view back (group none is no group) is not read.
+  answer = JSON.stringify({ name: 'Due soon', filter: { all: [due, old] }, sort: 'due', group: 'none', unused: ['purple ones'] });
+  assert.deepEqual(await parseView(deps, 'only purple ones', current), { unused: ['purple ones'], reason: "That didn't change anything in this view.", changed: true });
+
+  // Not read for any other reason still says changed.
+  answer = JSON.stringify({ name: 'Due soon', filter: { all: [{ field: 'colour', op: 'is', values: ['red'] }] } });
+  assert.deepEqual(await parseView(deps, 'red ones', current), { unused: [], reason: 'Nothing in that could be made into a filter.', changed: true });
+  answer = 'no idea';
+  assert.equal((await parseView(deps, 'x', current)).changed, true);
+  answer = undefined;
+  assert.equal((await parseView(deps, 'x', current)).changed, true);
+  assert.deepEqual(await parseView({ ...deps, generate: undefined }, 'x', current), { unused: [], reason: 'No model is set up on this runner to read that.', changed: true });
+
+  // Without current, no changed and the prompt as before.
+  answer = JSON.stringify({ name: 'Urgent', filter: { all: [urgent] } });
+  const before = calls.length;
+  assert.deepEqual(await parseView(deps, 'urgent'), { view: { name: 'Urgent', filter: { all: [urgent] } }, unused: [] });
+  assert.equal(calls[before].prompt, 'They said: urgent');
+  assert.equal(calls[before].system, buildViewSystem(ctx));
+  assert.doesNotMatch(calls[before].system ?? '', /"also X"/);
+});
+
+test('`current` is read as strictly as a view the model writes: anything off is an error', async () => {
+  const due = { field: 'due', op: 'is', values: ['overdue'] };
+  const urgent = { field: 'priority', op: 'is', values: ['urgent'] };
+  assert.deepEqual(readCurrentView({ name: ' Mine ', filter: { all: [{ any: [due, urgent] }, { field: 'project', op: 'isNot', values: ['p9'] }] }, group: 'none', extra: 1 }), {
+    name: 'Mine', filter: { all: [{ any: [due, urgent] }, { field: 'project', op: 'isNot', values: ['p9'] }] }, group: 'none',
+  });
+  assert.deepEqual(readCurrentView({ name: 'Empty', filter: { all: [] }, sort: null }), { name: 'Empty', filter: { all: [] } });
+  // An "or" filter, an and-group in it, and an older writer's empty `all` beside it.
+  const orView = { name: 'Or', filter: { any: [due, { all: [urgent, { field: 'list', op: 'is', values: ['Someday'] }] }] } };
+  assert.deepEqual(readCurrentView(orView), orView);
+  assert.deepEqual(readCurrentView({ ...orView, filter: { ...orView.filter, all: [] } }), orView);
+  assert.deepEqual(readCurrentView({ name: 'A', filter: { all: [due], any: [] } }), { name: 'A', filter: { all: [due] } });
+  assert.deepEqual(readCurrentView({ name: 'A', filter: { any: [] } }), { name: 'A', filter: { all: [] } });
+  // A group joining the filter's way is on the wire too: read as it is.
+  assert.deepEqual(readCurrentView({ name: 'A', filter: { all: [{ all: [due, urgent] }] } }), { name: 'A', filter: { all: [{ all: [due, urgent] }] } });
+  for (const bad of [
+    undefined, 'view', [],
+    { filter: { all: [] } },
+    { name: 'x'.repeat(41), filter: { all: [] } },
+    { name: 'A', filter: {} },
+    { name: 'A', filter: { all: Array.from({ length: 13 }, () => due) } },
+    { name: 'A', filter: { all: [{ field: 'colour', op: 'is', values: ['red'] }] } },
+    { name: 'A', filter: { all: [{ field: 'due', op: 'contains', values: ['today'] }] } },
+    { name: 'A', filter: { all: [{ field: 'due', op: 'is', values: ['someday'] }] } },
+    { name: 'A', filter: { all: [{ field: 'due', op: 'is', values: ['today', 'today'] }] } },
+    { name: 'A', filter: { all: [{ field: 'title', op: 'is', values: Array.from({ length: 21 }, (_, i) => `w${i}`) }] } },
+    { name: 'A', filter: { all: [{ any: [due] }] } },
+    { name: 'A', filter: { all: [{ any: Array.from({ length: 7 }, () => due) }] } },
+    { name: 'A', filter: { all: [{ any: [due, { any: [due, urgent] }] }] } },
+    { name: 'A', filter: { any: Array.from({ length: 13 }, () => due) } },
+    { name: 'A', filter: { any: [due, { field: 'colour', op: 'is', values: ['red'] }] } },
+    { name: 'A', filter: { any: [due, { all: [urgent] }] } },
+    { name: 'A', filter: { any: [due, { all: Array.from({ length: 7 }, () => urgent) }] } },
+    { name: 'A', filter: { any: [due, { all: [urgent, { all: [due, urgent] }] }] } },
+    { name: 'A', filter: { any: [due, { all: [urgent, { field: 'due', op: 'is', values: ['today', 'today'] }] }] } },
+    { name: 'A', filter: { any: [due, { all: [urgent, due], any: [urgent, due] }] } },
+    { name: 'A', filter: { any: [due], all: [urgent] } },
+    { name: 'A', filter: { any: 'x' } },
+    { name: 'A', filter: { all: [] }, sort: 'size' },
+    { name: 'A', filter: { all: [] }, group: 'tag' },
+  ]) assert.equal(typeof readCurrentView(bad), 'string', JSON.stringify(bad));
+  // A name of 40 characters counts characters, as the saved list's limit does, not UTF-16 units.
+  assert.equal(typeof readCurrentView({ name: '🐻'.repeat(21), filter: { all: [] } }), 'object');
+  assert.equal(typeof readCurrentView({ name: 'A', filter: { all: [{ field: 'title', op: 'is', values: ['🔥'.repeat(150)] }] } }), 'object');
+  assert.equal(readViewAnswer({ name: 'a'.repeat(39) + '🔥🔥', filter: { all: [] }, group: 'status' }, 'x', { projects: [], lists: [], tags: [] }).view?.name, 'a'.repeat(39) + '🔥');
+
+  // Spreading a group into its filter never pushes conditions past the 12:
+  // three same-way groups of five echoed back with only the sort changed keep
+  // every condition, and taking one condition out is a change.
+  const ctxCap = { projects: [], lists: listViewLists([]), tags: Array.from({ length: 15 }, (_, i) => `t${i}`) };
+  const tagged = (i: number) => ({ field: 'tag', op: 'is', values: [`t${i}`] });
+  const groups = [0, 1, 2].map((g) => ({ any: Array.from({ length: 5 }, (_, i) => tagged(g * 5 + i)) }));
+  const big = readCurrentView({ name: 'Big', filter: { any: groups } });
+  assert.equal(typeof big, 'object');
+  const echoed = readViewAnswer({ name: 'Big', filter: { any: groups }, sort: 'due' }, 'sort by due', ctxCap, big as never);
+  assert.deepEqual(echoed.view?.filter, { any: groups });
+  const fewer = readViewAnswer({ name: 'Big', filter: { any: [groups[0], groups[1], { any: groups[2].any.slice(0, 4) }] } }, 'drop t14', ctxCap, big as never);
+  assert.equal(fewer.view?.filter && 'any' in fewer.view.filter ? fewer.view.filter.any.length : 0, 3);
+
+  const { store } = make({ workspace: true });
+  const seen: unknown[] = [];
+  const rpc = taskMethods(store, { parseView: async (_text, current) => (seen.push(current), { unused: [], reason: 'no', ...(current ? { changed: true as const } : {}) }) });
+  await assert.rejects(async () => rpc['tasks.parseView']({ text: 'also urgent', current: { name: 'A', filter: { all: [{ field: 'due', op: 'is', values: ['someday'] }] } } }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.badParams);
+  assert.deepEqual(seen, [], 'a bad view never reaches the model');
+  assert.deepEqual(await rpc['tasks.parseView']({ text: 'also urgent', current: { name: 'A', filter: { all: [due] } } }), { unused: [], reason: 'no', changed: true });
+  assert.deepEqual(await rpc['tasks.parseView']({ text: 'urgent', current: null }), { unused: [], reason: 'no' });
+  assert.deepEqual(seen, [{ name: 'A', filter: { all: [due] } }, undefined]);
+  assert.deepEqual(await taskMethods(store)['tasks.parseView']({ text: 'x', current: { name: 'A', filter: { all: [] } } }), { unused: [], reason: 'No model is set up on this runner to read that.', changed: true });
 });
 
 test('tasks.parseView refuses empty or overlong text, says when there is no model, and is unknown with Tasks off', async () => {
@@ -1533,4 +2313,252 @@ test('tasks.parseView refuses empty or overlong text, says when there is no mode
   for (const off of [make({ workspace: false }).store, make({ on: false, workspace: true }).store]) {
     await assert.rejects(async () => taskMethods(off, { parseView: async () => ({ unused: [] }) })['tasks.parseView']({ text: 'high' }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.methodNotFound);
   }
+});
+
+// The Mac's tasks.parseView and the website's parseView command read the
+// same context: a project in a private folder, and its tasks' titles, never
+// reach the model.
+test("a view's sentence is read without private projects or their tasks' titles", async () => {
+  const row = (id: string, extra: Partial<ProjectTask>) => ({ id, number: 1, projectId: 'p1', projectIds: [], tags: [], list: 'Backlog', type: 'task', title: id, state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', ...extra }) as ProjectTask;
+  const tasks = [
+    row('t1', { title: 'Plant the bulbs', tags: ['garden'], list: 'errands' }),
+    row('t2', { projectId: 'secret', title: 'Draft the offer letter', tags: ['garden', 'hiring'] }),
+    row('t3', { projectId: 'p1', projectIds: ['secret'], title: 'Ask about the salary band', tags: ['hiring'] }),
+  ];
+  const projects = [{ id: 'p1', title: 'Home' }, { id: 'secret', title: 'Acme acquisition' }];
+  const ctx = viewContext(projects, tasks, (id) => id === 'secret');
+  assert.deepEqual(ctx, { projects: [{ id: 'p1', title: 'Home' }], lists: ['Backlog', 'Up next', 'Ideas', 'errands'], tags: ['garden', 'hiring'], tagExamples: { garden: ['Plant the bulbs'] } });
+
+  // Through answerParseView, as the command calls it, to the model's prompt.
+  const { store } = make({ workspace: true });
+  const prompts: string[] = [];
+  const read = (text: string) => parseView({ generate: async (p) => (prompts.push(`${p.system}\n${p.prompt}`), { ok: true as const, value: '{"name":"Garden","filter":{"all":[{"field":"tag","op":"is","values":["garden"]}]}}', model: 'opus' }), log: nullLogger, context: () => ctx }, text);
+  assert.deepEqual(await answerParseView(store, read, { text: ' garden things ' }), { view: { name: 'Garden', filter: { all: [{ field: 'tag', op: 'is', values: ['garden'] }] } }, unused: [] });
+  assert.match(prompts[0]!, /Home/);
+  assert.match(prompts[0]!, /Plant the bulbs/);
+  for (const hidden of ['secret', 'Acme', 'offer letter', 'salary band']) assert.doesNotMatch(prompts[0]!, new RegExp(hidden));
+});
+
+// docs/protocol/updates.md, "Handovers": a write on its way when the
+// runner froze is answered and saved before the new runner starts, so a
+// change after it goes from Convex's new rev; later than that, nothing here
+// writes tasks.json.
+test('a handover lets a write on its way land first, then never writes over the new runner\'s tasks.json', async () => {
+  const home = tmpDir();
+  const cx = fakeConvex();
+  const slow = slowly(cx);
+  const old = make({ home, source: () => slow.source });
+  old.store.start();
+  await settle();
+  const t = old.store.create({ projectId: 'p1', title: 'Original task', by: 'agent' });
+  await settle();
+  slow.hold();
+  old.store.update(t.id, { state: 'doing' });
+  void old.store.flush();
+  await settle();
+  // Changed again while that's out, then the handover.
+  old.store.update(t.id, { state: 'done' });
+  const freezing = old.store.freeze();
+  slow.go();
+  await freezing;
+  // The new runner starts from the file and sends the second change.
+  const fresh = make({ home, source: () => cx.source });
+  fresh.store.start();
+  await settle();
+  await fresh.store.flush();
+  await settle();
+  assert.equal(cx.rows.get(t.id)?.state, 'done', 'not lost as a conflict');
+  assert.equal(fresh.store.get(t.id)?.state, 'done');
+  fresh.store.stop();
+
+  // An answer later than the wait: dropped, the new runner's file kept.
+  const home2 = tmpDir();
+  const cx2 = fakeConvex();
+  const slow2 = slowly(cx2);
+  const old2 = make({ home: home2, source: () => slow2.source });
+  old2.store.start();
+  await settle();
+  const u = old2.store.create({ projectId: 'p1', title: 'Original task', by: 'agent' });
+  await settle();
+  slow2.hold();
+  old2.store.update(u.id, { state: 'doing' });
+  void old2.store.flush();
+  await settle();
+  await old2.store.freeze(5);
+  const fresh2 = make({ home: home2 });
+  fresh2.store.create({ projectId: 'p1', title: 'New pending task', by: 'agent' });
+  slow2.go();
+  await settle();
+  assert.deepEqual(make({ home: home2 }).store.list({ projectId: 'p1' }).map((x) => x.title).sort(), ['New pending task', 'Original task']);
+});
+
+// A restart while the model fills a phone's task in (autoFill): the fill
+// starts again on the next start, rather than the row being dropped as
+// filled with nothing set.
+test('a phone task whose fill a restart cut short is filled in after it', async () => {
+  const cx = fakeConvex({ apiVersion: 153 });
+  const home = tmpDir();
+  const first = make({ home, workspace: true, source: () => cx.source });
+  const asked: string[] = [];
+  first.store.setAutoFill((t) => {
+    asked.push(t.id);
+    return new Promise<void>(() => {});
+  });
+  const at = new Date(first.clock.now() - 60_000).toISOString();
+  cx.rows.set('t_phone00001', { id: 't_phone00001', number: 1, projectId: 'unfiled', projectIds: [], tags: [], list: 'Backlog', type: 'task', title: 'Book the dentist', state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: at, updatedAt: at, autoFill: ['due', 'priority'] } as ProjectTask);
+  first.store.start();
+  await settle();
+  assert.deepEqual(asked, ['t_phone00001']);
+  first.store.stop();
+  // Restarted with the model still on it: it's asked again, and the row
+  // still asks meanwhile.
+  const again = make({ home, workspace: true, source: () => cx.source });
+  let done!: () => void;
+  again.store.setAutoFill((t) => {
+    asked.push(t.id);
+    return new Promise<void>((r) => (done = r));
+  });
+  again.store.start();
+  await settle();
+  assert.deepEqual(asked, ['t_phone00001', 't_phone00001']);
+  assert.equal('autoFill' in cx.rows.get('t_phone00001')!, true);
+  again.store.update('t_phone00001', { priority: 'high', by: 'librarian' });
+  done();
+  await settle();
+  await again.store.flush();
+  await settle();
+  assert.equal(cx.rows.get('t_phone00001')!.priority, 'high');
+  assert.equal('autoFill' in cx.rows.get('t_phone00001')!, false);
+  again.store.stop();
+  // Finished: a later restart doesn't start it again.
+  cx.rows.set('t_phone00001', { ...cx.rows.get('t_phone00001')!, autoFill: ['due'] } as ProjectTask);
+  const third = make({ home, workspace: true, source: () => cx.source });
+  third.store.setAutoFill((t) => void asked.push(t.id));
+  third.store.start();
+  await settle();
+  assert.equal(asked.length, 2);
+  third.store.stop();
+});
+
+// A kept thread finishing one of the user's tasks during a handover: the
+// note is on the new runner, so the old one asks it before archiving.
+test('a draining runner keeps a thread whose task now waits for the user on the new runner', async () => {
+  const primary = make({ workspace: true });
+  const old = make({ workspace: true });
+  const theirs = primary.store.create({ projectId: 'p1', title: 'Mine to tick', by: 'you' });
+  old.store.freeze();
+  const methods = drainTaskMethods(primary.store);
+  const wire = <T>(v: unknown): T => JSON.parse(JSON.stringify(v)) as T;
+  const link = { call: async <T>(method: string, params: Record<string, unknown> = {}) => wire<T>(await methods[method](wire(params))) };
+  const tasks = taskRouter(old.store, () => link, { draining: () => true });
+  assert.equal(tasks.waitingWhy?.('th1'), undefined);
+  await tasks.update(theirs.id, { state: 'done', by: 'agent', addThread: 'th1' });
+  assert.equal(primary.store.get(theirs.id)?.state, 'todo', 'waits for the user');
+  assert.match(tasks.waitingWhy?.('th1') ?? '', /tick/);
+  assert.equal(old.store.waitingWhy('th1'), undefined, "the frozen copy never heard of it");
+});
+
+// The cut-short fill again, with changes made here not up yet: a rename
+// still gets due and priority filled, and a field the user set is theirs.
+test('a fill restarted after a restart fills what nobody set here, and leaves what someone did', async () => {
+  const cx = fakeConvex({ apiVersion: 153 });
+  const home = tmpDir();
+  const first = make({ home, workspace: true, source: () => cx.source });
+  first.store.setAutoFill(() => new Promise<void>(() => {}));
+  const at = new Date(first.clock.now() - 60_000).toISOString();
+  cx.rows.set('t_phone00002', { id: 't_phone00002', number: 1, projectId: 'unfiled', projectIds: [], tags: [], list: 'Backlog', type: 'task', title: 'Book the dentist', state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: at, updatedAt: at, autoFill: ['due', 'priority'] } as ProjectTask);
+  first.store.start();
+  await settle();
+  // Offline now: a rename and a priority of the user's, not up before the restart.
+  cx.fail(true);
+  first.store.update('t_phone00002', { title: 'Book the dentist for Ada', priority: 'low', by: 'you' });
+  first.store.stop();
+  cx.fail(false);
+  const again = make({ home, workspace: true, source: () => cx.source });
+  const asked: string[][] = [];
+  again.store.setAutoFill((_t, f) => void asked.push([...f]));
+  again.store.start();
+  await settle();
+  assert.deepEqual(asked, [['due']], 'priority is theirs; due still gets filled');
+  again.store.stop();
+});
+
+test('a draining runner whose new runner predates waitingWhy still keeps a thread its agent finished a task of the user\'s in', async () => {
+  const primary = make({ workspace: true });
+  const old = make({ workspace: true });
+  const theirs = primary.store.create({ projectId: 'p1', title: 'Mine to tick', by: 'you' });
+  old.store.freeze();
+  const methods = drainTaskMethods(primary.store);
+  const wire = <T>(v: unknown): T => JSON.parse(JSON.stringify(v)) as T;
+  const ops: string[] = [];
+  const link = {
+    call: async <T>(method: string, params: Record<string, unknown> = {}) => {
+      ops.push(String(params.op));
+      if (params.op !== 'update') throw new RpcError(ErrorCode.badParams, `drain.tasks has no ${String(params.op)}`);
+      return wire<T>(await methods[method](wire(params)));
+    },
+  };
+  const tasks = taskRouter(old.store, () => link, { draining: () => true });
+  await tasks.update(theirs.id, { state: 'done', by: 'agent', addThread: 'th1' });
+  assert.match(tasks.waitingWhy?.('th1') ?? '', /tick/);
+  // Archiving it goes to the new runner too, and lets it go here.
+  await tasks.forgetClosingWith?.('th1');
+  assert.equal(tasks.waitingWhy?.('th1'), undefined);
+  assert.deepEqual(ops, ['update', 'waitingWhy', 'forgetClosingWith']);
+});
+
+test("a kept thread archived during a handover shelves its task's note on the new runner", async () => {
+  const primary = make({ workspace: true });
+  const old = make({ workspace: true });
+  const theirs = primary.store.create({ projectId: 'p1', title: 'Mine to tick', by: 'you' });
+  old.store.freeze();
+  const methods = drainTaskMethods(primary.store);
+  const wire = <T>(v: unknown): T => JSON.parse(JSON.stringify(v)) as T;
+  const link = { call: async <T>(method: string, params: Record<string, unknown> = {}) => wire<T>(await methods[method](wire(params))) };
+  const tasks = taskRouter(old.store, () => link, { draining: () => true });
+  await tasks.update(theirs.id, { state: 'done', by: 'agent', addThread: 'th1' });
+  assert.ok(primary.store.waitingWhy('th1'));
+  await tasks.forgetClosingWith?.('th1', true);
+  assert.equal(primary.store.waitingWhy('th1'), undefined);
+  assert.deepEqual(primary.store.agentFinished(), []);
+});
+
+// A fill cut short by a restart, where the phone set one of its fields
+// meanwhile (Convex took it off autoFill): only the rest is filled, on
+// Convex's copy. And a model answering while the runner hands over leaves
+// the fill listed for the new runner.
+test('a resumed fill leaves a field the phone set while the Mac was down, and one answered during a handover is started again', async () => {
+  const cx = fakeConvex({ apiVersion: 153 });
+  const home = tmpDir();
+  const first = make({ home, workspace: true, source: () => cx.source });
+  first.store.setAutoFill(() => new Promise<void>(() => {}));
+  const at = new Date(first.clock.now() - 60_000).toISOString();
+  cx.rows.set('t_phone00003', { id: 't_phone00003', number: 1, projectId: 'unfiled', projectIds: [], tags: [], list: 'Backlog', type: 'task', title: 'Book the dentist', state: 'todo', threadIds: [], order: 1, by: 'you', rev: 1, createdAt: at, updatedAt: at, autoFill: ['due', 'priority'] } as ProjectTask);
+  first.store.start();
+  await settle();
+  first.store.stop();
+  // The phone picks a priority while the Mac is down.
+  const { autoFill: _a, ...row } = cx.rows.get('t_phone00003')! as ProjectTask & { autoFill?: string[] };
+  cx.rows.set('t_phone00003', { ...row, priority: 'high', rev: 2, autoFill: ['due'] } as ProjectTask);
+  const again = make({ home, workspace: true, source: () => cx.source });
+  const asked: [number, string[]][] = [];
+  let answer!: () => void;
+  again.store.setAutoFill((t, f) => {
+    asked.push([t.rev, [...f]]);
+    return new Promise<void>((r) => (answer = r));
+  });
+  assert.equal(asked.length, 0, 'not before Convex is heard');
+  again.store.start();
+  await settle();
+  assert.deepEqual(asked, [[2, ['due']]]);
+  // Handing over as the model answers: listed for the next runner.
+  await again.store.freeze();
+  answer();
+  await settle();
+  const third = make({ home, workspace: true, source: () => cx.source });
+  third.store.setAutoFill((t, f) => void asked.push([t.rev, [...f]]));
+  third.store.start();
+  await settle();
+  assert.deepEqual(asked, [[2, ['due']], [2, ['due']]]);
+  third.store.stop();
 });

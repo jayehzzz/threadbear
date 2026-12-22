@@ -33,7 +33,10 @@ function host(t: { after: (f: () => void) => void }) {
     fs.rmSync(base, { recursive: true, force: true });
   });
   const order = path.join(base, 'order');
-  const said = () => (fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim().split('\n') : []);
+  const said = () => {
+    const ids = fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim() : '';
+    return ids ? ids.split('\n') : [];
+  };
   // A run whose command, like --on-host, drops its first/ mark once it has
   // the host, then says it started and holds the host until its end file is
   // there.
@@ -70,6 +73,9 @@ function host(t: { after: (f: () => void) => void }) {
 
 test("a landing's check waiting on a busy host goes before a check that was waiting there first", { skip }, async (t) => {
   const h = host(t);
+  // Shell redirection can create the log before echo writes the first id.
+  fs.writeFileSync(path.join(h.base, 'order'), '');
+  assert.deepEqual(h.said(), []);
   const busy = await h.hold('gate');
   const other = h.turn('after', 'wait', 'other');
   await until(() => other.output.includes('Waiting for another check on testhost'), 'the other check did not wait');

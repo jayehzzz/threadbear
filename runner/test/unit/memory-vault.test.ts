@@ -1,4 +1,4 @@
-// Unified Memory Vault (memory-vault.ts, experiments/memoryVault.md):
+// Unified Memory Vault (memory-vault.ts; docs/protocol/settings.md, "Memory vault"):
 // git-backed Markdown store across all providers and runners, HMAC-enforced
 // 2-tier trust boundary, worktree dreamer merges, role/clean-room brief
 // isolation, and API 117 cross-runner sync through memory-sync.ts.
@@ -289,6 +289,8 @@ test('MemorySync syncs vault/... files across runners on API 117 and returns fol
   let nextId = 1;
   const backendFor = (owner: boolean, runnerId: string, vaultSync = true): MemoryBackend => ({
     owner,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync,
     put: async (batch: MemoryPut[]) => {
       for (const f of batch) {
@@ -300,7 +302,7 @@ test('MemorySync syncs vault/... files across runners on API 117 and returns fol
     },
     since: async (after) => {
       const rows = [...files.values()].filter((r) => r.seq > after).sort((a, b) => a.seq - b.seq);
-      return { rows, more: false, seq };
+      return { rows, more: false, seq, access: 'on' as const };
     },
     offer: async (batch) => {
       for (const f of batch) offers.push({ id: String(nextId++), runnerId, ...f, at: Date.now() });
@@ -321,8 +323,7 @@ test('MemorySync syncs vault/... files across runners on API 117 and returns fol
   const m5Sync = new MemorySync({
     home: path.join(m5Root, 'home'),
     dataDir: m5Root,
-    on: () => false,
-    vault: { on: () => true, dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), apply: (p, t) => m5Vault.applySynced(p, t) },
+    vault: { dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), apply: (p, t) => m5Vault.applySynced(p, t) },
     claudeDirs: () => [],
     codexDirs: () => [],
     scrub: (s) => s,
@@ -332,8 +333,7 @@ test('MemorySync syncs vault/... files across runners on API 117 and returns fol
   const bruceSync = new MemorySync({
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
-    on: () => false,
-    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), apply: (p, t) => bruceVault.applySynced(p, t) },
+    vault: { dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), apply: (p, t) => bruceVault.applySynced(p, t) },
     claudeDirs: () => [],
     codexDirs: () => [],
     scrub: (s) => s,
@@ -421,6 +421,8 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
   const backendFor = (owner: boolean): MemoryBackend => ({
     owner,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async (batch: MemoryPut[]) => {
       for (const f of batch) {
@@ -429,7 +431,7 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
       }
       return batch.length;
     },
-    since: async (after) => ({ rows: [...files.values()].filter((r) => r.seq > after).sort((a, b) => a.seq - b.seq), more: false, seq }),
+    since: async (after) => ({ rows: [...files.values()].filter((r) => r.seq > after).sort((a, b) => a.seq - b.seq), more: false, seq, access: 'on' as const }),
     offer: async () => {},
     offers: async () => [],
     take: async () => {},
@@ -446,8 +448,7 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   const m5Sync = new MemorySync({
     home: path.join(m5Root, 'home'),
     dataDir: m5Root,
-    on: () => false,
-    vault: { on: () => true, dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), isVerified: (p) => m5Vault.isVerified(p), apply: (p, t) => m5Vault.applySynced(p, t) },
+    vault: { dir: m5Vault.dir, scan: () => m5Vault.scanForSync(), scanLocal: () => m5Vault.scanLocalForOffers(), isVerified: (p) => m5Vault.isVerified(p), apply: (p, t) => m5Vault.applySynced(p, t) },
     claudeDirs: () => [],
     codexDirs: () => [],
     scrub: (s) => s,
@@ -471,8 +472,7 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   const bruceSync = new MemorySync({
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
-    on: () => false,
-    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    vault: { dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
     sign: bruceSign,
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -496,8 +496,7 @@ test('round 2 security: follower rejects forged memory-sync.json + memory-cache 
   const repairSync = new MemorySync({
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
-    on: () => false,
-    vault: { on: () => true, dir: restartedBruce.dir, scan: () => restartedBruce.scanForSync(), scanLocal: () => restartedBruce.scanLocalForOffers(), isVerified: (p) => restartedBruce.isVerified(p), apply: (p, t) => restartedBruce.applySynced(p, t) },
+    vault: { dir: restartedBruce.dir, scan: () => restartedBruce.scanForSync(), scanLocal: () => restartedBruce.scanLocalForOffers(), isVerified: (p) => restartedBruce.isVerified(p), apply: (p, t) => restartedBruce.applySynced(p, t) },
     sign: bruceSign,
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -595,9 +594,11 @@ test('finding #9: missing or corrupted cache body with valid signed metadata res
   const rows: MemoryRow[] = [{ path: 'vault/global/RULES.md', hash: ruleHash, text: ruleText, seq: 1 }];
   const backend: MemoryBackend = {
     owner: false,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async () => 0,
-    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 1 }),
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 1, access: 'on' as const }),
     offer: async () => {},
     offers: async () => [],
     take: async () => {},
@@ -624,8 +625,7 @@ test('finding #9: missing or corrupted cache body with valid signed metadata res
   const bruceSync = new MemorySync({
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
-    on: () => false,
-    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    vault: { dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
     sign: bruceSign,
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -944,7 +944,6 @@ test('Librarian Dreamer loop extracts lessons, proposes Tier-1 rules, prunes sta
     home: dataDir,
     userHome: home,
     vault: {
-      on: () => true,
       read: (rel) => vault.read(rel),
       listTopicFiles: (scope) => vault.listTopicFiles(scope),
       applyInWorktree: (updates, opts) => vault.applyInWorktree(updates, opts),
@@ -977,7 +976,6 @@ test('Librarian Dreamer loop extracts lessons, proposes Tier-1 rules, prunes sta
   // Desktop-only RPC methods: status/read/approve work; agent threads are refused by CallerGate.
   const methods = memoryVaultMethods({
     vault,
-    on: () => true,
     ensureImported: () => {},
     dreamStatus: () => librarian.dreamStatus(),
     dreamNow: () => librarian.dreamSweep({ force: true }),
@@ -1065,7 +1063,6 @@ test("the Dreamer adds to an index longer than it was shown, rather than cutting
     home: dataDir,
     userHome: home,
     vault: {
-      on: () => true,
       read: (rel) => vault.read(rel),
       listTopicFiles: (scope) => vault.listTopicFiles(scope),
       applyInWorktree: (updates, opts) => vault.applyInWorktree(updates, opts),
@@ -1088,15 +1085,17 @@ test("the Dreamer adds to an index longer than it was shown, rather than cutting
   assert.ok(vault.read(`repos/${folder}/topics/old-4.md`));
 });
 
-test('MemorySync backfills vault rows once when an existing sharedMemory follower enables memoryVault', async () => {
+test('MemorySync backfills vault rows once when a follower that took only the native files starts taking the vault', async () => {
   const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
   const ruleText = '- Backfilled vault rule\n';
   const rows: MemoryRow[] = [{ path: 'vault/global/RULES.md', hash: sha(ruleText), text: ruleText, seq: 1 }];
   const backend: MemoryBackend = {
     owner: false,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async () => 0,
-    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 10 }),
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq: 10, access: 'on' as const }),
     offer: async () => {},
     offers: async () => [],
     take: async () => {},
@@ -1105,7 +1104,7 @@ test('MemorySync backfills vault rows once when an existing sharedMemory followe
   const bruceRoot = tmp('tb-bruce-backfill-');
   const bruceVault = new MemoryVault({ dataDir: bruceRoot, token: 'bruce-tok', git: false });
   const bruceSign = (t: string) => crypto.createHmac('sha256', 'bruce-tok').update(t, 'utf8').digest('hex');
-  // Follower already advanced past seq 1 while running only sharedMemory (pre-API-117).
+  // Follower already advanced past seq 1 while taking only the native files (pre-API-117, or the vault off there).
   fs.writeFileSync(
     path.join(bruceRoot, 'memory-sync.json'),
     JSON.stringify({ after: 10, files: {}, fileSigs: {}, wrote: {}, adopted: {}, kept: {}, offered: {} }),
@@ -1114,8 +1113,7 @@ test('MemorySync backfills vault rows once when an existing sharedMemory followe
   const bruceSync = new MemorySync({
     home: path.join(bruceRoot, 'home'),
     dataDir: bruceRoot,
-    on: () => true,
-    vault: { on: () => true, dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
+    vault: { dir: bruceVault.dir, scan: () => bruceVault.scanForSync(), scanLocal: () => bruceVault.scanLocalForOffers(), isVerified: (p) => bruceVault.isVerified(p), apply: (p, t) => bruceVault.applySynced(p, t) },
     sign: bruceSign,
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -1187,7 +1185,7 @@ test('a linked worktree reads its main checkout\'s repo memory; a forged .git fi
 // ------------------------------------------------- through the runner
 // A runner wired to a vault as main.ts wires it (runnerVaultHooks and
 // viewsInUse), with projects.
-function vaultRunner() {
+function vaultRunner(o: { prepare?: (vault: MemoryVault, userHome: string) => void } = {}) {
   const root = tmp('tb-vault-runner-');
   const userHome = path.join(root, 'Users', 'alex');
   const repo = path.join(userHome, 'dev', 'app');
@@ -1197,7 +1195,8 @@ function vaultRunner() {
   let runner: Harness | undefined;
   // Clean-up after every new view here; its own pacing has a test below.
   const vault = new MemoryVault({ dataDir: home, token: 'tok', git: false, gcEveryMs: 0, viewsInUse: () => (runner ? { views: runner.runner.vaultViewsInUse(), complete: true } : undefined) });
-  const h = makeHarness(home, {}, { projects, ...runnerVaultHooks(vault, { on: () => true, home: userHome }) });
+  const prepare = o.prepare;
+  const h = makeHarness(home, {}, { projects, ...runnerVaultHooks(vault, { home: userHome, ...(prepare ? { prepare: () => prepare(vault, userHome) } : {}) }) });
   runner = h;
   projects.start(h.runner);
   const finish = async (threadId: string) => {
@@ -1510,8 +1509,7 @@ test("runner: switched off by the main Mac, a thread's snapshot goes and its nex
   const follower = new MemorySync({
     home: userHome,
     dataDir,
-    on: () => false,
-    vault: { on: () => true, dir: vault.dir, scan: () => vault.scanForSync(), scanLocal: () => vault.scanLocalForOffers(), isVerified: (p) => vault.isVerified(p), apply: (p, t) => vault.applySynced(p, t), hasViews: () => vault.hasViews(), removeViews: () => vault.removeViews(), dropHistory: () => vault.dropHistory() },
+    vault: { dir: vault.dir, scan: () => vault.scanForSync(), scanLocal: () => vault.scanLocalForOffers(), isVerified: (p) => vault.isVerified(p), apply: (p, t) => vault.applySynced(p, t), removeViews: () => vault.removeViews(), dropHistory: () => vault.dropHistory() },
     sign: (t) => crypto.createHmac('sha256', 'tok').update(t, 'utf8').digest('hex'),
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -1521,6 +1519,8 @@ test("runner: switched off by the main Mac, a thread's snapshot goes and its nex
   });
   follower.attach({
     owner: false,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async () => 0,
     since: async (after) => (access.now === 'on' ? { rows: sent.filter((r) => r.seq > after), more: false, seq: 1, access: 'on' } : { rows: [], more: false, seq: 0, access: 'off' }),
@@ -1658,7 +1658,7 @@ test('runner: however many projects a session joins, every folder it was given s
   assert.deepEqual(views(thread), [whole, base, ...given.slice(1)]);
 });
 
-test('runner: a session from before vaultTold, or with the experiment off when it started, gets the whole brief once', async () => {
+test('runner: a session from before vaultTold, or with no vault brief when it started, gets the whole brief once', async () => {
   const { h, vault, create, finish } = vaultRunner();
   vault.write('global/MEMORY.md', '- WHOLE_BRIEF_MEMORY');
   const thread = create('start');
@@ -1804,15 +1804,12 @@ test('runnerVaultHooks, as main.ts gives them, pass every field of a request on'
   const repo = path.join(home, 'dev', 'app');
   fs.mkdirSync(repo, { recursive: true });
   const vault = new MemoryVault({ dataDir: path.join(root, 'data'), token: 'tok', git: false });
-  let on = false;
   let prepared = 0;
-  const hooks = runnerVaultHooks(vault, { on: () => on, home, prepare: () => prepared++ });
+  const hooks = runnerVaultHooks(vault, { home, prepare: () => prepared++ });
   vault.writeUserRule('projects/p_app/COORDINATOR.md', '- SECRET_COORD_NOTE');
   vault.writeUserRule('projects/p_app/CREW.md', '- Crew rule.');
   vault.write('global/MEMORY.md', '- GLOBAL_MEMORY');
-  assert.equal(hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_app'] }), undefined, 'off');
   assert.equal(prepared, 0);
-  on = true;
   const whole = hooks.memoryBrief({ cwd: repo }, { projectIds: ['p_app'] })!;
   assert.match(whole.text!, /Crew rule/);
   assert.doesNotMatch(whole.text!, /SECRET_COORD_NOTE/);
@@ -2005,7 +2002,6 @@ test('memoryVault.dream starts the Dreamer pass and returns immediately with run
   const errors: unknown[] = [];
   const methods = memoryVaultMethods({
     vault,
-    on: () => true,
     ensureImported: () => {},
     dreamStatus: () => ({ running, pendingThreads: 0 }),
     dreamNow: () => {
@@ -2044,7 +2040,6 @@ test('memoryVault.dream starts the Dreamer pass and returns immediately with run
   });
   const failing = memoryVaultMethods({
     vault,
-    on: () => true,
     ensureImported: () => {},
     dreamStatus: () => ({ running: false, pendingThreads: 0 }),
     dreamNow: () => Promise.reject(new Error('boom')),
@@ -2094,4 +2089,36 @@ test('brief index: a session in a folder with a long memory list is shown a memo
   assert.match(brief, new RegExp(`251 entries\\. .* The full list is repos/${folder}/MEMORY\\.md\\.`));
   assert.match(brief, /Older entries, by name only .*\btopic-0\b/);
   assert.equal(vault.sessionBrief({ cwd: repo, home, projectIds: [] })!.text, brief);
+});
+
+// Both reviews of 21 Dec 2026: a vault that couldn't be set up when a session
+// started gives no brief, so the session is still owed it, and its next
+// message brings the whole of it once the vault can be set up.
+test('runner: a session that started while the vault could not be set up gets the whole brief once it can', async () => {
+  const { h, vault, create, finish } = vaultRunner({ prepare: (v, userHome) => void v.importLegacyOnce({ home: userHome, claudeDirs: [], projects: [] }) });
+  vault.write('global/MEMORY.md', '- OWED_BRIEF_MEMORY');
+  // The folder moved aside and a file put in its place.
+  const aside = `${vault.dir}.aside`;
+  fs.renameSync(vault.dir, aside);
+  fs.writeFileSync(vault.dir, 'in the way\n');
+  const thread = create('start');
+  await tick();
+  assert.doesNotMatch(h.adapter.last.opts.instructions ?? '', /OWED_BRIEF_MEMORY/);
+  const rec = h.runner.threads.get(thread)!.rec;
+  assert.equal(rec.vaultTold, undefined, 'still owed its brief');
+  await finish(thread);
+  h.runner.send(thread, 'still blocked');
+  await tick();
+  assert.equal(h.adapter.last.sent.at(-1)!.text, 'still blocked');
+  assert.equal(rec.vaultTold, undefined);
+  await finish(thread);
+
+  fs.rmSync(vault.dir);
+  fs.renameSync(aside, vault.dir);
+  h.runner.send(thread, 'carry on');
+  await tick();
+  const sent = h.adapter.last.sent.at(-1)!.text;
+  assert.match(sent, /^Note from Threadbear: here is this session's memory brief/);
+  assert.match(sent, /OWED_BRIEF_MEMORY/);
+  assert.deepEqual(rec.vaultTold, []);
 });

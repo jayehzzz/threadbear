@@ -31,6 +31,10 @@ struct TasksPage: View {
         runners.first { $0.id == selection } ?? runners.first { $0.main == true } ?? runners.first
     }
     private var canEdit: Bool { model.isFake || (model.apiVersion ?? 0) >= BackendCompatibility.taskEditAPIVersion }
+    private var canSettle: Bool { model.isFake || (model.apiVersion ?? 0) >= BackendCompatibility.agentFinishedAPIVersion }
+    private var agentFinished: [String: String] {
+        Dictionary((runner?.agentFinished ?? []).map { ($0.taskId, $0.threadId) }, uniquingKeysWith: { first, _ in first })
+    }
 
     private var actions: TaskActions {
         let store = store
@@ -42,7 +46,9 @@ struct TasksPage: View {
             change: { store.change($0, $1, backend: backend) },
             showDue: { dueTarget = $0 },
             showPriority: { priorityTarget = $0 },
-            showMore: { moreTarget = $0 }
+            showMore: { moreTarget = $0 },
+            finished: { store.isAgentFinished($0) },
+            notFinished: { store.notFinished($0, backend: backend) }
         )
     }
 
@@ -110,6 +116,8 @@ struct TasksPage: View {
         .onChange(of: threadLive, initial: true) { _, live in store.threadLive = live }
         .onChange(of: projectNames, initial: true) { _, names in store.projects = names }
         .onChange(of: canEdit, initial: true) { _, can in store.canEdit = can }
+        .onChange(of: canSettle, initial: true) { _, can in store.canSettle = can }
+        .onChange(of: agentFinished, initial: true) { _, finished in store.agentFinished = finished }
         .onChange(of: model.taskViews, initial: true) { _, views in store.savedViews = views }
         .onChange(of: scenePhase) { (_: ScenePhase, phase: ScenePhase) in
             if phase == .active { store.today = TaskDay(date: .now) }
@@ -266,6 +274,9 @@ struct TasksPage: View {
         Button("Open") { openTaskId = OpenTask(id: task.id) }
         Button(task.isClosed ? "Reopen" : "Mark done") { store.tick(task, backend: backend) }
         if canEdit {
+            if store.isAgentFinished(task), store.canSettle {
+                Button("It isn't finished") { store.notFinished(task, backend: backend) }
+            }
             ForEach(TaskStatusPick.allCases.filter { !$0.isCurrent(for: task) }, id: \.self) { pick in
                 Button("Move to \(pick.title)") { store.change(task, pick.edits, backend: backend) }
             }

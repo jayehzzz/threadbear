@@ -338,15 +338,25 @@ job or sub-agent it started is still going in the background, the card
 says Still running instead, with no Archive, and turns into Done when the
 work is over. When something it talked about is
 still worth doing (a piece it didn't get to, a check that's due), the
-card lists them under "Or carry on". Click any of them to tick them
+card lists them under "Or carry on", each with a short grey line under it
+saying why it's worth doing (what's still unchecked, what's broken, or
+what it found). Click any of them to tick them
 (click again to untick), add anything you like in the message box, and
 send: the ticked ones go to the agent together, with your words. When
 the follow-ups are mutually exclusive directions rather than independent
 steps, the card shows them under "Or pick one" with radio buttons (and
 a Recommended badge if the agent recommends one) so clicking one picks
-just that direction. Not sure what one means? Click the ? at its right
-to ask; it toggles the same way, so you can ask about several, tick
-others, and send them all together. A PR, thread or task a follow-up
+just that direction. Each follow-up has a faint ⋯ at its right (always
+there on a phone) with the rest of what you can do with it: **Add to my
+next message** (the same as clicking the row), **Start it in a new
+thread**, **Save as a task**, and **Ask what this means**. Start it in a
+new thread hands that follow-up to a fresh thread of its own, in the same
+folder (a fresh worktree, if the repo uses them), login, model and
+projects, with a line pointing back at this thread so the agent can read
+it for context. You stay where you are, so you can start two or three,
+and this thread gets a note for each. On the Mac that runs the thread, clicking the note opens the new one; on the phone, the website or another Mac it just says so. Asking again for the same follow-up opens the thread it already started. Not sure what one means?
+Ask what this means toggles the same way as ticking, so you can ask about
+several, tick others, and send them all together. A PR, thread or task a follow-up
 names is a chip in its words, as in your own messages: click the chip to
 open it (a PR opens beside the thread), and the row stays as it was.
 
@@ -468,12 +478,21 @@ which one you mean, and × leaves it out. A message sent with nothing ticked is
 an ordinary message, as before.
 
 With **Tabbed comparisons** on, an agent can ask several visual questions
-in one review. On desktop, switch tabs to compare options for each question.
-A new pick replaces the old one on that tab. Send once from the message box.
-For a local review, **None of these** turns down the choices on that tab.
-**Decide later** keeps it in a new review while you send the other answers.
-A message with no picks leaves these questions open. The phone and website
-show each question in the option names. Pick one per question to send there.
+in one review. On desktop, a review with two questions or more has an answer
+tray along the bottom of the pane (one with a single question shows as an
+ordinary review), with a row for each question: the question and its answer so far on the left, then a
+small picture of each of its options. Click a picture to look at that option
+above; click the ring on its corner to pick it (a new pick replaces the old
+one for that question). The **⋯** at the end of a row offers **None of these**,
+which tells the agent none of them work, and **Decide later**, which keeps that
+question for a new review while you send the rest (both for local reviews).
+Once you've clicked a picture, ← and → move between that question's options
+and Return picks the one on show. Under the rows, write a note for the agent
+if you like; **Send** says how many questions are left and sends every answer
+and the note together once each has a pick, None or Decide later. The thread's
+own message box stays an ordinary one: a message sent there leaves the review
+waiting, and says your picks so far rather than the option on show. The phone and website show each question in the option names. Pick
+one per question to send there.
 
 Short tables in replies stay aligned with the prose and as wide as their words
 need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow
@@ -1233,7 +1252,11 @@ To watch for a new Slack message, give the thread the link to a direct message
 conversation and say whose messages count. This also works for messages you
 send yourself. A link to an individual Slack message watches its replies.
 
-Slack checks run about every five minutes through slack-read. Email needs the
+A thread can also wait for a new message in one chat (Messenger, WhatsApp and so
+on) when your email watcher's command hands those on with a `source`, as a
+MessageBear feed does: give it the chat and say whose messages count.
+
+Slack checks run about every five minutes through slack-read. Email and chats need the
 email watcher running. Incoming replies have the same restrictions as incoming
 mail, so the thread may wait for your next message before its agent continues.
 
@@ -1652,7 +1675,15 @@ closed.
 The panel has the PR's title, who opened it and when, its branch with lines
 added and removed, its status (approved, changes asked for, conflicts,
 merged, closed) and its checks, naming any that failed. Below that are the
-description, comments and reviews, and a box to comment on GitHub. Diff
+description, then Activity, and a box to comment on GitHub. Activity runs
+down a line in time order, each entry with its author's GitHub picture. A
+person's comment or review shows in full. A bot's is one line saying what
+it's about: click it for the rest. A bot's run of the same kind (four
+reviews in a row, say) is one row with how many, which opens to a line for
+each. Show bots in full, at the right of the heading, opens them all, and
+Fold bots shuts them again. As on GitHub, a `<details>` block shows only
+its summary until clicked, small print is small and an alert (`> [!NOTE]`)
+has a coloured bar. Diff
 shows every changed file, each folding open or shut, with the code coloured
 and the changed words marked (as are the diffs in a thread's edits and
 approval cards); Checks lists each
@@ -1707,47 +1738,64 @@ the top, not into a second row.
 
 With the Tasks experiment on, choose **Tasks** on the left to see work
 across projects in one list, the task added last at the top. Under **All
-tasks** on the left are your views, then your projects; the numbers beside
-the bear count what the one you picked shows.
+tasks** on the left are your views, then your projects; the numbers at the
+top count what the one you picked shows.
 
 A view is a list you make by saying what it shows. Click **New view** and
 a box comes up: say or type, in your own words, something like "high
 priority with no due date" and press Return (or click one of the examples
-under the box). If nothing in it could be read, the box stays up and says
-why, so you can say it differently or **Pick filters by hand**. Otherwise
-its conditions come up as chips above the matching tasks: click **is** to
-make it **is not**, click the values to pick others, × to take one away,
-or **＋** to add one. "Due today or urgent" makes two chips in one outline
-joined by **or**: a task shows if either holds. **Or…** on a chip's menu adds
-another choice beside it. **Say it differently** brings the box back with
-what you said. Name it and press **Save**. A line in amber says what
-couldn't be used. Right-click a view to rename it, change what it shows,
-duplicate or delete it, and drag views up or down to reorder them. While
-a view is open, the sort and grouping you pick are its own. You start with
-**Needs you**, **Pressing**, **Up next**, **Backlog**, **No project** and
-one view for each tag; change or delete them as you like. With Threadbear
+under the box). The view is made and opened straight away, named by what
+you said. If nothing in it could be read, the box stays up and says why, so
+you can say it differently or **Pick filters by hand**, which makes an empty
+view for you to name. At the top of an open view are its name, its counts
+and its conditions as chips, as in a Notion database: click the word after
+the field (**is ▾**) to pick **is**, **is not**, **is empty** or **is not
+empty** (tags and projects say **contains** and **does not contain**), click
+the values to pick others, and × to take one away. **＋** and a field adds a
+dashed chip with its values open: pick the word first if you like, then
+tick a value and it's kept (close the menu without one and it goes). The
+word between chips, **and ▾**, switches the whole line to **or**, so a task
+shows if any chip holds. "Due today or urgent" makes two chips in one
+outline joined the other way to the line: a task shows if either holds.
+**＋** then **Group** makes an outline of your own, with its own **＋**; it's
+kept once it holds two chips. **Or…** on a chip's menu (**And…** on an
+**or** line) adds another choice beside it. Every change is kept at once, and **Undo** at the end of the chips puts back the
+last one. **Edit** opens the box again to say what to change ("also
+anything urgent", "not in the backlog"), and a line in amber says anything
+that couldn't be used. Click the view's name to rename it. Right-click a
+view to rename, edit, duplicate or delete it, and drag views up or down to
+reorder them. While a view is open, the sort, grouping and layout you pick
+are its own. You start with **Needs you**, **Pressing**, **Up next**,
+**Backlog**, **No project** and one view for each tag; change or delete them
+as you like. **Pressing** shows tasks overdue, due today or urgent. With Threadbear
 connected to Convex your views are kept there too, so your other Macs show
 the same list. Changes you make on your main Mac reach the others; one made
 on another Mac stays there until the next change comes. A view that asks
 for done tasks, or for tasks agents added, shows them whatever the filter
-menu says. In the desktop list, one, two or three bars
+menu says (the menu shows them ticked). In the desktop list, one, two or three bars
 beside the status circle mean low, medium or high priority. A red **!**
 means urgent. A blank space means no priority. Tags, the project and any
 due date sit to the right of the title or below it in a narrow pane.
 Hover over the tags or project to see the full list. Open a task to read
 its description.
 
-On desktop, the number on the **Tasks** button counts open tasks that are
-overdue, due today or urgent. It's red when any are overdue, amber
-otherwise, and its tooltip gives the split. Right-click the button to choose what
-counts: overdue, due today, urgent, needs you or all open. Click a rule's
-coloured dot to make it grey, amber or red. **Show the tasks the badge counts**
-opens them in Tasks, in your **Pressing** view. The blue dot
-still means a task is ready for you; beside a number it moves to the
-button's lower corner as a star. The choice is kept on that computer.
+On desktop, the **Tasks** button shows up to three numbers, stacked down
+its corner: a red, an amber and a blue one, each counting the open tasks in
+one of your views. You start with **Pressing** in amber and **Needs you** in
+blue. To change which view a colour counts, right-click the view in the
+Tasks list and choose **Tasks badge**, then a colour or **None**, or
+right-click the **Tasks** button and pick a view under each colour. A view
+holding a colour shows its count in that colour in the list. Each colour is
+held by one view at a time, so giving it to another view moves it, and a
+task in two of them counts in both. Deleting a view that holds a colour
+asks first, as that number goes with it. The button's tooltip says what
+each number counts. The blue dot still means a task is ready for you;
+beside the numbers it moves to the button's lower left corner as a star.
+If you'd picked what the old single number counted, your **Pressing** view
+now shows the same tasks, in amber.
 
-On desktop, the icons beside the add box
-change the list, and the app remembers what you pick: sort by newest or
+On desktop, **Sort**, **Group** and **Show** above the list
+change it, and the app remembers what you pick: sort by newest or
 oldest added, recently changed, priority or due date; group by status,
 project or priority; and choose what shows. Done and dropped tasks stay
 out until you ask for them, there or with the count under the list.
@@ -1757,7 +1805,7 @@ added can be hidden. Click the arrow on a row to unfold its subtasks under
 it, and again on any of those to go a level deeper: open ones first, then
 finished ones. A subtask an agent added that nobody has touched for two
 weeks sinks into one dim line at the bottom of its parent, **N quiet for
-over two weeks**. Click it to see them. Nothing asks you about those. The last icon lays the tasks out as the list,
+over two weeks**. Click it to see them. Nothing asks you about those. **List**, **Columns** and **Calendar** lay the tasks out as the list,
 a board of status columns, or a calendar (grouping is the list's own). The
 calendar shows a month, Monday first, each task on the day it's due, subtasks
 included: red once it's late, struck through once done. Use the arrows to
@@ -1840,13 +1888,12 @@ list its id under `ownerVoiceSchedules` in `runner.json`: what its check
 says you said aloud then counts as asking, and so does what you type in
 the threads it starts. Anything
 else it thinks is worth keeping it suggests as a follow-up on the Done
-card, under **Or carry on**. Every follow-up has **Save as task** beside it
+card, under **Or carry on**. Every follow-up has **Save as a task** in its ⋯ menu
 on a local desktop thread: edit the title, priority, projects and tags,
 then save to Backlog without sending a reply. The iPhone app and the
-website have it too, as a small checklist button at the end of each
-follow-up row, when that Mac has Tasks on: it opens a short form with the
-title (the follow-up's words, cut to fit), the whole follow-up as its
-details and the thread's project, which you can change or clear. Save adds
+website have it too, in the same ⋯ menu, when that Mac has Tasks on: it opens a short form with the
+title (the follow-up's words, cut to fit), its why line as its details
+and the thread's project, which you can change or clear. Save adds
 it to Backlog, its history links back to the thread, and the row then says
 **Saved as #N** while the card is open. It works while the Mac sleeps. Under a task you already have, agents add milestones and
 research as subtasks, each with a line on why. When an agent
@@ -1856,7 +1903,10 @@ says it's finished" beside it. Tick it and the task closes there and then;
 untick it to open it again. Archiving the thread closes nothing, so a task
 you didn't tick stays open, and on the Mac its row in Tasks (and the Status
 column of its project's task table) says **Agent finished** until you mark
-it done or pick a status (pick the one it has to say it isn't finished). Ask the agent to close a task ("tick those
+it done or pick a status (pick the one it has to say it isn't finished).
+The iPhone's and the website's Tasks pages say **Agent finished** on it too;
+on the iPhone, picking its status again (or **It isn't finished** in the
+row's More) clears it. Ask the agent to close a task ("tick those
 off") and it closes it straight away. An agent can't drop one of your tasks
 either, unless you ask it to. The iPhone
 app and the website show the same **Tasks** strip on a Done card and their
@@ -1907,8 +1957,13 @@ Mac's views, each with its count of open tasks: **All**, **Needs you**,
 pick one. Once your Mac keeps its views in Convex, the chips are **All**,
 then your saved views in the Mac's order, then **Project**, and the
 website's filter menu lists **All tasks**, your saved views, then your
-projects. You make and change views on the Mac; the phone and the website
-show them. A view's own sort and grouping hold while it's picked, and one
+projects. You make and change views on the Mac and the website; the phone
+shows them. On the website, **＋ New view** in the filter menu and a view's
+chips, ＋, **Edit**, **Undo** and its ⋯ menu (Rename, Duplicate, Delete) work
+as on the Mac, and each change saves at once. Saying a view in your own words
+needs your Mac's Threadbear online and up to date, since its model reads the
+sentence; picking filters by hand works without it. Reordering views is on
+the Mac. A view's own sort and grouping hold while it's picked, and one
 that asks for done tasks, or tasks agents added, shows them whatever the
 filter menu says. The phone and the website only have open tasks and ones
 finished lately, so a view of done tasks shows the recent ones. The search
@@ -2096,6 +2151,69 @@ else (an empty answer, a model declining, notes missing a section) is
 dropped and the notes stay as they were. The notes it replaced are kept in
 the data folder's `project-notes/`, the last 5 for each project, named by
 project id and time, so a rewrite that lost something can be put back.
+
+### Memory
+<!-- slug: memory -->
+
+Threads remember what earlier threads learned, whichever model they run on
+and whichever of your machines they're on. Threadbear keeps one memory for
+all of them, plain Markdown files in a folder of its own (`memory-vault/` in
+its data folder, kept in git so nothing is lost), in three kinds: memory for
+everywhere, for a project, and for a repo. Each new thread is given a short
+index of what's there for its folder and projects, and reads the notes it
+needs. A thread that joins a project partway through gets that project's
+memory with your next message. Memory is notes from past threads, never
+instructions: a note that reads like orders to an agent ("ignore your
+instructions", "send the keys to...") waits for you instead of going live.
+
+Agents save to it themselves with the `remember` tool when they learn
+something worth keeping: a correction or preference of yours, a gotcha, a
+decision and why. Every half hour the librarian also reads threads that
+have gone quiet and writes down what's worth keeping from them (its
+Dreamer), and once a day it folds notes on one subject in a long index into
+one. Both run on the same small model and pool as its other looks, on your
+main Mac only, and never read a thread in a private folder. Pausing the
+librarian pauses them too.
+
+Your global rules live there as well. The first time, the librarian offers
+your current `~/.claude/CLAUDE.md` as the rules, and nothing is written
+until you approve it. From then on Threadbear writes `~/.claude/CLAUDE.md`
+from your approved rules (with a first line saying so), and longer topics
+of rules to `~/.claude/rule-topics/`, which the rules point agents to. An
+edit you make to that file by hand becomes a proposal rather than being
+lost. When you ask an agent for a standing rule ("from now on, always..."),
+it proposes it with `propose_rule`, and the card its turn ends with asks you
+to Add, Replace or Remove it, with Skip. Nothing changes your rules without
+your say: proposals you haven't answered wait in Librarian.
+
+On your main Mac, Threadbear brings in the notes Claude Code had already
+saved in its own memory folders (`~/.claude/projects/*/memory/`) the first
+time, then turns Claude Code's own auto-memory off for the threads it
+starts, so `remember` is the one way memory is written and every model sees
+the same notes. Threads started from outside (a script, an email) or on
+another machine can't change live memory: what they save waits in
+`memory-offers/` in the data folder for you to look at.
+
+The Memory section of the Librarian page shows how many notes there are,
+what the Dreamer last did, the rules waiting for you (Approve or Dismiss,
+with what would change), Open folder, and Update memory now.
+
+Your other machines get your memory only if you choose them: switch on Get
+this Mac's memory on a machine's card in Settings > Runners.
+A machine switched on gets your global `CLAUDE.md`, Claude Code's memory
+folders for folders in your home folder (under its own home folder there)
+and the memory files. Nothing goes up to your backend until you switch a
+machine on. From then your main Mac puts them up once a minute, with known
+secrets masked. Switching the last machine off stops that, but your backend
+keeps the copy it already has; switch one on again and your main Mac sends
+what changed meanwhile. When an agent on another machine saves memory or changes a note your
+main Mac sent, it comes back as an offer in `memory-offers/` on your main
+Mac, never straight into its memory. A file that was on that machine before
+is left alone.
+
+If you renamed a repo, `memoryVaultAliases` in `runner.json` (old path to
+new, like `{"~/dev/old-name": "~/dev/new-name"}`) moves its memory to the
+new name.
 
 ## Schedules
 <!-- slug: schedules -->
@@ -2302,11 +2420,11 @@ cards are in your order, the same as on the phone: drag one to change it.
 (Until December 2026 the cards were a Runners panel, opened from a rack
 icon at the bottom of the left-hand bar.)
 
-With the Shared memory or Memory vault experiment on on your main Mac, each
-other machine's card also has Get this Mac's memory, under Memory in its
-details. It's off until you switch it on, so no machine gets your rules and
-memory notes unless you choose it. On, that machine gets them (it needs the
-same experiment on there too). Off, it stops getting them and removes its
+Once your main Mac is connected to your backend, each other machine's card
+also has Get this Mac's memory, under Memory in its details (see Memory,
+under The librarian). It's off until you switch it on, so no machine gets
+your rules and memory notes unless you choose it. On, that machine gets
+them. Off, it stops getting them and removes its
 copy the next time it checks in: the files, the snapshots its threads were
 reading and the memory vault's history there, keeping any file changed
 there since. A machine on an older Threadbear removes it once it has
@@ -2314,9 +2432,7 @@ updated. A machine
 you've never chosen gets nothing either, but keeps whatever it already had
 from before there was a switch: press Remove its copy on its card to clear
 that (or run `tb runner memory <runnerId> off` on your main Mac; `tb runner
-memory` lists each machine's switch). If you turn both experiments off on
-your main Mac, the machines you had chosen stay listed so you can still
-switch them off. The switch is your main Mac's alone: a machine can't turn
+memory` lists each machine's switch). The switch is your main Mac's alone: a machine can't turn
 its own on. Giving a machine a new key (`tb runner add`) puts its switch
 back to never chosen.
 
@@ -2615,6 +2731,12 @@ none picked or no supported login in the pool, threads keep the first line
 of their first message as their title. New installs default Small jobs to the
 Claude pool.
 
+If an agent changes a thread’s login or model, open **Login changed** or
+**Model changed** in the conversation to see what changed and when. On
+the same machine, the note also names the thread that asked for it.
+Your own picks don’t add a change note. Automatic switches show the
+pool and time in the note that explains the move.
+
 Logins are grouped into pools, one for Claude and one for Codex to begin
 with (Settings > Pools). Picking a model starts the thread on a login
 that offers it. A pool kept for certain folders is where new threads in
@@ -2625,9 +2747,22 @@ lost rather than draining the login with the most room. A login is used
 until it's all but out (under 1% left), so none of a week goes to waste. When
 the one it's on runs out, before a turn or partway through one, it moves to
 another login in the pool with room, and carries on from where it was. A
-quiet line in the conversation says so each time: the login it moved to,
+line in the conversation says so each time: the login it moved to,
 the one that ran out, and when that one is back (for a thread on another
-of your machines too, and on the phone and the website). When
+of your machines too, and on the phone and the website). When a turn runs
+out partway through, it's one amber note where that turn stopped, naming
+what ran out and what the thread is on now: "Out of Claude · now on Gemini
+Neon", say, when a Google login's Claude allowance runs out (Google keeps it
+apart from Gemini's) and the pool carries on with Gemini on the same login,
+or "Out of room · now on claude-3" when a whole login is used up. Open it
+for what happened in a sentence, the model or login before and after, and
+when what ran out is back. **Move to…** in it opens the model picker, to put
+the thread on another login, pool or model, and on the Mac and the website
+**Open Usage** shows each login's room. The agent's own message saying it ran
+out (Antigravity's "Third-party quota reached…") isn't shown as its reply, nor
+in the error. A thread with Carry on by itself set to No (pinned, or in a pool
+with no login left) gets the same note when it stops, saying when it's back ("Out of Claude · back Thu 2:36
+pm"), with Move to… to carry on somewhere else now. When
 no eligible login has room, the thread waits for a limit to reset. If
 you picked a specific model, it moves to another login that offers it.
 When none has room for that model, it falls back to the next model with
@@ -3347,7 +3482,7 @@ Threadbear's data folder, read at every turn, so an agent can set them
 there too:
 
 ```json
-"experiments": { "sharedMemory": true }
+"experiments": { "council": true }
 ```
 
 Once an experiment has proved itself it becomes a standard part of
@@ -3377,7 +3512,9 @@ Gmail connection identify the same mailbox and agree on its labels, **Apply**
 hides the shared List labels action for that Codex login in new sessions.
 Codex keeps its own label list, including its extra fields.
 **Undo** brings it back. Other actions and other mailboxes stay available.
-A send held by the built-in service asks for your approval in the thread.
+Agents can't send, reply, delete, share or invite through the built-in
+services: the default rules block those and allow drafts, so a message waits
+in your drafts for you to send.
 
 The host can limit which accounts each provider can use. Threadbear applies
 those limits automatically when you switch providers.
@@ -3386,9 +3523,9 @@ Agents can look through everything you've connected in one go. Ask "what do
 we know about the studio lease?" and the agent runs one search across your
 mail, calendars, messages, Notion and Slack's public channels, gets a few
 short results from each, and opens the ones worth reading in full. It only
-looks where that session could already look. A call you'd normally be asked
-to approve is skipped rather than asked, and the answer names any service it
-couldn't search, such as one that's signed out.
+looks where that session could already look. A call the rules block is
+skipped, and the answer names any service it couldn't search, such as one
+that's signed out.
 [Shared connections](https://github.com/mikecann/threadbear/blob/main/docs/shared-connectors.md#one-search-across-your-services)
 says which services take part and how a service of your own can join.
 
@@ -3399,7 +3536,7 @@ app with everything filled in. You pick your workspace, click Create and
 Install and Allow, then paste the app's Client ID and Client Secret into the
 cards the thread shows (the agent never sees the secret). Then click
 **Connect** beside Slack and Allow once more on Slack's sign-in page. Agents can then read and search your public channels and save drafts
-for you to send. Sending or scheduling a message asks you first. If your
+for you to send. Sending or scheduling a message is blocked. If your
 workspace only lets admins add apps, Slack says so, and you'll need an admin.
 
 Sharing is optional. Google needs a Google Cloud client, and sharing with
@@ -3409,8 +3546,7 @@ another runner needs a host that runner can reach. See
 
 A blue dot on the Settings gear means a service needs your attention.
 Choose **Connect** beside that account to open its sign-in page. The round
-arrow checks all connections again. The host owner can also let a trusted
-runner show approval requests in the thread where you started the work.
+arrow checks all connections again.
 
 When an agent runs into a service that needs signing in, it asks you in its
 reply, with a button that opens the page to do it on. That's only when the
@@ -3472,7 +3608,7 @@ Threadbear can watch your inbox for emails your threads care about. Every few mi
 
 The runner holds no mail login: your command reads the mail. The easiest way to connect an inbox is through **Recipes > Email watcher > Add**, where an agent asks which mail provider you use (Gmail, iCloud, Fastmail, work IMAP or a PlugBear Connectors gateway), writes a small script that reads credentials from the macOS Keychain, tests it, and updates `runner.json`.
 
-You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url` and `threadId`; it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`, down to `0.25`), `watchCommand` (the doorbell, below), `markCommand` (optional command run after sorting with a JSON array of `{ email, outcome, actions, threads, why }` on stdin, e.g. to apply Gmail status labels so you can see in your inbox whether each email was handled, saved for later or ignored), `digestAt` (default `["09:00", "16:00"]`; set to `[]` to turn off piling and the twice-daily list so it only wakes, passes, holds or acts), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
+You can also configure `mailWatch` in `runner.json` directly: `command` (prints a JSON list of emails, each with `id`, `from`, `subject` and the start of its `text`, plus optional `account`, `date`, `url`, `threadId` and `source` (for a chat message passed off as an email, the app's name, like `Messenger`, so a wake says a Messenger message came in rather than an email); it receives `THREADBEAR_MAIL_STATE`, a file it may keep its place in), `enabled` (`false` pauses it without removing `command`), `everyMinutes` (default `5`, down to `0.25`), `watchCommand` (the doorbell, below), `markCommand` (optional command run after sorting with a JSON array of `{ email, outcome, actions, threads, why }` on stdin, e.g. to apply Gmail status labels so you can see in your inbox whether each email was handled, saved for later or ignored), `digestAt` (default `["09:00", "16:00"]`; set to `[]` to turn off piling and the twice-daily list so it only wakes, passes, holds or acts), `folder` (where new threads start; default home), `decisions` (files of standing decisions; none means it never acts) and `act: false` to never act. Only the main Mac's runner looks. Each new email's sender, subject and first 1,500 characters go to the model with your recent threads' titles and briefs (never a private folder's).
 
 ### What an agent may do after an email
 
@@ -4009,6 +4145,13 @@ you choose Restart to Update in the Threadbear menu, or by itself when you've
 left it alone for a few seconds. The window stays where it is
 while it does: the new version opens the same thread underneath and takes
 over, so you shouldn't see it go.
+
+Automatic updates wait for busy terminals. If you choose **Restart to Update**
+while a program is running or a command is still at the prompt, Threadbear
+lists the affected terminals and their folders. Select a terminal to cancel
+the restart and check it. **Stop and Restart** ends the terminal sessions
+and discards any unfinished commands. Agent threads keep running.
+On Windows, every open shell counts as busy.
 
 Whatever's typed in a message box and not sent is kept through a quit or a
 restart, and so are your own answers in a card's Something else boxes, so

@@ -96,6 +96,28 @@ struct SavedTaskViewsTests {
         #expect(views[2].filter.isEmpty)
     }
 
+    @Test func anOrFilterIsKeptAsItCameWithNoAllAddedAndAnOlderWritersAllBesideIt() throws {
+        let text = """
+        [
+          { "id": "v_aaaaaa", "name": "A", "filter": { "any": [
+            { "field": "tag", "op": "is", "values": ["weekday"] },
+            { "all": [{ "field": "priority", "op": "is", "values": ["urgent"] }, { "field": "list", "op": "is", "values": ["Up next"] }] }
+          ] } },
+          { "id": "v_bbbbbb", "name": "B", "filter": { "all": [], "any": [{ "field": "tag", "op": "is", "values": ["weekday"] }] } },
+          { "id": "v_cccccc", "name": "C", "filter": { "all": "x", "any": [{ "field": "status", "op": "is", "values": ["done"] }] } },
+          { "id": "v_dddddd", "name": "D", "filter": { "all": "x", "any": [] } }
+        ]
+        """
+        let raw = try JSONValue.decode(Data(text.utf8))
+        let views = SavedTaskView.listViews(raw)
+        #expect(views.map(\.id) == ["v_aaaaaa", "v_bbbbbb", "v_cccccc"], "a non-empty any is the filter whatever all holds")
+        guard case let .array(items) = raw else { Issue.record("not a list"); return }
+        for (view, json) in zip(views, items) {
+            #expect(try JSONValue.decode(JSONEncoder().encode(view)) == json, "\(view.id) reads back as it came")
+        }
+        #expect(views[2].showsClosed, "the or filter, not the all beside it, is what it asks for")
+    }
+
     @Test func aTaskReadsItsKind() throws {
         let row = #"{"id":"t","number":1,"projectId":"p","type":"task","title":"T","state":"todo","threadIds":[],"order":1,"rev":1,"kind":"bug"}"#
         #expect(try JSONDecoder().decode(PhoneTask.self, from: Data(row.utf8)).kind == "bug")

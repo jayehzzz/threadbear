@@ -774,17 +774,23 @@ test("a service that needs the user's own app: a setup thread, then keys only fr
   assert.equal(row('slack')?.setup, undefined);
 });
 
-test('the built-in rules let Slack drafts through and ask before sending or scheduling', async () => {
+test('the built-in rules let drafts and label edits through and block sends, deletes and invites', async () => {
   const { loadConfig: loadConnectorConfig } = await import('../../src/connector-engine/src/config.ts');
   const { decide } = await import('../../src/connector-engine/src/policy.ts');
   const examplesDir = path.join(import.meta.dirname, '..', '..', 'src', 'connector-engine', 'config');
   const { policy } = loadConnectorConfig({ configDir: tmpDir(), examplesDir });
-  const action = (toolName: string) => decide(policy, { agentId: 'thread-a', upstreamId: toolName.split('__')[0], toolName, args: {} }).action;
+  const action = (toolName: string, args: Record<string, unknown> = {}) =>
+    decide(policy, { agentId: 'thread-a', upstreamId: toolName.split('__')[0], toolName, args }).action;
   assert.equal(action('slack__slack_send_message_draft'), 'allow');
-  assert.equal(action('slack__slack_send_message'), 'ask');
-  assert.equal(action('slack__slack_schedule_message'), 'ask');
-  assert.equal(action('gmail__send_message'), 'ask');
+  assert.equal(action('gmail__update_label'), 'allow');
+  assert.equal(action('gmail__create_draft'), 'allow');
   assert.equal(action('slack__slack_search_public'), 'allow');
+  for (const denied of ['slack__slack_send_message', 'slack__slack_schedule_message', 'gmail__send_message', 'x__delete_thing', 'gmail__trash_thread', 'notion__share_page', 'gcal__invite_guest'])
+    assert.equal(action(denied), 'deny', denied);
+  assert.equal(action('gcal__create_event', { summary: 'Focus', attendees: ['ana@example.com'] }), 'deny');
+  assert.equal(action('gcal__update_event', { eventId: 'e1', attendees: ['ana@example.com'] }), 'deny');
+  assert.equal(action('gcal__create_event', { summary: 'Focus' }), 'allow');
+  assert.equal(action('gcal__create_event', { summary: 'Focus', attendees: [] }), 'allow');
 });
 
 function sharedConfig(home: string, name: string, value: unknown) {
@@ -793,7 +799,7 @@ function sharedConfig(home: string, name: string, value: unknown) {
   fs.writeFileSync(path.join(dir, name), JSON.stringify(value));
 }
 
-test('provider limits follow a local thread through listing, calls, approvals and Gmail comparisons', async (t) => {
+test('provider limits follow a local thread through listing, calls and Gmail comparisons', async (t) => {
   const { SharedConnectors } = await import('../../src/shared-connectors.ts');
   const home = tmpDir();
   sharedConfig(home, 'provider-access.json', { claude: '*', codex: ['gcal'], grok: ['gcal'] });
@@ -802,19 +808,9 @@ test('provider limits follow a local thread through listing, calls, approvals an
     rules: [
       { tool: 'gmail__create_draft', action: 'deny' },
       { tool: 'gcal__create_event', action: 'deny' },
-      { tool: 'gmail__update_label', action: 'ask' },
     ],
   });
-  const held = Promise.withResolvers<string>();
-  const decision = Promise.withResolvers<'allow'>();
-  const hub = new SharedConnectors({
-    home,
-    port: 0,
-    ask: async (_, record) => {
-      held.resolve(record.id);
-      return decision.promise;
-    },
-  });
+  const hub = new SharedConnectors({ home, port: 0 });
   t.after(() => hub.stop());
   await hub.configure({ action: 'enable', id: 'gmail' });
   await hub.configure({ action: 'enable', id: 'gcal' });
@@ -830,7 +826,7 @@ test('provider limits follow a local thread through listing, calls, approvals an
   assert.ok((await names('grok')).includes('gcal_sign_in'));
   assert.ok(!(await names('grok')).includes('gmail_sign_in'));
   for (const provider of ['cursor', 'opencode', 'antigravity', 'unknown', 'constructor'])
-    assert.deepEqual(await names(provider), ['connectors__await_approval', 'connectors__status']);
+    assert.deepEqual(await names(provider), ['connectors__status']);
   const gmail = manager.get('gmail')!;
   gmail.state = 'ready';
   Object.defineProperty(gmail, 'accountEmail', { value: 'demo@example.test' });
@@ -845,23 +841,17 @@ test('provider limits follow a local thread through listing, calls, approvals an
   gcal.callTool = async (name) => ({ content: [{ type: 'text', text: name }] });
   assert.match(JSON.stringify(await gateway.callTool(ctx('grok'), 'gcal_list_events', {})), /list_events/);
   assert.equal((await gateway.callTool(ctx('grok'), 'gcal_create_event', {})).isError, true);
-  assert.equal(host.server.approvals.pending().length, 0);
   gmail.callTool = async () => {
     calls++;
     return { content: [{ type: 'text', text: 'fake' }] };
   };
   assert.equal((await gateway.callTool(ctx('claude'), 'gmail__create_draft', {})).isError, true);
-  const send = gateway.callTool(ctx('claude'), 'gmail__update_label', {});
-  const id = await held.promise;
+  assert.equal(calls, 0);
   const limited = ctx('grok');
   assert.equal((await gateway.callTool(limited, 'gmail_list_labels', {})).isError, true);
-  assert.doesNotMatch(JSON.stringify(await gateway.callTool(limited, 'connectors_status', {})), /gmail|ap_/i);
-  assert.equal((await gateway.callTool(limited, 'connectors_await_approval', { id })).isError, true);
-  decision.resolve('allow');
-  await send;
+  assert.doesNotMatch(JSON.stringify(await gateway.callTool(limited, 'connectors_status', {})), /gmail/i);
   assert.equal(calls, 0);
-  assert.equal((await gateway.callTool(limited, 'connectors_await_approval', { id })).isError, true);
-  await gateway.callTool(ctx('claude'), 'connectors__await_approval', { id });
+  assert.equal((await gateway.callTool(ctx('claude'), 'gmail__update_label', {})).isError, undefined);
   assert.equal(calls, 1);
 });
 
@@ -876,7 +866,7 @@ test('provider limits reject malformed host configuration', async (t) => {
   assert.deepEqual(hub.servers('one', 'codex'), {});
 });
 
-test('a provider file typo cannot prevent removing a live service or hide a decline on an unrestricted host', async (t) => {
+test('a provider file typo cannot prevent removing a live service', async (t) => {
   const { SharedConnectors } = await import('../../src/shared-connectors.ts');
   const home = tmpDir();
   const hub = new SharedConnectors({ home, port: 0 });
@@ -885,11 +875,6 @@ test('a provider file typo cannot prevent removing a live service or hide a decl
   await hub.configure({ action: 'enable', id: 'gcal' });
   const host = hub['host'];
   if (host.state !== 'running') throw Error('Expected a host');
-  hub.servers('one', 'claude');
-  const agent = hub['byThread'].get('one')!.agent;
-  const { approvals } = host.server;
-  const held = approvals.create({ agent: agent.id, upstream: 'gmail', tool: 'gmail__send_message', upstreamTool: 'send_message', args: {} });
-  approvals.decide(held.id, 'declined', 'Already handled');
   sharedConfig(home, 'provider-access.json', { claude: 'typo' });
   assert.ok(hub.status().services.some((s) => s.id === 'gmail' && s.enabled));
   const after = await hub.configure({ action: 'disable', id: 'gmail' });
@@ -901,10 +886,6 @@ test('a provider file typo cannot prevent removing a live service or hide a decl
   const next = hub['host'];
   if (next.state !== 'running') throw Error('Expected a restarted host');
   assert.equal(next.server.manager.get('gmail'), undefined);
-  hub.servers('one', 'claude');
-  const ctx = { agent: hub['byThread'].get('one')!.agent, tailscaleLogin: null };
-  const reply = await next.server.gateway.callTool(ctx, 'connectors__await_approval', { id: held.id });
-  assert.match(JSON.stringify(reply), /Already handled/);
 });
 
 test('provider limits intersect remote machine access and require a signed provider only on configured hosts', async (t) => {
@@ -979,52 +960,6 @@ test('shared runner grants are scoped to the approved machine, service and threa
   assert.equal(remoteAgent(host, origin, auth), undefined);
   write(home, 'remote.json', { origin: 'http://host.example' });
   assert.throws(() => remoteConnection(home));
-});
-
-test('shared send survives a provider change with a single decision, and cannot move to another thread', async (t) => {
-  const { SharedConnectors } = await import('../../src/shared-connectors.ts');
-  const held = Promise.withResolvers<string>();
-  const decision = Promise.withResolvers<'allow' | 'deny'>();
-  let calls = 0;
-  const hub = new SharedConnectors({
-    home: tmpDir(),
-    port: 0,
-    ask: async (thread, record) => {
-      assert.equal(thread, 'one');
-      held.resolve(record.id);
-      return decision.promise;
-    },
-  });
-  t.after(() => hub.stop());
-  await hub.configure({ action: 'enable', id: 'gmail' });
-  const host = hub['host'];
-  if (host.state !== 'running') throw Error('Missing host');
-  const { manager, gateway } = host.server;
-  const gmail = manager.get('gmail')!;
-  await gmail.connect();
-  gmail.state = 'ready';
-  manager.resolve = () => ({ connection: gmail, original: 'send_message' });
-  gmail.callTool = async () => {
-    calls++;
-    return { content: [{ type: 'text', text: 'fake' }] };
-  };
-  const ctx = (id: string, provider: string) => {
-    hub.servers(id, provider);
-    return { agent: hub['byThread'].get(id)!.agent, tailscaleLogin: null };
-  };
-  const args = { to: 'demo@example.test', body: 'Demo' };
-  const send = gateway.callTool(ctx('one', 'claude'), 'gmail__send_message', args);
-  const id = await held.promise;
-  const other = await gateway.callTool(ctx('two', 'codex'), 'connectors__await_approval', { id });
-  assert.equal(other.isError, true);
-  const again = gateway.callTool(ctx('one', 'codex'), 'gmail__send_message', args);
-  assert.equal(host.server.approvals.pending().length, 1);
-  assert.equal(calls, 0);
-  decision.resolve('allow');
-  await Promise.all([send, again]);
-  assert.equal(calls, 1);
-  await gateway.callTool(ctx('one', 'codex'), 'connectors__await_approval', { id });
-  assert.equal(calls, 1);
 });
 
 test('shared Gmail only offers the same account, Apply affects the matching login and Undo restores it', async (t) => {
@@ -1130,14 +1065,7 @@ test('shared runner sees only host-approved services over MCP and loses them on 
   assert.equal((await list()).status, 401);
 });
 
-test('an unavailable approval card leaves the request pending for its owner', async () => {
-  const { connectorAnswer } = await import('../../src/shared-panel.ts');
-  assert.equal(connectorAnswer({ decision: 'deny', noApp: true }), 'expired');
-  assert.equal(connectorAnswer({ decision: 'deny', stopped: true }), 'expired');
-  assert.equal(connectorAnswer({ decision: 'deny' }), 'deny');
-});
-
-test('remote status, reconnect and a single simulated send approval follow the originating thread', { timeout: 60000 }, async (t) => {
+test('remote status, open and a send the policy denies, for a runner enrolled with an old approvals field', { timeout: 60000 }, async (t) => {
   const { SharedConnectors } = await import('../../src/shared-connectors.ts');
   const home = tmpDir(),
     other = tmpDir(),
@@ -1148,23 +1076,15 @@ test('remote status, reconnect and a single simulated send approval follow the o
     { id: 'msgbear', prefix: 'msgbear', type: 'google', title: 'MessageBear stub', service: 'gmail' },
     { id: 'gcal', prefix: 'gcal', type: 'google', title: 'Calendar stub', service: 'calendar' },
   ]);
+  // A policy from before approvals went: its "ask" now denies.
   sharedConfig(home, 'policy.json', { default: 'allow', rules: [{ tool: 'msgbear__send_message', action: 'ask' }] });
   sharedConfig(other, 'remote.json', { origin, sendProvider: true });
   const hub = new SharedConnectors({ home, port: 0 });
-  const cards: string[] = [],
-    opened: string[] = [];
-  const decision = Promise.withResolvers<'allow' | 'deny'>();
-  let active = true;
+  const opened: string[] = [];
   const client = new SharedConnectors({
     home: other,
-    active: () => active,
     open: async (url) => {
       opened.push(url);
-    },
-    ask: async (thread, record) => {
-      cards.push(thread);
-      assert.deepEqual(JSON.parse(record.argsJson), { body: 'simulated' });
-      return decision.promise;
     },
   });
   t.after(async () => {
@@ -1183,9 +1103,8 @@ test('remote status, reconnect and a single simulated send approval follow the o
   });
   await client.start();
   const publicKey = fs.readFileSync(path.join(other, 'secrets/shared-connectors/config/runner.pub'), 'utf8').trim();
-  const machine = { name: 'Laptop', publicKey, services: ['msgbear'] };
-  const enroll = (approvals: boolean) => sharedConfig(home, 'runners.json', [{ ...machine, approvals }]);
-  enroll(false);
+  // runners.json from when a runner could be sent approval cards still parses.
+  sharedConfig(home, 'runners.json', [{ name: 'Laptop', publicKey, services: ['msgbear'], approvals: true }]);
   const status = await client.fetchStatus();
   assert.deepEqual(
     status.services.map((s) => s.id),
@@ -1204,70 +1123,20 @@ test('remote status, reconnect and a single simulated send approval follow the o
     sent++;
     return { content: [{ type: 'text', text: 'fake' }] };
   };
-  const send = (provider: string) => {
-    const grant = client.servers('source', provider).threadbear_shared;
-    if (grant.kind !== 'http') throw Error('Expected HTTP');
-    return realFetch(server.url + '/mcp', {
-      method: 'POST',
-      headers: { ...grant.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'tools/call',
-        params: { name: 'msgbear__send_message', arguments: { body: 'simulated' } },
-      }),
-    }).then((r) => r.text());
-  };
-  const until = async (ready: () => boolean) => {
-    for (let i = 0; i < 150 && !ready(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(ready());
-  };
   const unrelated = client.servers('unrelated', 'codex').threadbear_shared;
   if (unrelated.kind !== 'http') throw Error('Expected HTTP');
   const panel = await realFetch(server.url + '/runner/connectors', { method: 'POST', body: unrelated.headers?.Authorization?.slice(7) });
   assert.equal(panel.status, 401);
-  const first = send('claude');
-  await until(() => server.approvals.pending().length === 1);
-  await client['remote']!.poll();
-  assert.deepEqual(cards, []);
-  enroll(true);
-  client.servers('source', 'grok');
-  await client['remote']!.poll();
-  assert.deepEqual(cards, []);
-  const again = send('codex');
-  await until(() => server.gateway.callsInFlight() === 2);
-  await client['remote']!.poll();
-  await client['remote']!.poll();
-  assert.deepEqual(cards, ['source']);
+  const grant = client.servers('source', 'claude').threadbear_shared;
+  if (grant.kind !== 'http') throw Error('Expected HTTP');
+  const reply = await realFetch(server.url + '/mcp', {
+    method: 'POST',
+    headers: { ...grant.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'msgbear__send_message', arguments: { body: 'simulated' } } }),
+  }).then((r) => r.text());
+  assert.match(reply, /policy doesn't allow msgbear__send_message/);
   assert.equal(sent, 0);
-  await assert.rejects(client.configure({ action: 'reload' }), /pending connector/);
-  const current = server.approvals.pending()[0];
-  assert.equal(client.approvalPage(current.id), origin + '/approvals/' + current.id);
-  const connection = client['host'];
-  if (connection.state !== 'remote') throw new Error('Expected remote');
-  assert.equal(
-    await connection.client.request({ type: 'decide', session: { thread: 'thread-other', provider: 'codex' }, id: current.id, answer: 'allow' }),
-    false,
-  );
-  const wait = t.mock.method(server.approvals, 'isWaiting', () => false);
-  await client['remote']!.poll();
-  wait.mock.restore();
-  await client['remote']!.poll();
-  assert.deepEqual(cards, ['source']);
-  assert.equal(sent, 0);
-  const request = connection.client.request.bind(connection.client);
-  let lost = 0;
-  t.mock.method(connection.client, 'request', (action: Parameters<typeof request>[0]) => {
-    if (action.type === 'decide' && lost++ === 0) throw new Error('Connection interrupted');
-    return request(action);
-  });
-  decision.resolve('allow');
-  await until(() => lost > 0);
-  active = false;
-  await client['remote']!.poll();
-  await until(() => sent === 1);
-  await Promise.all([first, again]);
-  assert.equal(sent, 1);
+  assert.equal((await client.configure({ action: 'reload' })).state, 'remote');
   sharedConfig(home, 'runners.json', []);
   assert.equal((await client.fetchStatus()).services.length, 0);
   await assert.rejects(client.configure({ action: 'open', id: 'msgbear' }));

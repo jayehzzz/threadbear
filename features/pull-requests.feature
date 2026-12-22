@@ -18,6 +18,36 @@ Feature: Pull requests open beside the thread
     And the PR's checks read "1 of 2 passed" with "Windows failed"
     And the PR's activity includes "Thanks, looking now."
 
+  # Activity, people first and bots folded (desktop/core/src/pr_activity.rs;
+  # Mike picked it from three mockups, 21 Dec 2026). Who is a bot is
+  # GitHub's, from the runner's `bot`. The demo PR's bots are made up.
+  @pane.prs
+  Scenario: A bot's comment is one line until it's clicked
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's activity has "deploy-bot" folded to "Preview is ready"
+    When I press the PR's button "Show deploy-bot's comment"
+    Then the PR's activity has "deploy-bot" open
+
+  @pane.prs
+  Scenario: A bot's run of the same kind of entry folds to one row
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's activity folds 4 entries by "review-bot" into one row
+    When I press the PR's button "Show review-bot's 4 reviews"
+    Then the PR's activity shows the 4 entries by "review-bot" a line each
+
+  @pane.prs
+  Scenario: A person's comment shows in full among the bots
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's activity has "ianmacartney" in full
+    And the PR's activity includes "Thanks, looking now."
+
+  @pane.prs
+  Scenario: A details block in the description is shut until it's clicked
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's "How I tested it" is shut
+    When I press the PR's button "Show How I tested it"
+    Then the PR's "How I tested it" is open
+
   # desktop/core/src/pr_pictures.rs. Pending: the demo runner has no
   # GitHub to fetch from; its rules are unit tests there.
   @pane.prs @gpui-pending

@@ -335,6 +335,21 @@ export const Checklist = () => (
     <path d="M9.5 5h8M9.5 11.5h8M3 16.5h14.5" />
   </svg>
 );
+// A Done card follow-up's Start it in a new thread: "plus.rectangle".
+export const PlusRect = () => (
+  <svg {...base}>
+    <rect x="2" y="3" width="12" height="10" rx="2" />
+    <path d="M8 5.6v4.8M5.6 8h4.8" />
+  </svg>
+);
+// Its Ask what this means: "questionmark.circle".
+export const Question = () => (
+  <svg {...base}>
+    <circle cx="8" cy="8" r="6.2" />
+    <path d="M6.2 6.3a1.9 1.9 0 1 1 2.6 1.7c-.5.3-.8.6-.8 1.2" />
+    <path d="M8 11.4v.1" />
+  </svg>
+);
 // The icons of Threadbear's own notes (note-pill.tsx), as the Mac's SF Symbols.
 // A schedule: "calendar.badge.clock".
 export const CalendarClock = () => (
@@ -349,6 +364,14 @@ export const Key = () => (
   <svg {...base}>
     <circle cx="5" cy="11" r="2.9" />
     <path d="M7.1 8.9 13.6 2.4M11.4 4.6l1.8 1.8M9.7 6.3l1.3 1.3" />
+  </svg>
+);
+// A model change: "cpu".
+export const Cpu = () => (
+  <svg {...base}>
+    <rect x="3.6" y="3.6" width="8.8" height="8.8" rx="1.2" />
+    <rect x="6.2" y="6.2" width="3.6" height="3.6" />
+    <path d="M6.2 1.5v2.1M9.8 1.5v2.1M6.2 12.4v2.1M9.8 12.4v2.1M1.5 6.2h2.1M1.5 9.8h2.1M12.4 6.2h2.1M12.4 9.8h2.1" />
   </svg>
 );
 // Anything else: "info.circle".
@@ -423,5 +446,34 @@ export const LockOpen = () => (
   <svg {...base} viewBox="0 0 24 24" strokeWidth={1.9}>
     <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
     <path d="M7 11V7a5 5 0 0 1 9.9-1" />
+  </svg>
+);
+// Saved views (view-top.tsx): Edit's speech bubble (bubble.left), and the
+// fields that had no icon here yet: a list (tray), who added it (sparkle),
+// its type (ladybug), and Delete (trash).
+export const Bubble = () => (
+  <svg {...base}>
+    <path d="M2.5 3h11v7.5H7l-3 2.5v-2.5H2.5z" />
+  </svg>
+);
+export const Tray = () => (
+  <svg {...base}>
+    <path d="M2 9.5 4 3h8l2 6.5v4H2zM2 9.5h3.5l1 1.5h3l1-1.5H14" />
+  </svg>
+);
+export const Sparkle = () => (
+  <svg {...base}>
+    <path d="M8 2c.4 3.2 2.8 5.6 6 6-3.2.4-5.6 2.8-6 6-.4-3.2-2.8-5.6-6-6 3.2-.4 5.6-2.8 6-6z" />
+  </svg>
+);
+export const Bug = () => (
+  <svg {...base}>
+    <ellipse cx="8" cy="9.5" rx="3.6" ry="4.3" />
+    <path d="M8 5.2v8.6M5.6 4.2 4.5 2.8M10.4 4.2l1.1-1.4M4.4 8.5H2.5M11.6 8.5h1.9M4.6 11.6l-1.6 1M11.4 11.6l1.6 1" />
+  </svg>
+);
+export const Trash = () => (
+  <svg {...base}>
+    <path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.6 6.5v4.5M9.4 6.5v4.5" />
   </svg>
 );

@@ -767,6 +767,24 @@ impl TranscriptModel {
         self.refresh_rows()
     }
 
+    /// A follow-up on the open done card was started in a new thread
+    /// (`threads.carryOn`'s note): its row links to that thread, after a
+    /// restart too.
+    fn note_started_follow_up(&mut self, note: &str, thread_id: &str) {
+        let Some(card_id) = self.open_asks_row.clone() else {
+            return;
+        };
+        self.update(&card_id, |content| {
+            let RowContent::Asks(card) = content else {
+                return;
+            };
+            let rows = card.next.iter().map(String::as_str).enumerate();
+            if let Some(i) = super::row::started_note_row(note, rows) {
+                card.started_next.insert(i as i64, thread_id.to_owned());
+            }
+        });
+    }
+
     /// Opens or closes a group (`g:` id). Opening a group inserts its items
     /// under it; the group keeps its id, so its cached height survives.
     pub fn set_expanded(&mut self, key: &str, open: bool) -> TranscriptChange {
@@ -1198,6 +1216,15 @@ impl TranscriptModel {
                     let item = make(item_id, text);
                     self.append(Row::new(&id, seq, turn_id, RowContent::Assistant(item)));
                 }
+            }
+
+            EventPayload::UsageBanner { item_id } => {
+                // What streamed is taken back: an empty message draws nothing
+                // (is_unshown).
+                self.streaming.remove(item_id);
+                let id = format!("a:{item_id}");
+                let item = TextItem::new(item_id, "");
+                self.update(&id, move |content| *content = RowContent::Assistant(item));
             }
 
             EventPayload::Reasoning { item_id, text } => {
@@ -1815,6 +1842,7 @@ impl TranscriptModel {
                         card.next = completion.next.clone();
                         card.next_pick = completion.next_pick.clone();
                         card.next_suggested = completion.next_suggested;
+                        card.next_notes = completion.next_notes.clone();
                         card.picked_next = self.next_picks.get(&seq).cloned().unwrap_or_default();
                         card.explain_next =
                             self.next_explains.get(&seq).cloned().unwrap_or_default();
@@ -1861,7 +1889,10 @@ impl TranscriptModel {
                 }
             }
 
-            EventPayload::SystemNote(text) => {
+            EventPayload::SystemNote {
+                text,
+                started_thread,
+            } => {
                 if text.starts_with("Woke up") {
                     self.woke_note_since_turn = true;
                 }
@@ -1872,6 +1903,13 @@ impl TranscriptModel {
                     RowContent::Note(text.clone()),
                 );
                 row.at = (!event.ts.is_empty()).then(|| event.ts.clone());
+                if let Some(id) = started_thread
+                    .as_ref()
+                    .filter(|_| row.content.is_started_thread_note())
+                {
+                    row.started_thread = Some(id.clone());
+                    self.note_started_follow_up(text, id);
+                }
                 self.append(row);
             }
 
@@ -2363,18 +2401,53 @@ impl TranscriptModel {
         ) {
             return false;
         }
-        // The notes between this turn and the next one.
+        // The notes between this turn and the next one; and a usage limit's
+        // amber note at the start of the next (a message queued as the limit
+        // hit, whose turn moved the thread first), past the messages before
+        // it. Only the very next turn: a later one's note is about a later
+        // limit.
+        let mut next_turn: Option<&String> = None;
         self.items[k + 1..]
             .iter()
             .filter(|later| later.turn_id != item.turn_id)
-            .take_while(|later| later.turn_id.is_none())
-            .any(|later| later.content.is_login_note())
+            .take_while(|later| match &later.turn_id {
+                None => true,
+                Some(turn) => {
+                    matches!(later.content, RowContent::User(_) | RowContent::Note(_))
+                        && *next_turn.get_or_insert(turn) == turn
+                }
+            })
+            .any(|later| match &later.content {
+                RowContent::Note(text) if later.turn_id.is_some() => {
+                    super::row::is_out_of_text(text)
+                }
+                content => content.is_login_note(),
+            })
+    }
+
+    /// The last item of the turn before an amber "Out of" note's turn (the
+    /// one whose usage-limit error the note hides), past turnless notes.
+    fn turn_before_out_of_note(&self, k: usize) -> Option<usize> {
+        let item = self.items.get(k)?;
+        let turn = item.turn_id.as_ref()?;
+        if !matches!(&item.content, RowContent::Note(text) if super::row::is_out_of_text(text)) {
+            return None;
+        }
+        self.items[..k]
+            .iter()
+            .rposition(|i| i.turn_id.as_ref().is_some_and(|t| t != turn))
     }
 
     /// What a finished turn doesn't draw at all, in its line of work or out
     /// of it: something else on show says the same.
     fn is_unshown(&self, k: usize) -> bool {
-        self.is_error_echo(k) || self.limit_was_handled(k)
+        self.is_error_echo(k) || self.limit_was_handled(k) || self.is_taken_back(k)
+    }
+
+    /// A message with no words left: a usage-limit banner taken back
+    /// (`usage.banner`) after it streamed.
+    fn is_taken_back(&self, k: usize) -> bool {
+        matches!(&self.items[k].content, RowContent::Assistant(said) if said.text.is_empty())
     }
 
     /// One turn's reply: the messages it wrote after its last real step and
@@ -2704,9 +2777,11 @@ impl TranscriptModel {
         }
     }
 
+    /// A message's words; none for one taken back (`usage.banner`), which
+    /// is never the reply.
     fn text_item(&self, k: usize) -> Option<&TextItem> {
         match &self.items[k].content {
-            RowContent::Assistant(text) => Some(text),
+            RowContent::Assistant(text) if !text.text.is_empty() => Some(text),
             _ => None,
         }
     }
@@ -2992,6 +3067,17 @@ impl TranscriptModel {
                 && self.items[added].turn_id != self.items[added - 1].turn_id
             {
                 start = start.min(self.block_start(added));
+            }
+            // A usage limit's amber note at the start of a turn takes the
+            // place of the turn before's error (limit_was_handled), even
+            // when its message came in an earlier batch.
+            for k in added..self.items.len() {
+                if start == 0 {
+                    break;
+                }
+                if let Some(before) = self.turn_before_out_of_note(k) {
+                    start = start.min(self.block_start(before));
+                }
             }
         }
         // Another turn open: a waiting card with no tool floats to the end,
@@ -3367,6 +3453,7 @@ impl TranscriptModel {
                 // answers bubble says what was picked (Mike, 28 Oct).
                 i += 1;
             } else if matches!(&item.content, RowContent::Tool(tool) if Self::is_taken_end_turn(tool))
+                || self.is_taken_back(i)
             {
                 i += 1;
             } else {

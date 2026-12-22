@@ -78,6 +78,12 @@ pub const TIMED_OUT: i64 = -3;
 pub const THREAD_NOT_FOUND: i64 = -32004;
 /// The runner's: busy, or handing over to a new one (`RPCError.busy`).
 pub const BUSY: i64 = -32020;
+/// The runner's: a method it doesn't have (an older runner).
+pub const METHOD_NOT_FOUND: i64 = -32601;
+/// The runner's: the params don't hold (`RPCError.badParams`).
+pub const BAD_PARAMS: i64 = -32602;
+/// The runner's: the caller hasn't the access for it (`RPCError.notAllowed`).
+pub const NOT_ALLOWED: i64 = -32060;
 
 /// What the app was built from, for hello's `build` (docs/protocol/updates.md, "App
 /// restarts"): set once at launch by the installed app, so the runner can

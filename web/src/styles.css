@@ -41,7 +41,7 @@
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.12), 0 0 0 1px rgba(0, 0, 0, 0.08);
   /* Notes' kinds (note-pill.tsx), the Mac's style::note_tint. */
   --note-warning: #b06d00; --note-hibernate: #6b5bd6; --note-wake: #a57c00; --note-inbox: #1f6fd1;
-  --note-login: #248a3d; --note-folder: #0b7fa3; --note-outside: #b35a1f; --note-other: #6e6e73;
+  --note-login: #248a3d; --note-folder: #0b7fa3; --note-outside: #b35a1f; --note-other: #6e6e73; --note-model: #c2307a;
   --font: 'Allo', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
   --display: 'Allo', -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, monospace;
@@ -79,7 +79,7 @@
     --removed-text: #ff7373;
     --shadow: 0 12px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
     --note-warning: #ffb340; --note-hibernate: #a594ff; --note-wake: #ffd04d; --note-inbox: #64b5ff;
-    --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6;
+    --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6; --note-model: #ff6fb5;
   }
 }
 :root[data-theme='light'] { color-scheme: light; }
@@ -114,7 +114,7 @@
   --removed-text: #ff7373;
   --shadow: 0 12px 34px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08);
   --note-warning: #ffb340; --note-hibernate: #a594ff; --note-wake: #ffd04d; --note-inbox: #64b5ff;
-  --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6;
+  --note-login: #30d158; --note-folder: #4cc9f0; --note-outside: #ffa36c; --note-other: #a1a1a6; --note-model: #ff6fb5;
 }
 
 * { box-sizing: border-box; }
@@ -378,6 +378,16 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 :root[data-theme='dark'] .rail-btn b.amber { color: #000; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme='light']) .rail-btn b.amber { color: #000; } }
 .rail-btn b.red { background: var(--red); color: #fff; border-color: var(--side); }
+/* The Tasks pills (rail.tsx): one per badge view with a count, stacked red,
+   amber, blue down the corner, overlapping so three stay within the button's
+   height, over the button without moving the icon or its word. Blue is a
+   fixed blue, not the accent. */
+.rail-btn .pills { position: absolute; right: -3px; top: -3px; display: flex; flex-direction: column; align-items: flex-end; pointer-events: none; }
+.rail-btn .pills b { position: static; }
+.rail-btn .pills b + b { margin-top: -5px; }
+.rail-btn b.blue { background: #007aff; color: #fff; border-color: var(--side); }
+:root[data-theme='dark'] .rail-btn b.blue { background: #0a84ff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme='light']) .rail-btn b.blue { background: #0a84ff; } }
 .tile { position: relative; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--hover); font-size: 12px; font-weight: 600; color: var(--muted); }
 .tile:hover { color: var(--text); text-decoration: none; }
 .tile.on { background: var(--fill); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-strong); }
@@ -540,6 +550,7 @@ a.thread-chip:hover { text-decoration: underline; }
 .note-row.k-inbox, .note-row.k-message { --tint: var(--note-inbox); }
 .note-row.k-login { --tint: var(--note-login); }
 .note-row.k-folder { --tint: var(--note-folder); }
+.note-row.k-model { --tint: var(--note-model); }
 .note-row.k-outside, .note-row.k-lifted { --tint: var(--note-outside); }
 .note-row.warn { --tint: var(--note-warning); }
 .note-seam { position: relative; border: 1px solid transparent; border-top-color: var(--line); border-radius: 0; transition: border-color 0.35s, border-radius 0.35s cubic-bezier(0.34, 1.56, 0.64, 1), background-color 0.35s; }
@@ -664,6 +675,8 @@ a.task-body:hover { text-decoration: none; }
 .pop > summary { list-style: none; }
 .pop > summary::-webkit-details-marker { display: none; }
 .pop-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 10; background: var(--raised); border-radius: 12px; box-shadow: var(--shadow); }
+/* Placed on the page by Pop's float (menu.tsx), clear of a card that clips or scrolls: hidden until placed. */
+.pop-panel.float { position: fixed; right: auto; top: 0; left: 0; z-index: 40; visibility: hidden; border: 1px solid var(--line-strong); }
 .menu { min-width: 190px; padding: 5px; display: flex; flex-direction: column; }
 .menu button { border: 0; background: none; text-align: left; padding: 6px 10px; border-radius: 7px; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
 .menu button svg { width: 14px; height: 14px; flex: none; color: var(--muted, currentColor); }
@@ -752,15 +765,29 @@ a.task-body:hover { text-decoration: none; }
 .choices { display: flex; flex-direction: column; flex: none; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .choice { display: flex; align-items: flex-start; gap: 10px; padding: 8px 12px; border: 0; background: none; text-align: left; width: 100%; font-size: 14px; }
 .choice + .choice { border-top: 1px solid var(--line); }
-/* A done card's follow-up: its row's button, and Save as task at the end, a hit target of its own. */
-.choice-row { display: flex; align-items: flex-start; }
+/* A done card's follow-up (follow-up-row.tsx): its row's button, then a faint ⋯ of its own (brighter on the
+   row's hover, always there for touch) whose menu holds the rest, centred on the first line of words. */
+.choice-row { display: flex; flex-wrap: wrap; align-items: flex-start; }
 .choice-row + .choice-row { border-top: 1px solid var(--line); }
-.choice-row:hover { background: var(--hover); }
+.choice-row:hover, .choice-row:has(> .pop[open]) { background: var(--hover); }
 .choice-row .choice { flex: 1; min-width: 0; }
 .choice-row .choice:hover { background: none; }
-.save-follow-up { flex: none; display: grid; place-items: center; width: 30px; height: 28px; margin: 3px 6px 0 0; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--faint); }
-.save-follow-up:hover { background: var(--fill); color: var(--text); }
-.save-follow-up svg { width: 17px; height: 17px; }
+.choice-row > .pop { flex: none; margin: 5px 6px 0 0; }
+.row-more { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--faint-icon); cursor: pointer; }
+.row-more svg { width: 16px; height: 16px; }
+.choice-row:hover .row-more { color: var(--muted); }
+.row-more:hover, .pop[open] > .row-more { background: var(--fill); color: var(--text); }
+.row-more .spinner { width: 10px; height: 10px; }
+/* Ask what this means is on: an accent ? beside the ⋯, which turns it off. */
+.row-explained { flex: none; display: grid; place-items: center; width: 24px; height: 28px; margin: 5px 0 0; padding: 0; border: 0; border-radius: 7px; background: none; color: var(--accent); }
+.row-explained:hover:not(:disabled) { background: var(--fill); }
+.row-explained svg { width: 16px; height: 16px; }
+/* Start it in a new thread's progress, then "Started a new thread. Open it", under the row's words. */
+.follow-up-status { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin-top: -4px; padding: 0 12px 8px 37px; font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.follow-up-status.failed { color: var(--red); }
+.follow-up-status svg { width: 13px; height: 13px; flex: none; color: var(--accent); }
+.follow-up-status .link { background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
+.follow-up-status .link:hover { text-decoration: underline; }
 /* Save as task's form (save-task-dialog.tsx): each field's label over its value, as the iPhone's sheet. */
 .confirm.save-task { width: min(420px, 100%); }
 .save-task-field { display: flex; flex-direction: column; gap: 3px; padding: 9px 12px; border-radius: 10px; background: var(--fill); }
@@ -817,6 +844,7 @@ a.task-body:hover { text-decoration: none; }
   .rail-btn { width: auto; height: auto; flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; background: none !important; font-size: 10.5px; }
   .rail-btn .word { display: block; }
   .rail-btn b { right: calc(50% - 20px); top: -4px; }
+  .rail-btn .pills { right: calc(50% - 20px); top: -4px; }
   .rail .pop { flex: 1; display: flex; }
   .rail .pop > summary { width: 100%; height: auto; display: flex; flex-direction: column; gap: 2px; font-size: 10.5px; background: none !important; }
   .rail .pop > summary svg { width: 17px; height: 17px; }
@@ -1111,9 +1139,9 @@ a.lab-review-head:hover { color: var(--muted); }
 .workspace header, .capture-task > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .workspace-list > header .muted, .task-history header .muted { margin-right: auto; }
 .workspace-list > header input { width: clamp(110px, 15vw, 230px); }
-.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .clear, .menu-choice, .task-fold button, .task-quiet, .task-more) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
+.workspace input, .workspace select, .workspace textarea, .workspace button:not(.task-tick, .task-body, .task-group-head, .clear, .menu-choice, .task-fold button, .task-quiet, .task-more, .btn, .view-chip-part, .view-joiner, .view-add, .view-edit, .view-undo, .view-title, .view-icon, .view-tool, .view-link, .view-example) { border: 1px solid var(--line); background: var(--raised); color: var(--text); font: inherit; padding: 6px 9px; border-radius: 7px; }
 .workspace select { max-width: 45%; }
-.workspace button:not(:disabled):hover { color: var(--link); }
+.workspace button:not(:disabled, .btn.primary, .menu-choice):hover { color: var(--link); }
 .workspace button.save-task:not(:disabled), .workspace button[aria-pressed=true] { color: var(--link); background: var(--accent-soft); border-color: transparent; }
 .task-counts { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
 .task-capture-row { display: flex; align-items: flex-start; gap: 8px; margin: 18px 0 8px; }
@@ -1131,6 +1159,8 @@ a.lab-review-head:hover { color: var(--muted); }
 .workspace .task-text .task-labels { max-width: 100%; }
 .task-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
 .task-chip svg { width: 12px; height: 12px; }
+.task-agent-finished { flex: none; display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--added-text); white-space: nowrap; }
+.task-agent-finished::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .task-when { flex: none; min-width: 26px; text-align: right; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .task-more { margin: 14px 0 0 26px; padding: 0; border: 0; background: none; color: var(--muted); font: inherit; font-size: 13px; }
 .task-more:hover { color: var(--link); }
@@ -1186,3 +1216,105 @@ a.lab-review-head:hover { color: var(--muted); }
   .workspace .task-title { white-space: normal; }
   .workspace .task-owner { display: none; }
 }
+
+/* A saved view's top (view-top.tsx), as the Mac's compact top: name, ⋯,
+   counts and the named tools, then the chips, ＋, Edit and Undo. */
+.workspace header.view-top { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; }
+.view-top-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.view-top-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.view-top h1 { font-size: 22px; line-height: 30px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.view-title { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: text; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.workspace button.view-title:hover { color: inherit; }
+.workspace .view-title-box { width: min(210px, 55vw); outline: none; border-color: var(--accent); padding: 0 6px; margin-left: -7px; font-size: 22px; font-weight: 600; line-height: 30px; }
+.view-counts { flex: none; font-size: 13px; color: var(--muted); }
+.view-top-find { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.view-top-find input { width: clamp(110px, 12vw, 170px); }
+.workspace .view-top-find select { max-width: 170px; }
+.view-icon { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--muted); }
+.view-icon:hover { background: var(--hover); }
+.view-icon svg { width: 14px; height: 14px; }
+.hung { position: relative; display: inline-flex; }
+.hung-panel { left: 0; right: auto; max-height: min(420px, 60vh); overflow-y: auto; }
+.view-tools .hung:last-child .hung-panel { left: auto; right: 0; }
+.menu .menu-choice > svg:last-child:not(:first-child) { width: 10px; height: 10px; }
+.menu .menu-back .menu-label { font-weight: 600; }
+/* A Tasks badge colour in a view's More menu (view-top.tsx ViewMore): the
+   pill's colour, or a hollow ring for none. */
+.badge-dot { flex: none; width: 10px; height: 10px; margin: 0 3px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--faint); }
+.badge-dot.red { background: var(--red); box-shadow: none; }
+.badge-dot.amber { background: var(--orange); box-shadow: none; }
+.badge-dot.blue { background: #007aff; box-shadow: none; }
+:root[data-theme='dark'] .badge-dot.blue { background: #0a84ff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme='light']) .badge-dot.blue { background: #0a84ff; } }
+.menu button:disabled { opacity: 0.45; }
+.menu button:disabled:hover { background: none; color: inherit; }
+.view-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.view-tool { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--fill); color: var(--text); font: inherit; font-size: 12.5px; white-space: nowrap; }
+.view-tool.bare { border-color: transparent; background: none; }
+.view-tool:hover { background: var(--hover); }
+.view-tool .dim { color: var(--muted); }
+.view-tool b { font-weight: 500; }
+.view-tool .lit { color: var(--link); }
+.view-tool svg { width: 9px; height: 9px; color: var(--muted); }
+.view-conditions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.view-chip { display: inline-flex; flex: none; max-width: 100%; border: 1px solid var(--line); border-radius: 6px; background: var(--fill); font-size: 12.5px; }
+.view-chip > :first-child { border-radius: 5px 0 0 5px; }
+.view-chip > :last-child { border-radius: 0 5px 5px 0; }
+.view-chip > .hung { min-width: 0; }
+.view-chip-part { display: inline-block; padding: 3px 7px; border: 0; border-radius: 0; background: none; color: var(--text); font: inherit; max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 1.4; }
+.view-chip > * + * { border-left: 1px solid var(--line); }
+.view-chip > .hung > .view-chip-part { border-radius: 0; }
+.view-chip > .hung:last-child > .view-chip-part { border-radius: 0 5px 5px 0; }
+.view-chip-part.dim { color: var(--muted); }
+.view-chip-part.value { font-weight: 500; }
+button.view-chip-part:hover { background: var(--hover); }
+/* The op segment (is not ▾), a dashed chip not saved yet, its "choose…". */
+.view-chip-op { display: inline-flex; align-items: center; gap: 4px; }
+.view-chip-op svg { width: 8px; height: 8px; flex: none; }
+.view-chip.pending { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.view-chip-choose { font-style: italic; font-weight: 400; color: color-mix(in srgb, var(--link) 75%, var(--muted)); }
+/* A group: an outline round its chips, its own dim joiner and small ＋; a
+   Group being filled is dashed. */
+.view-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 3px; border: 1px solid var(--line-strong); border-radius: 8px; }
+.view-group.pending { border-style: dashed; border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); min-height: 32px; }
+.view-joiner { display: inline-flex; align-items: center; gap: 3px; padding: 2px 5px; border: 0; border-radius: 5px; background: none; color: var(--muted); font: inherit; font-size: 12px; }
+.view-joiner.inner { color: var(--faint); }
+button.view-joiner:hover { background: var(--hover); color: var(--text); }
+.view-joiner svg { width: 8px; height: 8px; }
+.view-join .hung-panel { min-width: 250px; }
+.view-chip .hung-panel { min-width: 200px; }
+.view-conditions > .hung > .hung-panel { max-height: min(520px, 75vh); min-width: 290px; }
+.view-menu-empty { margin: 0; padding: 6px 10px; font-size: 12.5px; color: var(--muted); }
+.view-add { display: inline-grid; place-items: center; height: 24px; padding: 0 8px; border: 1px dashed var(--line-strong); border-radius: 6px; background: none; color: var(--muted); font: inherit; font-size: 12.5px; }
+.view-add:hover:not(:disabled) { background: var(--hover); }
+.view-add:disabled { opacity: 0.5; }
+.view-add.small { height: 22px; padding: 0 6px; font-size: 12px; }
+.view-edit { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--muted); font: inherit; font-size: 12.5px; }
+.view-edit:hover { background: var(--hover); }
+.view-edit svg { width: 12px; height: 12px; }
+.view-undo, .view-link { padding: 2px 6px; border: 0; border-radius: 6px; background: none; color: var(--link); font: inherit; font-size: 12.5px; }
+.view-undo:hover, .view-link:hover { background: var(--hover); }
+.view-pressing, .view-gone { margin: 0; font-size: 12.5px; color: var(--muted); }
+.view-gone { display: flex; align-items: center; gap: 4px; margin-top: 10px; }
+.view-note { margin: 0; font-size: 12.5px; color: var(--orange); }
+/* The dialog a sentence is said in (view-dialog.tsx), as the Mac's. */
+.confirm.view-dialog { width: min(560px, 100%); padding: 22px; gap: 14px; border-radius: 14px; }
+.view-dialog h2 { font-size: 20px; font-weight: 600; }
+.view-dialog-lead { color: var(--muted); }
+.view-dialog-now { font-size: 12.5px; color: var(--faint); }
+.workspace .view-dialog textarea { width: 100%; box-sizing: border-box; min-height: 60px; resize: vertical; padding: 9px 11px; border-radius: 8px; font-size: 14px; }
+.workspace .view-dialog textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.view-dialog-note { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--orange); }
+.view-dialog-note span { flex: 1; min-width: 0; }
+.view-dialog-note .view-link { flex: none; }
+.view-dialog-examples { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.view-dialog-examples small { font-size: 12.5px; color: var(--muted); }
+.view-example { padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--fill); color: var(--text); font: inherit; font-size: 12.5px; text-align: left; }
+.view-example:hover:not(:disabled) { background: var(--hover); }
+.view-example:disabled { opacity: 0.5; }
+.view-dialog .confirm-buttons { margin-top: 0; }
+@media (max-width: 760px) {
+  .view-top-find { margin-left: 0; width: 100%; }
+  .view-top-find input { flex: 1; }
+}
+

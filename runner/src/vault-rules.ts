@@ -1,5 +1,5 @@
 // The vault's global/RULES.md as the one place the user's global rules live
-// (experiments/memoryVault.md). Claude Code loads ~/.claude/CLAUDE.md by
+// (docs/protocol/settings.md, "Memory vault"). Claude Code loads ~/.claude/CLAUDE.md by
 // itself, every extra Claude login's CLAUDE.md links to it, Codex's
 // ~/.codex/AGENTS.md often does too, OpenCode reads it, and so does every CLI
 // run outside Threadbear. So on the main Mac that file is written from
@@ -39,8 +39,8 @@
 //   rules that point at them.
 //
 // Only the main Mac's own runner writes (writesGlobalRules): another runner
-// gets CLAUDE.md from it through the sharedMemory experiment, which puts up
-// what this would write (globalForSync), never the file as it is.
+// gets CLAUDE.md from it through shared memory (memory-sync.ts), which puts
+// up what this would write (globalForSync), never the file as it is.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -124,13 +124,13 @@ function sameDir(a: string, b: string): boolean {
 }
 
 /**
- * Whether this runner writes ~/.claude from the vault: the experiment on, on
- * the main Mac's own runner. Never a second runner (a runner key), a box, a
+ * Whether this runner writes ~/.claude from the vault: the main Mac's own
+ * runner, on the real data dir. Never a second runner (a runner key), a box, a
  * dev runner on a data dir of its own or a copy of the real one: they all
  * share the real ~/.claude.
  */
-export function writesGlobalRules(o: { vaultOn: boolean; dataDir: string; realDataDir: string; box: boolean; copyOfReal: boolean; secondRunner: boolean }): boolean {
-  return o.vaultOn && !o.box && !o.copyOfReal && !o.secondRunner && sameDir(o.dataDir, o.realDataDir);
+export function writesGlobalRules(o: { dataDir: string; realDataDir: string; box: boolean; copyOfReal: boolean; secondRunner: boolean }): boolean {
+  return !o.box && !o.copyOfReal && !o.secondRunner && sameDir(o.dataDir, o.realDataDir);
 }
 
 export type NativeRulesOpts = {
@@ -173,9 +173,10 @@ export function nativeRulesFile(provider: string, o: NativeRulesOpts): string | 
  * Whether a thread's CLI loads RULES.md by itself: the file it reads holds
  * exactly what this module writes from the vault's rules (given healed, as
  * MemoryVault.heal returns them). Covers a second runner too, whose
- * CLAUDE.md the sharedMemory experiment writes from the main Mac's. Anything
- * else (an edit not yet put back, a login's own file, sharedMemory off, the
- * vault not taken over yet) leaves the rules to the brief.
+ * CLAUDE.md shared memory (memory-sync.ts) writes from the main Mac's.
+ * Anything else (an edit not yet put back, a login's own file, a runner not
+ * switched on for memory, the vault not taken over yet) leaves the rules to
+ * the brief.
  */
 export function rulesLoadedNatively(provider: string, o: NativeRulesOpts, rules: string | undefined): boolean {
   return nativeRules(provider, o, rules).core;
@@ -185,7 +186,7 @@ export function rulesLoadedNatively(provider: string, o: NativeRulesOpts, rules:
  * What a thread's CLI loads of the global rules by itself: the core (the file
  * it reads is what this writes from RULES.md), and the topics too when that
  * file is the full rules another runner gets from the main Mac through
- * sharedMemory (renderFullRules: the core, then every approved topic).
+ * shared memory (renderFullRules: the core, then every approved topic).
  */
 export function nativeRules(provider: string, o: NativeRulesOpts, rules: string | undefined, full?: string): { core: boolean; topics: boolean } {
   const none = { core: false, topics: false };
@@ -219,7 +220,7 @@ function parseFullRules(text: string, rules: string): RuleTopic[] | undefined {
 }
 
 /**
- * The full rules as the main Mac puts them up for other runners (sharedMemory):
+ * The full rules as the main Mac puts them up for other runners (memory-sync.ts):
  * the core as written here, then every approved topic whole, as Codex's brief
  * has them, so a runner with no topic files loads them all natively.
  */
@@ -553,7 +554,7 @@ export class VaultRules {
   /**
    * RULES.md as last approved: the vault's, healed, else the signed copy of
    * what was last written from it. Undefined before a takeover. What the
-   * main Mac's sharedMemory puts up and briefs fall back on (main.ts).
+   * main Mac's shared memory puts up and briefs fall back on (main.ts).
    */
   approvedRules(): string | undefined {
     // Still read while handing over (stopped): only writing stops.
@@ -593,7 +594,7 @@ export class VaultRules {
   }
 
   /**
-   * The global CLAUDE.md the main Mac's sharedMemory puts up: the full rules
+   * The global CLAUDE.md the main Mac's shared memory puts up: the full rules
    * (renderFullRules), so another runner loads every topic natively with no
    * topic files; the core alone if they'd pass what a memory file holds.
    * Undefined before a takeover: the file as it is.

@@ -222,7 +222,7 @@ pub struct Threadbear {
     pub(crate) recipes: crate::recipes::RecipesState,
     /// The Live pages list and its views (live_pages_list.rs).
     pub(crate) live_pages: crate::live_pages_list::LivePagesState,
-    /// The Memory Vault browser view (memory_vault.rs, memoryVault experiment).
+    /// The Memory Vault browser view (memory_vault.rs).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
     pub(crate) agent_plugins_rev: u64,
@@ -1970,6 +1970,8 @@ impl Threadbear {
         if self.tasks.workspace {
             self.make_starter_views_once(cx);
         }
+        // After the starters, so changes made before them go up with them.
+        self.send_unsynced_task_views(cx);
     }
 
     fn apply_user_prefs_patch(
@@ -1978,7 +1980,7 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         if let Some(list) = patch.task_views {
-            self.adopt_task_views(list, cx);
+            self.take_server_task_views(list, cx);
         }
         let mut prefs_changed = false;
         if let Some(recent) = patch.recent_slash {
@@ -2039,6 +2041,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let res = call(client, "userPrefs.set", params).await;
             this.update(cx, |this, cx| {
+                let answered = matches!(&res, Ok(v) if UserPrefsSnapshot::decode_envelope(v).0);
                 let effect = match res {
                     Ok(v) => {
                         let (synced, snapshot) = UserPrefsSnapshot::decode_envelope(&v);
@@ -2061,6 +2064,13 @@ impl Threadbear {
                 }
                 if let Some(next) = effect.send {
                     this.send_user_prefs_save(next, cx);
+                }
+                // Unsynced view changes still owed: one queued behind
+                // another save can be dropped. Only after a synced answer:
+                // a failure isn't tried again at once (the next snapshot
+                // does that).
+                if answered {
+                    this.send_unsynced_task_views(cx);
                 }
             })
             .ok();

@@ -3,7 +3,7 @@
 // "Messages"), worked out from the sentence as note_view does here. Every
 // case in shared/cases/note-cards.json reads the same through note_view,
 // put in the card's shape: kinds the apps don't draw (worktree, patch,
-// review, model, session, network) go as "other", a warning is
+// review, session, network) go as "other", a warning is
 // `warning: true`, and the folder stays the desktop's own.
 
 use serde_json::{json, Map, Value};
@@ -20,11 +20,11 @@ fn kind(k: NoteKind) -> &'static str {
         NoteKind::Folder => "folder",
         NoteKind::Outside | NoteKind::Lifted => "outside",
         NoteKind::Saved => "saved",
+        NoteKind::Model => "model",
         NoteKind::Later
         | NoteKind::Worktree
         | NoteKind::Patch
         | NoteKind::Review
-        | NoteKind::Model
         | NoteKind::Session
         | NoteKind::Compact
         | NoteKind::Resume
@@ -38,7 +38,7 @@ fn kind(k: NoteKind) -> &'static str {
     }
 }
 
-fn card(v: &NoteView) -> Value {
+fn card(v: &NoteView, input: &str) -> Value {
     let mut out = Map::new();
     out.insert("kind".into(), json!(kind(v.kind)));
     if v.tone == NoteTone::Warning {
@@ -55,6 +55,10 @@ fn card(v: &NoteView) -> Value {
             .map(|f| json!({ "label": f.label, "value": f.value }))
             .collect();
         out.insert("facts".into(), Value::Array(facts));
+    }
+    // The box's words, sent only when they aren't the whole note.
+    if v.full != input.trim() {
+        out.insert("full".into(), json!(v.full));
     }
     Value::Object(out)
 }
@@ -74,6 +78,18 @@ fn notes_read_as_the_shared_note_cards() {
             continue;
         }
         let input = case["input"].as_str().unwrap();
-        assert_eq!(card(&note_view(input)), case["expect"], "{name}: {input}");
+        assert_eq!(
+            card(&note_view(input), input),
+            case["expect"],
+            "{name}: {input}"
+        );
     }
+}
+
+#[test]
+fn the_switch_facts_leave_only_the_handoff_to_explain() {
+    let change = "Login changed by an agent on Mon 21 Dec, 8:15 am: Claude 1 → Claude 2.";
+    let handoff = "Opus takes over from your next message.";
+    assert!(note_view(change).full.is_empty());
+    assert_eq!(note_view(&format!("{change}\n{handoff}")).full, handoff);
 }

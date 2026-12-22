@@ -11,6 +11,13 @@ When('the runner starts building main at {string} for {string}', async function 
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'building', commit, subject } });
 });
 
+// Main's build waiting for its check hosts (protocol hostWait), today from
+// 9:12 am to 3:12 pm where the app runs.
+When('the runner is waiting for cloud and tinker-desk to check main at {string}', async function (this: ThreadbearWorld, commit: string) {
+  const today = (h: number, m: number) => { const d = new Date(); d.setHours(h, m, 0, 0); return d.toISOString(); };
+  await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', commit, hostWait: { since: today(9, 12), until: today(15, 12), hosts: ['cloud', 'tinker-desk'] } } });
+});
+
 When('Mike has a release of 10 Nov with 3 new changes', async function (this: ThreadbearWorld) {
   const release = {
     tag: 'release/2026-11-10',

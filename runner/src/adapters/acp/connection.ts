@@ -69,35 +69,51 @@ const RATE_LIMIT = /requests? per (?:minute|hour)|tokens? per (?:minute|hour)|\b
 // An agent's words for a login that has run out of what it pays with: a
 // balance, credits, a spending cap or a usage limit (Grok 1.0.92's own
 // strings for these, and its 402; Gemini/Google quota exhaustion for
-// individual quota or subscription tier). Not a rate limit, which passes
-// by itself in seconds and the agent retries.
-const OUT_OF_USAGE = /usage balance exhausted|out of credits|run out of credits|spending[- ]limit|usage limit reached|quota limit reached|reached your (?:current )?(?:quota|usage limit)|credit limit|insufficient (?:credits|balance)|payment required|free usage limit|individual quota reached|upgrade your subscription/i;
+// individual quota or subscription tier; Antigravity's "Third-party quota
+// reached" for its separate Claude and GPT quota). Not a rate limit, which
+// passes by itself in seconds and the agent retries.
+const OUT_OF_USAGE = /usage balance exhausted|third-party (?:quota|usage limit) reached|out of credits|run out of credits|spending[- ]limit|usage limit reached|quota limit reached|reached your (?:current )?(?:quota|usage limit)|credit limit|insufficient (?:credits|balance)|payment required|free usage limit|individual quota reached|upgrade your subscription/i;
 
 // Maximum character length of a zero-tool assistant reply that can be treated
 // as a harness-synthesized usage-limit refusal (Antigravity sends
 // "Usage Limit Reached\n\nYou have reached your current quota for this period.
 // Your limit will reset in 2 days, 17 hours." as plain assistant.text with
 // stopReason 'end_turn', 30 Nov 2026). Longer outputs are normal prose.
-export const USAGE_LIMIT_REPLY_MAX = 400;
+const USAGE_LIMIT_REPLY_MAX = 400;
+// How much reply to keep while looking for one: the same banner said a few
+// times over (Antigravity's twice on 21 Dec, about 135 characters each)
+// still counts once.
+export const USAGE_LIMIT_TEXT_MAX = 4 * USAGE_LIMIT_REPLY_MAX;
 
 // Constrained refusal sentences allowed in a harness-synthesized usage-limit
 // reply: rejects trailing explanatory prose ("This is placeholder copy...")
 // while matching real Antigravity / ACP quota banners.
 const USAGE_LIMIT_HEADING = /^(?:usage|quota) limit reached[.!?:—-]?$/i;
+// Antigravity 1.6's own line for its Claude and GPT quota (separate from
+// Gemini's), sent as plain assistant.text, 21 Dec 2026:
+// "⚠ Third-party quota reached. Please switch to Gemini models or upgrade
+// your subscription to increase your limits. Resets in 77h19m34s."
 const USAGE_LIMIT_CORE =
   /^(?:you(?:'ve| have) reached your (?:current )?(?:quota|usage limit)(?: for this (?:period|billing period|window|plan))?|your (?:current )?(?:quota|usage limit) has been reached|individual quota reached)[.!]?$/i;
+const THIRD_PARTY_LIMIT = /\bthird-party (?:quota|usage limit) reached\b/i;
+const THIRD_PARTY_CORE = /^(?:5-hour |weekly )?third-party (?:quota|usage limit) reached[.!]?$/i;
+const THIRD_PARTY_FOLLOWUP = /^please switch to [^\n.!?]{1,40} models?(?: or upgrade your (?:subscription|plan)(?:\s+to\s+[^\n.!?]{1,60})?)?[.!]?$/i;
 const USAGE_LIMIT_RESET =
   /^(?:(?:your )?(?:limit|quota) will reset|resets?)\s+(?:in|at|on)\s+[^\n.!?]{1,60}[.!]?$/i;
 const USAGE_LIMIT_FOLLOWUP =
   /^(?:please upgrade your (?:subscription|plan)(?:\s+to\s+[^\n.!?]{1,60})?|please try again (?:later|after [^\n.!?]{1,40}|once [^\n.!?]{1,40}))[.!]?$/i;
+// The warning sign Antigravity's own error lines start with ("⚠ Third-party
+// quota reached. ...").
+const WARNING_MARK = /^\u26a0\ufe0f?\s*/u;
 
 // If the entire assistant reply of a zero-tool ACP turn is a short
 // harness-synthesized usage-limit refusal, returns a single-line summary of it
-// for failureFor/outOfUsage; otherwise undefined.
-export function usageLimitReply(text: string | undefined): string | undefined {
+// for failureFor/outOfUsage; otherwise undefined. `thirdParty`: Antigravity's
+// own words for its Claude and GPT quota count too (Antigravity's turns only).
+export function usageLimitReply(text: string | undefined, o: { thirdParty?: boolean } = {}): string | undefined {
   if (!text) return undefined;
   const trimmed = text.trim();
-  if (!trimmed || trimmed.length > USAGE_LIMIT_REPLY_MAX) return undefined;
+  if (!trimmed || trimmed.length > USAGE_LIMIT_TEXT_MAX) return undefined;
   // Strip optional markdown heading/bold decoration on the first line only
   // (never quotes or code fences, so quoted examples don't match).
   const nl = trimmed.indexOf('\n');
@@ -108,11 +124,16 @@ export function usageLimitReply(text: string | undefined): string | undefined {
     .replace(/^__(.+)__$/, '$1')
     .trim();
   const normalized = nl >= 0 ? `${first}\n${trimmed.slice(nl + 1).trim()}` : first;
-  if (RATE_LIMIT.test(normalized) && !/individual quota reached|upgrade your subscription/i.test(normalized)) return undefined;
+  if (RATE_LIMIT.test(normalized) && !/individual quota reached|upgrade your subscription|third-party (?:quota|usage limit) reached/i.test(normalized)) return undefined;
 
   // Split into non-empty lines, and split a single line with "Usage Limit Reached: ..."
   // into heading + body sentences so every sentence is validated individually.
-  const rawLines = normalized.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  // The same banner said again (Antigravity sent it twice, seconds apart,
+  // only the countdown changed) counts once, as its latest.
+  const lines = normalized.split(/\n+/).map((l) => l.trim().replace(WARNING_MARK, '')).filter(Boolean);
+  const shape = (l: string) => l.replace(/\d+/g, '#');
+  const rawLines = lines.filter((l, i) => !lines.slice(i + 1).some((later) => shape(later) === shape(l)));
+  if (!rawLines.length || rawLines.join('\n').length > USAGE_LIMIT_REPLY_MAX) return undefined;
   let hasHeading = false;
   let bodyLines = rawLines;
   const inlineHeading = /^(?:usage|quota) limit reached\s*[:.\-—]\s*(.+)$/i.exec(rawLines[0]!);
@@ -134,11 +155,11 @@ export function usageLimitReply(text: string | undefined): string | undefined {
   let hasCore = false;
   let hasReset = false;
   for (const s of sentences) {
-    if (USAGE_LIMIT_CORE.test(s)) {
+    if (USAGE_LIMIT_CORE.test(s) || (o.thirdParty && THIRD_PARTY_CORE.test(s))) {
       hasCore = true;
     } else if (USAGE_LIMIT_RESET.test(s)) {
       hasReset = true;
-    } else if (USAGE_LIMIT_FOLLOWUP.test(s)) {
+    } else if (USAGE_LIMIT_FOLLOWUP.test(s) || (o.thirdParty && THIRD_PARTY_FOLLOWUP.test(s))) {
       // Valid follow-up alongside a core or heading+reset refusal.
     } else {
       // Any unrecognised trailing/explanatory sentence rejects the whole reply.
@@ -152,6 +173,20 @@ export function usageLimitReply(text: string | undefined): string | undefined {
     return `${rawLines[0]}: ${rawLines.slice(1).join(' ').replace(/\s+/g, ' ')}`;
   }
   return rawLines.join(' ').replace(/\s+/g, ' ');
+}
+
+// A usage-limit banner the agent's harness put after tool work in the same
+// turn (Antigravity's model call after a tool ran into its Claude and GPT
+// quota, 21 Dec 2026): stricter than usageLimitReply, which a zero-tool
+// reply needs, as text after tools is more often the model's own. It has to
+// open with Antigravity's own warning line about that quota ("⚠
+// Third-party quota reached. ..."), the only one seen after tool work, and
+// any other warning line has to be that too.
+export function harnessLimitBanner(text: string | undefined): string | undefined {
+  const lines = text?.split('\n').map((l) => l.trim()).filter(Boolean) ?? [];
+  const banner = (l: string) => WARNING_MARK.test(l) && THIRD_PARTY_LIMIT.test(l);
+  if (!lines.length || !banner(lines[0]!) || !lines.every((l) => !WARNING_MARK.test(l) || banner(l))) return undefined;
+  return usageLimitReply(text, { thirdParty: true });
 }
 
 // Fatal errors that abort the backend agent executor or harness process
@@ -226,7 +261,7 @@ export function laterFailure(was: { message: string; httpStatus?: number } | und
 export function outOfUsage(o: { message?: string; httpStatus?: number }): boolean {
   if (o.httpStatus === 402) return true;
   if (!o.message) return false;
-  if (RATE_LIMIT.test(o.message) && !/individual quota reached|upgrade your subscription/i.test(o.message)) return false;
+  if (RATE_LIMIT.test(o.message) && !/individual quota reached|upgrade your subscription|third-party (?:quota|usage limit) reached/i.test(o.message)) return false;
   return OUT_OF_USAGE.test(o.message);
 }
 

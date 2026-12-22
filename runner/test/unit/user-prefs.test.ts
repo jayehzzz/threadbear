@@ -1,7 +1,8 @@
 // Cross-device user preferences (API 118): recentSlash, lastPicker, accent,
 // dictationWords, and from API 158 taskViews — synced via Convex with per-field monotonic `revs` and
 // per-field atomic `onlyIfUnset` seeding so concurrent edits on different
-// fields never clobber each other.
+// fields never clobber each other. And (API 159) the website asking a
+// runner to read a saved view's sentence, a `parseView` command.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -9,7 +10,9 @@ import path from 'node:path';
 import { call, load, memoryBackend, outcome } from '../helpers/convex-memory.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { BACKEND_API_VERSION, ConvexSync, POOL_FOLDER_KEPT_API_VERSION, TASK_VIEWS_API_VERSION, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
+import type { TaskBadgeCount } from '../../src/task-badge.ts';
+import { BACKEND_API_VERSION, ConvexSync, PARSE_VIEW_API_VERSION, PARSE_VIEW_STALE_MS, POOL_FOLDER_KEPT_API_VERSION, TASK_BADGES_API_VERSION, TASK_VIEWS_API_VERSION, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
+import { RpcError, ErrorCode } from '../../src/protocol.ts';
 import type { Notification } from '../../src/runner.ts';
 
 const OWNER = 'owner-key';
@@ -352,7 +355,7 @@ test('taskViews over a limit is refused whole, by the backend and the runner', a
   assert.equal((await call(s.ctx, phoneFn.setUserPrefs, { token: s.token, patch: { taskViews: full } })).taskViews.length, 50);
 });
 
-function viewsSync(apiVersion: number, home: string) {
+function viewsSync(apiVersion: number, home: string, tasks?: { workspace: () => boolean; badges: (views: readonly unknown[] | undefined) => TaskBadgeCount[] | undefined }) {
   const h = makeHarness();
   const posted: { fn: string; args: Record<string, unknown> }[] = [];
   const published: Notification[] = [];
@@ -372,6 +375,7 @@ function viewsSync(apiVersion: number, home: string) {
     clock: h.clock,
     log: nullLogger,
     publish: (n) => published.push(n),
+    ...(tasks ? { taskWorkspace: tasks.workspace, taskBadges: tasks.badges } : {}),
     post: async (_kind, fn, args) => {
       posted.push({ fn, args });
       if (fn === 'sync:heartbeat') return { apiVersion };
@@ -389,8 +393,61 @@ function viewsSync(apiVersion: number, home: string) {
       close: () => {},
     },
   });
-  return { sync, posted, published, push: (v: unknown) => pushPrefs?.(v) };
+  return { h, sync, posted, published, push: (v: unknown) => pushPrefs?.(v) };
 }
+
+// docs/protocol/task-workspace.md, "The Tasks badge": the saved views' badges on the heartbeat (API 164).
+test('the heartbeat carries the badges of the synced views, from a backend of 164 with Tasks on, and a new list brings it forward', async () => {
+  const home = tmpDir('task-badges');
+  const heard: (readonly unknown[] | undefined)[] = [];
+  let workspace = true;
+  const badges = (views: readonly unknown[] | undefined) => {
+    heard.push(views);
+    return views ? views.flatMap((v) => ((v as { badge?: string }).badge === 'blue' ? [{ color: 'blue' as const, count: 4, view: (v as { name: string }).name }] : [])) : undefined;
+  };
+  const beats = (r: ReturnType<typeof viewsSync>) => r.posted.filter((c) => c.fn === 'sync:heartbeat').map((c) => (c.args.runner as { taskBadges?: unknown }).taskBadges);
+  const r = viewsSync(TASK_BADGES_API_VERSION, home, { workspace: () => workspace, badges });
+  r.sync.start();
+  await tick();
+  // Before the views are heard: asked with none, and left off.
+  assert.equal(beats(r).at(-1), undefined);
+  assert.equal(heard.at(-1), undefined);
+  const views = [{ id: 'v_needs1', name: 'Needs you', badge: 'blue', filter: { all: [] } }];
+  r.push({ taskViews: views, revs: { taskViews: 1 } });
+  await tick();
+  // A new list brings the heartbeat forward, two seconds on, not a minute.
+  const before = beats(r).length;
+  await r.h.clock.advance(2_000);
+  await tick();
+  assert.equal(beats(r).length, before + 1);
+  assert.deepEqual(beats(r).at(-1), [{ color: 'blue', count: 4, view: 'Needs you' }]);
+  assert.deepEqual(heard.at(-1), views);
+  // Views with no badge: [] goes, so the apps show no pill.
+  r.push({ taskViews: [{ ...views[0], badge: undefined }], revs: { taskViews: 2 } });
+  await tick();
+  await r.h.clock.advance(2_000);
+  await tick();
+  assert.deepEqual(beats(r).at(-1), []);
+  // Tasks off: none.
+  workspace = false;
+  await r.h.clock.advance(60_000);
+  await tick();
+  assert.equal(beats(r).at(-1), undefined);
+  await r.sync.stop();
+  // An older backend refuses the field: never sent, never counted.
+  heard.length = 0;
+  workspace = true;
+  const older = viewsSync(TASK_BADGES_API_VERSION - 1, home, { workspace: () => true, badges });
+  older.sync.start();
+  await tick();
+  older.push({ taskViews: views, revs: { taskViews: 1 } });
+  await older.h.clock.advance(60_000);
+  await tick();
+  assert.ok(beats(older).length > 1);
+  assert.ok(beats(older).every((b) => b === undefined));
+  assert.equal(heard.length, 0);
+  await older.sync.stop();
+});
 
 test('ConvexSync leaves a views list from before the starters to the Mac app', async () => {
   const home = tmpDir('task-views-no-starters');
@@ -459,4 +516,164 @@ test('ConvexSync seeds the Mac\'s saved views once, says it carries them, and ne
   const last = ancient.published.filter((n) => n.method === 'userPrefs.updated').at(-1) as { params: unknown } | undefined;
   assert.deepEqual(last?.params, { prefs: null, synced: false, fields: [], pending: false });
   await ancient.sync.stop();
+});
+
+// The website's saved views in words (API 159; docs/protocol/task-workspace.md,
+// "Saved views on the website"): phone:parseView queues a `parseView` command for the
+// runner whose heartbeat says it reads them, and phone:command hands back
+// the runner's tasks.parseView reply as `result`.
+test('phone:parseView checks what it queues, only for a runner that reads views, and the reply comes back as result', async () => {
+  const s = await backendSetup();
+  const runner = { runnerId: MINI, name: 'mac-mini', version: 'v', draining: false, threadCount: 1, startedAt: new Date().toISOString() };
+  const listed = async () => ((await call(s.ctx, phoneFn.runners, { token: s.token })) as { runnerId: string; parseView?: boolean }[]).find((r) => r.runnerId === MINI);
+  const view = { name: 'Due soon', filter: { all: [{ field: 'due', op: 'is', values: ['today'] }] } };
+
+  // A runner from before says nothing, and is refused rather than left to never answer.
+  await call(s.ctx, syncFn.heartbeat, { key: MINI_KEY, runner: { ...runner, taskWorkspace: true } });
+  assert.equal((await listed())?.parseView, undefined);
+  assert.equal(await outcome(call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: MINI, text: 'urgent' })), 'badArgs');
+  // Without Tasks on the flag is dropped.
+  await call(s.ctx, syncFn.heartbeat, { key: MINI_KEY, runner: { ...runner, parseView: true } });
+  assert.equal((await listed())?.parseView, undefined);
+  assert.equal(await outcome(call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: MINI, text: 'urgent' })), 'badArgs');
+  await call(s.ctx, syncFn.heartbeat, { key: MINI_KEY, runner: { ...runner, taskWorkspace: true, parseView: true } });
+  assert.equal((await listed())?.parseView, true);
+
+  for (const [what, args] of [
+    ['empty text', { text: '' }],
+    ['blank text', { text: '   ' }],
+    ['text over 500 characters', { text: 'x'.repeat(501) }],
+    ['a current that is a list', { text: 'also urgent', current: [view] }],
+    ['a current that is text', { text: 'also urgent', current: 'Due soon' }],
+    ['a current over 16 KB', { text: 'also urgent', current: { ...view, prompt: 'x'.repeat(16 * 1024) } }],
+  ] as const) assert.equal(await outcome(call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: MINI, ...args })), 'badArgs', what);
+  assert.equal(await outcome(call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: 'nobody', text: 'urgent' })), 'notFound');
+  await assert.rejects(call(s.ctx, phoneFn.parseView, { token: 'nope', runnerId: MINI, text: 'urgent' }));
+  assert.equal(s.rows('commands').length, 0, 'nothing refused was queued');
+
+  // Queued for no thread, taken by its runner, answered with the reply as it is.
+  const commandId = await call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: MINI, text: 'also anything urgent', current: view });
+  const pending = (await call(s.ctx, syncFn.pendingCommands, { key: MINI_KEY, runnerId: MINI })) as { kind: string; threadId?: string; args: unknown }[];
+  assert.deepEqual(pending.map((c) => [c.kind, c.threadId, c.args]), [['parseView', undefined, { text: 'also anything urgent', current: view }]]);
+  assert.equal((await call(s.ctx, phoneFn.command, { token: s.token, commandId })).state, 'pending');
+  await call(s.ctx, syncFn.takeCommand, { key: MINI_KEY, commandId, attempt: 'attempt-0001' });
+  const reply = { view: { ...view, filter: { all: [{ any: [view.filter.all[0], { field: 'priority', op: 'is', values: ['urgent'] }] }] } }, unused: [], changed: true };
+  await call(s.ctx, syncFn.finishCommand, { key: MINI_KEY, commandId, ok: true, result: JSON.stringify(reply) });
+  assert.deepEqual(await call(s.ctx, phoneFn.command, { token: s.token, commandId }), { state: 'done', result: reply });
+  // Its words have done their job.
+  assert.deepEqual(s.rows('commands').find((c) => c._id === commandId)?.args, {});
+
+  // One the runner refuses ends failed with its note and no result.
+  const bad = await call(s.ctx, phoneFn.parseView, { token: s.token, runnerId: MINI, text: 'also urgent', current: { name: 'A', filter: { all: [{ field: 'due', op: 'is', values: ['someday'] }] } } });
+  await call(s.ctx, syncFn.takeCommand, { key: MINI_KEY, commandId: bad, attempt: 'attempt-0002' });
+  await call(s.ctx, syncFn.finishCommand, { key: MINI_KEY, commandId: bad, ok: false, note: 'current.filter.all[0] is not a clause or group a view can hold.' });
+  assert.deepEqual(await call(s.ctx, phoneFn.command, { token: s.token, commandId: bad }), { state: 'failed', note: 'current.filter.all[0] is not a clause or group a view can hold.' });
+});
+
+function parseViewSync(apiVersion: number, opts: { workspace?: boolean; parseView?: (p: Record<string, unknown>) => Promise<unknown> } = {}) {
+  const h = makeHarness();
+  const posted: { fn: string; args: Record<string, unknown> }[] = [];
+  let pushCommands: ((value: unknown) => void) | undefined;
+  const taken = new Set<string>();
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://test.convex.cloud', runnerId: 'mac1', name: 'Mac' },
+    key: OWNER,
+    version: '0.1.0',
+    startedAt: '2026-12-21T00:00:00Z',
+    runner: {
+      onNotification: (fn) => h.runner.onNotification(fn),
+      list: (inc) => h.runner.list(inc),
+      get: (id) => h.runner.get(id),
+      events: (id, o) => h.runner.events(id, o),
+    },
+    commands: { schedule: () => undefined, ...(opts.parseView ? { parseView: opts.parseView } : {}) } as never,
+    taskWorkspace: () => opts.workspace !== false,
+    clock: h.clock,
+    log: nullLogger,
+    post: async (_kind, fn, args) => {
+      posted.push({ fn, args });
+      if (fn === 'sync:heartbeat') return { apiVersion };
+      if (fn === 'sync:takeCommand') return !taken.has(String(args.commandId)) && Boolean(taken.add(String(args.commandId)));
+      return null;
+    },
+    subscriber: {
+      subscribe: (fn, _args, onUpdate) => {
+        if (fn === 'sync:pendingCommands') pushCommands = onUpdate;
+        return () => {};
+      },
+      close: () => {},
+    },
+  });
+  const finished = (id: string) => posted.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === id)?.args;
+  return { h, sync, posted, push: (v: unknown) => pushCommands?.(v), finished };
+}
+
+test("the runner says it reads views only to a backend that takes it, with Tasks on, and not on a box's", async () => {
+  const flag = async (apiVersion: number, opts: Parameters<typeof parseViewSync>[1]) => {
+    const r = parseViewSync(apiVersion, opts);
+    r.sync.start();
+    await tick();
+    await r.h.clock.advance(60_000);
+    await tick();
+    const beat = r.posted.filter((c) => c.fn === 'sync:heartbeat').at(-1)?.args.runner as { parseView?: boolean; taskWorkspace?: boolean };
+    await r.sync.stop();
+    return beat;
+  };
+  const read = async () => ({ unused: [] });
+  assert.deepEqual(await flag(PARSE_VIEW_API_VERSION, { parseView: read }).then((b) => [b.taskWorkspace, b.parseView]), [true, true]);
+  assert.equal((await flag(PARSE_VIEW_API_VERSION - 1, { parseView: read })).parseView, undefined, 'an older backend refuses the field');
+  assert.equal((await flag(PARSE_VIEW_API_VERSION, { parseView: read, workspace: false })).parseView, undefined);
+  assert.equal((await flag(PARSE_VIEW_API_VERSION, {})).parseView, undefined, 'no way to read them (a box)');
+});
+
+test("a parseView command is tasks.parseView's answer as it is; a bad one, a stale one or Tasks off fails with a plain note", async () => {
+  const seen: Record<string, unknown>[] = [];
+  // As main.ts wires it: answerParseView's checks, here refusing what it would.
+  const parse = async (p: Record<string, unknown>) => {
+    seen.push(p);
+    if (p.current && (p.current as { name?: unknown }).name === undefined) throw new RpcError(ErrorCode.badParams, 'current.name must be 1 to 40 characters.');
+    return { view: { name: 'Urgent', filter: { all: [{ field: 'priority', op: 'is', values: ['urgent'] }] } }, unused: ['someday'], ...(p.current ? { changed: true } : {}) };
+  };
+  const r = parseViewSync(BACKEND_API_VERSION, { parseView: parse });
+  r.sync.start();
+  await tick();
+  const now = r.h.clock.now();
+  const current = { name: 'Due soon', filter: { all: [] } };
+  r.push([
+    { commandId: 'pv1', kind: 'parseView', args: { text: 'also urgent', current }, createdAt: now },
+    { commandId: 'pv2', kind: 'parseView', args: { text: 'also urgent', current: { filter: { all: [] } } }, createdAt: now },
+    { commandId: 'pv3', kind: 'parseView', args: { text: 'urgent' }, createdAt: now - PARSE_VIEW_STALE_MS - 1 },
+  ]);
+  await tick(20);
+  assert.equal(r.finished('pv1')?.ok, true);
+  assert.deepEqual(JSON.parse(r.finished('pv1')?.result as string), { view: { name: 'Urgent', filter: { all: [{ field: 'priority', op: 'is', values: ['urgent'] }] } }, unused: ['someday'], changed: true });
+  assert.deepEqual(r.finished('pv2'), { key: OWNER, commandId: 'pv2', ok: false, note: 'current.name must be 1 to 40 characters.' });
+  assert.equal(r.finished('pv3')?.ok, false);
+  assert.match(String(r.finished('pv3')?.note), /a while ago/);
+  assert.deepEqual(seen, [{ text: 'also urgent', current }, { text: 'also urgent', current: { filter: { all: [] } } }], 'the stale one never reached the model');
+  // One waiting on the model holds up no new thread or schedule from the phone.
+  let answer: () => void = () => {};
+  const slow = parseViewSync(BACKEND_API_VERSION, { parseView: () => new Promise((done) => (answer = () => done({ unused: [] }))) });
+  slow.sync.start();
+  await tick();
+  slow.push([
+    { commandId: 'pv5', kind: 'parseView', args: { text: 'urgent' }, createdAt: slow.h.clock.now() },
+    { commandId: 'sc1', kind: 'schedule', args: { scheduleId: 's1', action: 'pause' }, createdAt: slow.h.clock.now() + 1 },
+  ]);
+  await tick(20);
+  assert.equal(slow.finished('sc1')?.ok, true);
+  assert.equal(slow.finished('pv5'), undefined);
+  answer();
+  await tick(20);
+  assert.equal(slow.finished('pv5')?.ok, true);
+  await slow.sync.stop();
+  await r.sync.stop();
+  const off = parseViewSync(BACKEND_API_VERSION, { parseView: parse, workspace: false });
+  off.sync.start();
+  await tick();
+  off.push([{ commandId: 'pv4', kind: 'parseView', args: { text: 'urgent' }, createdAt: off.h.clock.now() }]);
+  await tick(20);
+  assert.equal(off.finished('pv4')?.ok, false);
+  assert.match(String(off.finished('pv4')?.note), /Tasks isn't on/);
+  await off.sync.stop();
 });

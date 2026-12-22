@@ -15,12 +15,12 @@
 // Not built yet (docs/virtual-runners.md, "What's built"): starting or
 // waking one from the phone.
 import { ConvexError, v, type Infer } from 'convex/values';
-import { action, internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx, type MutationCtx, type QueryCtx } from './_generated/server';
+import { action, internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { box as boxMachine, boxTokenGrant as grantMachine, cloudToken as tokenMachine, command as commandMachine, machines, queued } from './machines';
 import { BOOT_MS } from './boxStates';
-import { checkRunnerId, forbidden, MACHINE_ID, runnerAuth, sha256, withoutCredentials } from './lib';
+import { actionAuth, checkRunnerId, forbidden, MACHINE_ID, runnerAuth, sha256, withoutCredentials } from './lib';
 import { commandArgs } from './relay';
 import { isPinnedImage, PROVIDERS } from './boxProviders/types';
 import { followMainImage } from './boxImage';
@@ -98,23 +98,6 @@ async function unseal(key: CryptoKey, sealed: string, purpose: string): Promise<
 
 const tokenPurpose = (login: string) => `cloudToken:${login}`;
 const threadKeyPurpose = (threadId: string) => `threadKey:${threadId}`;
-
-// An action's own gate: actions have no database, so runnerAuth runs in a
-// query, under the action's own name (runnerAccess.ts ACCESS).
-// A box's call through an action is read-only (`housekeeping`): a query
-// can't mark its attempt as holding work, and reading makes none.
-async function actionAuth(ctx: ActionCtx, key: string, fn: string, opts: { housekeeping?: boolean } = {}): Promise<void> {
-  await ctx.runQuery(internal.boxes.authorize, { key, fn, ...(opts.housekeeping ? { housekeeping: true } : {}) });
-}
-
-export const authorize = internalQuery({
-  args: { key: v.string(), fn: v.string(), housekeeping: v.optional(v.boolean()) },
-  returns: v.null(),
-  handler: async (ctx, { key, fn, housekeeping }) => {
-    await runnerAuth(ctx, key, fn, { housekeeping: housekeeping === true });
-    return null;
-  },
-});
 
 // ------------------------------------------------------------ cloud tokens (decision 10)
 

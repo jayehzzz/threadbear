@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { call, claimAndFinish, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
-import { MovePreviews, Moves, moveBinding, moveInfoFrom, planBinding, type MoveRow, type MovesBackend, type MovesHost, type MovePlan, type ThreadMoving } from '../../src/moves.ts';
+import { MovePreviews, Moves, moveBinding, movingFreezes, moveInfoFrom, planBinding, type MoveRow, type MovesBackend, type MovesHost, type MovePlan, type ThreadMoving } from '../../src/moves.ts';
 import type { PackEntry } from '../../src/move-pack.ts';
 import { SecretStore } from '../../src/secrets.ts';
 
@@ -383,6 +383,240 @@ test("a move the new runner can't take fails, and the thread stays where it was"
   assert.equal(s.putAway, 0);
   assert.equal(w.b.rows('threads').find((r) => r.threadId === 'T3')!.runnerId, MINI);
   await until(() => t.discarded === 1, 'the laptop cleans up');
+});
+
+// Review, 20 Dec 2026: S's moveFrozen went through with its reply lost, and
+// its report failed too: the move goes on, and the report isn't asked again
+// to fail it later.
+test("a lost failure report doesn't fail a move that went on", async () => {
+  const w = await world();
+  await call(w.b.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ threadId: 'T23', runnerId: MINI, ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+  const s = source('T23');
+  const t = target({ cwd: '/x', accountId: 'a', leftBehind: [] });
+  let release: (() => void) | undefined;
+  const place = t.host.place!;
+  t.host.place = async (row, entries) => {
+    await new Promise<void>((r) => (release = r));
+    return place(row, entries);
+  };
+  const timers: { fn: () => void; ms: number; live: boolean }[] = [];
+  const setTimer = (fn: () => void, ms: number) => {
+    const x = { fn, ms, live: true };
+    timers.push(x);
+    return { cancel: () => void (x.live = false) };
+  };
+  const common = { runnerName: (id: string) => names[id] ?? id };
+  const sb = w.backendFor(MINI_KEY, MINI);
+  let frozen = 0;
+  let failed = 0;
+  const lossy: MovesBackend = {
+    ...sb,
+    async call(fn, args) {
+      if (fn === 'moveFrozen' && ++frozen === 1) {
+        await sb.call(fn, args);
+        throw new Error('fetch failed: the request timed out');
+      }
+      if (fn === 'moveFailed' && ++failed === 1) throw new Error('fetch failed: the request timed out');
+      return sb.call(fn, args);
+    },
+  };
+  new Moves({ self: () => MINI, backend: () => lossy, host: { ...common, ...s.host } as MovesHost, log, setTimer }).start();
+  new Moves({ self: () => LAPTOP, backend: () => w.backendFor(OWNER, LAPTOP), host: { ...common, ...t.host } as MovesHost, log, setTimer }).start();
+  await startBound(w, 'T23', s, t);
+  await until(() => Boolean(release), 'T placing the thread');
+  assert.equal(moveRow(w).state, 'unpacking');
+  for (const x of timers.splice(0)) if (x.live) x.fn();
+  release!();
+  await until(() => moveRow(w).state === 'done', 'done, not failed by the old report');
+  assert.equal(failed, 1, 'the old report not asked again');
+});
+
+// A fake backend for one move of S's, its watch driven by hand.
+function handBackend(over: Partial<MovesBackend> & { call: MovesBackend['call'] }) {
+  let onMoves: ((rows: MoveRow[]) => void) | undefined;
+  const backend: MovesBackend = { watch: (fn) => ((onMoves = fn), () => {}), upload: async () => '', download: async () => Buffer.alloc(0), ...over };
+  return { backend, deliver: (rows: MoveRow[]) => onMoves!(rows) };
+}
+const READY: MoveRow = { moveId: 'm1', threadId: 'T1', from: MINI, to: LAPTOP, state: 'ready', createdAt: 1, updatedAt: 1 };
+function handTimers() {
+  const timers: { fn: () => void; ms: number; live: boolean }[] = [];
+  const setTimer = (fn: () => void, ms: number) => {
+    const x = { fn, ms, live: true };
+    timers.push(x);
+    return { cancel: () => void (x.live = false) };
+  };
+  return { timers, setTimer, fire: () => { for (const x of timers.splice(0)) if (x.live) x.fn(); } };
+}
+
+// Review, 20 Dec 2026: the ended row can come over the watch before the
+// report's answer, or never: S shows the failure either way.
+test("S shows its own failure once it's reported, whether the ended row comes first or not at all", async () => {
+  for (const [rowFirst, lookup] of [[true, true], [false, true], [true, false]]) {
+    const seen: (ThreadMoving | undefined)[] = [];
+    const { setTimer } = handTimers();
+    let reports = 0;
+    let done = false;
+    const failedRow: MoveRow = { ...READY, state: 'failed', note: 'boom', updatedAt: Date.now() };
+    const hand = handBackend({
+      async call(fn) {
+        if (fn === 'moveFrozen') throw new Error('boom');
+        reports++;
+        if (rowFirst) hand.deliver([failedRow]);
+        await new Promise((r) => setImmediate(r));
+        // Answered: what S does with the answer is a turn or two later.
+        setImmediate(() => setImmediate(() => void (done = true)));
+        return null;
+      },
+      // A backend from before API 127 has no moves:move.
+      ...(lookup ? { move: async () => ({ move: failedRow }) } : {}),
+    });
+    const m = new Moves({ self: () => MINI, backend: () => hand.backend, host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void seen.push(mv), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost, log, setTimer });
+    m.start();
+    hand.deliver([READY]);
+    await until(() => reports === 1 && done, 'reported, and answered');
+    assert.deepEqual([seen.at(-1)?.state, seen.at(-1)?.note], ['failed', 'boom'], `${rowFirst ? 'the row came first' : 'looked up once'}${lookup ? '' : ', with no lookup'}`);
+    m.close();
+  }
+});
+
+// Oracle, 20 Dec 2026 (moves.oracle.ts, law 4): Mike cancelled while S was
+// freezing the thread, so the backend refused moveFrozen and S failed the
+// move; moveFailed answers null for a cancelled move, and S showed `failed`.
+// It shows the move's own end: cancelled.
+test('a move cancelled during one of S\'s calls shows as cancelled, never failed', async () => {
+  const seen: (ThreadMoving | undefined)[] = [];
+  const cancelled: MoveRow = { ...READY, state: 'cancelled', note: 'Cancelled.', updatedAt: Date.now() };
+  const hand = handBackend({
+    async call(fn) {
+      if (fn === 'moveFrozen') throw Object.assign(new Error("The move is cancelled, so it can't start packing."), { data: { kind: 'conflict' } });
+      return null;
+    },
+    move: async () => ({ move: cancelled }),
+  });
+  const m = new Moves({ self: () => MINI, backend: () => hand.backend, host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void seen.push(mv), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost, log, setTimer: handTimers().setTimer });
+  m.start();
+  hand.deliver([READY]);
+  await until(() => seen.at(-1)?.state === 'cancelled', 'S shows it was cancelled');
+  assert.ok(!seen.some((x) => x?.state === 'failed'), `never failed: ${seen.map((x) => x?.state).join(', ')}`);
+  m.close();
+});
+
+// Review, 21 Dec 2026: a move S failed whose ended row never came (no
+// lookup before API 127, and the watch lists only 50 moves for a day) stayed
+// "going" here, so a later move's cancel thought the old one still had the
+// thread and left it frozen for good.
+test("a move failed here whose ended row never comes doesn't hold a later move's end", async () => {
+  const seen: (ThreadMoving | undefined)[] = [];
+  const hand = handBackend({
+    async call(fn, args) {
+      if (fn === 'moveFrozen' && args.moveId === 'm1') throw new Error('boom');
+      if (fn === 'moveFrozen') return new Promise(() => undefined);
+      return null;
+    },
+  });
+  const m = new Moves({ self: () => MINI, backend: () => hand.backend, host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void seen.push(mv), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost, log, setTimer: handTimers().setTimer });
+  m.start();
+  hand.deliver([READY]);
+  await until(() => seen.length > 0 && seen.at(-1) === undefined, 'm1 reported failed, S unfrozen');
+  assert.equal(m.movingOf('T1'), undefined, 'm1 has ended here');
+  assert.equal(m.busyForSleep(), false, 'nothing keeps the Mac awake');
+  // m2 got as far as unpacking (S only shows it), then failed on T.
+  const m2: MoveRow = { ...READY, moveId: 'm2', state: 'unpacking', createdAt: 2, updatedAt: Date.now() };
+  hand.deliver([m2]);
+  await until(() => seen.at(-1)?.moveId === 'm2', 'm2 shows on the thread');
+  hand.deliver([{ ...m2, state: 'failed', note: 'T gave up.', updatedAt: Date.now() }]);
+  await until(() => seen.at(-1)?.state === 'failed' && seen.at(-1)?.moveId === 'm2', "m2 shows it failed, and why");
+  m.close();
+});
+
+// Review, 21 Dec 2026 (round two): a newer move m2 that ended while m1 still
+// looked like it had the thread left it frozen on m1; m1's own end, reported
+// after, must settle it rather than defer to m2.
+test("a move's end settles the thread a newer, already ended move left frozen on it", async () => {
+  let moving: ThreadMoving | undefined;
+  let release: (() => void) | undefined;
+  const hand = handBackend({
+    async call(fn, args) {
+      if (fn === 'moveFrozen' && args.moveId === 'm1') {
+        await new Promise<void>((r) => (release = r));
+        throw new Error('boom');
+      }
+      return null;
+    },
+  });
+  const m = new Moves({
+    self: () => MINI,
+    backend: () => hand.backend,
+    host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void (moving = mv), movingThreads: () => (moving ? [{ threadId: 'T1', moving }] : []), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost,
+    log,
+    setTimer: handTimers().setTimer,
+  });
+  m.start();
+  hand.deliver([READY]);
+  await until(() => Boolean(release), 'm1 freezing the thread');
+  hand.deliver([READY, { ...READY, moveId: 'm2', state: 'cancelled', note: 'Cancelled.', createdAt: 2, updatedAt: Date.now() }]);
+  await until(() => !(m as unknown as { working: Set<string> }).working.has('m2'), "m2's end stepped");
+  assert.equal(moving?.moveId, 'm1', 'still frozen on m1, which looked to have it');
+  release!();
+  await until(() => moving === undefined, 'unfrozen once m1 is reported failed');
+  m.close();
+});
+
+// Review, 21 Dec 2026 (round three): the host lists only frozen threads, so a
+// newer move's end showing its note isn't listed; m1's late end leaves it.
+test("a move's late end leaves a newer move's note", async () => {
+  let moving: ThreadMoving | undefined;
+  let answer: (() => void) | undefined;
+  let looking = false;
+  const hand = handBackend({
+    async call(fn) {
+      if (fn === 'moveFrozen') throw new Error('boom');
+      return null;
+    },
+    // m1's lookup is slow, and finds it pruned.
+    move: async () => {
+      looking = true;
+      await new Promise<void>((r) => (answer = r));
+      return { move: null };
+    },
+  });
+  const m = new Moves({
+    self: () => MINI,
+    backend: () => hand.backend,
+    host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void (moving = mv), movingThreads: () => (movingFreezes(moving) ? [{ threadId: 'T1', moving: moving! }] : []), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost,
+    log,
+    setTimer: handTimers().setTimer,
+  });
+  m.start();
+  hand.deliver([READY]);
+  await until(() => looking, "m1 reported failed, its row being looked up");
+  // m1's end never comes over the watch; m2 came and failed.
+  hand.deliver([READY, { ...READY, moveId: 'm2', state: 'failed', note: 'T gave up.', createdAt: 2, updatedAt: Date.now() }]);
+  await until(() => moving?.moveId === 'm2', "m2's note shows");
+  answer!();
+  await until(() => !(m as unknown as { working: Set<string> }).working.has('m1'), "m1's step over");
+  assert.deepEqual([moving?.moveId, moving?.state], ['m2', 'failed'], "m2's note kept");
+  m.close();
+});
+
+// Review, 20 Dec 2026: with an older move of the thread still listed as
+// going, its report's end mustn't unfreeze the thread a newer move froze.
+test("an older move's end leaves a newer move's freeze alone", async () => {
+  const seen: (ThreadMoving | undefined)[] = [];
+  const hand = handBackend({
+    async call(fn, args) {
+      if (fn === 'moveFrozen' && args.moveId === 'm1') throw new Error('boom');
+      if (fn === 'moveFrozen') return new Promise(() => undefined);
+      return null;
+    },
+  });
+  const m = new Moves({ self: () => MINI, backend: () => hand.backend, host: { describe: async () => undefined, idle: () => true, has: () => true, setMoving: (_id: string, mv: ThreadMoving | undefined) => void seen.push(mv), runnerName: (id: string) => names[id] ?? id } as unknown as MovesHost, log, setTimer: handTimers().setTimer });
+  m.start();
+  hand.deliver([READY, { ...READY, moveId: 'm2', createdAt: 2, updatedAt: 2 }]);
+  await until(() => seen.some((x) => x === undefined) || m.busyForSleep() === false || seen.filter((x) => x?.moveId === 'm2').length > 0, 'both stepped');
+  await until(() => !(m as unknown as { working: Set<string> }).working.has('m1'), "m1's step over");
+  assert.ok(!seen.includes(undefined), "m2's freeze kept");
+  m.close();
 });
 
 test("a bundle that doesn't arrive whole fails before the switch", async () => {

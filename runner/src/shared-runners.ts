@@ -1,6 +1,6 @@
 // Optional sharing between runners. Only the public half of a runner's
 // dedicated key leaves its machine. Each provider gets a short-lived,
-// host-specific grant, with a stable identity for the thread's approvals.
+// host-specific grant, with a stable identity for the thread.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,6 +35,8 @@ export function providerAccess(root: string) {
 }
 
 const enrolled = z.array(
+  // approvals: from when a runner could be sent approval cards. Still read, so
+  // an older runners.json parses, and ignored.
   z.strictObject({ name: z.string().min(1).max(80), publicKey: z.string(), services: z.array(service).min(1), approvals: z.boolean().optional() }),
 );
 const claim = z.strictObject({
@@ -76,7 +78,6 @@ export function remoteConnection(root: string) {
         body: ['panel', publicKey, body, signature].join('.'),
       });
       if (response.status === 404) return null;
-      if (action.type === 'pending' && (response.status === 401 || response.status === 403)) return null;
       if (!response.ok) throw new Error('Could not reach the connector host.');
       return (await response.json()) as unknown;
     },
@@ -101,7 +102,7 @@ function verify(root: string, token: string, kind: 'panel' | 'tb1') {
   return { runner, payload: JSON.parse(Buffer.from(body, 'base64url').toString()) as unknown };
 }
 
-export function remoteId(publicKey: string, thread: string) {
+function remoteId(publicKey: string, thread: string) {
   return 'remote-' + fingerprint(publicKey + ':' + thread);
 }
 
@@ -116,7 +117,6 @@ export function remoteAgent(root: string, origin: string, token: string, scope =
     if (data.origin !== origin || left <= 0 || left > lifetime) return;
     return {
       id: remoteId(runner.publicKey, data.thread),
-      inThread: runner.approvals === true,
       title: runner.name,
       upstreams: scope?.(data.provider, runner.services) ?? runner.services,
       toolSeparator: data.separator,
@@ -126,15 +126,12 @@ export function remoteAgent(root: string, origin: string, token: string, scope =
   }
 }
 
-const target = z.strictObject({ thread: claim.shape.thread, provider: providerId });
 const request = z.strictObject({
   origin: z.string(),
   expires: z.number().int(),
-  action: z.discriminatedUnion('type', [
-    z.strictObject({ type: z.literal('status') }),
-    z.strictObject({ type: z.literal('pending'), sessions: z.array(target).max(100) }),
-    z.strictObject({ type: z.literal('decide'), session: target, id: z.string().max(80), answer: z.enum(['allow', 'deny']) }),
-  ]),
+  // Older runners also sent "pending" and "decide" for approval cards. Those
+  // are refused now, which they read as nothing waiting.
+  action: z.strictObject({ type: z.literal('status') }),
 });
 type RunnerAction = z.infer<typeof request>['action'];
 export type RemoteClient = NonNullable<ReturnType<typeof remoteConnection>>;

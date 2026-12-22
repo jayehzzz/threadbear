@@ -30,6 +30,9 @@ pub struct Row {
     /// When the event that made it happened (its `ts`), kept for the rows that
     /// show a time: a system note's pill says it.
     pub at: Option<String>,
+    /// The thread a note's follow-up was started in (`startedThreadId`):
+    /// its pill opens it.
+    pub started_thread: Option<String>,
 }
 
 impl Row {
@@ -42,6 +45,7 @@ impl Row {
             content,
             in_group: false,
             at: None,
+            started_thread: None,
         }
     }
 
@@ -759,7 +763,11 @@ impl RowContent {
         let moved = text.starts_with("Moved to ")
             && text.contains(": ")
             && !text.contains("The session carries on there");
-        moved || text.contains(" Carrying on at ") || text.starts_with("Won't carry on by itself")
+        moved
+            || text.starts_with("Model changed by the pool on ")
+            || is_out_of_text(text)
+            || text.contains(" Carrying on at ")
+            || text.starts_with("Won't carry on by itself")
     }
 
     /// The note an early Stop leaves when it keeps Mike's message (and its
@@ -819,11 +827,21 @@ impl RowContent {
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
         self.is_wake_note()
+            // An agent switch doesn't mean a preceding usage limit was handled.
+            || matches!(self, RowContent::Note(text) if text.starts_with("Login changed by ") || text.starts_with("Model changed by "))
             || self.is_login_note()
             || self.is_saved_message_note()
             || self.is_place_note()
             || self.is_box_lost_note()
             || self.is_outside_note()
+            || self.is_started_thread_note()
+    }
+
+    /// The note a done card's Start it in a new thread leaves
+    /// (`threads.carryOn`, runner/src/runner/new-threads.ts): Mike started
+    /// that thread from here, so it never folds into the turn's work.
+    pub fn is_started_thread_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with(STARTED_NOTE))
     }
 
     /// The "Hibernating until \"Review: ...\"" note left while waiting on
@@ -909,9 +927,15 @@ pub struct AsksCard {
     pub next_pick: Option<String>,
     /// Index into `next` of the agent's recommendation when `next_pick` is "one".
     pub next_suggested: Option<usize>,
+    /// Why the agent suggests each follow-up (end_turn's `nextNotes`), by
+    /// position in `next`; "" where it gave none.
+    pub next_notes: Vec<String>,
     pub picked_next: BTreeSet<i64>,
     /// The follow-ups whose "?" is on, by index.
     pub explain_next: BTreeSet<i64>,
+    /// The follow-ups started in a new thread (`threads.carryOn`), by
+    /// index: the thread each made, read from the note the runner leaves.
+    pub started_next: BTreeMap<i64, String>,
     /// What Mike has written and pasted in the boxes under the asks.
     pub notes: BTreeMap<i64, AskNote>,
     /// The done card's loose ends, as the runner checked them: None when
@@ -922,6 +946,33 @@ pub struct AsksCard {
     /// Archive until it's all over, as the agent's "nothing needed" came
     /// while a land or a build was still going (Ville, 12 Nov).
     pub running: Vec<BackgroundTask>,
+}
+
+/// How the note a done card's Start it in a new thread leaves begins:
+/// `Started a new thread from a follow-up: "<row>".`, the row cut to 120
+/// characters with "..." (runner/src/runner/new-threads.ts).
+const STARTED_NOTE: &str = "Started a new thread from a follow-up";
+
+/// Of `rows`, the one the note names: the row its words are, else the only
+/// row they start when the runner cut them short ("Run the tests..." could
+/// be either of two rows, so it names neither).
+pub(crate) fn started_note_row<'a>(
+    note: &str,
+    rows: impl Iterator<Item = (usize, &'a str)> + Clone,
+) -> Option<usize> {
+    let quoted = note
+        .strip_prefix(STARTED_NOTE)
+        .and_then(|rest| rest.strip_prefix(": \""))
+        .and_then(|rest| rest.strip_suffix("\"."))?;
+    if let Some((i, _)) = rows.clone().find(|(_, row)| *row == quoted) {
+        return Some(i);
+    }
+    let start = quoted.strip_suffix("...").filter(|s| !s.is_empty())?;
+    let mut starting = rows.filter(|(_, row)| row.starts_with(start));
+    match (starting.next(), starting.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
 }
 
 impl AsksCard {
@@ -937,8 +988,10 @@ impl AsksCard {
             next: Vec::new(),
             next_pick: None,
             next_suggested: None,
+            next_notes: Vec::new(),
             picked_next: BTreeSet::new(),
             explain_next: BTreeSet::new(),
+            started_next: BTreeMap::new(),
             notes: BTreeMap::new(),
             loose_ends: None,
             running: Vec::new(),
@@ -953,6 +1006,14 @@ impl AsksCard {
 
     pub fn next_pick_one(&self) -> bool {
         self.next_pick.as_deref() == Some("one") && self.next.len() > 1
+    }
+
+    /// Why the agent suggests follow-up `index`, when it said.
+    pub fn next_note(&self, index: usize) -> Option<&str> {
+        self.next_notes
+            .get(index)
+            .map(String::as_str)
+            .filter(|n| !n.is_empty())
     }
 
     pub fn can_answer(&self, index: usize) -> bool {
@@ -1015,4 +1076,16 @@ pub struct WorkingStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackgroundStatus {
     pub tasks: Vec<BackgroundTask>,
+}
+
+/// A usage limit's amber note (`note_view::out_of`): "Out of Claude: now on
+/// Gemini Neon." or a pinned thread's "Out of Claude: back Thu 2:36 pm.".
+/// It always names the model or login on a line of its own.
+pub(crate) fn is_out_of_text(text: &str) -> bool {
+    let mut lines = text.split('\n').map(str::trim);
+    lines
+        .next()
+        .and_then(|head| head.strip_prefix("Out of "))
+        .is_some_and(|head| head.contains(": "))
+        && lines.any(|l| l.starts_with("Model: ") || l.starts_with("Login: "))
 }

@@ -295,6 +295,39 @@
       }
     },
     {
+      "id": "thread/done",
+      "group": "Thread",
+      "title": "Done card follow-ups",
+      "description": "Finished turn with three follow-up rows, each with its reason line.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_tidy_imports" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearDone", "-ThreadbearOpen", "darkmode"]
+        },
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_dark_mode",
+          "waitFor": "Check chart contrast"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_dark_mode",
+          "waitFor": "Check chart contrast"
+        }
+      }
+    },
+    {
       "id": "project/home",
       "group": "Projects",
       "title": "Project home",

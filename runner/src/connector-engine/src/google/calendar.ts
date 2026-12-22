@@ -1,9 +1,9 @@
 // Google Calendar tools for the built-in Google server, exposed as
-// gcal__<tool>. The policy asks the owner before a create or update that has
+// gcal__<tool>. The default policy blocks a create or update that has
 // attendees ("gcal__*event*" with ifArgs attendees). Changing an event that
 // already has guests reaches them too, so update_event refuses such a
 // change unless the call names the attendees, which brings it under that
-// rule and shows the owner the guest list on the approval page.
+// rule.
 
 import {
   ArgError,
@@ -119,7 +119,7 @@ const eventProperties = {
   attendees: {
     type: "array",
     items: { type: "string" },
-    description: "Guests' email addresses. Events with guests may wait for the user's approval, depending on the gateway's policy.",
+    description: "Guests' email addresses. The gateway's policy may block events with guests.",
   },
   recurrence: {
     type: "array",
@@ -285,7 +285,7 @@ export const calendarTools: ToolDef[] = [
     name: "create_event",
     title: "Create a calendar event",
     description:
-      "Creates an event in one of the user's calendars. Guests get an invite unless notifyGuests is false, and with attendees it may wait for the user's approval, depending on the gateway's policy.",
+      "Creates an event in one of the user's calendars. Guests get an invite unless notifyGuests is false, and the gateway's policy may block one with attendees.",
     inputSchema: {
       type: "object",
       properties: eventProperties,
@@ -317,7 +317,7 @@ export const calendarTools: ToolDef[] = [
     name: "update_event",
     title: "Change a calendar event",
     description:
-      "Changes the fields you pass on an existing event and leaves the rest. If the event has guests, pass the full attendees list (the current one if it isn't changing): the change reaches them, so it may wait for the user's approval, depending on the gateway's policy. attendees replaces the whole guest list.",
+      "Changes the fields you pass on an existing event and leaves the rest. If the event has guests, pass the full attendees list (the current one if it isn't changing): the change reaches them, so the gateway's policy may block it. attendees replaces the whole guest list.",
     inputSchema: {
       type: "object",
       properties: { ...eventProperties, eventId: { type: "string", description: "The event id." } },

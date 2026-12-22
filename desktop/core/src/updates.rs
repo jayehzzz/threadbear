@@ -34,6 +34,9 @@ pub struct RunnerUpdates {
     pub commit: Option<String>,
     pub subject: Option<String>,
     pub reason: Option<String>,
+    /// Idle, but main's build is waiting for a check host to run its checks
+    /// (protocol `hostWait`). Runners before 21 Dec 2026 showed it as idle.
+    pub host_wait: Option<HostWait>,
     pub old_runners: Vec<OldRunner>,
     pub launcher_changed: bool,
     /// Which way the LaunchAgent is behind main, in a sentence (runners from
@@ -60,6 +63,25 @@ pub struct RunnerUpdates {
     /// A fork's own changes to the old Swift app not yet rebuilt in this one
     /// (protocol "Your changes to the old app"). Empty while there are none.
     pub swift_changes: Vec<SwiftChange>,
+}
+
+/// Main's build waiting for a check host: since when, when it stops waiting
+/// and fails, and the hosts runner.json names (none when it names none).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostWait {
+    pub since: String,
+    pub until: String,
+    pub hosts: Vec<String>,
+}
+
+impl HostWait {
+    fn decode(v: &Value) -> Option<HostWait> {
+        Some(HostWait {
+            since: v["since"].as_str()?.to_owned(),
+            until: v["until"].as_str()?.to_owned(),
+            hosts: strings(&v["hosts"]),
+        })
+    }
 }
 
 /// The runner reinstalling its LaunchAgent (protocol "Runner updates",
@@ -320,6 +342,7 @@ impl RunnerUpdates {
             commit: text(v, "commit"),
             subject: text(v, "subject"),
             reason: text(v, "reason"),
+            host_wait: HostWait::decode(&v["hostWait"]),
             old_runners: v["oldRunners"]
                 .as_array()
                 .into_iter()
@@ -1238,6 +1261,13 @@ pub fn popover_line(a: &AppSide) -> String {
 
 /// The runner's own build: building, built and starting, or failed.
 pub fn build_line(u: &RunnerUpdates) -> Option<String> {
+    build_line_at(u, &chrono::Local::now())
+}
+
+fn build_line_at<Tz: TimeZone>(u: &RunnerUpdates, now: &DateTime<Tz>) -> Option<String> {
+    if let (Some(w), "idle") = (&u.host_wait, u.state.as_str()) {
+        return host_wait_line(w, u.commit.as_deref(), now);
+    }
     let at = u
         .commit
         .as_ref()
@@ -1257,6 +1287,36 @@ pub fn build_line(u: &RunnerUpdates) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Main's build waiting for a check host, which read as "The runner is up
+/// to date" for up to 6 hours before 21 Dec 2026 (Mike picked this wording).
+fn host_wait_line<Tz: TimeZone>(
+    w: &HostWait,
+    commit: Option<&str>,
+    now: &DateTime<Tz>,
+) -> Option<String> {
+    let when = |iso: &str| -> Option<String> {
+        let at = DateTime::parse_from_rfc3339(iso)
+            .ok()?
+            .with_timezone(&now.timezone());
+        let clock = crate::new_thread::clock(&at);
+        Some(if at.date_naive() == now.date_naive() {
+            clock
+        } else {
+            format!("{} {clock}", crate::new_thread::day_name(&at, now))
+        })
+    };
+    let (since, until) = (when(&w.since)?, when(&w.until)?);
+    let at = commit.map_or_else(String::new, |c| format!(" at {c}"));
+    let who = match w.hosts.as_slice() {
+        [] => "no check host has".to_owned(),
+        [one] => format!("{one} hasn't"),
+        [rest @ .., last] => format!("{} and {last} haven't", rest.join(", ")),
+    };
+    Some(format!(
+        "The runner hasn't moved to main{at} yet: {who} been free to check it since {since}. It keeps trying until {until}, then says the update failed."
+    ))
 }
 
 /// Threads still finishing on an old runner; the view links each one under it.
@@ -2067,6 +2127,66 @@ mod tests {
             ..Default::default()
         };
         assert!(quiet_dot(&nothing, Some(&old), &[]));
+    }
+
+    #[test]
+    fn waiting_for_a_check_host_says_so_rather_than_up_to_date() {
+        let perth = FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = perth.with_ymd_and_hms(2026, 12, 21, 11, 0, 0).unwrap();
+        let wait = |hosts: serde_json::Value, since: &str, until: &str| {
+            RunnerUpdates::decode(
+                &json!({ "state": "idle", "commit": "301f865", "oldRunners": [],
+                "hostWait": { "since": since, "until": until, "hosts": hosts } }),
+            )
+            .unwrap()
+        };
+        let two = wait(
+            json!(["cloud", "tinker-desk"]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert_eq!(
+            build_line_at(&two, &now).as_deref(),
+            Some("The runner hasn't moved to main at 301f865 yet: cloud and tinker-desk haven't been free to check it since 9:12 am. It keeps trying until 3:12 pm, then says the update failed.")
+        );
+        assert!(
+            !shown(&AppSide::default(), Some(&two)),
+            "no dot or ring: nothing needs Mike"
+        );
+        let one = wait(
+            json!(["cloud"]),
+            "2026-12-20T13:30:00.000Z",
+            "2026-12-20T19:30:00.000Z",
+        );
+        assert_eq!(
+            build_line_at(&one, &now).as_deref(),
+            Some("The runner hasn't moved to main at 301f865 yet: cloud hasn't been free to check it since yesterday 9:30 pm. It keeps trying until 3:30 am, then says the update failed.")
+        );
+        let three = wait(
+            json!(["a", "b", "c"]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert!(build_line_at(&three, &now)
+            .unwrap()
+            .contains(": a, b and c haven't been free"));
+        let none = wait(
+            json!([]),
+            "2026-12-21T01:12:00.000Z",
+            "2026-12-21T07:12:00.000Z",
+        );
+        assert!(build_line_at(&none, &now)
+            .unwrap()
+            .contains(": no check host has been free"));
+        // Building again, or failed, says that instead; a bad time says nothing.
+        let building = RunnerUpdates {
+            state: "building".into(),
+            ..two
+        };
+        assert!(build_line_at(&building, &now)
+            .unwrap()
+            .starts_with("Building the runner"));
+        assert_eq!(build_line_at(&wait(json!([]), "soon", "later"), &now), None);
     }
 
     #[test]

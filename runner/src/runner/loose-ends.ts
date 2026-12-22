@@ -8,7 +8,8 @@ import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { LooseEnd } from '../protocol.ts';
 import { WAIT_STATES } from '../wait-state.ts';
-import { childLooseEnds, editedLooseEnds, runningLooseEnds, scheduleLooseEnds, worktreeLooseEnds, type ChildThread } from '../loose-ends.ts';
+import { childLooseEnds, editedLooseEnds, openPrsOf, runningLooseEnds, scheduleLooseEnds, worktreeLooseEnds, type ChildThread, type OpenPr } from '../loose-ends.ts';
+import { gh as realGh } from '../land-gate.ts';
 
 // Opening a thread checks again at most this often: a click between
 // threads shouldn't run git each time.
@@ -47,6 +48,15 @@ export const looseEndsPart = {
     ends.push(...this.childEnds(st));
     ends.push(...scheduleLooseEnds(rec.id, this.schedulesFor?.(rec.id) ?? []));
     return ends;
+  },
+
+  // For end_turn's handler (threadbear-mcp.ts, checkOpenPrs): the PRs it
+  // opened or pushed to that are still open. Empty when gh can't tell.
+  async openPrs(this: Runner, threadId: string): Promise<OpenPr[]> {
+    const st = this.threads.get(threadId);
+    if (!st) return [];
+    this.catchUpHighlights(st);
+    return openPrsOf(st.rec.highlights?.items ?? [], this.prWatchGh ?? realGh);
   },
 
   // The threads it started that are still working or waiting on Mike.

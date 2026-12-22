@@ -15,11 +15,28 @@ struct TaskActions {
     let showDue: (PhoneTask) -> Void
     let showPriority: (PhoneTask) -> Void
     let showMore: (PhoneTask) -> Void
+    /// An agent says it finished this task of the user's ("Agent finished").
+    var finished: (PhoneTask) -> Bool = { _ in false }
+    /// The user says it isn't: the status it has, picked again.
+    var notFinished: (PhoneTask) -> Void = { _ in }
 
     /// The same, with the Due sheet shown somewhere else (over the open task).
     func replacingShowDue(_ show: @escaping (PhoneTask) -> Void) -> TaskActions {
         TaskActions(canEdit: canEdit, today: today, open: open, tick: tick, change: change, showDue: show,
-                    showPriority: showPriority, showMore: showMore)
+                    showPriority: showPriority, showMore: showMore, finished: finished, notFinished: notFinished)
+    }
+
+    /// A status picked from a menu: the one it has, on a task an agent
+    /// finished, says it isn't; any other moves it.
+    func pick(_ task: PhoneTask, _ pick: TaskStatusPick) {
+        if pick.isCurrent(for: task), finished(task) { notFinished(task) } else { change(task, pick.edits) }
+    }
+}
+
+/// "Agent finished" in Done's green with its dot, as the Mac shows it.
+enum AgentFinishedWords {
+    static var text: Text {
+        Text(Image(systemName: "circle.fill")).font(.system(size: 6)).baselineOffset(2) + Text(" Agent finished")
     }
 }
 
@@ -131,6 +148,8 @@ struct TaskQuietLine: View {
     var showsProjects = true
     /// Under a day's heading, where the day says it.
     var showsDue = true
+    /// An agent says it finished it: said in place of its status word.
+    var finished = false
 
     var body: some View {
         let t = line.task
@@ -139,7 +158,8 @@ struct TaskQuietLine: View {
         let word = line.status == .needsYou ? "Needs you" : line.status == .waiting ? "Waiting" : nil
         let parts: [Text] = [
             showsProjects && !projects.isEmpty ? Text(projects.joined(separator: ", ")) : nil,
-            word.map { Text($0).foregroundStyle(line.status == .needsYou ? Look.needsYou : .secondary) },
+            finished ? Optional(AgentFinishedWords.text.foregroundStyle(.green))
+                : word.map { Text($0).foregroundStyle(line.status == .needsYou ? Look.needsYou : .secondary) },
             due.flatMap { d in showsDue ? d : nil }.map { Text($0.text).foregroundStyle(Self.tint($0.tone, closed: t.isClosed)) },
         ].compactMap { $0 }
         if t.priority != nil || !parts.isEmpty || line.subtasks != nil {
@@ -166,12 +186,13 @@ struct TaskQuietLine: View {
     }
 
     /// What VoiceOver reads for the line.
-    static func spoken(_ line: TaskLine, today: TaskDay, projectTitle: (String) -> String) -> String {
+    static func spoken(_ line: TaskLine, today: TaskDay, projectTitle: (String) -> String, finished: Bool = false) -> String {
         let t = line.task
         var parts: [String] = []
         if let p = t.priority { parts.append("\(p) priority") }
         parts += TaskView.memberships(t).map(projectTitle)
         parts.append(TaskView.heading(t, line.status))
+        if finished { parts.append("an agent says it's finished") }
         if let day = TaskDates.findDueDay(t.due) {
             let label = TaskDates.getDueLabel(day, today: today)
             parts.append(label.text == "Yesterday" ? "due yesterday" : label.tone == .late ? label.text : "due \(label.text)")
@@ -199,7 +220,8 @@ struct TaskRowLabel: View {
                 .strikethrough(t.state == .done)
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
-            TaskQuietLine(line: line, today: actions.today, projectTitle: projectTitle, showsProjects: depth == 0, showsDue: showsDue)
+            TaskQuietLine(line: line, today: actions.today, projectTitle: projectTitle, showsProjects: depth == 0, showsDue: showsDue,
+                          finished: actions.finished(t))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -219,7 +241,7 @@ struct TaskMenuItems: View {
         if actions.canEdit {
             Menu("Status", systemImage: "circle.dashed") {
                 ForEach(TaskStatusPick.allCases, id: \.self) { pick in
-                    Button { actions.change(task, pick.edits) } label: {
+                    Button { actions.pick(task, pick) } label: {
                         if pick.isCurrent(for: task) { Label(pick.title, systemImage: "checkmark") } else { Text(pick.title) }
                     }
                 }

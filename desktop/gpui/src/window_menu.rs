@@ -192,6 +192,17 @@ pub(crate) fn install(main: &mut Window, cx: &mut App) {
             None => cx.quit(),
         }
     });
+    // The app menu is also available with a floating panel or Settings
+    // in front. Only the main window has the update command handler.
+    cx.on_action(|_: &crate::shell::RestartToUpdate, cx| {
+        if let (Some(main), Some(app)) = (main_window(cx), crate::terminal::app(cx)) {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| app.restart_to_update(window, cx));
+                });
+            });
+        }
+    });
     cx.on_action(|_: &crate::shell::HideApp, cx| cx.hide());
     cx.on_action(|_: &crate::shell::HideOtherApps, cx| cx.hide_other_apps());
     cx.on_action(|_: &crate::shell::ShowAllApps, cx| cx.unhide_other_apps());

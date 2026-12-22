@@ -1,5 +1,5 @@
 // Settings for one install: how the gateway listens, who may use its admin
-// pages, and what agents call the person who approves things. They live in
+// pages, and what agents call the person they ask for things. They live in
 // <data folder>/config/settings.json, outside the repo, and every field is
 // optional. Environment variables and command-line flags override the file
 // (tests and one-off runs use them).
@@ -23,7 +23,7 @@ const DEFAULT_PORT = 8795;
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_SERVE_PORT = 8443;
 const DEFAULT_LAUNCHD_LABEL = "local.connectors";
-// What agents call the person who approves calls, unless settings say.
+// What agents call the person they ask for things, unless settings say.
 const DEFAULT_OWNER = "the user";
 
 const portSchema = z.number().int().min(1).max(65535);
@@ -32,7 +32,7 @@ const settingsSchema = z.strictObject({
   mode: z.enum(MODES).optional(),
   host: z.string().min(1).optional(),
   port: portSchema.optional(),
-  // Base URL for links agents pass on (approvals, Connect pages) and the
+  // Base URL for links agents pass on (Connect pages) and the
   // OAuth redirect. Local mode: http://127.0.0.1:<port> unless set.
   // Tailscale mode: required, e.g. https://<machine>.<tailnet>.ts.net:8443.
   publicUrl: z.url().optional(),
@@ -40,7 +40,7 @@ const settingsSchema = z.strictObject({
   adminLogins: z.array(z.string().min(1)).optional(),
   // Tailscale mode: the HTTPS port `tailscale serve` publishes on.
   servePort: portSchema.optional(),
-  // A first name, so agents say "Waiting for Sam to approve this".
+  // A first name, so agents say "Ask Sam to sign in".
   ownerName: z.string().trim().min(1).max(40).optional(),
   // The LaunchAgent's label, for scripts/deploy.sh.
   launchdLabel: z

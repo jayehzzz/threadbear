@@ -1,0 +1,86 @@
+{
+  "release": "2026-12-21",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Close the other tabs",
+      "text": "On desktop, right-click the tab you want to keep and choose Close Other Tabs. Close All Tabs clears the group. Both leave pinned panels and the main thread open.",
+      "credit": "David Clark",
+      "media": {
+        "type": "clip",
+        "src": "tabs.mp4",
+        "alt": "Close Other Tabs leaves Files and the pinned Previews panel open.",
+        "poster": "tabs.webp",
+        "width": 988,
+        "height": 472
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Wake several threads at the same time",
+      "text": "On desktop, pick a time in the Hibernate calendar. It stays in the Hibernate menu for other threads until that time passes.",
+      "credit": "Seth Raphael",
+      "media": {
+        "type": "clip",
+        "src": "wake.mp4",
+        "alt": "A time picked on the calendar appears in the next thread’s Hibernate menu.",
+        "poster": "wake.webp",
+        "width": 800,
+        "height": 880
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Which thread moved this one?",
+      "text": "When an agent moves another thread and sends it a message, the message now names the thread it came from.",
+      "media": {
+        "type": "clip",
+        "src": "move.mp4",
+        "alt": "A message from Print the catalogue opens to show the new folder and a request to check the proofs.",
+        "poster": "move.webp",
+        "width": 1400,
+        "height": 294
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "More room for notes on your phone",
+      "text": "On iPhone and Android, an expandable note uses more of the screen width. Tap it to see the time at the bottom.",
+      "media": {
+        "type": "image",
+        "src": "note.webp",
+        "alt": "An open note on iPhone shows when two checks finished, with the time in the bottom left corner.",
+        "width": 1320,
+        "height": 516
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "A useful name for scheduled messages",
+      "text": "On the web, a scheduled message without a title now shows its first words instead of “Untitled”. A check result keeps its full stop.",
+      "media": {
+        "type": "image",
+        "src": "schedule.webp",
+        "alt": "Two scheduled messages show “The proofs are ready.” and “Check the delivery date.”",
+        "width": 1040,
+        "height": 168
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    {
+      "text": "When you ask which models a login offers, the agent can now tell you which model each short name selects.",
+      "credit": "Crispaul Obana"
+    }
+  ],
+  "fixed": [
+    "On Mac, overlapping corrections no longer scramble a word as you type.",
+    "Autocorrect on Mac no longer skips a word just because it’s next to a link or an attachment."
+  ]
+}

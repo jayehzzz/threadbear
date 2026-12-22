@@ -38,6 +38,14 @@ export const PART_BYTES = 8 * 1024 * 1024;
 const MAX_PARTS = 32;
 // The most a segment may be: a build past it fails, and its periods stay dirty.
 export const MAX_SEGMENT_BYTES = PART_BYTES * MAX_PARTS;
+// The most a segment may be once it's put (the plan's SEG_MAX): one
+// definition for both sides, Convex's put (convex/archiveFiles.ts
+// PUT_MAX_PARTS, PUT_MAX_BYTES) importing it from here, and a test holding
+// them together. The writer above still allows 32 parts: bringing a build
+// under this (a closed month that doesn't fit keeps its weeks, a week
+// that doesn't fails its build) is S5's, and changes what a build makes.
+export const SEG_MAX_PARTS = 8;
+export const SEG_MAX_BYTES = PART_BYTES * SEG_MAX_PARTS;
 export const SLOT_BYTES = 2048;
 export const MAX_ENTRY = 150;
 export const INLINE_ENTRY = 100;
@@ -302,7 +310,13 @@ export function frontBytes(h: SegmentHeader): Uint8Array {
   return out;
 }
 
-function parseFront(bytes: Uint8Array): SegmentHeader {
+/**
+ * A segment's header from its first SLOT_BYTES (at least that many bytes):
+ * its magic, format and tokenizer known, every field of its kind and in
+ * bounds, its period a real one. Throws SegmentError otherwise. Convex's
+ * put reads part 0's front with it (convex/archive.ts putSegment).
+ */
+export function readFront(bytes: Uint8Array): SegmentHeader {
   const magic = encoder.encode(SEGMENT_MAGIC);
   if (bytes.length < SLOT_BYTES || magic.some((b, i) => bytes[i] !== b)) throw new SegmentError('not a segment');
   const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(magic.length, true);
@@ -314,7 +328,10 @@ function parseFront(bytes: Uint8Array): SegmentHeader {
     throw new SegmentError("a segment's header isn't JSON");
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new SegmentError("a segment's header isn't an object");
-  const h = parsed as SegmentHeader;
+  return checkHeader(parsed as SegmentHeader);
+}
+
+function checkHeader(h: SegmentHeader): SegmentHeader {
   const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 && n <= max;
   if (!whole(h.rules) || typeof h.runnerId !== 'string' || !whole(h.builtRev) || !whole(h.buildSeq) || !whole(h.docs) || !whole(h.tokens)) throw new SegmentError("a segment's header has a field of the wrong kind");
   if (h.format !== SEGMENT_FORMAT) throw new SegmentError(`segment format ${String(h.format)} isn't known`);
@@ -367,7 +384,12 @@ export class SegmentReader {
   }
 
   static async open(read: ReadRange): Promise<SegmentReader> {
-    return new SegmentReader(parseFront(await read(0, SLOT_BYTES)), read);
+    return new SegmentReader(readFront(await read(0, SLOT_BYTES)), read);
+  }
+
+  /** One opened from a header kept elsewhere (Convex's segment row and its `front`), with no read of its front; held to readFront's checks. */
+  static fromHeader(header: SegmentHeader, read: ReadRange): SegmentReader {
+    return new SegmentReader(checkHeader({ ...header }), read);
   }
 
   /** The term's postings (cut as a query word is), or undefined when the segment hasn't it. */

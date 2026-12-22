@@ -1,5 +1,5 @@
 #!/bin/sh
-# threadbear-reference-transaction 3
+# threadbear-reference-transaction 4
 #
 # Git's reference-transaction hook for this repo: refuses an agent moving
 # main here by hand, and says how main moves instead

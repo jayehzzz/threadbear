@@ -44,7 +44,7 @@ function findRun(source: Source) {
 }
 
 export function isDirectMessage(source: Source): boolean {
-  return source.kind === 'slack' && DM_LINK.test(source.url ?? '');
+  return source.kind === 'chat' || (source.kind === 'slack' && DM_LINK.test(source.url ?? ''));
 }
 
 export function runLink(source: Source): string {

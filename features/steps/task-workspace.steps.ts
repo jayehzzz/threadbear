@@ -1,16 +1,21 @@
 import { Given, Then, When } from '@cucumber/cucumber';
+import assert from 'node:assert/strict';
 import { okValue } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 type Label = { label: string; x: number; y: number };
 
 // Only visible rows have labels. Wheel over a row, since the filters and
-// the thread panels on either side scroll independently.
+// the thread panels on either side scroll independently. A calendar can
+// have no task on screen yet (CI's window is short, and the toolbar wraps
+// to two lines), so its Next month arrow will do: the toolbar above the
+// list doesn't scroll with it.
 async function scrollTaskList(world: ThreadbearWorld, target?: string) {
   await world.until(target ?? 'the top of Tasks', async () => {
     const labels = JSON.parse(await world.app.do({ cmd: 'labels' })) as Label[];
     if (target && labels.some(item => item.label === target)) return true;
-    const row = labels.find(item => item.label.startsWith('Open task '));
+    const row = labels.find(item => item.label.startsWith('Open task '))
+      ?? labels.find(item => item.label === 'Next month');
     if (!row) return false;
     await world.app.do({ cmd: 'point', x: row.x, y: row.y, scrollY: target ? -4 : 100 });
     return !target;
@@ -99,6 +104,14 @@ Then('the task {string} was saved to be titled in the background, with {string} 
   });
 });
 
+Then('the task {string} was saved with {string} as its details', async function (this: ThreadbearWorld, title: string, details: string) {
+  await this.until(`"${title}" saved with its details`, async () => {
+    const response = await this.app.do({ cmd: 'mock', method: 'taskByTitle', params: { title } });
+    const { task } = JSON.parse(okValue(response)) as { task?: { details?: string } };
+    return task?.details === details;
+  });
+});
+
 When('the small model fills in {string} as {word} priority, due {string}', async function (this: ThreadbearWorld, title: string, priority: string, due: string) {
   okValue(await this.app.do({ cmd: 'mock', method: 'taskAutoFilled', params: { title, fields: { priority, due } } }));
 });
@@ -142,6 +155,24 @@ Then('the project {string} appears before {string} in the Tasks sidebar', async 
     const index = (name: string) => labels.findIndex(item => item.label === `Show ${name} in Tasks`);
     return index(first) >= 0 && index(first) < index(second);
   });
+});
+
+// The Tasks button's badges (task_badge.rs): each colour a view holds, with
+// its count of open tasks; one drawn only when it's over 0.
+type TasksBadge = { color: string; count: number; view: string };
+function tasksBadge(d: { rails?: { activity: unknown[] } }, color: string): TasksBadge | undefined {
+  const tasks = d.rails?.activity.find((b) => (b as { title?: string }).title === 'Tasks') as { badges?: TasksBadge[] } | undefined;
+  return tasks?.badges?.find((b) => b.color === color);
+}
+
+Then("the activity bar's {string} button's {word} badge counts {int}", async function (this: ThreadbearWorld, title: string, color: string, count: number) {
+  assert.equal(title, 'Tasks', 'only Tasks has coloured badges');
+  await this.until(`Tasks' ${color} badge counting ${count}`, (d) => tasksBadge(d, color)?.count === count);
+});
+
+Then("the activity bar's {string} button has no {word} badge", async function (this: ThreadbearWorld, title: string, color: string) {
+  assert.equal(title, 'Tasks', 'only Tasks has coloured badges');
+  await this.until(`no ${color} badge on Tasks`, (d) => (tasksBadge(d, color)?.count ?? 0) === 0);
 });
 
 // A saved view's own right-click menu in the Tasks left bar (task_views.rs).
@@ -256,3 +287,16 @@ Then('the runner has no task {string}', async function (this: ThreadbearWorld, t
   });
 });
 
+
+// The view the app last sent tasks.parseView to change (`current`).
+Then('the runner was asked to change the view {string}', async function (this: ThreadbearWorld, name: string) {
+  const { request } = JSON.parse(okValue(await this.app.do({ cmd: 'mock', method: 'lastParseView', params: {} }))) as {
+    request?: { current?: { name?: string } | null } | null;
+  };
+  if (request?.current?.name !== name) throw new Error(`the last parseView sent ${JSON.stringify(request)}`);
+});
+
+// Escape on the menu that's open: it closes with nothing picked.
+When('I close the menu', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'escape' });
+});

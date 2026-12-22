@@ -1,5 +1,5 @@
-// CSRF tokens for the admin and approval forms: an HMAC of the Tailscale
-// login and the action ("approval:<id>", "connect:<upstream>"), keyed by
+// CSRF tokens for the admin forms: an HMAC of the Tailscale login and the
+// action ("connect:<upstream>"), keyed by
 // secrets/csrf-key. A page from the owner's browser carries one; a cross-site
 // form post can't make one.
 

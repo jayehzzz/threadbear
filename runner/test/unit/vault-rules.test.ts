@@ -1,9 +1,8 @@
 // The vault's global/RULES.md as ~/.claude/CLAUDE.md on the main Mac
-// (vault-rules.ts, experiments/memoryVault.md): taking over only once a
+// (vault-rules.ts; docs/protocol/settings.md, "Memory vault"): taking over only once a
 // RULES.md is approved, writing through links, hand edits as proposals,
-// healing a tampered or deleted vault, rule topics, sharedMemory's upload,
-// one route per provider, and nothing at all with the experiment off or on
-// another runner. Codex's and Neon's review of the first version (1 Dec 2026)
+// healing a tampered or deleted vault, rule topics, shared memory's upload,
+// one route per provider, and nothing at all on another runner. Codex's and Neon's review of the first version (1 Dec 2026)
 // has a test each here.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -77,7 +76,7 @@ test('CLAUDE.md is only ever offered as RULES.md, once, and nothing is written u
   assert.equal(t.rules.sync().proposed.length, 1);
   assert.equal(t.vault.read(RULES_PATH), undefined);
   assert.equal(t.read(), '- Planted by an agent.\n', 'nothing written before an approval');
-  assert.equal(t.rules.globalForSync(), undefined, 'sharedMemory puts up the file as it is');
+  assert.equal(t.rules.globalForSync(), undefined, 'shared memory puts up the file as it is');
   assert.deepEqual(t.rules.sync(), NOTHING);
 
   // A newer CLAUDE.md replaces the offer still waiting: one at a time.
@@ -177,7 +176,7 @@ test('a hand edit becomes one proposal until answered, and approving it writes C
   assert.equal(again.length, 1);
 
   // Approved in the Memory panel: publish runs a pass (main.ts), CLAUDE.md follows.
-  const methods = memoryVaultMethods({ vault: t.vault, on: () => true, ensureImported: () => {}, publish: () => t.rules.syncSafely() });
+  const methods = memoryVaultMethods({ vault: t.vault, ensureImported: () => {}, publish: () => t.rules.syncSafely() });
   methods['memoryVault.approveProposal']!({ id: again[0]!.id });
   assert.equal(t.read(), renderRules(RULES_PATH, `${RULES}- Added by an agent.\n`));
   assert.deepEqual(t.vault.listProposals(), [], 'the old file is no new edit');
@@ -504,17 +503,19 @@ test('each provider gets the rules one way: from the file its CLI loads, or whol
   assert.doesNotMatch(brief('claude'), /Talk plainly/);
 });
 
-test('sharedMemory puts up the rules the vault writes, never an edit to CLAUDE.md not yet put back', async () => {
+test('shared memory puts up the rules the vault writes, never an edit to CLAUDE.md not yet put back', async () => {
   // Codex 3, Neon 6.
   const t = setup();
   const puts: MemoryPut[] = [];
   const backend: MemoryBackend = {
     owner: true,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     put: async (files) => {
       puts.push(...files);
       return 0;
     },
-    since: async () => ({ rows: [], more: false, seq: 0 }),
+    since: async () => ({ rows: [], more: false, seq: 0, access: 'on' as const }),
     offer: async () => {},
     offers: async () => [],
     take: async () => {},
@@ -522,7 +523,6 @@ test('sharedMemory puts up the rules the vault writes, never an edit to CLAUDE.m
   const s = new MemorySync({
     home: t.home,
     dataDir: t.dataDir,
-    on: () => true,
     globalText: () => t.rules.globalForSync(),
     claudeDirs: () => [],
     codexDirs: () => [],
@@ -541,7 +541,7 @@ test('sharedMemory puts up the rules the vault writes, never an edit to CLAUDE.m
   assert.equal(global(), renderRules(RULES_PATH, RULES));
 });
 
-test("with the experiment off, or on any runner but the main Mac's own, nothing about CLAUDE.md changes", () => {
+test("on any runner but the main Mac's own, nothing about CLAUDE.md changes", () => {
   const t = setup({ on: () => false });
   fs.writeFileSync(t.claudeMd, RULES);
   assert.deepEqual(t.rules.sync(), NOTHING);
@@ -552,9 +552,9 @@ test("with the experiment off, or on any runner but the main Mac's own, nothing 
   assert.equal(t.rules.globalForSync(), undefined);
   assert.equal(fs.existsSync(path.join(t.dataDir, VAULT_RULES_FILE)), false);
 
-  const main = { vaultOn: true, dataDir: t.dataDir, realDataDir: t.dataDir, box: false, copyOfReal: false, secondRunner: false };
+  const main = { dataDir: t.dataDir, realDataDir: t.dataDir, box: false, copyOfReal: false, secondRunner: false };
   assert.equal(writesGlobalRules(main), true);
-  for (const not of [{ vaultOn: false }, { secondRunner: true }, { box: true }, { copyOfReal: true }, { dataDir: t.home }]) {
+  for (const not of [{ secondRunner: true }, { box: true }, { copyOfReal: true }, { dataDir: t.home }]) {
     assert.equal(writesGlobalRules({ ...main, ...not }), false, JSON.stringify(not));
   }
   // Neon 9.1: the same folder by another name.
@@ -564,30 +564,31 @@ test("with the experiment off, or on any runner but the main Mac's own, nothing 
   if (process.platform === 'darwin' || process.platform === 'win32') assert.equal(writesGlobalRules({ ...main, dataDir: t.dataDir.toUpperCase() }), true);
 });
 
-test("a second runner loads the rules natively only once sharedMemory has written the main Mac's CLAUDE.md there", async () => {
+test("a second runner loads the rules natively only once shared memory has written the main Mac's CLAUDE.md there", async () => {
   const rows: MemoryRow[] = [];
   const offered: string[] = [];
   let seq = 0;
   const backend = (owner: boolean): MemoryBackend => ({
     owner,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async (files) => {
       for (const f of files) rows.push({ path: f.path, hash: f.hash, text: f.text ?? '', ...(f.gone ? { gone: true as const } : {}), seq: ++seq });
       return seq;
     },
-    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq }),
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq, access: 'on' as const }),
     offer: async (files) => {
       offered.push(...files.map((f) => f.path));
     },
     offers: async () => [],
     take: async () => {},
   });
-  const memorySync = (t: T, shared: boolean, owner: boolean) => {
+  const memorySync = (t: T, owner: boolean) => {
     const s = new MemorySync({
       home: t.home,
       dataDir: t.dataDir,
-      on: () => shared,
-      vault: { on: () => true, dir: t.vault.dir, scan: () => t.vault.scanForSync(), scanLocal: () => t.vault.scanLocalForOffers(), isVerified: (p) => t.vault.isVerified(p), apply: (p, text) => t.vault.applySynced(p, text) },
+      vault: { dir: t.vault.dir, scan: () => t.vault.scanForSync(), scanLocal: () => t.vault.scanLocalForOffers(), isVerified: (p) => t.vault.isVerified(p), apply: (p, text) => t.vault.applySynced(p, text) },
       globalText: owner ? () => t.rules.globalForSync() : undefined,
       sign: mac(t.token),
       claudeDirs: () => [],
@@ -602,21 +603,21 @@ test("a second runner loads the rules natively only once sharedMemory has writte
 
   const macT = setup({ token: 'mac' });
   takeOver(macT);
-  await memorySync(macT, true, true).tick();
+  await memorySync(macT, true).tick();
 
-  // sharedMemory off there: the vault's RULES.md arrives, its own CLAUDE.md stays, so the brief has the rules.
+  // A CLAUDE.md of its own there before sync: the vault's RULES.md arrives, its own file is left alone, so the brief has the rules.
   const off = setup({ on: () => false, token: 'bruce' });
   fs.writeFileSync(off.claudeMd, 'its own rules\n');
-  await memorySync(off, false, false).tick();
+  await memorySync(off, false).tick();
   assert.equal(off.vault.read(RULES_PATH), RULES);
   assert.equal(off.read(), 'its own rules\n');
   assert.equal(rulesLoadedNatively('claude', { home: off.home }, off.vault.heal(RULES_PATH)), false);
 
-  // sharedMemory on: CLAUDE.md is the main Mac's, so the CLI loads them itself.
+  // None there before: CLAUDE.md is the main Mac's, so the CLI loads them itself.
   const on = setup({ on: () => false, token: 'tinker' });
   // A rule topic approved there stays there: the backend doesn't take global/rules/ paths.
   on.vault.writeUserRule('global/rules/local.md', '# Local\n');
-  await memorySync(on, true, false).tick();
+  await memorySync(on, false).tick();
   assert.equal(on.read(), macT.read());
   assert.equal(rulesLoadedNatively('claude', { home: on.home }, on.vault.heal(RULES_PATH)), true);
   assert.equal(rulesLoadedNatively('grok', { home: on.home }, on.vault.heal(RULES_PATH)), false);
@@ -643,9 +644,7 @@ test('RULES.md never goes to other runners as gone for being unreadable, and bri
   const s = new MemorySync({
     home: t.home,
     dataDir: t.dataDir,
-    on: () => false,
     vault: {
-      on: () => true,
       dir: t.vault.dir,
       // As main.ts gives it.
       scan: () => {
@@ -663,7 +662,7 @@ test('RULES.md never goes to other runners as gone for being unreadable, and bri
     log: { info: () => {}, warn: () => {}, debug: () => {} },
     setTimer: () => ({}),
   });
-  s.attach({ owner: true, vaultSync: true, put: async (files) => (puts.push(...files), 0), since: async () => ({ rows: [], more: false, seq: 0 }), offer: async () => {}, offers: async () => [], take: async () => {} });
+  s.attach({ owner: true, vaultSync: true, anyOn: async () => true, hasSwitch: () => true, put: async (files) => (puts.push(...files), 0), since: async () => ({ rows: [], more: false, seq: 0, access: 'on' as const }), offer: async () => {}, offers: async () => [], take: async () => {} });
   t.vault.write('global/MEMORY.md', '- A fact.\n');
   await s.tick();
   // Spoiled, and with no git nothing heals it: the last approved goes up, never gone.
@@ -775,7 +774,6 @@ test('runner: a fresh brief and a whole one re-sent mid-session give the rules b
   fs.mkdirSync(repo, { recursive: true });
   let login: string | undefined;
   const hooks = runnerVaultHooks(t.vault, {
-    on: () => true,
     home: t.home,
     rules: (rec) => {
       t.rules.syncSafely();
@@ -856,7 +854,7 @@ test('Codex and the injected providers get every approved topic whole; Claude an
   t.rules.sync();
   const cwd = path.join(t.home, 'app');
   fs.mkdirSync(cwd);
-  const hooks = runnerVaultHooks(t.vault, { on: () => true, home: t.home, rules: (rec) => rulesForThread({ vaultRules: t.rules, vault: t.vault, home: t.home, provider: rec.provider ?? 'claude', env: {} }) });
+  const hooks = runnerVaultHooks(t.vault, { home: t.home, rules: (rec) => rulesForThread({ vaultRules: t.rules, vault: t.vault, home: t.home, provider: rec.provider ?? 'claude', env: {} }) });
   const brief = (provider: string, projectsOnly = false) => hooks.memoryBrief({ cwd, provider }, { projectIds: projectsOnly ? ['p_1'] : [], ...(projectsOnly ? { projectsOnly } : {}) })?.text ?? '';
   const topics = /## Rule Topic: ~\/\.claude\/rule-topics\/deploy\.md\n- Never on Fridays\.\n\n## Rule Topic: ~\/\.claude\/rule-topics\/testing\.md\n- Test first\./;
 
@@ -899,7 +897,7 @@ test('other runners get the full rules natively, topics and all; a runner withou
   assert.match(full, /^<!-- Written by Threadbear[\s\S]*Talk plainly\.\n\n## Rule Topic: ~\/\.claude\/rule-topics\/deploy\.md\n- Never on Fridays\.\n\n## Rule Topic: ~\/\.claude\/rule-topics\/testing\.md\n- Test first\.\n$/);
   assert.equal(t.read(), renderRules(RULES_PATH, RULES), 'the main Mac keeps the core, topics in rule-topics/');
 
-  // A follower: its vault has RULES.md (vault sync), sharedMemory wrote the full rules.
+  // A follower: its vault has RULES.md (vault sync), shared memory wrote the full rules.
   const f = setup({ on: () => false, token: 'bruce' });
   f.vault.applySynced(`vault/${RULES_PATH}`, RULES);
   fs.writeFileSync(f.claudeMd, full);
@@ -921,7 +919,7 @@ test('other runners get the full rules natively, topics and all; a runner withou
   assert.deepEqual(asGiven(follower('claude').ruleTopics), asGiven(topics));
   assert.equal(follower('claude').rulesLoadedNatively, false);
   fs.writeFileSync(f.claudeMd, full);
-  // A synced copy that isn't the full rules for this vault's RULES.md isn't used; with sharedMemory off, the vault's own.
+  // A synced copy that isn't the full rules for this vault's RULES.md isn't used; with none synced, the vault's own.
   synced = full.replace('Talk plainly', 'Talk loudly');
   assert.equal(follower('grok').ruleTopics, undefined);
   synced = undefined;
@@ -1107,7 +1105,7 @@ test('topics approved under the old names keep them; new ones are lowercase and 
   assert.equal(t.read(path.join(topics, 'TypeScript.md')), renderRules('global/rules/TypeScript.md', '- Avoid any.\n'));
   assert.deepEqual(t.rules.approvedTopics().map((x) => x.title), ['~/.claude/rule-topics/TypeScript.md']);
 
-  const memory = memoryToolControl({ vault: t.vault, on: () => true, home: t.home });
+  const memory = memoryToolControl({ vault: t.vault, home: t.home });
   const thread = { id: 'aaaabbbb-0000-4000-8000-000000000001', cwd: t.home, projects: [] };
   assert.match(memory.proposeRule(thread, { scope: 'global', topic: 'TypeScript', rule: 'Prefer unknown.' }), /global\/rules\/TypeScript\.md/, 'an existing name, as it is');
   assert.throws(() => memory.proposeRule(thread, { scope: 'global', topic: 'typescript', rule: 'x' }), /TypeScript exists already/);
@@ -1192,12 +1190,14 @@ test("a follower uses the synced CLAUDE.md only if it's signed like the vault's 
   let seq = 0;
   const backend = (owner: boolean): MemoryBackend => ({
     owner,
+    anyOn: async () => true,
+    hasSwitch: () => true,
     vaultSync: true,
     put: async (files) => {
       for (const f of files) rows.push({ path: f.path, hash: f.hash, text: f.text ?? '', ...(f.gone ? { gone: true as const } : {}), seq: ++seq });
       return seq;
     },
-    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq }),
+    since: async (after) => ({ rows: rows.filter((r) => r.seq > after), more: false, seq, access: 'on' as const }),
     offer: async () => {},
     offers: async () => [],
     take: async () => {},
@@ -1206,8 +1206,7 @@ test("a follower uses the synced CLAUDE.md only if it's signed like the vault's 
     const m = new MemorySync({
       home: t.home,
       dataDir: t.dataDir,
-      on: () => true,
-      vault: { on: () => true, dir: t.vault.dir, scan: () => t.vault.scanForSync(), scanLocal: () => t.vault.scanLocalForOffers(), isVerified: (p) => t.vault.isVerified(p), apply: (p, text) => t.vault.applySynced(p, text) },
+      vault: { dir: t.vault.dir, scan: () => t.vault.scanForSync(), scanLocal: () => t.vault.scanLocalForOffers(), isVerified: (p) => t.vault.isVerified(p), apply: (p, text) => t.vault.applySynced(p, text) },
       ...(owner ? { globalText: () => t.rules.globalForSync() } : {}),
       sign: mac(t.token),
       claudeDirs: () => [],

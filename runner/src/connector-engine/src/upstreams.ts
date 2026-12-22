@@ -41,8 +41,15 @@ import { type Separator, SEPARATORS, nameTools } from "./naming.ts";
 import { FileOAuthProvider, NeedsSignInError, deleteTokens, singleFlightAuth } from "./oauth.ts";
 import { readSecretFile, secretPath } from "./secretFiles.ts";
 import { BlockedRequestError, type GuardedFetch, scheduleResponseReconnect, withResponseBudget } from "./ssrf.ts";
-import type { ToolResult } from "./approvals.ts";
 import { VERSION } from "./version.ts";
+
+// What a tool call answers, from an upstream or the gateway itself.
+export type ToolResult = {
+  content: unknown[];
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+  [key: string]: unknown;
+};
 
 export type UpstreamState =
   | "disabled"

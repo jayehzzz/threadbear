@@ -4,7 +4,11 @@ import { pane, section } from '../support/pane.ts';
 import type { Dump } from '../support/driver.ts';
 
 // A PR open as a dock panel (`prPanels` in the GPUI app's dump).
-type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[]; diffHighlights?: { syntaxLines: number; wordDiffLines: number } } | string };
+// Activity's rows as drawn (`activityRows`): a person's in full, a bot's
+// entry or run folded to a line until opened; and each <details> showing
+// (`folds`).
+type ActivityRowDump = { author: string; bot: boolean; full: boolean; count?: number; summary?: string; open?: boolean; entries?: { summary: string; open: boolean }[] };
+type PrDump = { url: string; tab?: string | null; busy?: string | null; error?: string | null; pr: { title: string; state: string; status: string; checks: string; failed?: string | null; files: string[]; filesLater?: boolean; activity: string[]; activityRows?: ActivityRowDump[]; folds?: { summary: string; open: boolean }[]; diffHighlights?: { syntaxLines: number; wordDiffLines: number } } | string };
 type PrPanelEntry = { id: string; url: string; title?: string | null; tip?: string | null; showing: boolean; floating: boolean; perThread: boolean; pr: PrDump; autoFix?: { on: boolean; pending: boolean; default?: boolean | null } | null };
 const prPanels = (d: Dump): PrPanelEntry[] => ((d as unknown as { prPanels?: PrPanelEntry[] }).prPanels ?? []);
 const pr = (d: Dump): PrDump | undefined => prPanels(d).find((p) => p.showing)?.pr;
@@ -33,6 +37,32 @@ Then("the PR's checks read {string} with {string}", async function (this: Thread
 
 Then("the PR's activity includes {string}", async function (this: ThreadbearWorld, words: string) {
   await this.until(`"${words}" in the PR's activity`, (d) => Boolean(loaded(d)?.activity.includes(words)));
+});
+
+const activityRows = (d: Dump, author: string) => (loaded(d)?.activityRows ?? []).filter((r) => r.author === author);
+
+Then("the PR's activity has {string} folded to {string}", async function (this: ThreadbearWorld, author: string, summary: string) {
+  await this.until(`${author}'s entry folded to "${summary}"`, (d) => activityRows(d, author).some((r) => r.bot && !r.full && r.open === false && r.count === 1 && r.summary === summary));
+});
+
+Then("the PR's activity has {string} open", async function (this: ThreadbearWorld, author: string) {
+  await this.until(`${author}'s entry open`, (d) => activityRows(d, author).some((r) => r.bot && r.open === true));
+});
+
+Then("the PR's activity folds {int} entries by {string} into one row", async function (this: ThreadbearWorld, count: number, author: string) {
+  await this.until(`${count} of ${author}'s entries in one row`, (d) => activityRows(d, author).some((r) => r.bot && r.count === count && r.open === false));
+});
+
+Then("the PR's activity shows the {int} entries by {string} a line each", async function (this: ThreadbearWorld, count: number, author: string) {
+  await this.until(`${author}'s run open, a line each`, (d) => activityRows(d, author).some((r) => r.count === count && r.open === true && r.entries?.length === count && r.entries.every((e) => !e.open && e.summary.length > 0)));
+});
+
+Then("the PR's activity has {string} in full", async function (this: ThreadbearWorld, author: string) {
+  await this.until(`${author}'s comment in full`, (d) => activityRows(d, author).some((r) => !r.bot && r.full));
+});
+
+Then("the PR's {string} is {word}", async function (this: ThreadbearWorld, summary: string, state: string) {
+  await this.until(`"${summary}" ${state}`, (d) => (loaded(d)?.folds ?? []).some((f) => f.summary === summary && f.open === (state === 'open')));
 });
 
 When('I press {string} in the PR tab', async function (this: ThreadbearWorld, tab: string) {

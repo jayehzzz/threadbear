@@ -126,8 +126,16 @@ export function migrateMailWatchSetting(home: string): void {
 }
 
 // One email as the command prints it. Only id and from or subject are
-// needed; text is the start of the newest message.
-export type Email = { id: string; account?: string; from?: string; to?: string; subject?: string; date?: string; text?: string; url?: string; threadId?: string };
+// needed; text is the start of the newest message. `source` names a chat
+// message the command passes off as an email ("Messenger"), so wakes say
+// what really came in; missing means an email.
+export type Email = { id: string; account?: string; from?: string; to?: string; subject?: string; date?: string; text?: string; url?: string; threadId?: string; source?: string };
+
+// "an email", "a Messenger message", "an Instagram message".
+export function messageNoun(e: Pick<Email, 'source'>): string {
+  if (!e.source) return 'an email';
+  return `${/^[aeiou]/i.test(e.source) ? 'an' : 'a'} ${e.source} message`;
+}
 
 // A thread an email might be for (Runner.mailThreads).
 // `working`: a turn is running; `waiting`: it's waiting on the owner, with
@@ -182,7 +190,7 @@ const COMMAND_TIMEOUT_MS = 120_000;
 type MailWatchHost = {
   matchWatchEmail?(email: Email, text: string): { id: string; title: string }[];
   mailThreads(): MailThread[];
-  wakeForMail(threadId: string, text: string): boolean;
+  wakeForMail(threadId: string, text: string, source?: string): boolean;
   holdMail(threadId: string, text: string, line: string): boolean;
   // Passes an email to an open thread's agent: a turn now, or after the one
   // running, held back as outside content. False if it can't (archived,
@@ -685,7 +693,7 @@ export class MailWatch {
     for (const id8 of a.wake.slice(0, 3)) {
       const t = byId8(id8);
       if (!t?.hibernating || handled.has(t.id)) continue;
-      if (this.d.host.wakeForMail(t.id, block)) {
+      if (this.d.host.wakeForMail(t.id, block, email.source)) {
         handled.add(t.id);
         out.woke++;
         addAction('woke');
@@ -988,6 +996,10 @@ export function parseEmails(text: string): Email[] {
       const val = str(k, max);
       if (val) e[k] = val;
     }
+    // An app's name only (Messenger, WhatsApp): it goes into notes and
+    // prompts as words, so anything else leaves the item an email.
+    const source = rawStr('source');
+    if (source && /^\p{L}[\p{L}\p{N} ]{0,23}$/u.test(source) && !/^e-?mail$/i.test(source)) e.source = source;
     const body = str('text', TEXT_CHARS * 2) ?? str('snippet', TEXT_CHARS * 2);
     if (body) e.text = body;
     out.push(e);
@@ -997,6 +1009,10 @@ export function parseEmails(text: string): Email[] {
 
 function emailName(e: Email): string {
   const who = (e.from ?? 'someone').replace(/\s*<[^>]*>\s*$/, '').replace(/^"|"$/g, '').trim() || e.from || 'someone';
+  if (e.source) {
+    const tag = ` (${e.source})`;
+    return `the ${e.source} message from ${who.endsWith(tag) ? who.slice(0, -tag.length) : who}`;
+  }
   return e.subject ? `the email from ${who} ("${cutSafely(e.subject, 80, '…')}")` : `the email from ${who}`;
 }
 

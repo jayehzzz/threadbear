@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
-import { KnownValues, looksRandom, parseEnvFile, REFRESH_MS, valuesOfSecretFile, valuesOfVariable } from '../../src/secret-values.ts';
+import { KnownValues, looksRandom, parseEnvFile, REFRESH_MS, SecretCheckError, valuesOfSecretFile, valuesOfVariable } from '../../src/secret-values.ts';
+import { maskFailWords } from '../../src/archive-fail-words.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { HELD_BACK } from '../../src/redaction.ts';
 import { withholdPath, withholdReason } from '../../src/withhold.ts';
@@ -638,4 +639,271 @@ test('known values: overlapping whole and cut-off values are all masked', () => 
   // Plain text and lone whole values come out as before.
   assert.equal(s.known.mask(`a ${rep} b ${long} c`), 'a [REDACTED] b [REDACTED] c');
   assert.equal(s.known.mask('nothing here'), 'nothing here');
+});
+
+// S1d: values the engine won't compile into one pattern.
+const S1D_VALUES = [
+  'Zx9Qw3Er7Ty1Ui5Op2',
+  'Op2Lk8Jh4Gf6Ds0Aa',
+  'w3Er7Ty1Ui5Op2',
+  'k3Y9pQ2m',
+  'ab12-cd34-ef56-gh78-ij90-kl12',
+  '-cd34-ef56-gh78-',
+  'alpha beta\tgamma  12345',
+  'pa"ss\nword-9876543210',
+  'LINE1abcdefghijklmnop\nLINE2qrstuvwxyz012345',
+  'kl12kl12kl12kl12kl12',
+  // Two-byte: letters past Latin-1, an emoji's two halves, and a short whole word with letters past ASCII beside it.
+  'ЖЯЖЯ-секрет-98765',
+  'emoji😀key-12345678',
+  'é9pQ2mk3Y',
+  // Unicode whitespace inside (U+180E isn't whitespace), and every regex metacharacter.
+  'nb\u00A0sp\u2028ls\u2029ps\uFEFFfe\u3000id-1234',
+  'mvs\u180Enot-a-space-9876',
+  'meta.*+?^${}()|[]\\/-chars',
+];
+// The forms the pattern has of a value: itself, as in JSON, its whitespace closed up.
+const formsOf = (v: string) => new Set([v, JSON.stringify(v).slice(1, -1), v.replace(/\s+/g, ' ')]);
+
+function seeded(seed: number): () => number {
+  let x = seed >>> 0;
+  return () => {
+    x = (x * 1664525 + 1013904223) >>> 0;
+    return x / 2 ** 32;
+  };
+}
+
+function s1dTexts(values: string[], n: number, seed: number): string[] {
+  const r = seeded(seed);
+  const pick = <T>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)]!;
+  const forms = values.flatMap((v) => [...formsOf(v)]);
+  const bits = [' ', '\t', '\n  ', '-', '"', 'x', '9', 'word ', '\\n', 'Z', '—', '“', 'é', 'Ж', '😀', 'ék3Y9pQ2m', 'k3Y9pQ2mé', '_', '_k3Y9pQ2m', 'k3Y9pQ2m_', '\u00A0', '\u2028', '\u2029', '\uFEFF', '\u3000', '\u180E', '\uD83D', '\uDE00', '\uD83Dk3Y9pQ2m', 'k3Y9pQ2m\uDE00'];
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    let t = '';
+    const k = 1 + Math.floor(r() * 7);
+    for (let j = 0; j < k; j++) {
+      const f = pick(forms);
+      const c = r();
+      // Whole, its start, its end, a piece of it, or something else.
+      t += c < 0.4 ? f : c < 0.55 ? f.slice(0, 1 + Math.floor(r() * f.length)) : c < 0.7 ? f.slice(Math.floor(r() * f.length)) : c < 0.8 ? f.slice(Math.floor(r() * 4), f.length - Math.floor(r() * 4)) : pick(bits);
+      if (r() < 0.5) t += pick(bits);
+    }
+    out.push(t);
+  }
+  return out;
+}
+
+test('S1d: a value looked for as text (the engine refusing it) masks exactly as the pattern does: mask, maskSpans, maskBetween either side, cut off at the end, as a whole word, in JSON, its whitespace any', () => {
+  const plain = new KnownValues({ env: {}, folders: false });
+  for (const v of S1D_VALUES) plain.add(v);
+  // Each value alone, every value, and every other one through the fallback.
+  const sets: string[][] = [...S1D_VALUES.map((v) => [v]), S1D_VALUES, S1D_VALUES.filter((_, i) => i % 2)];
+  const texts = s1dTexts(S1D_VALUES, 400, 7);
+  let compared = 0;
+  for (const set of sets) {
+    const forced = new Set(set.flatMap((v) => [...formsOf(v)]));
+    const alone = new Set<string>();
+    const known = new KnownValues({
+      env: {},
+      folders: false,
+      refuse: (vs) => {
+        if (vs.length === 1 && forced.has(vs[0]!)) alone.add(vs[0]!);
+        return vs.some((v) => forced.has(v));
+      },
+    });
+    for (const v of S1D_VALUES) known.add(v);
+    known.mask('');
+    for (const v of set) assert.ok(alone.has(v), 'looked for as text');
+    for (const [i, t] of texts.entries()) {
+      assert.equal(known.mask(t), plain.mask(t), `${set.length} ${i}`);
+      assert.deepEqual(known.maskSpans(t), plain.maskSpans(t));
+      for (const [a, b] of [[0, t.length], [1, t.length - 1], [Math.floor(t.length / 3), Math.floor((2 * t.length) / 3)], [Math.floor(t.length / 2), t.length]]) {
+        if (a > b) continue;
+        const [pre, mid, post] = [t.slice(0, a), t.slice(a, b), t.slice(b)];
+        assert.deepEqual(known.maskSpans(mid, pre, post), plain.maskSpans(mid, pre, post), `${set.length} ${i} ${a}:${b}`);
+        assert.equal(known.maskBetween(mid, pre, ''), plain.maskBetween(mid, pre, ''));
+        compared++;
+      }
+    }
+  }
+  assert.ok(compared > 4000, String(compared));
+  // The corpus does reach what it's for: something masked, and something left.
+  assert.ok(texts.some((t) => plain.mask(t) !== t) && texts.some((t) => plain.mask(t) === t));
+});
+
+test('S1d: values with whitespace at either end (as adopt takes them), adjacent, one inside another: the same looked for as text', () => {
+  // 'abcabc abc-' found again where its first part starts inside the place it first failed.
+  const values = ['  lead space value 1234', 'trail value 5678 \t', 'AAAABBBBCCCCDDDD', 'BBBBCCCC1', 'DDDDEEEEFFFF0000', 'abcabc abc-'];
+  const plain = new KnownValues({ env: {}, folders: false });
+  plain.adopt(values);
+  const known = new KnownValues({ env: {}, folders: false, refuse: (vs) => vs.length > 1 || !vs[0]!.startsWith('BBBB') });
+  known.adopt(values);
+  const texts = [...s1dTexts(values, 300, 11), 'AAAABBBBCCCCDDDDEEEEFFFF0000', '\n\n  lead space value 1234', 'x trail value 5678 \t\n y', 'BBBBCCCC1 BBBBCCCC12 xBBBBCCCC1', 'abcabcabc abc-', 'xBBBBCCCC1BBBBCCCC1 BBBBCCCC1'];
+  assert.equal(known.mask('abcabcabc abc-'), 'abc[REDACTED]');
+  for (const t of texts) {
+    assert.equal(known.mask(t), plain.mask(t), JSON.stringify(t));
+    assert.deepEqual(known.maskSpans(t.slice(2), t.slice(0, 2), ''), plain.maskSpans(t.slice(2), t.slice(0, 2), ''));
+  }
+});
+
+// Refused by every V8 tried for one-byte text; the others only by some, or
+// only for two-byte text (V8 compiles a pattern apart for each), so their
+// refusal isn't asserted: the claim is that they're masked either way.
+for (const [name, bad, always] of [
+  ["'a' x 40,000", 'a'.repeat(40_000), true],
+  ["'AB' x 16,384", 'AB'.repeat(16_384), true],
+  ["'a' x 16,383, 'b', 'c' x 16,383", `${'a'.repeat(16_383)}b${'c'.repeat(16_383)}`, false],
+  ["'Ж' x 40,000", 'Ж'.repeat(40_000), false],
+  ["'ЖЯ' x 16,384", 'ЖЯ'.repeat(16_384), false],
+  ["'😀' x 20,000", '😀'.repeat(20_000), false],
+] as const) {
+  test(`S1d: a value the engine won't compile (${name}) is masked, and so is every other, wherever they are, in one-byte and two-byte text`, () => {
+    // As it is on main: the engine's error, which quotes every value.
+    if (always) assert.throws(() => new RegExp(bad, 'g').exec(''), /too large/);
+    // Where this engine refuses it for either kind of text, the probe finds it
+    // before any text of that kind is masked (ASCII only here).
+    const refused = ['', '\u0100'].some((t) => {
+      try {
+        new RegExp(bad, 'g').exec(t);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    if (refused) {
+      const k = new KnownValues({ env: {}, folders: false });
+      k.add(bad);
+      k.add('Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5');
+      k.mask('ascii only');
+      assert.equal(k.split?.literals, 1);
+    }
+    const ords = [rand(), rand(), 'k3Y9pQ2m', 'alpha beta gamma 99887766'];
+    const s = new Scrubber({ env: {}, folders: false });
+    for (const v of [...ords, bad]) s.known.add(v);
+    const text = `a ${ords[0]} b ${bad} c ${ords[2]} d ${ords[3]!.replace(/ /g, '\n')} e ${JSON.stringify({ k: ords[1] })}`;
+    const out = s.known.mask(text);
+    assert.equal(out, 'a [REDACTED] b [REDACTED] c [REDACTED] d [REDACTED] e {"k":"[REDACTED]"}');
+    assert.equal(s.text(text), out);
+    // Two-byte text (an em dash in it), and one-byte text sliced from a two-byte one.
+    assert.equal(s.known.mask(`— ${text} —`), `— ${out} —`);
+    const parent = `—${text}`;
+    assert.equal(s.known.mask(parent.slice(1)), out);
+    assert.equal(s.text(`“${ords[0]}” and ${bad}…`), '“[REDACTED]” and [REDACTED]…');
+    assert.equal(s.status().failed, 0);
+    // Across a piece's edges, and cut off at the end of a text.
+    assert.equal(s.known.maskBetween(bad.slice(100, 200), bad.slice(0, 100), bad.slice(200)), '[REDACTED]');
+    assert.equal(s.known.mask(`job ${bad.slice(0, 5000)}`), 'job [REDACTED]');
+  });
+}
+
+test('S1d: a value looked for as text that starts with whitespace, against a long run of it, takes time in proportion to the text; one long value against a near match too', () => {
+  const v = ` ${'a'.repeat(40_000)}`;
+  const plain = new KnownValues({ env: {}, folders: false });
+  plain.adopt([v, 'Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5']);
+  const known = new KnownValues({ env: {}, folders: false, refuse: (vs) => vs.includes(v) });
+  known.adopt([v, 'Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5']);
+  const text = `${' '.repeat(50_000)}x`;
+  const started = performance.now();
+  assert.equal(known.mask(text), text);
+  // Quadratic took minutes (50,000 starts, each the whole run); this is milliseconds.
+  assert.ok(performance.now() - started < 2000, `${performance.now() - started} ms`);
+  for (const t of [`${' '.repeat(300)}${'a'.repeat(40_000)} b`, `x  ${'a'.repeat(40_000)}`, `  ${'a'.repeat(39_999)}`]) assert.equal(known.mask(t), plain.mask(t));
+});
+
+test("S1d: a pattern the engine refuses only as it matches (its probe passed) is split there and then: the call tried again, masked as the one pattern masks, and so from then on", () => {
+  const plain = new KnownValues({ env: {}, folders: false });
+  for (const v of S1D_VALUES) plain.add(v);
+  let all = 0;
+  let refusedAt = 0;
+  const said: unknown[] = [];
+  const known = new KnownValues({
+    env: {},
+    folders: false,
+    // The whole pattern refused at its third exec, as V8 refuses one at its first two-byte text.
+    refuseLater: (vs) => {
+      all = Math.max(all, vs.length);
+      return vs.length === all ? 3 : undefined;
+    },
+    onSplit: (split) => said.push(split),
+  });
+  for (const v of S1D_VALUES) known.add(v);
+  const texts = s1dTexts(S1D_VALUES, 200, 13);
+  for (const [i, t] of texts.entries()) {
+    if (!refusedAt && known.split) refusedAt = i;
+    assert.equal(known.mask(t), plain.mask(t), `${i}`);
+    assert.deepEqual(known.maskSpans(t.slice(3), t.slice(0, 3), ''), plain.maskSpans(t.slice(3), t.slice(0, 3), ''));
+  }
+  // Split once, into its halves, and said once.
+  assert.deepEqual(known.split, { groups: 2, literals: 0 });
+  assert.deepEqual(said, [{ groups: 2, literals: 0 }]);
+  assert.ok(refusedAt > 0 && refusedAt <= 3, String(refusedAt));
+});
+
+test('S1d: a refusal at every exec of any pattern with one value in it, down to that value alone: it looked for as text, the call still masked', () => {
+  const V = 'Zx9Qw3Er7Ty1Ui5Op2SECRET';
+  const s = new Scrubber({ env: {}, folders: false });
+  (s as unknown as { known: KnownValues }).known = new KnownValues({ env: {}, folders: false, refuseLater: (vs) => (vs.includes(V) ? 1 : undefined) });
+  for (const v of [V, 'Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5', 'k3Y9pQ2m']) s.known.add(v);
+  assert.equal(s.text(`a ${V} b Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5 c k3Y9pQ2m d`), 'a [REDACTED] b [REDACTED] c [REDACTED] d');
+  assert.equal(s.status().failed, 0);
+  assert.equal(s.status().valuesAsText, 1);
+});
+
+test('S1d: a Scrubber says in its status, and once in its log, how many known values are looked for as text, never one', () => {
+  const lines: string[] = [];
+  const log = { info: (m: string, e?: Record<string, unknown>) => lines.push(`${m} ${JSON.stringify(e)}`), warn() {}, error() {}, debug() {} };
+  const s = new Scrubber({ env: {}, folders: false, log });
+  const bad = 'AB'.repeat(16_384);
+  s.known.add(bad);
+  s.known.add('Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5');
+  assert.equal(s.status().valuesAsText, undefined, 'nothing compiled yet');
+  s.text('one Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5');
+  s.text('two');
+  assert.equal(s.status().valuesAsText, 1);
+  assert.ok((s.status().valuePatterns ?? 0) >= 1);
+  assert.equal(lines.length, 1, lines.join('\n'));
+  assert.ok(!lines[0]!.includes('ABAB') && !lines[0]!.includes('Kq7Z'), lines[0]);
+});
+
+test('S1d: nothing KnownValues throws holds a value: the engine\'s error (which quotes the pattern) becomes its own words', () => {
+  const value = 'Zx9Qw3Er7Ty1Ui5Op2SECRET';
+  const known = new KnownValues({
+    env: {},
+    folders: false,
+    refuse: (vs) => {
+      throw new SyntaxError(`Invalid regular expression: /${vs.join('|')}/: Regular expression too large`);
+    },
+  });
+  known.add(value);
+  for (const call of [() => known.mask('x'), () => known.maskSpans('x'), () => known.maskBetween('x', 'a', 'b'), () => known.maskSpans('x', 'Zx9Qw3Er7Ty1', '')]) {
+    let thrown: unknown;
+    try {
+      call();
+    } catch (e) {
+      thrown = e;
+    }
+    assert.ok(thrown instanceof SecretCheckError);
+    assert.equal((thrown as SecretCheckError).code, 'ESECRETCHECK');
+    assert.ok(!`${(thrown as Error).message} ${(thrown as Error).stack} ${String(thrown)}`.includes('Zx9Q'));
+    assert.equal(maskFailWords(thrown), 'the secret check failed');
+  }
+  // A Scrubber holds the text back, and says only the error's name.
+  const s = new Scrubber({ env: {}, folders: false });
+  (s as unknown as { known: KnownValues }).known = known;
+  assert.equal(s.doc('some text long enough to look at'), HELD_BACK);
+  assert.equal(s.status().lastFailure, 'SecretCheckError');
+});
+
+test("S1d: a masking failure's words: its own if a SecretCheckError, a code, a message only the runner wrote, else only its kind", () => {
+  const v = 'Zx9Qw3Er7Ty1Ui5Op2SECRET';
+  assert.equal(maskFailWords(new SecretCheckError()), 'the secret check failed');
+  assert.equal(maskFailWords(new SyntaxError(`Invalid regular expression: /${v}/: Regular expression too large`)), 'SyntaxError');
+  assert.equal(maskFailWords(new RangeError(v)), 'RangeError');
+  assert.equal(maskFailWords(Object.assign(new Error(v), { code: 'Z_DATA_ERROR' })), 'Z_DATA_ERROR');
+  assert.equal(maskFailWords(Object.assign(new Error(v), { code: 'ERR_SQLITE_ERROR', errstr: 'database is locked' })), 'ERR_SQLITE_ERROR: database is locked');
+  // Only KnownValues' own error says its words: another with its code says the code.
+  assert.equal(maskFailWords(Object.assign(new Error(v), { code: 'ESECRETCHECK' })), 'ESECRETCHECK');
+  assert.equal(maskFailWords(new Error('a block of 9 bytes, over 8')), 'a block of 9 bytes, over 8');
+  assert.equal(maskFailWords(v), 'unknown');
 });

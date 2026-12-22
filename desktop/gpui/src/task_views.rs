@@ -1,52 +1,46 @@
 //! The Tasks page's saved views
 //! (docs/protocol/task-workspace.md, "Saved views (desktop)"): their rows in
-//! the left bar, making one by saying what to show (`tasks.parseView`), the
-//! draft's chips, and where the list is kept: in the settings file, and
-//! through the runner in the user's synced preferences (`userPrefs.taskViews`)
-//! when it carries them. The views and their matching are
-//! `threadbear_core::task_views`. The dialog a sentence is said into is
-//! task_view_dialog.rs.
+//! the left bar, making one or changing one by saying it (`tasks.parseView`),
+//! the open view's chips, which change it at once, one level of Undo, and
+//! where the list is kept: in the settings file, and through the runner in
+//! the user's synced preferences (`userPrefs.taskViews`) when it carries
+//! them. The views and their matching are `threadbear_core::task_views`.
+//! The dialog a sentence is said into is task_view_dialog.rs; the top of the
+//! page the chips sit in is task_workspace.rs.
 use crate::app::Threadbear;
 use crate::highlights::tipped;
 use crate::project_tasks::TaskMenuAction;
 use crate::sidebar::{MenuAction, MenuRow};
 use crate::style::{self, px};
 use crate::task_workspace::Filter;
-use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::component::{h_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::json;
 use threadbear_core::project_tasks::{ProjectTask, Status};
-use threadbear_core::task_badge::Rules;
+use threadbear_core::task_calendar::TaskLayout;
 use threadbear_core::task_view::Show;
 use threadbear_core::task_views::{
-    self as views, At, Clause, Clock, Condition, Field, Op, ParsedView, TaskView, ViewFilter,
+    self as views, At, BadgeColor, ChipOp, Clause, Clock, Condition, Field, Join, Op, ParsedView,
+    Refused, TaskView, ViewFilter,
 };
 use threadbear_core::user_prefs::{TaskViewsSync, UserPrefsPatch};
 
-/// What the page is filtered by, resolved: a view (or the draft being
-/// made), What's pressing with its view deleted, a project, or nothing.
+/// What the page is filtered by, resolved: a view, a project, or nothing.
 #[derive(Clone, Debug)]
 pub(crate) enum Lens {
     All,
     View(Box<TaskView>),
-    Pressing,
     Project(String),
 }
 
 impl Lens {
-    pub(crate) fn matches(
-        &self,
-        task: &ProjectTask,
-        status: Status,
-        clock: &Clock,
-        pressing: &Rules,
-    ) -> bool {
+    pub(crate) fn matches(&self, task: &ProjectTask, status: Status, clock: &Clock) -> bool {
         match self {
             Self::All => true,
-            Self::View(view) => view.matches(task, status, clock, pressing),
-            Self::Pressing => pressing.matches(task, status, clock.today()),
+            Self::View(view) => view.matches(task, status, clock),
             Self::Project(id) => task.memberships().contains(id),
         }
     }
@@ -67,55 +61,34 @@ impl Lens {
     }
 }
 
-/// The sentence a view is made from, said in the New view dialog
-/// (task_view_dialog.rs): for a new view (`target` None), or for the view
-/// whose filter is being changed. Kept while the draft is up, so saying it
-/// again opens the dialog with it.
+/// The sentence said in the dialog (task_view_dialog.rs): for a new view
+/// (`target` None), or for the open view to change (Edit).
 pub(crate) struct SentenceBox {
     pub(crate) target: Option<String>,
     pub(crate) input: Entity<TextareaState>,
-    /// Why the last sentence made no view, under the box in the dialog.
+    /// Why the last sentence wasn't used, under the box in the dialog.
     pub(crate) note: Option<String>,
     /// The dialog's layer while it's up, so only it is closed.
     pub(crate) dialog: Option<usize>,
     _sub: Subscription,
 }
 
-/// A view being made or changed, shown in the main pane until it's saved.
-pub(crate) struct Draft {
-    view: TaskView,
-    name: Entity<InputState>,
-    _name_sub: Subscription,
-    /// The one amber line: what couldn't be used, or why nothing could.
-    note: Option<String>,
-}
-
-/// Making, changing or renaming a view. Every move between these is one of
-/// `Threadbear`'s methods below (`start_new_view`, `say_view_again`,
+/// Saying a view or renaming one. Every move between these is one of
+/// `Threadbear`'s methods below (`start_new_view`, `start_changing_view`,
 /// `send_view_sentence`, `land_parsed_view`, `close_view_dialog`,
-/// `save_view_draft`, `cancel_view_edit`, `start_renaming_view`,
+/// `make_view_by_hand`, `cancel_view_edit`, `start_renaming_view`,
 /// `commit_view_rename`), nowhere else. The dialog is up in `Typing` and
-/// `Parsing` and in no other.
+/// `Parsing` and in no other. A change itself is never pending: it's saved
+/// as it's made (`edit_views`).
 #[derive(Default)]
 pub(crate) enum ViewEdit {
     #[default]
     Idle,
-    /// The New view dialog is up with its box focused. A draft already
-    /// open (said again) stays behind it.
-    Typing {
-        sentence: SentenceBox,
-        draft: Option<Draft>,
-    },
+    /// The dialog is up with its box focused.
+    Typing { sentence: SentenceBox },
     /// Sent to the runner: the dialog's box is disabled with a spinner.
-    Parsing {
-        sentence: SentenceBox,
-        request: u64,
-        draft: Option<Draft>,
-    },
-    /// The dialog is down; the draft's chips, name, Save and Cancel are in
-    /// the main pane.
-    Drafting { sentence: SentenceBox, draft: Draft },
-    /// A view's name, edited in its row.
+    Parsing { sentence: SentenceBox, request: u64 },
+    /// The open view's name, edited in the page's title.
     Renaming {
         id: String,
         input: Entity<InputState>,
@@ -124,85 +97,159 @@ pub(crate) enum ViewEdit {
 }
 
 impl ViewEdit {
-    pub(crate) fn find_draft(&self) -> Option<&TaskView> {
-        self.find_draft_of().map(|draft| &draft.view)
-    }
-
-    fn find_draft_of(&self) -> Option<&Draft> {
-        match self {
-            Self::Drafting { draft, .. }
-            | Self::Typing {
-                draft: Some(draft), ..
-            }
-            | Self::Parsing {
-                draft: Some(draft), ..
-            } => Some(draft),
-            _ => None,
-        }
-    }
-
-    fn find_draft_mut(&mut self) -> Option<&mut Draft> {
-        match self {
-            Self::Drafting { draft, .. }
-            | Self::Typing {
-                draft: Some(draft), ..
-            }
-            | Self::Parsing {
-                draft: Some(draft), ..
-            } => Some(draft),
-            _ => None,
-        }
-    }
-
-    fn find_sentence(&self) -> Option<&SentenceBox> {
-        match self {
-            Self::Typing { sentence, .. }
-            | Self::Parsing { sentence, .. }
-            | Self::Drafting { sentence, .. } => Some(sentence),
-            _ => None,
-        }
-    }
-
     /// The sentence the dialog shows, while it's up.
     pub(crate) fn find_dialog_sentence(&self) -> Option<&SentenceBox> {
         match self {
-            Self::Typing { sentence, .. } | Self::Parsing { sentence, .. } => Some(sentence),
+            Self::Typing { sentence } | Self::Parsing { sentence, .. } => Some(sentence),
             _ => None,
         }
     }
 
     pub(crate) fn find_dialog_sentence_mut(&mut self) -> Option<&mut SentenceBox> {
         match self {
-            Self::Typing { sentence, .. } | Self::Parsing { sentence, .. } => Some(sentence),
+            Self::Typing { sentence } | Self::Parsing { sentence, .. } => Some(sentence),
             _ => None,
         }
-    }
-
-    /// A new view's draft is up (the dialog may be over it).
-    pub(crate) fn is_drafting_new_view(&self) -> bool {
-        self.find_draft().is_some() && self.find_sentence().is_some_and(|s| s.target.is_none())
     }
 
     pub(crate) fn is_parsing(&self) -> bool {
         matches!(self, Self::Parsing { .. })
     }
+
+    /// The name box, while that view's name is being edited.
+    pub(crate) fn find_rename_input(&self, view_id: &str) -> Option<&Entity<InputState>> {
+        match self {
+            Self::Renaming { id, input, .. } if id == view_id => Some(input),
+            _ => None,
+        }
+    }
 }
 
-/// What a view's menu or a draft's chip does.
+/// The views list and the pick before the last change, for Undo: one level.
+/// Shown while the page shows `shown_on`, the pick the change left.
+pub(crate) struct ViewUndo {
+    views: Vec<TaskView>,
+    filter: Filter,
+    pub(crate) shown_on: Filter,
+}
+
+/// What a view's menu or one of the open view's chips does.
 #[derive(Clone, Debug)]
 pub(crate) enum ViewAction {
     Rename(String),
-    Change(String),
+    Edit(String),
     Duplicate(String),
+    /// Asks first when the view holds a Tasks badge.
     Delete(String),
-    FlipOp(At),
+    /// A view given a Tasks badge's colour (taken off the view that had
+    /// it), or (None) its colour taken away.
+    Badge(String, Option<BadgeColor>),
+    /// The Tasks button's None: that colour's badge goes.
+    TakeBadge(BadgeColor),
+    /// An op picked from a chip's op menu, and where that menu was.
+    SetOp(ChipRef, ChipOp, Point<Pixels>),
     /// A value ticked on a chip's menu, and where that menu was, to open it
     /// again there.
-    ToggleValue(At, String, Point<Pixels>),
-    RemoveClause(At),
-    AddClause(Field, String),
-    /// A chip's Or…: another condition either of which will do.
-    AddChoice(At, Field, String),
+    Tick(ChipRef, String, Point<Pixels>),
+    Remove(ChipRef),
+    /// A chip's Or… (And… on an "or" line): another condition beside it,
+    /// joined the other way to the line.
+    AddChoice(At, Condition),
+    /// A field picked from a ＋: a dashed chip for it there.
+    StartChip(Field, Place, Point<Pixels>),
+    /// ＋'s Group: an empty box on the line, its own fields menu open.
+    StartGroup(Point<Pixels>),
+    /// The first joiner's menu: how the whole line joins.
+    SetJoin(Join),
+}
+
+/// Which chip on the open view's line: a saved condition, the dashed one
+/// being added, or one finished in the new group (not saved till it has two).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipRef {
+    Saved(At),
+    Dashed,
+    Held(usize),
+}
+
+/// Where a dashed chip goes when it's finished: the end of the line, a
+/// saved group (its entry), or the new group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Place {
+    Line,
+    Group(usize),
+    NewGroup,
+}
+
+/// A chip being added: its field and op picked, no value yet.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DashedChip {
+    field: Field,
+    /// None until an op is picked, for `threads`, which has only the empty
+    /// ops.
+    op: Option<Op>,
+    place: Place,
+}
+
+/// What's on the open view's line but not saved: on this Mac alone, never
+/// in Undo. The dashed chip and a chip's Is/Is not with nothing ticked go
+/// when their menu closes with nothing done; the new group when it closes
+/// empty. All of it goes when another view is picked.
+#[derive(Default)]
+pub(crate) struct Pending {
+    /// The view it's on.
+    view: Option<String>,
+    chip: Option<DashedChip>,
+    /// The new group's finished conditions, till it has two and is saved.
+    group: Option<Vec<Condition>>,
+    /// A chip whose op was changed from an empty one to Is or Is not: shown
+    /// so, with nothing ticked, till a value is.
+    op: Option<(ChipRef, Op)>,
+    /// The menu whose closing, with nothing done, ends what's pending.
+    menu: u64,
+    _watch: Vec<Subscription>,
+    /// Where the dashed chip's values (or op) part was drawn, so its menu
+    /// opens under it.
+    anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// The menu (by `menu`'s count) drawn under the dashed chip rather
+    /// than where it was asked for.
+    follow: Option<u64>,
+    /// The last menu opened from the line (a chip's, the joiner's, a ＋'s):
+    /// its rows point at entries by where they were, so it's closed when
+    /// another list replaces this one.
+    line_menu: Option<WeakEntity<PopupMenu>>,
+}
+
+impl Pending {
+    fn on(&self, view: &str) -> bool {
+        self.view.as_deref() == Some(view)
+    }
+
+    /// Its menu closed with nothing picked: the dashed chip and an op with
+    /// no value go, and the new group if nothing's in it.
+    fn close_unfinished(&mut self) {
+        self.chip = None;
+        self.op = None;
+        if self.group.as_ref().is_some_and(Vec::is_empty) {
+            self.group = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        let menu = self.menu;
+        let anchor = self.anchor.clone();
+        let line_menu = self.line_menu.take();
+        *self = Self {
+            menu,
+            anchor,
+            line_menu,
+            ..Self::default()
+        };
+    }
+
+    fn held(&self, i: usize) -> Option<&Condition> {
+        self.group.as_ref()?.get(i)
+    }
 }
 
 /// A view row picked up to move it.
@@ -255,16 +302,27 @@ impl Threadbear {
         self.settings.saved.task_views.as_deref().unwrap_or(&[])
     }
 
+    /// Every write. One that isn't a change made from the page's top
+    /// (deleting a view, say) leaves nothing to undo: `edit_views` sets
+    /// that after.
     pub(crate) fn write_task_views(
         &mut self,
         change: impl FnOnce(&mut Vec<TaskView>),
         cx: &mut Context<Self>,
     ) {
+        self.tasks.page.undo = None;
         let before = self.list_task_views().to_vec();
         let mut list = before.clone();
         change(&mut list);
         list.truncate(views::VIEWS_MAX);
         self.settings.saved.task_views = Some(list);
+        // Unsynced, the list before the first change is the base the
+        // backend's is merged against; synced, it all goes up now.
+        if self.user_prefs_sync.task_views_sync() == TaskViewsSync::Synced {
+            self.settings.saved.task_views_base = None;
+        } else if self.settings.saved.task_views_base.is_none() {
+            self.settings.saved.task_views_base = Some(before.clone());
+        }
         self.save_settings_soon(cx);
         self.save_task_views_up(before, false, cx);
         cx.notify();
@@ -306,7 +364,47 @@ impl Threadbear {
         }
         if let Some(list) = self.user_prefs_sync.find_synced_task_views() {
             let list = list.to_vec();
-            self.adopt_task_views(list, cx);
+            self.take_server_task_views(list, cx);
+        }
+    }
+
+    /// A list from the backend. Changes made on this Mac before it was
+    /// synced are merged with it (`views::merge_views`), not replaced, and
+    /// the merge goes up once it's synced.
+    pub(crate) fn take_server_task_views(&mut self, server: Vec<TaskView>, cx: &mut Context<Self>) {
+        let Some(base) = self.settings.saved.task_views_base.clone() else {
+            self.adopt_task_views(server, cx);
+            return;
+        };
+        let merged = views::merge_views(&base, self.list_task_views(), &server);
+        if merged == server {
+            self.settings.saved.task_views_base = None;
+            self.adopt_task_views(server, cx);
+            self.save_settings_soon(cx);
+            return;
+        }
+        let synced = self.user_prefs_sync.task_views_sync() == TaskViewsSync::Synced;
+        // Not synced yet: merged against this list next time.
+        self.settings.saved.task_views_base = (!synced).then(|| server.clone());
+        self.adopt_task_views(merged, cx);
+        self.save_settings_soon(cx);
+        if synced {
+            self.save_task_views_up(server, false, cx);
+        }
+    }
+
+    /// Changes made on this Mac before the list was synced, where the
+    /// backend has no list: they go up as the first one (`onlyIfUnset`), and
+    /// the base stays until the backend's answer is merged.
+    pub(crate) fn send_unsynced_task_views(&mut self, cx: &mut Context<Self>) {
+        // After the starters (make_starter_views_once calls this too), so
+        // they go up with the changes rather than never being made.
+        if self.user_prefs_sync.task_views_sync() == TaskViewsSync::Synced
+            && self.settings.saved.task_view_starters == Some(true)
+            && self.settings.saved.task_views_base.is_some()
+            && self.user_prefs_sync.find_synced_task_views().is_none()
+        {
+            self.save_task_views_up(Vec::new(), true, cx);
         }
     }
 
@@ -320,6 +418,11 @@ impl Threadbear {
         }
         saved.task_views = Some(list);
         saved.task_view_starters = Some(true);
+        // Undo would put back a list that's been replaced, and what's
+        // pending points at groups by where they were.
+        self.tasks.page.undo = None;
+        self.drop_pending();
+        self.close_line_menu();
         self.save_settings_soon(cx);
         self.settle_task_filter();
         cx.notify();
@@ -338,9 +441,11 @@ impl Threadbear {
     /// runner may yet say there's a synced list: that one is adopted
     /// instead (`apply_user_prefs_snapshot`).
     pub(crate) fn make_starter_views_once(&mut self, cx: &mut Context<Self>) {
-        if self.settings.saved.task_view_starters == Some(true)
-            || self.user_prefs_sync.task_views_sync() == TaskViewsSync::Asking
-        {
+        if self.user_prefs_sync.task_views_sync() == TaskViewsSync::Asking {
+            return;
+        }
+        if self.settings.saved.task_view_starters == Some(true) {
+            self.move_old_pressing_on(cx);
             return;
         }
         self.settings.saved.task_view_starters = Some(true);
@@ -348,6 +453,7 @@ impl Threadbear {
             && views::has_had_starters(self.list_task_views())
         {
             self.save_settings_soon(cx);
+            self.move_old_pressing_on(cx);
             return;
         }
         let tasks: Vec<&ProjectTask> = self.tasks.by_project.values().flatten().collect();
@@ -362,30 +468,36 @@ impl Threadbear {
         cx.notify();
     }
 
-    /// What the list is filtered by now: the draft while one is open, else
-    /// the left bar's pick (a view since deleted is All tasks).
-    pub(crate) fn task_lens(&self) -> Lens {
-        if let Some(view) = self.tasks.page.edit.find_draft() {
-            return Lens::View(Box::new(view.clone()));
+    /// A list from before badges came from views has the built-in
+    /// Pressing: it becomes an ordinary view showing what this Mac's old
+    /// badge rules counted, holding the amber badge, and the list is saved
+    /// (and goes up) like any change. Not once any view holds a badge: that
+    /// list has moved on already, on another device. Called wherever the
+    /// starters might be made, so once it's known whether a synced list is
+    /// coming.
+    fn move_old_pressing_on(&mut self, cx: &mut Context<Self>) {
+        let rules = self.settings.saved.task_badge.clone().unwrap_or_default();
+        if let Some(moved) = views::migrate_pressing(self.list_task_views(), &rules) {
+            self.write_task_views(|list| *list = moved, cx);
         }
+    }
+
+    /// What the list is filtered by now: the left bar's pick (a view since
+    /// deleted is All tasks).
+    pub(crate) fn task_lens(&self) -> Lens {
         match &self.tasks.page.filter {
             Filter::All => Lens::All,
             Filter::View(id) => self
                 .find_task_view(id)
                 .map_or(Lens::All, |v| Lens::View(Box::new(v.clone()))),
-            Filter::Pressing => Lens::Pressing,
             Filter::Project(id) => Lens::Project(id.clone()),
         }
     }
 
     /// Whether a task shows under the left bar's pick, before the switches.
     pub(crate) fn task_lens_matches(&self, task: &ProjectTask) -> bool {
-        self.task_lens().matches(
-            task,
-            self.task_status(task),
-            &Clock::local(crate::now_ms()),
-            &self.task_badge_rules(),
-        )
+        self.task_lens()
+            .matches(task, self.task_status(task), &Clock::local(crate::now_ms()))
     }
 
     /// Picking a view that's gone, or one in the back/forward history,
@@ -400,13 +512,12 @@ impl Threadbear {
         }
     }
 
-    /// The badge popover's Show these tasks: the Pressing view, or the same
-    /// tasks unlisted once it's been deleted.
-    pub(crate) fn pressing_filter(&self) -> Filter {
-        self.list_task_views()
-            .iter()
-            .find(|v| v.is_pressing())
-            .map_or(Filter::Pressing, |v| Filter::View(v.id.clone()))
+    /// The saved view open now, if a saved view is.
+    pub(crate) fn find_open_view(&self) -> Option<&TaskView> {
+        match &self.tasks.page.filter {
+            Filter::View(id) => self.find_task_view(id),
+            _ => None,
+        }
     }
 
     fn new_view_seed(&mut self) -> u64 {
@@ -420,16 +531,19 @@ impl Threadbear {
     fn sentence_box(
         &mut self,
         target: Option<String>,
-        said: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SentenceBox {
+        let placeholder = if target.is_some() {
+            "also anything urgent"
+        } else {
+            "e.g. overdue or due this week, not in the backlog"
+        };
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
                 .submit_on_enter(true)
-                .placeholder("e.g. overdue or due this week, not in the backlog")
-                .default_value(said.to_owned())
+                .placeholder(placeholder)
         });
         // Shift-Return adds a line, and says so with a PressEnter too.
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -446,42 +560,10 @@ impl Threadbear {
         }
     }
 
-    fn draft_of(
-        &mut self,
-        view: TaskView,
-        note: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Draft {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Name")
-                .default_value(view.name.clone())
-        });
-        let sub = cx.subscribe_in(&name, window, |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.save_view_draft(cx);
-            }
-        });
-        Draft {
-            view,
-            name,
-            _name_sub: sub,
-            note,
-        }
-    }
-
     /// "＋ New view": the dialog comes up, its box focused.
     pub(crate) fn start_new_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
-        }
-        // Its draft's up already: say it again rather than start over.
-        if let ViewEdit::Drafting { sentence, .. } = &self.tasks.page.edit {
-            if sentence.target.is_none() {
-                self.say_view_again(window, cx);
-                return;
-            }
         }
         if self.list_task_views().len() >= views::VIEWS_MAX {
             self.show_error(
@@ -493,90 +575,65 @@ impl Threadbear {
             );
             return;
         }
-        let sentence = self.sentence_box(None, "", window, cx);
-        self.tasks.page.edit = ViewEdit::Typing {
-            sentence,
-            draft: None,
-        };
+        let sentence = self.sentence_box(None, window, cx);
+        self.tasks.page.edit = ViewEdit::Typing { sentence };
         self.set_mode(crate::shell::SidebarMode::Tasks, cx);
         self.open_view_dialog(window, cx);
         cx.notify();
     }
 
-    /// "Say it differently" over a draft: the dialog again, with what was
-    /// said, the draft staying behind it.
-    pub(crate) fn say_view_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+    /// Edit, or Edit… on a view's row: that view, and the dialog over it to
+    /// say what to change.
+    pub(crate) fn start_changing_view(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) || self.find_task_view(id).is_none() {
             return;
         }
-        let ViewEdit::Drafting { sentence, draft } = std::mem::take(&mut self.tasks.page.edit)
-        else {
-            return;
-        };
-        self.tasks.page.edit = ViewEdit::Typing {
-            sentence,
-            draft: Some(draft),
-        };
+        self.tasks.page.filter = Filter::View(id.to_owned());
+        let sentence = self.sentence_box(Some(id.to_owned()), window, cx);
+        self.tasks.page.edit = ViewEdit::Typing { sentence };
+        self.set_mode(crate::shell::SidebarMode::Tasks, cx);
         self.open_view_dialog(window, cx);
         cx.notify();
     }
 
-    /// The dialog went down (Cancel, Escape, a press outside, or a view
-    /// made): back to the draft behind it, or to nothing. Once a view's
-    /// read the state's already Drafting, and this leaves it.
+    /// The dialog went down (Cancel, Escape, a press outside, or a sentence
+    /// used). Once one's used the state's already moved on, and this leaves it.
     pub(crate) fn close_view_dialog(&mut self, cx: &mut Context<Self>) {
-        let (mut sentence, draft) = match std::mem::take(&mut self.tasks.page.edit) {
-            ViewEdit::Typing { sentence, draft }
-            | ViewEdit::Parsing {
-                sentence, draft, ..
-            } => (sentence, draft),
-            other => {
-                self.tasks.page.edit = other;
-                return;
-            }
-        };
-        sentence.dialog = None;
-        sentence.note = None;
-        self.tasks.page.edit = match draft {
-            Some(draft) => ViewEdit::Drafting { sentence, draft },
-            None => ViewEdit::Idle,
-        };
-        cx.notify();
-    }
-
-    /// "Pick filters by hand", when nothing could be read: an empty draft
-    /// to add conditions to, the dialog down.
-    pub(crate) fn draft_view_by_hand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut sentence, draft) = match std::mem::take(&mut self.tasks.page.edit) {
-            ViewEdit::Typing { sentence, draft } => (sentence, draft),
-            other => {
-                self.tasks.page.edit = other;
-                return;
-            }
-        };
-        let dialog = sentence.dialog.take();
-        sentence.note = None;
-        let draft = match draft {
-            Some(draft) => draft,
-            None => {
-                let view = self.make_empty_view(sentence.target.as_deref());
-                self.draft_of(view, None, window, cx)
-            }
-        };
-        self.tasks.page.edit = ViewEdit::Drafting { sentence, draft };
-        self.close_view_dialog_layer(dialog, window, cx);
-        cx.notify();
-    }
-
-    /// The view a sentence fills in: the one being changed, or a new one.
-    fn make_empty_view(&mut self, target: Option<&str>) -> TaskView {
-        if let Some(view) = target.and_then(|id| self.find_task_view(id)) {
-            return view.clone();
+        if self.tasks.page.edit.find_dialog_sentence().is_some() {
+            self.tasks.page.edit = ViewEdit::Idle;
+            cx.notify();
         }
+    }
+
+    /// "Pick filters by hand", when nothing could be read for a new view:
+    /// an empty one called "New view", picked, its name ready to type.
+    pub(crate) fn make_view_by_hand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ViewEdit::Typing { sentence } = std::mem::take(&mut self.tasks.page.edit) else {
+            return;
+        };
+        let dialog = sentence.dialog;
+        self.close_view_dialog_layer(dialog, window, cx);
+        let name = views::unique_name("New view", self.list_task_views());
+        let view = self.make_empty_view(name);
+        let id = view.id.clone();
+        if self.add_view(view, cx) {
+            // Once the dialog has given the keys back.
+            cx.defer_in(window, move |this, window, cx| {
+                this.start_renaming_view(&id, window, cx);
+            });
+        }
+    }
+
+    fn make_empty_view(&mut self, name: String) -> TaskView {
         let seed = self.new_view_seed();
         TaskView {
             id: views::new_view_id(seed, self.list_task_views()),
-            name: String::new(),
+            name,
             prompt: None,
             builtin: None,
             filter: ViewFilter::default(),
@@ -586,53 +643,47 @@ impl Threadbear {
         }
     }
 
-    /// "Change what it shows…": the same draft, for that view, with the
-    /// sentence it was made from ready to say again.
-    fn change_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.find_task_view(id).cloned() else {
-            return;
-        };
-        let said = view.prompt.clone().unwrap_or_default();
-        let sentence = self.sentence_box(Some(view.id.clone()), &said, window, cx);
-        let draft = self.draft_of(view, None, window, cx);
-        self.tasks.page.filter = Filter::View(id.to_owned());
-        self.tasks.page.edit = ViewEdit::Drafting { sentence, draft };
+    /// A view made: at the end of the list, picked, with Undo to take it
+    /// away and go back. False when there's no room.
+    fn add_view(&mut self, view: TaskView, cx: &mut Context<Self>) -> bool {
+        if self.list_task_views().len() >= views::VIEWS_MAX {
+            self.show_error(format!("There's room for {} views.", views::VIEWS_MAX), cx);
+            return false;
+        }
+        let show = Filter::View(view.id.clone());
+        self.edit_views(show, |list| list.push(view), cx);
         self.set_mode(crate::shell::SidebarMode::Tasks, cx);
-        cx.notify();
+        true
     }
 
-    /// Return in the dialog's box, Make view, or an example: asks the
-    /// runner to read it.
+    /// Return in the dialog's box, its button, or an example: asks the
+    /// runner to read it, with the view as it is when it's a change.
     pub(crate) fn send_view_sentence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (mut sentence, draft) = match std::mem::take(&mut self.tasks.page.edit) {
-            ViewEdit::Typing { sentence, draft } => (sentence, draft),
-            other => {
-                self.tasks.page.edit = other;
-                return;
-            }
+        let ViewEdit::Typing { mut sentence } = std::mem::take(&mut self.tasks.page.edit) else {
+            return;
         };
         let said: String = sentence_text(&sentence.input, cx)
             .chars()
             .take(views::PROMPT_CHARS_MAX)
             .collect();
         if said.is_empty() {
-            self.tasks.page.edit = ViewEdit::Typing { sentence, draft };
+            self.tasks.page.edit = ViewEdit::Typing { sentence };
             return;
+        }
+        let mut params = json!({ "text": said });
+        if let Some(view) = sentence
+            .target
+            .as_deref()
+            .and_then(|id| self.find_task_view(id))
+        {
+            params["current"] = view.as_current();
         }
         sentence.note = None;
         self.tasks.page.next_parse += 1;
         let request = self.tasks.page.next_parse;
-        self.tasks.page.edit = ViewEdit::Parsing {
-            sentence,
-            request,
-            draft,
-        };
+        self.tasks.page.edit = ViewEdit::Parsing { sentence, request };
         cx.notify();
-        let going = crate::call_action(
-            self.client.clone(),
-            "tasks.parseView",
-            json!({ "text": said }),
-        );
+        let going = crate::call_action(self.client.clone(), "tasks.parseView", params);
         cx.spawn_in(window, async move |this, cx| {
             let result = going.await;
             this.update_in(cx, |this, window, cx| {
@@ -650,8 +701,9 @@ impl Threadbear {
         .detach();
     }
 
-    /// The runner's answer: the draft, with its chips, and the dialog down;
-    /// or nothing read, and the dialog stays up saying why.
+    /// The runner's answer. Read: the view is made or changed and saved,
+    /// the dialog goes, and what couldn't be used is the amber line under
+    /// the chips. Not read: the dialog stays up saying why.
     fn land_parsed_view(
         &mut self,
         request: u64,
@@ -663,95 +715,62 @@ impl Threadbear {
         if !matches!(&self.tasks.page.edit, ViewEdit::Parsing { request: r, .. } if *r == request) {
             return;
         }
-        let ViewEdit::Parsing {
-            mut sentence,
-            draft,
-            ..
-        } = std::mem::take(&mut self.tasks.page.edit)
+        let ViewEdit::Parsing { mut sentence, .. } = std::mem::take(&mut self.tasks.page.edit)
         else {
             return;
         };
+        let target = sentence.target.clone();
+        // A runner from before changes in words read it as a new view.
+        let refused = (target.is_some() && parsed.changed != Some(true))
+            .then(|| "The runner needs updating to change a view in words.".to_owned());
         let note = parsed.note();
-        let Some(read) = parsed.view else {
-            sentence.note = note;
-            sentence.input.update(cx, |s, cx| s.focus(window, cx));
-            crate::web_panels::keyboard_to_app(window);
-            self.tasks.page.edit = ViewEdit::Typing { sentence, draft };
-            cx.notify();
-            return;
-        };
-        let mut view = match draft {
-            Some(draft) => draft.view,
-            None => self.make_empty_view(sentence.target.as_deref()),
-        };
-        view.filter = read.filter;
-        view.builtin = None;
-        view.sort = read.sort.or(view.sort);
-        view.group = read.group.or(view.group);
-        if let Some(name) = views::tidy_name(&read.name) {
-            view.name = name;
-        }
-        view.prompt = Some(said.to_owned());
-        let dialog = sentence.dialog.take();
-        let draft = self.draft_of(view, note, window, cx);
-        self.tasks.page.edit = ViewEdit::Drafting { sentence, draft };
-        self.close_view_dialog_layer(dialog, window, cx);
-        if let Some(draft) = self.tasks.page.edit.find_draft_of() {
-            let name = draft.name.clone();
-            window.defer(cx, move |window, cx| {
-                name.update(cx, |s, cx| s.focus(window, cx));
+        let read = match (refused, parsed.view) {
+            (None, Some(read)) => read,
+            (refused, _) => {
+                sentence.note = refused.or(note);
+                sentence.input.update(cx, |s, cx| s.focus(window, cx));
                 crate::web_panels::keyboard_to_app(window);
-            });
-        }
-        cx.notify();
-    }
-
-    /// Whether the draft can be saved: it has to show something narrower
-    /// than All tasks, or in an order of its own.
-    fn can_save_draft(view: &TaskView) -> bool {
-        view.is_pressing() || !view.filter.is_empty() || view.sort.is_some() || view.group.is_some()
-    }
-
-    /// Save, or Return in the name box: added at the end (or put back in
-    /// its place when changed) and selected.
-    fn save_view_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.tasks.page.edit.find_draft_mut() else {
-            return;
+                self.tasks.page.edit = ViewEdit::Typing { sentence };
+                cx.notify();
+                return;
+            }
         };
-        if !Self::can_save_draft(&draft.view) {
-            return;
-        }
-        let typed = input_text(&draft.name, cx);
-        let mut view = draft.view.clone();
-        let Some(name) = views::tidy_name(&typed)
-            .or_else(|| views::tidy_name(&view.name))
-            .or_else(|| self.describe_first_condition(&view))
-        else {
-            return;
+        self.close_view_dialog_layer(sentence.dialog, window, cx);
+        let shown = match target {
+            Some(id) => {
+                if self.find_task_view(&id).is_none() {
+                    cx.notify();
+                    return;
+                }
+                let show = Filter::View(id.clone());
+                self.edit_views(
+                    show.clone(),
+                    |list| {
+                        if let Some(v) = list.iter_mut().find(|v| v.id == id) {
+                            v.take_change(read);
+                        }
+                    },
+                    cx,
+                );
+                show
+            }
+            None => {
+                let name = views::tidy_name(&read.name)
+                    .unwrap_or_else(|| views::unique_name("New view", self.list_task_views()));
+                let mut view = self.make_empty_view(name);
+                view.filter = read.filter;
+                view.sort = read.sort;
+                view.group = read.group;
+                view.prompt = Some(said.to_owned());
+                let show = Filter::View(view.id.clone());
+                if !self.add_view(view, cx) {
+                    return;
+                }
+                show
+            }
         };
-        view.name = name;
-        let full = self.list_task_views().len() >= views::VIEWS_MAX
-            && self.find_task_view(&view.id).is_none();
-        if full {
-            self.show_error(format!("There's room for {} views.", views::VIEWS_MAX), cx);
-            return;
-        }
-        let id = view.id.clone();
-        self.write_task_views(
-            |list| match list.iter_mut().find(|v| v.id == view.id) {
-                Some(slot) => *slot = view,
-                None => list.push(view),
-            },
-            cx,
-        );
-        self.tasks.page.edit = ViewEdit::Idle;
-        self.tasks.page.filter = Filter::View(id);
+        self.tasks.page.view_note = note.map(|note| (shown, note));
         cx.notify();
-    }
-
-    fn describe_first_condition(&self, view: &TaskView) -> Option<String> {
-        let (_, c) = view.filter.conditions().next()?;
-        views::tidy_name(&format!("{} {}", c.field.label(), self.describe_values(c)))
     }
 
     /// Escape or Cancel: nothing changes.
@@ -762,24 +781,36 @@ impl Threadbear {
         }
     }
 
-    fn start_renaming_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// The view picked, its name in the page's title a box to type in.
+    pub(crate) fn start_renaming_view(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(view) = self.find_task_view(id) else {
             return;
         };
         let name = view.name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        // Return or a click away saves it; Escape (in the title) doesn't.
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
+            if let InputEvent::PressEnter { .. } | InputEvent::Blur = ev {
                 this.commit_view_rename(cx);
             }
         });
-        input.update(cx, |s, cx| s.focus(window, cx));
+        // The whole name selected, so typing replaces it.
+        input.update(cx, |s, cx| s.select_all(window, cx));
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
         crate::web_panels::keyboard_to_app(window);
+        self.tasks.page.filter = Filter::View(id.to_owned());
         self.tasks.page.edit = ViewEdit::Renaming {
             id: id.to_owned(),
             input,
             _sub: sub,
         };
+        self.set_mode(crate::shell::SidebarMode::Tasks, cx);
         cx.notify();
     }
 
@@ -787,8 +818,11 @@ impl Threadbear {
         let ViewEdit::Renaming { id, input, .. } = std::mem::take(&mut self.tasks.page.edit) else {
             return;
         };
-        if let Some(name) = views::tidy_name(&input_text(&input, cx)) {
-            self.write_task_views(
+        let name = views::tidy_name(&input_text(&input, cx));
+        let same = self.find_task_view(&id).map(|v| v.name.clone()) == name;
+        if let (Some(name), false) = (name, same) {
+            self.edit_views(
+                Filter::View(id.clone()),
                 |list| {
                     if let Some(v) = list.iter_mut().find(|v| v.id == id) {
                         v.name = name;
@@ -810,6 +844,8 @@ impl Threadbear {
         let seed = self.new_view_seed();
         copy.id = views::new_view_id(seed, self.list_task_views());
         copy.name = views::tidy_name(&format!("{} copy", copy.name)).unwrap_or(copy.name);
+        // One view holds each badge: the copy has none.
+        copy.set_badge(None);
         let new_id = copy.id.clone();
         self.write_task_views(
             |list| {
@@ -824,11 +860,44 @@ impl Threadbear {
         self.tasks.page.filter = Filter::View(new_id);
     }
 
+    /// Delete on a view's menu. One holding a Tasks badge asks first, as
+    /// that badge goes with it.
+    fn ask_to_delete_view(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.find_task_view(id) else {
+            return;
+        };
+        let Some(color) = views::find_view_badge(self.list_task_views(), id) else {
+            self.delete_view(id, cx);
+            return;
+        };
+        let title = format!("Delete \u{201C}{}\u{201D}?", view.name);
+        let description = format!(
+            "The {} Tasks badge counts this view. Delete it and that badge goes until you give another view its colour.",
+            color.label().to_lowercase()
+        );
+        let (entity, id) = (cx.entity().downgrade(), id.to_owned());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (entity, id) = (entity.clone(), id.clone());
+            alert
+                .title(title.clone())
+                .description(description.clone())
+                .button_props(
+                    gpui_kit::component::dialog::DialogButtonProps::default()
+                        .ok_text("Delete")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    entity.update(cx, |this, cx| this.delete_view(&id, cx)).ok();
+                    true
+                })
+        });
+    }
+
     fn delete_view(&mut self, id: &str, cx: &mut Context<Self>) {
         let editing = match &self.tasks.page.edit {
             ViewEdit::Renaming { id: r, .. } => r == id,
             edit => edit
-                .find_sentence()
+                .find_dialog_sentence()
                 .is_some_and(|s| s.target.as_deref() == Some(id)),
         };
         if editing {
@@ -855,39 +924,378 @@ impl Threadbear {
         );
     }
 
-    fn change_draft(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut ViewFilter)) {
-        if let Some(draft) = self.tasks.page.edit.find_draft_mut() {
-            change(&mut draft.view.filter);
-            draft.view.builtin = None;
-            cx.notify();
-        }
+    /// A change made from the page's top, saved at once: what was there
+    /// before kept for Undo, `show` picked, and the amber line from the
+    /// last change gone.
+    fn edit_views(
+        &mut self,
+        show: Filter,
+        change: impl FnOnce(&mut Vec<TaskView>),
+        cx: &mut Context<Self>,
+    ) {
+        let undo = ViewUndo {
+            views: self.list_task_views().to_vec(),
+            filter: self.tasks.page.filter.clone(),
+            shown_on: show.clone(),
+        };
+        self.write_task_views(change, cx);
+        self.tasks.page.filter = show;
+        self.tasks.page.undo = Some(undo);
+        self.tasks.page.view_note = None;
     }
 
-    /// A menu closes on every choice, so after a tick the chip's values
-    /// open again where they were, for ticking several in one go. Not when
-    /// the last value went and took its condition with it.
-    fn reopen_value_menu(
+    /// A change to the saved view that's open, as `edit_views`.
+    fn change_open_view(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut TaskView)) {
+        let Some(id) = self.find_open_view().map(|v| v.id.clone()) else {
+            return;
+        };
+        self.edit_views(
+            Filter::View(id.clone()),
+            |list| {
+                if let Some(v) = list.iter_mut().find(|v| v.id == id) {
+                    change(v);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Undo: the views and the pick as they were before the last change.
+    pub(crate) fn undo_view_change(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.tasks.page.undo.take() else {
+            return;
+        };
+        self.cancel_view_edit(cx);
+        self.drop_pending();
+        self.write_task_views(|list| *list = undo.views, cx);
+        self.tasks.page.filter = undo.filter;
+        self.tasks.page.view_note = None;
+        self.settle_task_filter();
+        cx.notify();
+    }
+
+    /// Entries being made and not saved yet (a new group), which need room
+    /// on the line as saved ones do.
+    fn count_held_entries(&self) -> usize {
+        usize::from(self.find_pending().is_some_and(|p| p.group.is_some()))
+    }
+
+    /// The pending things on the open view's line, if any are on it.
+    fn find_pending(&self) -> Option<&Pending> {
+        let view = self.find_open_view()?;
+        let pending = &self.tasks.page.pending;
+        pending.on(&view.id).then_some(pending)
+    }
+
+    /// The pending things for the open view, started afresh if they were
+    /// another view's.
+    fn pending_mut(&mut self) -> Option<&mut Pending> {
+        let id = self.find_open_view()?.id.clone();
+        let pending = &mut self.tasks.page.pending;
+        if !pending.on(&id) {
+            pending.clear();
+            pending.view = Some(id);
+        }
+        Some(pending)
+    }
+
+    /// Something pending was touched (a choice on its menu, a press on it):
+    /// the menu closing now doesn't end it.
+    pub(crate) fn keep_pending(&mut self) {
+        self.tasks.page.pending.menu += 1;
+    }
+
+    /// Another view picked, or Undo: what was pending goes.
+    pub(crate) fn drop_pending(&mut self) {
+        self.tasks.page.pending.clear();
+    }
+
+    /// A menu from the view's line, kept track of (`Pending::line_menu`).
+    fn open_line_menu(
         &mut self,
-        at: At,
+        rows: Vec<MenuRow>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self.tasks.page.edit.find_draft() else {
+        self.open_menu(None, rows, position, false, window, cx);
+        self.tasks.page.pending.line_menu = self.find_open_menu_view().map(|m| m.downgrade());
+    }
+
+    /// The line's menu, if it's still the one open, closed.
+    fn close_line_menu(&mut self) {
+        let line = self.tasks.page.pending.line_menu.take();
+        let open = self.find_open_menu_view();
+        if let (Some(line), Some(open)) = (line.and_then(|m| m.upgrade()), open) {
+            if line == open {
+                self.sidebar.menu = None;
+            }
+        }
+    }
+
+    /// A menu for something pending: when it closes with nothing done in
+    /// it, that goes (`Pending::close_unfinished`).
+    fn open_pending_menu(
+        &mut self,
+        rows: Vec<MenuRow>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_line_menu(rows, position, window, cx);
+        self.keep_pending();
+        let token = self.tasks.page.pending.menu;
+        let Some(menu) = self.find_open_menu_view() else {
             return;
         };
-        let Some(menu) = draft
-            .filter
-            .conditions()
-            .find(|(i, _)| *i == at)
-            .map(|(_, c)| self.value_menu(at, c, position))
+        // Dismissed (Escape, a press outside), or dropped without that (a
+        // choice takes the menu first, another menu replaces it).
+        let closed = move |this: &mut Self, cx: &mut Context<Self>| {
+            if this.tasks.page.pending.menu == token {
+                this.tasks.page.pending.close_unfinished();
+                cx.notify();
+            }
+        };
+        self.tasks.page.pending._watch = vec![
+            cx.subscribe_in(&menu, window, move |this, _, _: &DismissEvent, _, cx| {
+                closed(this, cx);
+            }),
+            cx.observe_release(&menu, move |this, _, cx| closed(this, cx)),
+        ];
+    }
+
+    /// A condition on the line, saved or not, as its chip shows it.
+    fn find_chip(&self, chip: ChipRef) -> Option<Condition> {
+        match chip {
+            ChipRef::Saved(at) => self.find_open_view()?.filter.find_condition(at).cloned(),
+            ChipRef::Held(i) => self.find_pending()?.held(i).cloned(),
+            ChipRef::Dashed => None,
+        }
+    }
+
+    /// The op a chip shows with nothing ticked, after Is or Is not was
+    /// picked on an empty one.
+    fn find_pending_op(&self, chip: ChipRef) -> Option<Op> {
+        self.find_pending()?
+            .op
+            .filter(|(on, _)| *on == chip)
+            .map(|(_, op)| op)
+    }
+
+    /// The menu a chip's values segment opens, or None when it has none
+    /// (an empty op, or nothing there).
+    fn chip_values_menu(&self, chip: ChipRef, position: Point<Pixels>) -> Option<Vec<MenuRow>> {
+        let (field, ticked, choice) = match (chip, self.find_chip(chip)) {
+            (ChipRef::Dashed, _) => {
+                let dashed = self.find_pending()?.chip?;
+                dashed.op?;
+                (dashed.field, Vec::new(), None)
+            }
+            (_, Some(c)) if self.find_pending_op(chip).is_some() => (c.field, Vec::new(), None),
+            (_, Some(c)) if c.chip_op().is_empty_op() => return None,
+            (ChipRef::Saved(at), Some(c)) => (c.field, c.values, Some(at)),
+            (_, Some(c)) => (c.field, c.values, None),
+            (_, None) => return None,
+        };
+        Some(self.value_menu(chip, field, &ticked, choice, position))
+    }
+
+    /// A chip's op menu: its field's ops, the one it shows ticked.
+    fn chip_op_menu(&self, chip: ChipRef, position: Point<Pixels>) -> Option<Vec<MenuRow>> {
+        let (field, shown) = match chip {
+            ChipRef::Dashed => {
+                let dashed = self.find_pending()?.chip?;
+                (dashed.field, dashed.op.map(ChipOp::from))
+            }
+            _ => {
+                let c = self.find_chip(chip)?;
+                let shown = self
+                    .find_pending_op(chip)
+                    .map_or_else(|| c.chip_op(), ChipOp::from);
+                (c.field, Some(shown))
+            }
+        };
+        Some(
+            field
+                .ops()
+                .iter()
+                .map(|op| {
+                    MenuRow::plain(op.label(field), act(ViewAction::SetOp(chip, *op, position)))
+                        .checked(shown == Some(*op))
+                })
+                .collect(),
+        )
+    }
+
+    /// Opens a chip's values menu (or, with no values to pick, its op
+    /// menu) once the menu that's closing has gone, or its close takes the
+    /// new one. A pending chip's is watched, so closing it ends the chip.
+    fn reopen_chip_menu(
+        &mut self,
+        chip: ChipRef,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_pending();
+        cx.defer_in(window, move |this, window, cx| {
+            this.open_chip_menu(chip, position, window, cx);
+        });
+        if chip == ChipRef::Dashed {
+            // The menu that opens takes the next count; it's drawn where
+            // the ＋ was till the chip has been drawn once.
+            let pending = &mut self.tasks.page.pending;
+            pending.follow = Some(pending.menu + 1);
+        }
+    }
+
+    /// Where the open menu goes when it's the dashed chip's: under the
+    /// chip's values, as the mockup has it, once the chip's been drawn.
+    pub(crate) fn dashed_menu_at(&self) -> Option<Point<Pixels>> {
+        let pending = &self.tasks.page.pending;
+        self.find_pending()?.chip.as_ref()?;
+        if pending.follow != Some(pending.menu) {
+            return None;
+        }
+        let bounds = pending.anchor.get()?;
+        Some(point(bounds.left(), bounds.bottom() + px(4.)))
+    }
+
+    fn open_chip_menu(
+        &mut self,
+        chip: ChipRef,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = !matches!(chip, ChipRef::Saved(_)) || self.find_pending_op(chip).is_some();
+        let Some(menu) = self
+            .chip_values_menu(chip, position)
+            .or_else(|| (chip == ChipRef::Dashed).then(|| self.chip_op_menu(chip, position))?)
         else {
             return;
         };
-        // After this menu has finished closing, or its close takes the new one.
-        cx.defer_in(window, move |this, window, cx| {
-            this.open_menu(None, menu, position, false, window, cx);
-        });
+        if pending {
+            self.open_pending_menu(menu, position, window, cx);
+        } else {
+            self.open_line_menu(menu, position, window, cx);
+        }
+    }
+
+    fn open_chip_op_menu(
+        &mut self,
+        chip: ChipRef,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.chip_op_menu(chip, position) else {
+            return;
+        };
+        if matches!(chip, ChipRef::Saved(_)) && self.find_pending_op(chip).is_none() {
+            self.open_line_menu(menu, position, window, cx);
+        } else {
+            self.open_pending_menu(menu, position, window, cx);
+        }
+    }
+
+    /// A change to the open view that can be refused: saved (with Undo) when
+    /// it's made, the reason shown when it isn't.
+    fn try_change_open_view<T>(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut ViewFilter) -> Result<T, Refused>,
+    ) -> Option<T> {
+        let before = &self.find_open_view()?.filter;
+        let mut filter = before.clone();
+        match change(&mut filter) {
+            // Nothing changed (the join it has picked again): not saved,
+            // so Undo still has the last real change.
+            Ok(done) if filter == *before => Some(done),
+            Ok(done) => {
+                self.change_open_view(cx, |v| v.filter = filter);
+                Some(done)
+            }
+            Err(Refused::Full) => {
+                self.show_error(
+                    format!(
+                        "There's room for {} conditions on a line and {} in a group.",
+                        views::CLAUSES_MAX,
+                        views::GROUP_MAX
+                    ),
+                    cx,
+                );
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// A dashed chip (or a chip in the new group) finished: saved where it
+    /// was going, and its values open again for more ticks. The new group
+    /// is saved once it holds two.
+    fn finish_chip(
+        &mut self,
+        c: Condition,
+        place: Place,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let empty_op = c.chip_op().is_empty_op();
+        if let Some(pending) = self.pending_mut() {
+            pending.chip = None;
+        }
+        let held = self.count_held_entries();
+        let next = match place {
+            Place::Line => self
+                .try_change_open_view(cx, |f| {
+                    if !f.has_room(held) {
+                        return Err(Refused::Full);
+                    }
+                    f.add_condition(c, None)
+                })
+                .map(ChipRef::Saved),
+            Place::Group(entry) => self
+                .try_change_open_view(cx, |f| f.add_condition(c, Some(entry)))
+                .map(ChipRef::Saved),
+            Place::NewGroup => {
+                let Some(pending) = self.pending_mut() else {
+                    return;
+                };
+                let held = pending.group.get_or_insert_with(Vec::new);
+                held.push(c);
+                if held.len() < 2 {
+                    Some(ChipRef::Held(held.len() - 1))
+                } else {
+                    // Taken only once it's saved: refused, it stays held.
+                    let group = held.clone();
+                    let saved = self.try_change_open_view(cx, |f| f.add_group(group));
+                    match saved {
+                        Some(_) => {
+                            if let Some(pending) = self.pending_mut() {
+                                pending.group = None;
+                            }
+                        }
+                        None => {
+                            if let Some(held) = self.pending_mut().and_then(|p| p.group.as_mut()) {
+                                held.pop();
+                            }
+                        }
+                    }
+                    saved.map(|entry| {
+                        ChipRef::Saved(At {
+                            entry,
+                            choice: Some(1),
+                        })
+                    })
+                }
+            }
+        };
+        if let (Some(next), false) = (next, empty_op) {
+            self.reopen_chip_menu(next, position, window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn run_view_action(
@@ -897,41 +1305,229 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) {
         match action {
-            ViewAction::Rename(id) => self.start_renaming_view(&id, window, cx),
-            ViewAction::Change(id) => self.change_view(&id, window, cx),
+            // Once the menu has closed and given the keys back.
+            ViewAction::Rename(id) => cx.defer_in(window, move |this, window, cx| {
+                this.start_renaming_view(&id, window, cx);
+            }),
+            ViewAction::Edit(id) => self.start_changing_view(&id, window, cx),
             ViewAction::Duplicate(id) => self.duplicate_view(&id, cx),
-            ViewAction::Delete(id) => self.delete_view(&id, cx),
-            ViewAction::FlipOp(at) => self.change_draft(cx, |f| f.flip_op(at)),
-            ViewAction::ToggleValue(at, value, position) => {
-                let count = |this: &Self| {
-                    this.tasks
-                        .page
-                        .edit
-                        .find_draft()
-                        .map(|d| d.filter.conditions().count())
+            ViewAction::Delete(id) => self.ask_to_delete_view(&id, window, cx),
+            ViewAction::Badge(id, color) => {
+                self.write_task_views(|list| views::give_badge(list, &id, color), cx);
+            }
+            ViewAction::TakeBadge(color) => {
+                self.write_task_views(|list| views::take_badge(list, color), cx);
+            }
+            ViewAction::SetOp(chip, op, position) => {
+                self.set_chip_op(chip, op, position, window, cx)
+            }
+            ViewAction::Tick(chip, value, position) => {
+                self.tick_chip(chip, &value, position, window, cx);
+            }
+            ViewAction::Remove(chip) => self.remove_chip(chip, cx),
+            ViewAction::AddChoice(at, c) => self.change_open_view(cx, |v| {
+                v.filter.add_choice_condition(at, c);
+            }),
+            ViewAction::StartChip(field, place, position) => {
+                let Some(pending) = self.pending_mut() else {
+                    return;
                 };
-                let before = count(self);
-                self.change_draft(cx, |f| f.toggle_value(at, &value));
-                // A condition gone moves the others along: no menu then.
-                if count(self) == before {
-                    self.reopen_value_menu(at, position, window, cx);
-                }
-            }
-            ViewAction::RemoveClause(at) => self.change_draft(cx, |f| f.remove(at)),
-            ViewAction::AddClause(field, value) => {
-                self.change_draft(cx, |f| {
-                    f.add(field, &value);
+                pending.chip = Some(DashedChip {
+                    field,
+                    op: field.first_op(),
+                    place,
                 });
+                pending.op = None;
+                pending.anchor.set(None);
+                if place == Place::NewGroup && pending.group.is_none() {
+                    pending.group = Some(Vec::new());
+                }
+                self.reopen_chip_menu(ChipRef::Dashed, position, window, cx);
+                cx.notify();
             }
-            ViewAction::AddChoice(at, field, value) => {
-                self.change_draft(cx, |f| {
-                    f.add_choice(at, field, &value);
+            ViewAction::StartGroup(position) => {
+                let Some(pending) = self.pending_mut() else {
+                    return;
+                };
+                pending.group = Some(Vec::new());
+                pending.chip = None;
+                self.keep_pending();
+                let menu = self.field_menu(Place::NewGroup, position);
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_pending_menu(menu, position, window, cx);
+                });
+                cx.notify();
+            }
+            ViewAction::SetJoin(join) => {
+                let held = self.count_held_entries();
+                self.try_change_open_view(cx, |f| {
+                    if !f.can_join_holding(join, held) {
+                        return Err(Refused::Full);
+                    }
+                    f.set_join(join)
                 });
             }
         }
     }
 
-    /// Sorting from the list's menu while a view (or the draft) is open
+    fn set_chip_op(
+        &mut self,
+        chip: ChipRef,
+        op: ChipOp,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if chip == ChipRef::Dashed {
+            let Some(dashed) = self.find_pending().and_then(|p| p.chip) else {
+                return;
+            };
+            match (op.wire(), Condition::empty(dashed.field, op)) {
+                (_, Some(c)) => self.finish_chip(c, dashed.place, position, window, cx),
+                (Some(wire), None) => {
+                    if let Some(chip) = self.pending_mut().and_then(|p| p.chip.as_mut()) {
+                        chip.op = Some(wire);
+                    }
+                    self.reopen_chip_menu(ChipRef::Dashed, position, window, cx);
+                }
+                (None, None) => {}
+            }
+            cx.notify();
+            return;
+        }
+        let Some(c) = self.find_chip(chip) else {
+            return;
+        };
+        let mut changed = c.clone();
+        match changed.set_op(op) {
+            // Is or Is not on an empty op: shown with nothing ticked, its
+            // values open, saved once one is.
+            Err(Refused::NeedsValue) => {
+                if let (Some(wire), Some(pending)) = (op.wire(), self.pending_mut()) {
+                    pending.op = Some((chip, wire));
+                }
+                self.reopen_chip_menu(chip, position, window, cx);
+            }
+            Err(_) => {}
+            Ok(()) => {
+                if let Some(pending) = self.pending_mut() {
+                    pending.op = pending.op.filter(|(on, _)| *on != chip);
+                }
+                if changed != c {
+                    self.put_chip(chip, changed, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A chip's condition changed: saved for a saved one, in the new group
+    /// for one held there.
+    fn put_chip(&mut self, chip: ChipRef, c: Condition, cx: &mut Context<Self>) {
+        match chip {
+            ChipRef::Saved(at) => {
+                self.try_change_open_view(cx, |f| f.set_condition(at, c));
+            }
+            ChipRef::Held(i) => {
+                if let Some(slot) = self
+                    .pending_mut()
+                    .and_then(|p| p.group.as_mut())
+                    .and_then(|g| g.get_mut(i))
+                {
+                    *slot = c;
+                }
+            }
+            ChipRef::Dashed => {}
+        }
+    }
+
+    fn tick_chip(
+        &mut self,
+        chip: ChipRef,
+        value: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if chip == ChipRef::Dashed {
+            let Some(dashed) = self.find_pending().and_then(|p| p.chip) else {
+                return;
+            };
+            let op = dashed.op.unwrap_or(Op::Is);
+            let c = Condition::new(dashed.field, op, vec![value.to_owned()]);
+            self.finish_chip(c, dashed.place, position, window, cx);
+            return;
+        }
+        let Some(mut c) = self.find_chip(chip) else {
+            return;
+        };
+        let kept = match self.find_pending_op(chip) {
+            Some(op) => {
+                c.set_op_value(op, value);
+                if let Some(pending) = self.pending_mut() {
+                    pending.op = None;
+                }
+                true
+            }
+            None => c.toggle_value(value),
+        };
+        if kept {
+            self.put_chip(chip, c, cx);
+            self.reopen_chip_menu(chip, position, window, cx);
+        } else {
+            // The last value unticked takes the condition with it, and moves
+            // the others along: no menu then.
+            self.remove_chip(chip, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_chip(&mut self, chip: ChipRef, cx: &mut Context<Self>) {
+        match chip {
+            ChipRef::Saved(at) => {
+                self.drop_pending_on_line();
+                self.change_open_view(cx, |v| v.filter.remove(at));
+            }
+            ChipRef::Dashed => {
+                if let Some(pending) = self.pending_mut() {
+                    pending.chip = None;
+                    if pending.group.as_ref().is_some_and(Vec::is_empty) {
+                        pending.group = None;
+                    }
+                }
+            }
+            ChipRef::Held(i) => {
+                if let Some(pending) = self.pending_mut() {
+                    if let Some(group) = pending.group.as_mut() {
+                        if i < group.len() {
+                            group.remove(i);
+                        }
+                    }
+                    // Its press kept what's pending while the open menu
+                    // went: the dashed chip that menu was for goes now, and
+                    // the new group with it if that leaves nothing in it.
+                    pending.close_unfinished();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// A saved chip removed moves the others along: what's pending inside
+    /// the line (a dashed chip in a group, an op with no value) would point
+    /// at the wrong one, so it goes. The new group stays.
+    fn drop_pending_on_line(&mut self) {
+        let pending = &mut self.tasks.page.pending;
+        pending.op = None;
+        if pending
+            .chip
+            .is_some_and(|c| matches!(c.place, Place::Group(_)))
+        {
+            pending.chip = None;
+        }
+    }
+
+    /// Sorting or grouping from the page's top while a saved view is open
     /// saves it on that view; elsewhere it's the app's own.
     pub(crate) fn choose_task_order(
         &mut self,
@@ -939,25 +1535,12 @@ impl Threadbear {
         group: Option<threadbear_core::task_view::TaskGroup>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(draft) = self.tasks.page.edit.find_draft_mut() {
-            draft.view.sort = sort.or(draft.view.sort);
-            draft.view.group = group.or(draft.view.group);
-            cx.notify();
+        if self.find_open_view().is_some() {
+            self.change_open_view(cx, |v| {
+                v.sort = sort.or(v.sort);
+                v.group = group.or(v.group);
+            });
             return;
-        }
-        if let Filter::View(id) = self.tasks.page.filter.clone() {
-            if self.find_task_view(&id).is_some() {
-                self.write_task_views(
-                    |list| {
-                        if let Some(v) = list.iter_mut().find(|v| v.id == id) {
-                            v.sort = sort.or(v.sort);
-                            v.group = group.or(v.group);
-                        }
-                    },
-                    cx,
-                );
-                return;
-            }
         }
         let saved = &mut self.settings.saved;
         saved.task_sort = sort.or(saved.task_sort);
@@ -965,39 +1548,113 @@ impl Threadbear {
         self.save_settings_soon(cx);
         cx.notify();
     }
+
+    /// The layout switch, as sort and group: the open view's own, else the
+    /// app's (All tasks and projects).
+    pub(crate) fn choose_task_layout(&mut self, layout: TaskLayout, cx: &mut Context<Self>) {
+        if self.find_open_view().is_some() {
+            self.change_open_view(cx, |v| v.set_layout(layout));
+            return;
+        }
+        self.settings.saved.task_layout = Some(layout);
+        self.save_settings_soon(cx);
+        cx.notify();
+    }
+}
+
+fn act(action: ViewAction) -> MenuAction {
+    MenuAction::ProjectTask(TaskMenuAction::View(action))
 }
 
 // The left bar.
 impl Threadbear {
-    fn view_menu(&self, view: &TaskView) -> Vec<MenuRow> {
-        let act = |a: ViewAction| MenuAction::ProjectTask(TaskMenuAction::View(a));
-        let id = view.id.clone();
-        let mut rows = vec![MenuRow::item(
-            "Rename",
-            "pencil",
-            act(ViewAction::Rename(id.clone())),
-        )];
-        // The badge's view shows what the badge counts: its rules are
-        // changed from the badge.
-        if !view.is_pressing() {
-            rows.push(MenuRow::item(
-                "Change what it shows…",
-                "slider.horizontal.3",
-                act(ViewAction::Change(id.clone())),
-            ));
+    /// The Tasks button's menu's colours: each a submenu of the views, the
+    /// one holding it ticked, then None.
+    pub(crate) fn tasks_button_badge_rows(&self, cx: &App) -> Vec<MenuRow> {
+        let list = self.list_task_views();
+        let held = views::badge_views(list);
+        let mut rows = vec![MenuRow::heading("Badges")];
+        for color in BadgeColor::ALL {
+            let holder = held
+                .iter()
+                .find(|(c, _)| *c == color)
+                .map(|(_, v)| v.id.as_str());
+            let mut children: Vec<MenuRow> = list
+                .iter()
+                .map(|v| {
+                    MenuRow::item(
+                        v.name.clone(),
+                        v.symbol(),
+                        act(ViewAction::Badge(v.id.clone(), Some(color))),
+                    )
+                    .checked(holder == Some(v.id.as_str()))
+                })
+                .collect();
+            if !children.is_empty() {
+                children.push(MenuRow::separator());
+            }
+            children.push(
+                MenuRow::item("None", "xmark", act(ViewAction::TakeBadge(color)))
+                    .checked(holder.is_none()),
+            );
+            rows.push(
+                MenuRow::submenu(color.label(), "circle.fill", children)
+                    .with_tint(style::badge_fill(color, cx)),
+            );
         }
-        rows.push(MenuRow::item(
-            "Duplicate",
-            "doc.on.doc",
-            act(ViewAction::Duplicate(id.clone())),
-        ));
-        rows.push(MenuRow::separator());
-        rows.push(MenuRow::item(
-            "Delete",
-            "trash",
-            act(ViewAction::Delete(id)),
-        ));
         rows
+    }
+
+    /// A view's right-click menu's Tasks badge: the three colours, its own
+    /// ticked, one another view holds with that view's name dimmed beside
+    /// it, then None.
+    fn view_badge_menu(&self, view: &TaskView, cx: &App) -> MenuRow {
+        let list = self.list_task_views();
+        let held = views::badge_views(list);
+        let mine = views::find_view_badge(list, &view.id);
+        let mut rows: Vec<MenuRow> = BadgeColor::ALL
+            .into_iter()
+            .map(|color| {
+                let other = held
+                    .iter()
+                    .find(|(c, v)| *c == color && v.id != view.id)
+                    .map(|(_, v)| v.name.clone());
+                MenuRow::item(
+                    color.label(),
+                    "circle.fill",
+                    act(ViewAction::Badge(view.id.clone(), Some(color))),
+                )
+                .checked(mine == Some(color))
+                .with_tint(style::badge_fill(color, cx))
+                .with_shortcut(other)
+            })
+            .collect();
+        rows.push(MenuRow::separator());
+        rows.push(
+            MenuRow::item(
+                "None",
+                "xmark",
+                act(ViewAction::Badge(view.id.clone(), None)),
+            )
+            .checked(mine.is_none()),
+        );
+        MenuRow::submenu("Tasks badge", "bell", rows)
+    }
+
+    fn view_menu(&self, view: &TaskView, cx: &App) -> Vec<MenuRow> {
+        let id = view.id.clone();
+        vec![
+            MenuRow::item("Rename", "pencil", act(ViewAction::Rename(id.clone()))),
+            MenuRow::item("Edit…", "bubble.left", act(ViewAction::Edit(id.clone()))),
+            MenuRow::item(
+                "Duplicate",
+                "doc.on.doc",
+                act(ViewAction::Duplicate(id.clone())),
+            ),
+            self.view_badge_menu(view, cx),
+            MenuRow::separator(),
+            MenuRow::item("Delete", "trash", act(ViewAction::Delete(id))),
+        ]
     }
 
     /// The views' rows, in their order, each with its count, then New view.
@@ -1006,42 +1663,18 @@ impl Threadbear {
         count: &dyn Fn(&TaskView) -> usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let edit = &self.tasks.page.edit;
-        let mut rows = Vec::new();
-        for view in self.list_task_views() {
-            if let ViewEdit::Renaming { id, input, .. } = edit {
-                if id == &view.id {
-                    rows.push(
-                        tipped(
-                            div()
-                                .id("task-view-rename")
-                                .w_full()
-                                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                    if ev.keystroke.key == "escape" {
-                                        this.cancel_view_edit(cx);
-                                        cx.stop_propagation();
-                                    }
-                                })),
-                            "Type a name and press Return",
-                        )
-                        .child(Input::new(input).small())
-                        .into_any_element(),
-                    );
-                    continue;
-                }
-            }
-            rows.push(self.render_view_row(view, count(view), cx));
-        }
-        // A new view's draft is what the page shows, so its row is the one
-        // picked (its count is the draft's title's).
-        rows.push(self.render_new_view_row(edit.is_drafting_new_view(), cx));
+        let mut rows: Vec<AnyElement> = self
+            .list_task_views()
+            .iter()
+            .map(|view| self.render_view_row(view, count(view), cx))
+            .collect();
+        rows.push(self.render_new_view_row(cx));
         rows
     }
 
     fn render_view_row(&self, view: &TaskView, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let filter = Filter::View(view.id.clone());
-        let active =
-            !self.tasks.page.edit.is_drafting_new_view() && self.tasks.page.filter == filter;
+        let active = self.tasks.page.filter == filter;
         let symbol = view.symbol();
         let icon = crate::icons::symbol(symbol)
             .with_size(px(14.))
@@ -1051,7 +1684,8 @@ impl Threadbear {
                 style::secondary_text(cx)
             })
             .into_any_element();
-        let menu = self.view_menu(view);
+        let menu = self.view_menu(view, cx);
+        let badge = views::find_view_badge(self.list_task_views(), &view.id);
         let (id, onto) = (view.id.clone(), view.id.clone());
         let drag = DraggedView {
             id: view.id.clone(),
@@ -1064,6 +1698,7 @@ impl Threadbear {
             icon,
             &view.name,
             count,
+            badge,
             active,
             cx,
         )
@@ -1080,6 +1715,7 @@ impl Threadbear {
         tipped(row, format!("Show {} in Tasks", view.name))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.tasks.page.filter = Filter::View(id.clone());
+                this.drop_pending();
                 this.cancel_view_edit(cx);
                 this.set_mode(crate::shell::SidebarMode::Tasks, cx);
             }))
@@ -1092,10 +1728,9 @@ impl Threadbear {
             .into_any_element()
     }
 
-    /// "＋ New view", picked while a new view's draft is up.
-    fn render_new_view_row(&self, drafting: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// "＋ New view".
+    fn render_new_view_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let hover = style::hover_fill(cx);
-        let selected = style::sidebar_selected(cx);
         tipped(
             h_flex()
                 .id("task-view-new")
@@ -1106,11 +1741,8 @@ impl Threadbear {
                 .py(px(6.))
                 .text_size(px(style::size::SIDEBAR_TITLE))
                 .cursor_pointer()
-                .when(drafting, |el| el.bg(selected))
-                .when(!drafting, |el| {
-                    el.text_color(style::secondary_text(cx))
-                        .hover(move |s| s.bg(hover))
-                })
+                .text_color(style::secondary_text(cx))
+                .hover(move |s| s.bg(hover))
                 .child(crate::icons::symbol("plus").with_size(px(14.)))
                 .child("New view"),
             "Make a view by saying what it shows",
@@ -1122,11 +1754,13 @@ impl Threadbear {
     }
 }
 
-// The draft, in the main pane.
+// The open view's chips, at the top of the main pane (task_workspace.rs).
 impl Threadbear {
     /// The values a chip's menu offers: the field's own, or those in use.
+    /// Not the ones only saying it's set or not, where the empty ops say
+    /// that (`Field::is_empty_token`).
     fn list_field_values(&self, field: Field) -> Vec<String> {
-        if let Some(fixed) = field.fixed_values() {
+        if let Some(fixed) = field.menu_values() {
             return fixed.iter().map(|v| (*v).to_owned()).collect();
         }
         let tasks: Vec<&ProjectTask> = self.tasks.by_project.values().flatten().collect();
@@ -1158,7 +1792,9 @@ impl Threadbear {
         if field != Field::Project {
             out.sort_by_key(|v| v.to_lowercase());
         }
-        out.push("none".to_owned());
+        if !field.has_empty_ops() {
+            out.push("none".to_owned());
+        }
         out
     }
 
@@ -1179,87 +1815,131 @@ impl Threadbear {
             .join(", ")
     }
 
-    fn value_menu(&self, at: At, c: &Condition, position: Point<Pixels>) -> Vec<MenuRow> {
-        let mut values = self.list_field_values(c.field);
-        for v in &c.values {
+    /// A condition in words, as its chip reads: "Priority is High",
+    /// "Due date is empty".
+    fn describe_condition(&self, c: &Condition) -> String {
+        let op = c.chip_op();
+        if op.is_empty_op() {
+            format!("{} {}", c.field.label(), op.word(c.field))
+        } else {
+            format!(
+                "{} {} {}",
+                c.field.label(),
+                op.word(c.field),
+                self.describe_values(c)
+            )
+        }
+    }
+
+    /// A chip's values menu: the field's values, those ticked ticked (one
+    /// the menu doesn't offer, a `none` mixed with others say, still there
+    /// to untick), then for a saved chip Or… (And… on an "or" line).
+    fn value_menu(
+        &self,
+        chip: ChipRef,
+        field: Field,
+        ticked: &[String],
+        choice: Option<At>,
+        position: Point<Pixels>,
+    ) -> Vec<MenuRow> {
+        let mut values = self.list_field_values(field);
+        for v in ticked {
             if !values.contains(v) {
                 values.push(v.clone());
             }
         }
-        values
+        let mut rows: Vec<MenuRow> = values
             .into_iter()
             .map(|v| {
-                let ticked = c.values.contains(&v);
+                let on = ticked.contains(&v);
                 MenuRow::item(
-                    self.describe_value(c.field, &v),
-                    c.field.symbol(),
-                    MenuAction::ProjectTask(TaskMenuAction::View(ViewAction::ToggleValue(
-                        at, v, position,
-                    ))),
+                    self.describe_value(field, &v),
+                    field.symbol(),
+                    act(ViewAction::Tick(chip, v, position)),
                 )
-                .checked(ticked)
+                .checked(on)
             })
-            .chain(
-                self.has_room_for_choice(at)
-                    .then(|| {
-                        vec![
-                            MenuRow::separator(),
-                            MenuRow::submenu(
-                                "Or…",
-                                "plus",
-                                self.add_condition_menu(|field, v| {
-                                    ViewAction::AddChoice(at, field, v)
-                                }),
-                            ),
-                        ]
-                    })
-                    .into_iter()
-                    .flatten(),
-            )
-            .collect()
-    }
-
-    /// Whether the draft's group at `at` (or its plain chip) can take
-    /// another choice.
-    fn has_room_for_choice(&self, at: At) -> bool {
-        match self
-            .tasks
-            .page
-            .edit
-            .find_draft()
-            .and_then(|d| d.filter.all.get(at.entry))
-        {
-            Some(Clause::Group(g)) => g.any.len() < views::GROUP_MAX,
-            Some(Clause::Known(_)) => true,
-            _ => false,
+            .collect();
+        let filter = self.find_open_view().map(|v| &v.filter);
+        if let (Some(at), Some(filter)) = (choice, filter) {
+            if filter.has_room_for_choice(at) {
+                let word = match filter.choice_join(at) {
+                    Join::Or => "Or…",
+                    Join::And => "And…",
+                };
+                rows.push(MenuRow::separator());
+                rows.push(MenuRow::submenu(
+                    word,
+                    "plus",
+                    self.add_choice_menu(|c| ViewAction::AddChoice(at, c)),
+                ));
+            }
         }
+        rows
     }
 
-    /// The fields, each with its values: ＋'s menu, and a chip's Or….
-    fn add_condition_menu(&self, act: impl Fn(Field, String) -> ViewAction) -> Vec<MenuRow> {
+    /// The fields, each with its values: a chip's Or… (And…).
+    /// Each field's submenu starts with its empty ops, as the website's.
+    fn add_choice_menu(&self, act_on: impl Fn(Condition) -> ViewAction) -> Vec<MenuRow> {
         Field::PICKABLE
             .into_iter()
             .map(|field| {
-                let values = self
-                    .list_field_values(field)
+                let mut rows: Vec<MenuRow> = [ChipOp::IsEmpty, ChipOp::IsNotEmpty]
                     .into_iter()
-                    .map(|v| {
-                        MenuRow::item(
-                            self.describe_value(field, &v),
-                            field.symbol(),
-                            MenuAction::ProjectTask(TaskMenuAction::View(act(field, v))),
-                        )
+                    .filter_map(|op| {
+                        let c = Condition::empty(field, op)?;
+                        Some(MenuRow::plain(op.label(field), act(act_on(c))))
                     })
                     .collect();
-                MenuRow::submenu(field.label(), field.symbol(), values)
+                let values = self.list_field_values(field);
+                if !rows.is_empty() && !values.is_empty() {
+                    rows.push(MenuRow::separator());
+                }
+                rows.extend(values.into_iter().map(|v| {
+                    MenuRow::item(
+                        self.describe_value(field, &v),
+                        field.symbol(),
+                        act(act_on(Condition::new(field, Op::Is, vec![v]))),
+                    )
+                }));
+                MenuRow::submenu(field.label(), field.symbol(), rows)
             })
             .collect()
     }
 
+    /// ＋'s menu: the fields, each putting a dashed chip at `place`; on the
+    /// line, then Group.
+    fn field_menu(&self, place: Place, position: Point<Pixels>) -> Vec<MenuRow> {
+        let mut rows: Vec<MenuRow> = Field::PICKABLE
+            .into_iter()
+            .map(|field| {
+                MenuRow::item(
+                    field.label(),
+                    field.symbol(),
+                    act(ViewAction::StartChip(field, place, position)),
+                )
+            })
+            .collect();
+        let no_group = self.find_pending().is_some_and(|p| p.group.is_some());
+        if place == Place::Line && !no_group {
+            rows.push(MenuRow::separator());
+            rows.push(
+                MenuRow::item(
+                    "Group",
+                    "square.dashed",
+                    act(ViewAction::StartGroup(position)),
+                )
+                .with_detail("conditions joined the other way"),
+            );
+        }
+        rows
+    }
+
     /// One part of a chip, a hairline before it unless it's the first.
-    fn chip_part(&self, id: String, text: String, first: bool, cx: &App) -> Stateful<Div> {
+    fn chip_part(&self, id: String, first: bool, cx: &App) -> Stateful<Div> {
         div()
             .id(SharedString::from(id))
+            .flex_none()
             .px(px(7.))
             .py(px(3.))
             .max_w(px(220.))
@@ -1267,106 +1947,380 @@ impl Threadbear {
             .when(!first, |el| {
                 el.border_l_1().border_color(style::hairline(cx))
             })
-            .child(text)
     }
 
-    fn render_condition_chip(&self, at: At, c: &Condition, cx: &mut Context<Self>) -> AnyElement {
-        let at_id = match at.choice {
-            Some(choice) => format!("{}-{choice}", at.entry),
-            None => at.entry.to_string(),
+    /// "is ▾": an op's words with the small arrow saying it's a menu.
+    fn menu_words(text: &str, cx: &App) -> Div {
+        h_flex()
+            .items_center()
+            .gap(px(3.))
+            .child(text.to_owned())
+            .child(
+                div()
+                    .text_size(px(style::size::DETAIL - 3.))
+                    .text_color(style::faint_text(cx))
+                    .child("▾"),
+            )
+    }
+
+    /// "choose…": a chip's values (or op) before one is picked.
+    fn choose_placeholder(cx: &App) -> Div {
+        div()
+            .italic()
+            .text_color(style::link_text(cx))
+            .child("choose…")
+    }
+
+    /// A chip: `Field | op ▾ | values | ×`, with no values for an empty op,
+    /// "choose…" before anything's picked, and a dashed outline while it
+    /// isn't saved.
+    fn render_view_chip(&self, chip: ChipRef, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at_id = match chip {
+            ChipRef::Saved(At {
+                entry,
+                choice: Some(choice),
+            }) => format!("{entry}-{choice}"),
+            ChipRef::Saved(At {
+                entry,
+                choice: None,
+            }) => entry.to_string(),
+            ChipRef::Dashed => "new".to_owned(),
+            ChipRef::Held(i) => format!("held-{i}"),
         };
-        let values = self.describe_values(c);
-        let (op_word, other) = match (c.field, c.op) {
-            (Field::Title, Op::Is) => ("contains", "doesn't contain"),
-            (Field::Title, Op::IsNot) => ("doesn't contain", "contains"),
-            (_, Op::Is) => ("is", "is not"),
-            (_, Op::IsNot) => ("is not", "is"),
+        // What it shows: its field, its op (None: not picked), and its
+        // values (None: no values part; Some(None): nothing ticked yet).
+        let (field, op, values): (Field, Option<ChipOp>, Option<Option<String>>) = match chip {
+            ChipRef::Dashed => {
+                let dashed = self.find_pending()?.chip?;
+                let op = dashed.op.map(ChipOp::from);
+                (dashed.field, op, op.map(|_| None))
+            }
+            _ => {
+                let c = self.find_chip(chip)?;
+                match self.find_pending_op(chip) {
+                    Some(op) => (c.field, Some(op.into()), Some(None)),
+                    None => {
+                        let op = c.chip_op();
+                        let values = (!op.is_empty_op()).then(|| Some(self.describe_values(&c)));
+                        (c.field, Some(op), values)
+                    }
+                }
+            }
         };
+        let dashed = chip == ChipRef::Dashed;
         let hover = style::hover_fill(cx);
         let secondary = style::secondary_text(cx);
-        let label = c.field.label();
-        let field = self
-            .chip_part(
-                format!("view-chip-{at_id}-field"),
-                label.to_owned(),
-                true,
-                cx,
-            )
-            .text_color(secondary);
-        let op = tipped(
-            self.chip_part(
-                format!("view-chip-{at_id}-op"),
-                op_word.to_owned(),
-                false,
-                cx,
-            )
+        let label = field.label();
+        let op_word = op.map_or("", |op| op.word(field));
+        let field_part = self
+            .chip_part(format!("view-chip-{at_id}-field"), true, cx)
+            .text_color(secondary)
+            .child(label);
+        // A press on a pending chip keeps it while its menu goes; one on any
+        // other chip lets the open menu close, and what it left unfinished
+        // goes with it.
+        let mine = !matches!(chip, ChipRef::Saved(_)) || self.find_pending_op(chip).is_some();
+        let keep_mine = move |this: &mut Self| {
+            if mine {
+                this.keep_pending();
+            }
+        };
+        let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| keep_mine(this));
+        // The dashed chip's part its menu opens under: its values, or its op
+        // while it has none.
+        let anchor = (chip == ChipRef::Dashed).then(|| self.tasks.page.pending.anchor.clone());
+        let measure = move |el: Stateful<Div>, here: bool| match anchor.clone().filter(|_| here) {
+            Some(cell) => el.relative().child(
+                canvas(
+                    move |bounds, window, _| {
+                        // Its menu is placed by this, so draw again once
+                        // it moves.
+                        if cell.replace(Some(bounds)) != Some(bounds) {
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            ),
+            None => el,
+        };
+        let op_part = self
+            .chip_part(format!("view-chip-{at_id}-op"), false, cx)
             .text_color(secondary)
             .cursor_pointer()
-            .hover(move |s| s.bg(hover)),
-            format!("{label} {op_word}: make it {other}"),
+            .hover(move |s| s.bg(hover))
+            .on_mouse_down(MouseButton::Left, keep)
+            .child(match op {
+                Some(op) => Self::menu_words(op.word(field), cx),
+                None => h_flex().child(Self::choose_placeholder(cx)),
+            });
+        let op_part = tipped(
+            measure(op_part, values.is_none()),
+            if op.is_some() {
+                format!("{label} {op_word}: choose how it compares")
+            } else {
+                format!("Choose how {} compares", label.to_lowercase())
+            },
         )
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.run_view_action(ViewAction::FlipOp(at), window, cx);
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            this.open_chip_op_menu(chip, ev.position(), window, cx);
         }));
-        let value_part = self.chip_part(
-            format!("view-chip-{at_id}-values"),
-            values.clone(),
-            false,
-            cx,
-        );
-        // Title text comes from the sentence only.
-        let value = if c.field == Field::Title {
-            value_part.into_any_element()
-        } else {
-            let condition = c.clone();
+        let value_part = values.map(|shown| {
+            let part = self.chip_part(format!("view-chip-{at_id}-values"), false, cx);
+            let part = match shown {
+                Some(text) => part.child(text),
+                None => part.child(Self::choose_placeholder(cx)),
+            };
+            let part = measure(part, true);
+            // Title text comes from the sentence only.
+            if field == Field::Title {
+                return part.into_any_element();
+            }
+            let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| keep_mine(this));
             tipped(
-                value_part.cursor_pointer().hover(move |s| s.bg(hover)),
+                part.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_mouse_down(MouseButton::Left, keep),
                 format!("Choose which {} it shows", label.to_lowercase()),
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                let menu = this.value_menu(at, &condition, ev.position());
-                this.open_menu(None, menu, ev.position(), false, window, cx);
+                this.open_chip_menu(chip, ev.position(), window, cx);
             }))
             .into_any_element()
+        });
+        // As it's saved: a chip showing Is with nothing ticked yet is still
+        // its empty op.
+        let remove_tip = match self.find_chip(chip) {
+            Some(c) => format!("Remove {}", self.describe_condition(&c)),
+            None => format!("Drop this {} condition", label.to_lowercase()),
         };
+        let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| keep_mine(this));
         let remove = tipped(
-            self.chip_part(
-                format!("view-chip-{at_id}-remove"),
-                "×".to_owned(),
-                false,
-                cx,
-            )
-            .text_color(secondary)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover)),
-            format!("Remove {label} {op_word} {values}"),
+            self.chip_part(format!("view-chip-{at_id}-remove"), false, cx)
+                .text_color(secondary)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_mouse_down(MouseButton::Left, keep)
+                .child("×"),
+            remove_tip,
         )
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.run_view_action(ViewAction::RemoveClause(at), window, cx);
+            this.run_view_action(ViewAction::Remove(chip), window, cx);
         }));
-        h_flex()
-            .flex_none()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(style::hairline(cx))
-            .bg(style::chip_fill(cx))
-            .text_size(px(style::size::DETAIL))
-            .overflow_hidden()
-            .child(field)
-            .child(op)
-            .child(value)
-            .child(remove)
-            .into_any_element()
+        Some(
+            h_flex()
+                .flex_none()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(style::hairline(cx))
+                .when(dashed, |el| {
+                    el.border_dashed().border_color(style::faint_text(cx))
+                })
+                .bg(style::chip_fill(cx))
+                .text_size(px(style::size::DETAIL))
+                .overflow_hidden()
+                .child(field_part)
+                .child(op_part)
+                .children(value_part)
+                .child(remove)
+                .into_any_element(),
+        )
     }
 
-    /// An "or" group: its chips in one outline, a dim "or" between them.
-    fn render_or_group(
+    /// The word between two entries: the line's first a menu ("and ▾") that
+    /// switches how the whole line joins, the rest plain and dim.
+    /// The line's saved entries that show: not unknown clauses, nor groups
+    /// of only those.
+    fn count_saved_entries(filter: &ViewFilter) -> usize {
+        filter
+            .entries
+            .iter()
+            .filter(|e| match e {
+                Clause::Known(_) => true,
+                Clause::Group(g) => g.clauses.iter().any(|c| matches!(c, Clause::Known(_))),
+                Clause::Unknown(_) => false,
+            })
+            .count()
+    }
+
+    fn render_joiner(&self, filter: &ViewFilter, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let join = filter.join;
+        let word = join.word();
+        let base = div()
+            .id(SharedString::from(format!("view-join-{n}")))
+            .flex_none()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .text_size(px(style::size::DETAIL));
+        // With one saved entry the line joins nothing yet (a pending chip or
+        // group isn't saved), and a lone entry is always "and" once saved.
+        if n == 1 && Self::count_saved_entries(filter) < 2 {
+            return crate::highlights::tipped_as(
+                base.text_color(style::faint_text(cx)),
+                "With two conditions saved you can switch this to or",
+                Role::GenericContainer,
+            )
+            .child(word)
+            .into_any_element();
+        }
+        if n > 1 {
+            return crate::highlights::tipped_as(
+                base.text_color(style::faint_text(cx)),
+                format!(
+                    "A task shows when {} condition holds",
+                    if join == Join::And { "every" } else { "any" }
+                ),
+                Role::GenericContainer,
+            )
+            .child(word)
+            .into_any_element();
+        }
+        let hover = style::hover_fill(cx);
+        let rows: Vec<MenuRow> = Join::BOTH
+            .into_iter()
+            .map(|j| {
+                let row = MenuRow::plain(j.label(), act(ViewAction::SetJoin(j))).checked(j == join);
+                if filter.can_join_holding(j, self.count_held_entries()) {
+                    row.with_detail(j.hint())
+                } else {
+                    row.disabled().with_detail("would make more than 12")
+                }
+            })
+            .collect();
+        tipped(
+            base.text_color(style::secondary_text(cx))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(Self::menu_words(word, cx)),
+            match join {
+                Join::And => "Every condition must hold. Click to switch to or",
+                Join::Or => "Any one condition is enough. Click to switch to and",
+            },
+        )
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            this.open_line_menu(rows.clone(), ev.position(), window, cx);
+        }))
+        .into_any_element()
+    }
+
+    /// The dim word between a group's chips: not a menu, as a group joins
+    /// the other way to the line.
+    fn render_group_joiner(id: String, join: Join, cx: &App) -> AnyElement {
+        crate::highlights::tipped_as(
+            div()
+                .id(SharedString::from(id))
+                .flex_none()
+                .px(px(2.))
+                .text_size(px(style::size::DETAIL))
+                .text_color(style::faint_text(cx)),
+            format!(
+                "A group joins the other way to the line: a task shows when {} of these holds",
+                if join == Join::And {
+                    "every one"
+                } else {
+                    "any"
+                }
+            ),
+            Role::GenericContainer,
+        )
+        .child(join.word())
+        .into_any_element()
+    }
+
+    /// A ＋: the line's, or a group's smaller one inside its box.
+    fn render_add(&self, id: &str, place: Place, room: bool, cx: &mut Context<Self>) -> AnyElement {
+        let hover = style::hover_fill(cx);
+        let small = place != Place::Line;
+        let tip = match (place, room) {
+            (Place::Line, true) => "Add a condition",
+            (Place::Line, false) => "There's room for no more conditions",
+            (_, true) => "Add a condition to this group",
+            (_, false) => "There's room for no more in this group",
+        };
+        let pending = place == Place::NewGroup;
+        // Only the new group's own ＋ keeps it while its menu goes.
+        let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| {
+            if pending {
+                this.keep_pending();
+            }
+        });
+        tipped(
+            div()
+                .id(SharedString::from(id.to_owned()))
+                .flex_none()
+                .px(px(if small { 6. } else { 8. }))
+                .py(px(if small { 1. } else { 3. }))
+                .rounded(px(if small { 5. } else { 6. }))
+                .border_1()
+                .border_dashed()
+                .border_color(style::hairline(cx))
+                .text_size(px(style::size::DETAIL))
+                .text_color(style::secondary_text(cx))
+                .when(room, |el| el.cursor_pointer().hover(move |s| s.bg(hover)))
+                .when(!room, |el| el.opacity(0.5))
+                .when(pending, |el| el.on_mouse_down(MouseButton::Left, keep))
+                .child("＋"),
+            tip,
+        )
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            if !room {
+                return;
+            }
+            let menu = this.field_menu(place, ev.position());
+            if pending {
+                this.open_pending_menu(menu, ev.position(), window, cx);
+            } else {
+                this.open_line_menu(menu, ev.position(), window, cx);
+            }
+        }))
+        .into_any_element()
+    }
+
+    /// A group: an outlined box of its chips, the dim word it joins with
+    /// between them, and its own ＋. `entry` None is the new one, not saved
+    /// till it holds two.
+    fn render_view_group(
         &self,
-        entry: usize,
+        entry: Option<usize>,
         filter: &ViewFilter,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let pending = self.find_pending();
+        let dashed_here = pending.and_then(|p| p.chip).is_some_and(|c| match entry {
+            Some(e) => c.place == Place::Group(e),
+            None => c.place == Place::NewGroup,
+        });
+        let (join, mut chips): (Join, Vec<ChipRef>) = match entry {
+            Some(e) => (
+                filter.find_group_join(e).unwrap_or(filter.join.other()),
+                filter
+                    .conditions()
+                    .filter(|(at, _)| at.entry == e)
+                    .map(|(at, _)| ChipRef::Saved(at))
+                    .collect(),
+            ),
+            None => (
+                filter.join.other(),
+                (0..pending.and_then(|p| p.group.as_ref()).map_or(0, Vec::len))
+                    .map(ChipRef::Held)
+                    .collect(),
+            ),
+        };
+        let clauses = match entry.and_then(|e| filter.entries.get(e)) {
+            Some(Clause::Group(g)) => g.clauses.len(),
+            _ => chips.len(),
+        };
+        if dashed_here {
+            chips.push(ChipRef::Dashed);
+        }
+        let key = entry.map_or_else(|| "new".to_owned(), |e| e.to_string());
         let mut group = h_flex()
+            .id(SharedString::from(format!("view-group-{key}")))
             .flex_none()
             .flex_wrap()
             .items_center()
@@ -1374,258 +2328,181 @@ impl Threadbear {
             .p(px(3.))
             .rounded(px(8.))
             .border_1()
-            .border_color(style::hairline(cx));
-        let chips = filter.conditions().filter(|(at, _)| at.entry == entry);
-        for (n, (at, c)) in chips.enumerate() {
+            .border_color(style::hairline(cx))
+            .when(entry.is_none(), |el| el.border_dashed());
+        for (n, chip) in chips.into_iter().enumerate() {
             if n > 0 {
-                group = group.child(
-                    crate::highlights::tipped_as(
-                        div()
-                            .id(SharedString::from(format!("view-chip-{entry}-or-{n}")))
-                            .px(px(2.))
-                            .text_size(px(style::size::DETAIL))
-                            .text_color(style::secondary_text(cx)),
-                        "A task shows when any of these holds",
-                        Role::GenericContainer,
-                    )
-                    .child("or"),
-                );
+                group = group.child(Self::render_group_joiner(
+                    format!("view-group-{key}-join-{n}"),
+                    join,
+                    cx,
+                ));
             }
-            group = group.child(self.render_condition_chip(at, c, cx));
+            group = group.children(self.render_view_chip(chip, cx));
         }
-        group.into_any_element()
+        let place = entry.map_or(Place::NewGroup, Place::Group);
+        let room = clauses + usize::from(dashed_here) < views::GROUP_MAX;
+        group
+            .child(self.render_add(&format!("view-group-{key}-add"), place, room, cx))
+            .into_any_element()
     }
 
-    /// What was said, and the dialog again to say it differently.
-    fn render_said_row(&self, sentence: &SentenceBox, cx: &mut Context<Self>) -> Div {
-        let hover = style::hover_fill(cx);
-        let said = sentence_text(&sentence.input, cx);
-        let say_again = tipped(
-            div()
-                .id("task-view-say-again")
-                .flex_none()
-                .rounded(px(6.))
-                .px(px(8.))
-                .py(px(3.))
-                .text_size(px(style::size::DETAIL))
-                .text_color(style::link_text(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .child(if said.is_empty() {
-                    "Say what it shows"
-                } else {
-                    "Say it differently"
-                }),
-            "Change what you said this view shows",
-        )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.say_view_again(window, cx);
-        }));
-        h_flex()
-            .items_center()
-            .gap(px(6.))
-            .px(px(12.))
-            .when(!said.is_empty(), |el| {
-                el.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(style::size::DETAIL))
-                        .text_color(style::secondary_text(cx))
-                        .child(format!("\u{201c}{said}\u{201d}")),
-                )
+    /// The open view's conditions in plain words, for the dialog that
+    /// covers its chips: "Due date is Overdue, Today and Tag contains
+    /// weekend", with the line's word between entries and a group's own
+    /// inside it (in brackets beside others).
+    pub(crate) fn describe_view(&self, view: &TaskView) -> String {
+        let filter = &view.filter;
+        // Each entry it can read in words, and whether it's a group of more
+        // than one, to bracket beside others.
+        let entries: Vec<(String, bool)> = filter
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(entry, clause)| {
+                let choices: Vec<String> = filter
+                    .conditions()
+                    .filter(|(at, _)| at.entry == entry)
+                    .map(|(_, c)| self.describe_condition(c))
+                    .collect();
+                let word = match clause {
+                    Clause::Group(g) => g.join.word(),
+                    _ => filter.join.word(),
+                };
+                (!choices.is_empty())
+                    .then(|| (choices.join(&format!(" {word} ")), choices.len() > 1))
             })
-            .child(say_again)
+            .collect();
+        match entries.as_slice() {
+            [] => "All tasks".to_owned(),
+            [(said, _)] => said.clone(),
+            _ => entries
+                .iter()
+                .map(|(said, group)| {
+                    if *group {
+                        format!("({said})")
+                    } else {
+                        said.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(&format!(" {} ", filter.join.word())),
+        }
     }
 
-    /// The draft at the top of the main pane: its title and count, its
-    /// chips, a name, Save and Cancel, and what couldn't be used.
-    pub(crate) fn render_view_draft(
+    /// Line 2 of a saved view's top: its chips with the joiner words
+    /// between them, ＋, Edit, and Undo while there's a change to undo. They
+    /// wrap; nothing else shares the line.
+    pub(crate) fn render_view_conditions(
         &self,
-        matching: usize,
+        view: &TaskView,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let edit = &self.tasks.page.edit;
-        let (draft, sentence) = match edit {
-            ViewEdit::Drafting { sentence, draft }
-            | ViewEdit::Typing {
-                sentence,
-                draft: Some(draft),
-            }
-            | ViewEdit::Parsing {
-                sentence,
-                draft: Some(draft),
-                ..
-            } => (draft, sentence),
-            _ => return None,
-        };
-        let target = sentence.target.as_deref();
-        let title = target
-            .and_then(|id| self.find_task_view(id))
-            .map_or_else(|| "New view".to_owned(), |v| v.name.clone());
-        let mut chips = h_flex().w_full().flex_wrap().gap(px(6.));
-        for (entry, clause) in draft.view.filter.all.iter().enumerate() {
+    ) -> AnyElement {
+        let filter = &view.filter;
+        let pending = self.find_pending();
+        let mut items: Vec<AnyElement> = Vec::new();
+        for (entry, clause) in filter.entries.iter().enumerate() {
             match clause {
-                Clause::Known(c) => {
-                    chips = chips.child(self.render_condition_chip(At::plain(entry), c, cx));
+                Clause::Known(_) => {
+                    items.extend(self.render_view_chip(ChipRef::Saved(At::plain(entry)), cx));
                 }
-                Clause::Group(_) => {
-                    chips = chips.child(self.render_or_group(entry, &draft.view.filter, cx));
-                }
+                // One of only clauses this version can't read is kept, unseen.
+                Clause::Group(g) if !g.clauses.iter().any(|c| matches!(c, Clause::Known(_))) => {}
+                Clause::Group(_) => items.push(self.render_view_group(Some(entry), filter, cx)),
                 Clause::Unknown(_) => {}
             }
         }
-        let menu = self.add_condition_menu(ViewAction::AddClause);
+        if pending.is_some_and(|p| p.group.is_some()) {
+            items.push(self.render_view_group(None, filter, cx));
+        }
+        if pending
+            .and_then(|p| p.chip)
+            .is_some_and(|c| c.place == Place::Line)
+        {
+            items.extend(self.render_view_chip(ChipRef::Dashed, cx));
+        }
+        let mut line = h_flex().w_full().flex_wrap().items_center().gap(px(6.));
+        for (n, item) in items.into_iter().enumerate() {
+            if n > 0 {
+                line = line.child(self.render_joiner(filter, n, cx));
+            }
+            line = line.child(item);
+        }
         let hover = style::hover_fill(cx);
-        let can_add = draft.view.filter.all.len() < views::CLAUSES_MAX;
-        let add_chip = tipped(
-            div()
-                .id("view-chip-add")
+        let can_add = filter.has_room(self.count_held_entries());
+        let add = self.render_add("view-chip-add", Place::Line, can_add, cx);
+        let id = view.id.clone();
+        let edit = tipped(
+            h_flex()
+                .id("task-view-edit")
                 .flex_none()
+                .items_center()
+                .gap(px(5.))
                 .px(px(8.))
                 .py(px(3.))
                 .rounded(px(6.))
-                .border_1()
-                .border_dashed()
-                .border_color(style::hairline(cx))
                 .text_size(px(style::size::DETAIL))
                 .text_color(style::secondary_text(cx))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child("＋"),
-            if can_add {
-                "Add a condition"
-            } else {
-                "There's room for no more conditions"
-            },
-        );
-        let add = if can_add {
-            add_chip
-                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                    this.open_menu(None, menu.clone(), ev.position(), false, window, cx);
+                .child(crate::icons::symbol("bubble.left").with_size(px(12.)))
+                .child("Edit"),
+            "Say what to change",
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.start_changing_view(&id, window, cx);
+        }));
+        let undo = self
+            .tasks
+            .page
+            .undo
+            .as_ref()
+            .filter(|u| u.shown_on == self.tasks.page.filter)
+            .map(|_| {
+                tipped(
+                    div()
+                        .id("task-view-undo")
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .text_size(px(style::size::DETAIL))
+                        .text_color(style::link_text(cx))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child("Undo"),
+                    "Put the views back as they were before that change",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.undo_view_change(cx);
                 }))
-                .into_any_element()
-        } else {
-            add_chip.into_any_element()
-        };
-        chips = chips.child(add);
-        let can_save = Self::can_save_draft(&draft.view);
-        let (primary, primary_hover, primary_text) = (
-            cx.theme().primary,
-            cx.theme().primary_hover,
-            cx.theme().primary_foreground,
-        );
-        let save_button = tipped(
-            div()
-                .id("task-view-save")
-                .flex_none()
-                .rounded(px(6.))
-                .px(px(12.))
-                .py(px(4.))
-                .bg(primary)
-                .text_color(primary_text)
-                .text_size(px(style::size::LABEL))
-                .when(can_save, |el| {
-                    el.cursor_pointer().hover(move |s| s.bg(primary_hover))
-                })
-                .when(!can_save, |el| el.opacity(0.45))
-                .child("Save"),
-            if can_save {
-                "Save this view"
-            } else {
-                "Add a condition to save it"
-            },
-        );
-        let save = if can_save {
-            save_button
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_view_draft(cx)))
-                .into_any_element()
-        } else {
-            save_button.into_any_element()
-        };
-        let cancel = tipped(
-            div()
-                .id("task-view-cancel")
-                .flex_none()
-                .rounded(px(6.))
-                .px(px(8.))
-                .py(px(4.))
-                .text_size(px(style::size::LABEL))
-                .text_color(style::secondary_text(cx))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .child("Cancel"),
-            "Don't save this view",
-        )
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_view_edit(cx)));
-        let name = tipped(
-            div()
-                .id("task-view-name")
-                .flex_none()
-                .w(px(220.))
-                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.cancel_view_edit(cx);
-                        cx.stop_propagation();
-                    }
-                })),
-            "The view's name in the left bar. Return saves",
-        )
-        .child(Input::new(&draft.name).small());
-        let tasks_word = if matching == 1 { "task" } else { "tasks" };
-        let said_row = self.render_said_row(sentence, cx);
+            });
+        line.child(add)
+            .child(edit)
+            .children(undo)
+            .into_any_element()
+    }
+
+    /// The one amber line under the chips: what the last change in words
+    /// couldn't use, until the next change or another pick.
+    pub(crate) fn render_view_note(&self, cx: &App) -> Option<AnyElement> {
+        let (_, note) = self
+            .tasks
+            .page
+            .view_note
+            .as_ref()
+            .filter(|(on, _)| *on == self.tasks.page.filter)?;
         Some(
-            v_flex()
-                .flex_none()
-                .w_full()
-                .gap(px(10.))
-                .px(px(16.))
-                .pt(px(18.))
-                .pb(px(10.))
-                .child(
-                    h_flex()
-                        .items_baseline()
-                        .gap(px(10.))
-                        .px(px(12.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(24.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_color(style::secondary_text(cx))
-                                .child(format!("{matching} {tasks_word}")),
-                        ),
-                )
-                .child(said_row)
-                .child(chips)
-                .when_some(draft.note.clone(), |el, note| {
-                    el.child(
-                        crate::highlights::tipped_as(
-                            div()
-                                .id("task-view-note")
-                                .px(px(12.))
-                                .text_size(px(style::size::DETAIL))
-                                .text_color(style::needs_you_text(cx)),
-                            note.clone(),
-                            Role::GenericContainer,
-                        )
-                        .child(note),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(name)
-                        .child(save)
-                        .child(cancel),
-                )
-                .into_any_element(),
+            crate::highlights::tipped_as(
+                div()
+                    .id("task-view-note")
+                    .text_size(px(style::size::DETAIL))
+                    .text_color(style::needs_you_text(cx)),
+                note.clone(),
+                Role::GenericContainer,
+            )
+            .child(note.clone())
+            .into_any_element(),
         )
     }
 }

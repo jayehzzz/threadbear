@@ -38,8 +38,11 @@
  *    claim (cancelled), or T refuses it (no or another binding, a plan with a
  *    problem, a vouch lost to a restart), or a call stays refused as "being
  *    updated" for its seven tries before the switch (failed, with a note).
- *    Only a failure whose own report can't land waits for the backend's
- *    deadline.
+ *    A call at `asking` refused six times or more loses to the backend's
+ *    ten-minute deadline (its retries wait 20 s doubling to 5 minutes).
+ *    So does a failure whose own report (moveFailed) can't land in time:
+ *    refused for all seven tries, or six at `asking`. No runner that has
+ *    heard the move end reports it failed.
  * 2. One home: for every fault plan, once the move has ended, and whatever
  *    the backend lists again after, the thread is on exactly one runner, the
  *    one the backend says: done leaves it adopted on T and put away on S;
@@ -50,9 +53,10 @@
  *    to the switch.
  * 4. S shows the move: every moving state S shows names T and a state the
  *    move's row was in, in order, with a note only once it failed or was
- *    cancelled. Open: today a cancel landing during one of S's own calls
- *    shows `failed` first (see the property), so it registers only with
- *    THREADBEAR_ORACLE_OPEN_LAWS=1.
+ *    cancelled: a cancel landing during one of S's own calls never shows
+ *    as `failed`. S shows no move (unfreezes) only once the move has ended,
+ *    and one that failed or was cancelled shows that end, with its note,
+ *    for its minute.
  * 5. A preview binds one move: a previewId is given only for a preview that
  *    nothing stops, taken once within ten minutes for the picks it showed
  *    (any other take throws), and its binding vouches for a day for the
@@ -76,6 +80,9 @@
  *   a crash inside `place` or `putAway` is the host's (runner/moves.ts).
  * - What the bundle holds (move-pack, move-git) is not looked at, and the
  *   bundle takes the compatibility download path, not `receiveMove`.
+ * - Time is the world's one clock, moved only to the next runner timer or
+ *   backend deadline (a runner's timer due at the same moment goes first);
+ *   the work between them takes no time.
  */
 
 import fc from 'fast-check';
@@ -84,7 +91,7 @@ import type { Observation, Verdict } from '@tanstack/oracles';
 import { MovePreviews, moveBinding } from '../../src/moves.ts';
 import type { MoveInfo } from '../../src/moves.ts';
 import { runMove, S_ID, T_ID } from './moves-world.ts';
-import type { Faults, MoveCall, Point } from './moves-world.ts';
+import type { Faults, MoveCall, Point, Shown } from './moves-world.ts';
 
 const AUTHORITY = "docs/protocol/moves.md, the comments in runner/src/moves.ts and convex/moveMachine.ts, and Mike Cann's (GitHub mikecann) rule that refused steps fail loudly; proposed 2026-12-20";
 
@@ -93,8 +100,12 @@ const PRE_SWITCH_CALLS: readonly MoveCall[] = ['moveInfo', 'moveReady', 'moveFro
 const ALL_CALLS: readonly MoveCall[] = [...PRE_SWITCH_CALLS, 'moveClaim', 'moveDone', 'moveFailed'];
 const POINTS: readonly Point[] = ['moveInfo', 'moveReady', 'moveFrozen', 'movePacked', 'moveClaim', 'moveDone'];
 // A call refused as "being updated" is asked again up to seven times in all
-// before it fails as any other error would (src/moves.ts, UPDATING_TRIES).
+// before it fails as any other error would (src/moves.ts, UPDATING_TRIES),
+// 20 s after the first refusal, doubling, at most 5 minutes apart: the sixth
+// try is 300 s in, the seventh 600 s, the backend's ten minutes at `asking`
+// (convex/moveMachine.ts NO_ANSWER), where the runner's own timer goes first.
 const UPDATING_TRIES = 7;
+const LOSES_TO_ASKING_DEADLINE = 6;
 
 const faultsArb: fc.Arbitrary<Faults> = fc.record({
   binding: fc.constantFrom('ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'none', 'mismatch'),
@@ -110,25 +121,28 @@ const faultsArb: fc.Arbitrary<Faults> = fc.record({
   crashTAt: fc.constantFrom('moveReady', 'moveClaim', 'moveDone'),
   vouch: fc.boolean(),
   replayStale: fc.constantFrom('S', 'T'),
+  lookup: fc.constantFrom('fails', 'pruned'),
 }, { requiredKeys: ['binding', 'planProblem', 'busyChecks', 'claimLost', 'adoptFails', 'putAwayFails', 'vouch'] });
 
 // ---------------------------------------------------------------------------
 // The model: how the move ends, read off the plan in the order steps happen.
 // ---------------------------------------------------------------------------
 
-type Outcome = { state: 'done' | 'failed' | 'cancelled'; by: 'switch' | 'cancel' | 'refusal' | 'updating'; placed: boolean };
+type Outcome = { state: 'done' | 'failed' | 'cancelled'; by: 'switch' | 'cancel' | 'refusal' | 'updating' | 'deadline'; placed: boolean };
 
 function modelOutcome(f: Faults): Outcome {
   const exhausted = (fn: MoveCall) => f.updating?.fn === fn && f.updating.times >= UPDATING_TRIES;
+  // At `asking` the call's retries outlast the backend's ten minutes first.
+  const late = (fn: MoveCall) => f.updating?.fn === fn && f.updating.times >= LOSES_TO_ASKING_DEADLINE;
   const cancel = (at: Point): Outcome | undefined => (f.cancelAt === at ? { state: 'cancelled', by: 'cancel', placed: false } : undefined);
   const failed = (by: Outcome['by'], placed = false): Outcome => ({ state: 'failed', by, placed });
   // S describes the thread (moveInfo).
-  const atInfo = cancel('moveInfo') ?? (exhausted('moveInfo') ? failed('updating') : undefined);
+  const atInfo = cancel('moveInfo') ?? (late('moveInfo') ? failed('deadline') : undefined);
   if (atInfo) return atInfo;
   // T plans and checks the binding before it says ready: a refusal fails it.
   if (f.binding !== 'ok' || f.planProblem) return failed('refusal');
   // T says ready (a cancel lands first; a crash of T here loses its vouch).
-  const atReady = cancel('moveReady') ?? (f.vouch && f.crashTAt === 'moveReady' ? failed('refusal') : undefined) ?? (exhausted('moveReady') ? failed('updating') : undefined);
+  const atReady = cancel('moveReady') ?? (f.vouch && f.crashTAt === 'moveReady' ? failed('refusal') : undefined) ?? (late('moveReady') ? failed('deadline') : undefined);
   if (atReady) return atReady;
   const atFrozen = cancel('moveFrozen') ?? (exhausted('moveFrozen') ? failed('updating') : undefined);
   if (atFrozen) return atFrozen;
@@ -142,15 +156,15 @@ function modelOutcome(f: Faults): Outcome {
   return { state: 'done', by: 'switch', placed: true };
 }
 
-// The backend's deadline ends it only when the runner that failed it couldn't
-// report that (moveFailed refused for all its tries).
-const modelSwept = (f: Faults, o: Outcome): boolean => o.state === 'failed' && f.updating?.fn === 'moveFailed' && f.updating.times >= UPDATING_TRIES;
-
+// The backend's deadline ends a move when a call at `asking` outlasts it, or
+// when the runner that failed it couldn't report that (moveFailed refused for
+// all its tries, or at `asking` for long enough that the deadline comes first).
 type Expected = { outcome: Outcome; swept: boolean };
 
 const model = (f: Faults): Expected => {
   const outcome = modelOutcome(f);
-  return { outcome, swept: modelSwept(f, outcome) };
+  const reportLost = outcome.by === 'refusal' && f.updating?.fn === 'moveFailed' && f.updating.times >= (outcome.placed ? UPDATING_TRIES : LOSES_TO_ASKING_DEADLINE);
+  return { outcome, swept: outcome.by === 'deadline' || reportLost };
 };
 
 // ---------------------------------------------------------------------------
@@ -165,20 +179,29 @@ const constructed = [
   { name: 'refused-plan', enters: ['refused'], build: only({ planProblem: true }) },
   { name: 'refused-no-binding', enters: ['refused'], build: only({ binding: 'none' }) },
   { name: 'refused-other-binding', enters: ['refused'], build: only({ binding: 'mismatch', vouch: true }) },
-  { name: 'cancelled-while-packing', enters: ['cancelled'], build: only({ cancelAt: 'movePacked', busyChecks: 2 }) },
+  { name: 'cancelled-while-packing', enters: ['cancelled', 'cancelled-in-S-call'], build: only({ cancelAt: 'movePacked', busyChecks: 2 }) },
+  { name: 'cancelled-while-freezing', enters: ['cancelled', 'cancelled-in-S-call'], build: only({ cancelAt: 'moveFrozen' }) },
+  { name: 'cancelled-lookup-fails', enters: ['cancelled-in-S-call', 'lookup-fault'], build: only({ cancelAt: 'moveFrozen', lookup: 'fails' }) },
+  { name: 'cancelled-lookup-pruned', enters: ['cancelled-in-S-call', 'lookup-fault'], build: only({ cancelAt: 'movePacked', lookup: 'pruned' }) },
   { name: 'cancel-after-switch', enters: ['cancel-too-late', 'done'], build: only({ cancelAt: 'moveClaim' }) },
   { name: 'claim-reply-lost', enters: ['claim-retried', 'done'], build: only({ claimLost: ['committed', 'dropped'] }) },
   { name: 'crash-T-after-place', enters: ['crash-after-place', 'done'], build: only({ crashTAt: 'moveClaim' }) },
   { name: 'vouch-lost-on-restart', enters: ['crash-after-place', 'placed-then-failed'], build: only({ crashTAt: 'moveClaim', vouch: true }) },
   { name: 'crash-S-mid-pack', enters: ['crash-source', 'done'], build: only({ crashSAt: 'movePacked' }) },
   { name: 'updating-gives-up', enters: ['updating-gave-up'], build: only({ updating: { fn: 'movePacked', times: 8 } }) },
+  { name: 'failure-report-refused', enters: ['refused', 'report-asked-again'], build: only({ planProblem: true, updating: { fn: 'moveFailed', times: 3 } }) },
   { name: 'failure-report-lost', enters: ['refused', 'swept'], build: only({ planProblem: true, updating: { fn: 'moveFailed', times: 8 } }) },
+  { name: 'placed-report-lost', enters: ['placed-then-failed', 'swept'], build: only({ crashTAt: 'moveClaim', vouch: true, updating: { fn: 'moveFailed', times: 8 } }) },
+  { name: 'asking-outlasts-deadline', enters: ['swept'], build: only({ updating: { fn: 'moveReady', times: 6 } }) },
+  { name: 'asking-just-in-time', enters: ['done'], build: only({ updating: { fn: 'moveInfo', times: 5 } }) },
+  // S still waiting to describe it when the deadline fails it: it shows that.
+  { name: 'describe-outlasts-deadline', enters: ['swept'], build: only({ updating: { fn: 'moveInfo', times: 6 } }) },
   { name: 'stale-row-to-T', enters: ['stale-replayed', 'cancelled'], build: only({ cancelAt: 'movePacked', replayStale: 'T' }) },
   { name: 'stale-row-to-S', enters: ['stale-replayed', 'done'], build: only({ replayStale: 'S' }) },
   { name: 'retries-after-switch', enters: ['retried-after-switch', 'done'], build: only({ adoptFails: 2, putAwayFails: 2, updating: { fn: 'moveDone', times: 3 } }) },
 ] as const;
 
-const STATES = ['stale-replayed', 'done', 'refused', 'cancelled', 'cancel-too-late', 'claim-retried', 'crash-after-place', 'placed-then-failed', 'crash-source', 'updating-gave-up', 'swept', 'retried-after-switch'];
+const STATES = ['stale-replayed', 'done', 'refused', 'cancelled', 'cancel-too-late', 'claim-retried', 'crash-after-place', 'placed-then-failed', 'crash-source', 'updating-gave-up', 'report-asked-again', 'retried-after-switch', 'cancelled-in-S-call', 'swept', 'lookup-fault'];
 
 function reached(f: Faults, _trace: ReadonlyArray<Observation>, e: Expected): Set<string> {
   const r = new Set<string>();
@@ -186,13 +209,19 @@ function reached(f: Faults, _trace: ReadonlyArray<Observation>, e: Expected): Se
   if (o.state === 'done') r.add('done');
   if (o.by === 'refusal') r.add('refused');
   if (o.state === 'cancelled') r.add('cancelled');
+  // Cancelled just before one of S's own calls, which the backend then refuses.
+  if (o.state === 'cancelled' && (f.cancelAt === 'moveInfo' || f.cancelAt === 'moveFrozen' || f.cancelAt === 'movePacked')) r.add('cancelled-in-S-call');
   if (o.state === 'done' && (f.cancelAt === 'moveClaim' || f.cancelAt === 'moveDone')) r.add('cancel-too-late');
   if (o.state === 'done' && f.claimLost.length) r.add('claim-retried');
   if (o.placed && f.crashTAt === 'moveClaim') r.add('crash-after-place');
   if (o.placed && o.state !== 'done') r.add('placed-then-failed');
   if (f.crashSAt && o.state === 'done') r.add('crash-source');
   if (o.by === 'updating') r.add('updating-gave-up');
+  // Its report refused a few times, then taken: it lands before the deadline.
+  if (o.state === 'failed' && f.updating?.fn === 'moveFailed' && !e.swept) r.add('report-asked-again');
   if (e.swept) r.add('swept');
+  // S looks its move up only after a step of its own failed.
+  if (f.lookup && o.state !== 'done' && (r.has('cancelled-in-S-call') || (o.by === 'updating' && ['moveFrozen', 'moveChunkUrl', 'movePacked'].includes(f.updating!.fn)))) r.add('lookup-fault');
   if (f.replayStale) r.add('stale-replayed');
   if (o.state === 'done' && (f.adoptFails || f.putAwayFails || f.updating?.fn === 'moveDone')) r.add('retried-after-switch');
   return r;
@@ -231,9 +260,9 @@ oracleProperty({
   owns: ['src/moves.ts#Moves.update', 'src/moves.ts#Moves.start', 'src/moves.ts#MovePreviews.vouches'],
   law: {
     statement:
-      'For every fault plan, the move ends done unless, in step order, Mike cancels before the claim (cancelled), T refuses it (no or another binding, a plan with a problem, a vouch lost to a restart: failed with a note), or a call before the switch stays refused as being updated for its seven tries (failed with a note); only a failure whose report cannot land waits for the backend deadline.',
+      'For every fault plan, the move ends done unless, in step order, Mike cancels before the claim (cancelled), T refuses it (no or another binding, a plan with a problem, a vouch lost to a restart: failed with a note), a call at asking is refused six times or more (failed at the ten-minute deadline), or a call before the switch stays refused as being updated for its seven tries (failed with a note); a failure whose report cannot land in time waits for the backend deadline, and no runner that heard the move end reports it failed.',
     authority: AUTHORITY,
-    limits: 'One move of one thread; crashes land just before a backend call. The backend deadline is fired once, after the runners have nothing left to do.',
+    limits: 'One move of one thread; crashes land just before a backend call. Time moves only to the next runner timer or backend deadline; a runner timer due with a deadline goes first.',
   },
   histories,
   model,
@@ -247,6 +276,7 @@ oracleProperty({
       differs('moveState', LAW, value(obs, 'moveState'), e.outcome.state) ??
       differs('moveNote', LAW, value(obs, 'moveNote'), e.outcome.state !== 'done') ??
       differs('swept', LAW, value(obs, 'swept'), e.swept) ??
+      differs('failsAfterHeardEnd', LAW, value(obs, 'failsAfterHeardEnd'), 0) ??
       pass
     );
   },
@@ -256,6 +286,12 @@ oracleProperty({
       law: 'every move ends',
       history: { constructed: 'refused-plan' },
       corrupt: (trace) => trace.map((o) => (o.checkpoint === 'moveState' ? { ...o, value: 'asking' } : o)),
+    },
+    {
+      name: 'rejects a refused move left to the backend deadline',
+      law: 'every move ends',
+      history: { constructed: 'failure-report-refused' },
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'swept' ? { ...o, value: true } : o)),
     },
     {
       name: 'rejects a cancel after the switch that took',
@@ -351,19 +387,19 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------
-// Law 4: S shows the move as it goes. Open: it fails on today's code, so it
-// registers only with THREADBEAR_ORACLE_OPEN_LAWS=1.
+// Law 4: S shows the move as it goes.
 // ---------------------------------------------------------------------------
 //
-// A cancel that lands while S has a call of its own in flight (describing,
-// freezing or uploading the thread) gets that call refused as a conflict
-// ("The move is cancelled, so it can't start packing."), and S's step fails
-// the move: moveFailed answers null for a cancelled move, so S shows the
-// thread as `failed` with that conflict as its note until the cancelled row
-// arrives. Smallest case: { cancelAt: 'moveFrozen' } shows asking, ready,
-// failed*, cancelled* while the row went asking, ready, cancelled.
+// The edge: a cancel that lands while S has a call of its own in flight
+// (describing, freezing or uploading the thread) gets that call refused as a
+// conflict ("The move is cancelled, so it can't start packing."), and S's
+// step fails the move. moveFailed answers null whether it failed the move or
+// found it ended already, so S can't show `failed` on that answer: it shows
+// the row's own end when the row comes. Smallest case:
+// { cancelAt: 'moveFrozen' } must show asking, ready, cancelled*, never
+// failed*.
 
-if (process.env.THREADBEAR_ORACLE_OPEN_LAWS === '1') oracleProperty({
+oracleProperty({
   id: 'moves-source-shows-the-move',
   owns: ['src/moves.ts#Moves.update', 'src/moves.ts#Moves.start'],
   law: {
@@ -376,25 +412,68 @@ if (process.env.THREADBEAR_ORACLE_OPEN_LAWS === '1') oracleProperty({
   model,
   reached,
   driver,
-  check: (_f, obs): Verdict => {
+  check: (_f, obs, e): Verdict => {
     const LAW = 'S shows the move';
     const states = (value(obs, 'moveStates') as string[] | undefined) ?? [];
-    const shown = (value(obs, 'sShown') as { state: string; toName: string; note: boolean }[] | undefined) ?? [];
+    const shown = (value(obs, 'sShown') as Shown[] | undefined) ?? [];
     let at = 0;
     for (const [i, m] of shown.entries()) {
+      if (m.state === null) continue;
       const next = states.indexOf(m.state, at);
       const ok = m.toName === 'Laptop' && next >= 0 && m.note === (m.state === 'failed' || m.state === 'cancelled');
       if (!ok) return differs(`sShown[${i}]`, LAW, m, { state: `one of ${states.slice(at).join(', ')}`, toName: 'Laptop', note: m.state === 'failed' || m.state === 'cancelled' }) ?? pass;
       at = next;
     }
+    // Unfrozen only once the move has ended.
+    const early = shown.findIndex((m) => m.state === null && !m.rowEnded);
+    if (early >= 0) return differs(`sShown[${early}]`, LAW, shown[early], 'no clear while the move is still going') ?? pass;
+    // A move that failed or was cancelled shows that end, and keeps showing
+    // it for its minute (the one clear after it, the last, a minute on).
+    const end = e.outcome.state;
+    if (end !== 'done') {
+      const first = shown.findIndex((m) => m.state === end);
+      const after = first < 0 ? [] : shown.slice(first);
+      const kept = after.every((m, i) => m.state === end || (m.state === null && i === after.length - 1 && m.at - after[0]!.at >= 60_000));
+      if (first < 0 || !kept) return differs('sShown', LAW, shown, `${end} shown with its note, then nothing but its minute's clear a minute on`) ?? pass;
+    }
     return differs('error', LAW, value(obs, 'error'), undefined) ?? pass;
   },
   calibrations: [
     {
+      name: 'rejects S showing a cancelled move as failed',
+      law: 'S shows the move',
+      history: { constructed: 'cancelled-while-freezing' },
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'sShown' ? { ...o, value: [...(o.value as Shown[]).filter((m) => m.state !== 'cancelled'), { state: 'failed', toName: 'Laptop', note: true }] } : o)),
+    },
+    {
+      // Its minute's clear brought forward to when it was shown.
+      name: 'rejects a failed move whose note S cleared at once',
+      law: 'S shows the move',
+      history: { constructed: 'refused-plan' },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== 'sShown') return o;
+          const shown = o.value as Shown[];
+          const at = shown.find((m) => m.state === 'failed')!.at;
+          return { ...o, value: shown.map((m) => (m.state === null ? { ...m, at } : m)) };
+        }),
+    },
+    {
+      name: 'rejects S unfrozen mid-move',
+      law: 'S shows the move',
+      history: { constructed: 'cancelled-while-freezing' },
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== 'sShown') return o;
+          const shown = o.value as Shown[];
+          return { ...o, value: [...shown.slice(0, 2), { state: null, at: shown[1]!.at, rowEnded: false }, ...shown.slice(2)] };
+        }),
+    },
+    {
       name: 'rejects S showing a state the move was never in',
       law: 'S shows the move',
       history: { constructed: 'done-clean' },
-      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'sShown' ? { ...o, value: [...(o.value as unknown[]), { state: 'asking', toName: 'Laptop', note: false }] } : o)),
+      corrupt: (trace) => trace.map((o) => (o.checkpoint === 'sShown' ? { ...o, value: [...(o.value as unknown[]), { state: 'asking', toName: 'Laptop', note: false, at: 0, rowEnded: false }] } : o)),
     },
   ],
 });

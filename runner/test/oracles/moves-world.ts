@@ -3,6 +3,7 @@
 // test/helpers/convex-memory.ts), with fake hosts that keep what a real one
 // keeps on disk across a restart, fake timers the driver fires, and faults
 // injected at the backend calls. No tests here: the oracle file registers them.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,6 +60,9 @@ export type Faults = {
   // Once the move has ended, the backend lists it to this runner again as it
   // was earlier, still going (a backend that put a row back).
   replayStale?: 'S' | 'T';
+  // S looking a move up by id (moves:move) fails, or finds it pruned and
+  // only who has the thread.
+  lookup?: 'fails' | 'pruned';
 };
 
 export type WorldResult = {
@@ -71,8 +75,9 @@ export type WorldResult = {
   sPutAway: number;
   sFrozen: boolean;
   sPacks: number;
-  // Each moving state S showed on the thread, and what S shows at the end.
-  sShown: { state: string; toName: string; note: boolean }[];
+  // Each moving state S showed on the thread (null: it showed none), and
+  // what S shows at the end.
+  sShown: Shown[];
   sShowsAtEnd: string | null;
   // Every state the backend's row was in, in order.
   moveStates: string[];
@@ -86,32 +91,70 @@ export type WorldResult = {
   // The order the backend saw each kind of call in (first time), and whether
   // anything was still pending when the driver gave up.
   settled: boolean;
-  // Whether the backend's own deadline (the move machine's timers) had to end it.
+  // Whether the backend's own deadline (the move machine's timers) ended it.
   swept: boolean;
+  // moveFailed calls a runner made after it had heard the move end.
+  failsAfterHeardEnd: number;
   calls: MoveCall[];
 };
+
+// `at`: ms on the world's clock since it started; `rowEnded`: whether the backend's row had ended then.
+export type Shown = { state: string | null; toName?: string; note?: boolean; at: number; rowEnded: boolean };
 
 // Something that never answers: a dead process's call.
 const never = <T>() => new Promise<T>(() => undefined);
 
 class Crash extends Error {}
 
-type Timer = { fn: () => void; ms: number; live: boolean };
+type Timer = { fn: () => void; due: number; live: boolean };
 
 export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boolean } = {}): Promise<WorldResult> {
   process.env.RUNNER_KEY = OWNER;
   process.env.CONVEX_SITE_URL = 'https://site.example';
+  // One clock for the runners and the backend, moved only by the driver: a
+  // timer is due `ms` after it was set, a backend deadline at its `at`, and
+  // whichever comes first goes first.
+  const realNow = Date.now;
+  let clock = realNow();
+  const start = clock;
+  Date.now = () => clock;
+  // The backend hashes each runner's key (convex/lib.ts sha256) with
+  // crypto.subtle, which answers from a thread pool in no fixed order: two
+  // runners' calls then land in a different order from run to run (S saw
+  // `claimed` before `done` in one run and not the next). Answered in order
+  // here, as the work between timers takes no time.
+  const subtle = globalThis.crypto.subtle;
+  Object.defineProperty(subtle, 'digest', {
+    configurable: true,
+    value: async (alg: unknown, data: ArrayBuffer | ArrayBufferView) => {
+      if (alg !== 'SHA-256') throw new Error(`The oracle's digest is SHA-256 only, not ${String(alg)}.`);
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const out = createHash('sha256').update(bytes).digest();
+      return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+    },
+  });
+  try {
   const b = memoryBackend();
+  // One backend call at a time, as Convex runs each mutation on its own: the
+  // memory backend shares one ctx, so two runners' calls at the same moment
+  // (a cancel landing while the other runner's retry does) would collide
+  // there, which the real backend never does.
+  let queue: Promise<unknown> = Promise.resolve();
+  const callB = ((...args: Parameters<typeof call>) => {
+    const run = queue.then(() => call(...args));
+    queue = run.catch(() => undefined);
+    return run;
+  }) as typeof call;
   await b.ctx.db.insert('runnerKeys', { runnerId: S_ID, keyHash: await sha256(S_KEY), name: 'mac-mini', createdAt: 1 });
   for (const runnerId of [T_ID, S_ID]) {
     await b.ctx.db.insert('runners', { runnerId, name: NAMES[runnerId], version: '1', lastSeenAt: Date.now(), startedAt: new Date().toISOString(), draining: false, threadCount: 0 });
   }
-  await call(b.ctx, sync.upsertThreads, { key: S_KEY, threads: [{ threadId: THREAD, runnerId: S_ID, ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+  await callB(b.ctx, sync.upsertThreads, { key: S_KEY, threads: [{ threadId: THREAD, runnerId: S_ID, ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
   const stored = new Map<string, Buffer>();
   const listeners = new Set<() => Promise<void>>();
   const timers: Timer[] = [];
   const setTimer = (fn: () => void, ms: number) => {
-    const t: Timer = { fn, ms, live: true };
+    const t: Timer = { fn, due: clock + ms, live: true };
     timers.push(t);
     return { cancel: () => void (t.live = false) };
   };
@@ -132,6 +175,8 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
   let moveId = '';
   let cancelled = false;
   let updatingLeft = f.updating?.times ?? 0;
+  let failsAfterHeardEnd = 0;
+  const ENDS = ['done', 'failed', 'cancelled'];
   let claimLost = [...f.claimLost];
   // Every state the move's row was in, noted after each write to it.
   const moveStates: string[] = [];
@@ -148,10 +193,11 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
     const land = async (fn: MoveCall, args: Record<string, unknown>): Promise<unknown> => {
       const n = (counts.get(fn) ?? 0) + 1;
       counts.set(fn, n);
+      if (fn === 'moveFailed' && proc.heard.some((rows) => rows.some((r) => r.moveId === args.moveId && ENDS.includes(r.state)))) failsAfterHeardEnd++;
       if (!calls.includes(fn)) calls.push(fn);
       if (f.cancelAt === fn && !cancelled) {
         cancelled = true;
-        await call(b.ctx, backendMoves.cancelMove, { key: OWNER, moveId }).catch(() => undefined);
+        await callB(b.ctx, backendMoves.cancelMove, { key: OWNER, moveId }).catch(() => undefined);
         noteState();
       }
       if (crashAt === fn && n === 1) {
@@ -165,15 +211,15 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
       if (fn === 'moveClaim' && claimLost.length) {
         const [lost, ...rest] = claimLost;
         claimLost = rest;
-        if (lost === 'committed') await call(b.ctx, backendMoves[fn], { key, ...args });
+        if (lost === 'committed') await callB(b.ctx, backendMoves[fn], { key, ...args });
         noteState();
         throw new Error('fetch failed: the request timed out');
       }
-      const out = await call(b.ctx, backendMoves[fn], { key, ...args }).finally(noteState);
+      const out = await callB(b.ctx, backendMoves[fn], { key, ...args }).finally(noteState);
       // Rehoming runs as the scheduler would, after the switch.
       for (let job; (job = b.scheduled.findIndex((s) => String((s as { fn: unknown }).fn).endsWith('rehomeRows'))) >= 0; ) {
         const [j] = b.scheduled.splice(job, 1) as { args: Record<string, unknown> }[];
-        await call(b.ctx, backendMoves.rehomeRows, j!.args);
+        await callB(b.ctx, backendMoves.rehomeRows, j!.args);
         noteState();
       }
       setImmediate(() => void refresh());
@@ -185,7 +231,7 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
         let last: string | undefined;
         const l = async () => {
           if (proc.dead) return;
-          const rows = (await track(() => call(b.ctx, backendMoves.moves, { key, runnerId }))) as MoveRow[];
+          const rows = (await track(() => callB(b.ctx, backendMoves.moves, { key, runnerId }))) as MoveRow[];
           const now = JSON.stringify(rows);
           if (now === last) return;
           last = now;
@@ -198,7 +244,14 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
         return () => void listeners.delete(l);
       },
       call: (fn, args) => (proc.dead ? never() : track(() => land(fn, args))),
-      move: (id, threadId) => (proc.dead ? never() : track(async () => (await call(b.ctx, backendMoves.move, { key, moveId: id, threadId })) as { move: MoveRow | null; owner?: string })),
+      move: (id, threadId) =>
+        proc.dead
+          ? never()
+          : track(async () => {
+              if (runnerId === S_ID && f.lookup === 'fails') throw new Error('fetch failed');
+              const found = (await callB(b.ctx, backendMoves.move, { key, moveId: id, threadId })) as { move: MoveRow | null; owner?: string };
+              return runnerId === S_ID && f.lookup === 'pruned' ? { move: null, ...(found.owner ? { owner: found.owner } : {}) } : found;
+            }),
       upload: (url, bytes) =>
         proc.dead
           ? never()
@@ -206,7 +259,11 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
               const id = `file${++files}`;
               b.file(id);
               stored.set(id, Buffer.from(bytes));
-              if (url.includes('ticket=')) await claimAndFinish(b.ctx, sync.claimUpload, sync.finishUpload, { ticket: new URL(url).searchParams.get('ticket'), storageId: id, bytes: bytes.length });
+              if (url.includes('ticket=')) {
+                const run = queue.then(() => claimAndFinish(b.ctx, sync.claimUpload, sync.finishUpload, { ticket: new URL(url).searchParams.get('ticket'), storageId: id, bytes: bytes.length }));
+                queue = run.catch(() => undefined);
+                await run;
+              }
               return id;
             }),
       download: async (url) => (proc.dead ? never() : stored.get(url.split('/').pop()!)!),
@@ -214,7 +271,7 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
   };
 
   // S's disk: the thread, and the moving state it persists (restored on a start).
-  const s = { has: true, putAways: 0, putAwayFails: f.putAwayFails, busy: f.busyChecks, moving: undefined as ThreadMoving | undefined, packs: 0, shown: [] as { state: string; toName: string; note: boolean }[] };
+  const s = { has: true, putAways: 0, putAwayFails: f.putAwayFails, busy: f.busyChecks, moving: undefined as ThreadMoving | undefined, packs: 0, shown: [] as Shown[] };
   const info: MoveInfo = { title: 'T', cwd: '/home/alex/dev/x', home: '/home/alex', provider: 'claude', accountId: 'claude-1', permissionMode: 'full', worktree: false, schedules: 0 };
   const sHost = (proc: Proc): MovesHost => ({
     describe: async (id) => (proc.dead ? never() : id === THREAD && s.has ? info : undefined),
@@ -222,7 +279,8 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
     setMoving: (_id, m) => {
       if (proc.dead) return;
       s.moving = m;
-      if (m) s.shown.push({ state: m.state, toName: m.toName, note: !!m.note });
+      const rowEnded = ENDS.includes(b.rows('threadMoves')[0]?.state as string);
+      s.shown.push(m ? { state: m.state, toName: m.toName, note: !!m.note, at: clock - start, rowEnded } : { state: null, at: clock - start, rowEnded });
     },
     movingThreads: () => (s.moving ? [{ threadId: THREAD, moving: s.moving }] : []),
     pack: async () => {
@@ -321,12 +379,12 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
   const previewId = previews.remember({ threadId: THREAD, to: T_ID }, moveInfoFrom(info), { cwd: shown.cwd, accountId: shown.accountId, problems: [], checksPreview: true }).previewId as string;
   const bound = previews.take(previewId, { threadId: THREAD, to: T_ID });
   // Started before T hears of it, so T's first look already finds it vouched for.
-  ({ moveId } = (await call(b.ctx, backendMoves.startMove, { key: OWNER, threadId: THREAD, to: T_ID, ...(f.binding === 'none' ? {} : { expect: bound }) })) as { moveId: string });
+  ({ moveId } = (await callB(b.ctx, backendMoves.startMove, { key: OWNER, threadId: THREAD, to: T_ID, ...(f.binding === 'none' ? {} : { expect: bound }) })) as { moveId: string });
   previews.startedAs(bound, moveId);
   let tProc = startT(true);
 
   const row = () => b.rows('threadMoves')[0]!;
-  const ended = () => ['done', 'failed', 'cancelled'].includes(row().state as string);
+  const ended = () => ENDS.includes(row().state as string);
   const fingerprint = () => JSON.stringify([row().state, row().updatedAt, s, t, timers.filter((x) => x.live).length, calls.length, [...counts.values()]]);
 
   // Turns of the event loop until no backend call is in flight and nothing
@@ -360,33 +418,31 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
         tProc = startT();
         continue;
       }
-      const due = timers.filter((x) => x.live);
-      if (due.length) {
-        for (const x of due) {
-          x.live = false;
-          x.fn();
-        }
-        continue;
-      }
-      if (ended()) {
+      const live = timers.filter((x) => x.live);
+      const next = Math.min(...live.map((x) => x.due));
+      if (ended() && !live.length) {
         settled = true;
         break;
       }
-      // Nothing in flight and no timer of the runners': stuck short of an end
-      // until the backend's own deadline for the state fails it (ten minutes
-      // asking, thirty packing), once.
-      if (swept || opts.sweep === false) break;
-      swept = true;
-      for (const job of b.pendingTimers()) {
-        const realNow = Date.now;
-        Date.now = () => Math.max(realNow(), job.at + 1);
-        try {
-          await call(b.ctx, machines.deliver, job.args);
-        } finally {
-          Date.now = realNow;
-        }
+      // The backend's own deadline for the state (ten minutes asking, thirty
+      // packing or unpacking), when it comes before the runners' next timer;
+      // a runner's timer due at the same moment goes first.
+      const job = opts.sweep === false ? undefined : b.pendingTimers().sort((x, y) => x.at - y.at)[0];
+      if (job && job.at < next) {
+        clock = Math.max(clock, job.at + 1);
+        const before = row().state;
+        await callB(b.ctx, machines.deliver, job.args);
         b.timerRan(job.id);
         noteState();
+        if (!ENDS.includes(before as string) && ended()) swept = true;
+        continue;
+      }
+      if (!live.length) break;
+      clock = Math.max(clock, next);
+      for (const x of live) {
+        if (x.due !== next) continue;
+        x.live = false;
+        x.fn();
       }
     }
   };
@@ -425,8 +481,13 @@ export async function runMove(f: Faults, opts: { maxRounds?: number; sweep?: boo
     claimsBeforePlace: t.claimsBeforePlace,
     settled,
     swept,
+    failsAfterHeardEnd,
     calls,
   };
+  } finally {
+    Date.now = realNow;
+    delete (subtle as { digest?: unknown }).digest;
+  }
 }
 
 export const isCrash = (e: unknown): boolean => e instanceof Crash;

@@ -310,6 +310,19 @@ function moveInfoArg(raw: unknown): Record<string, unknown> {
   return out;
 }
 
+// A follow-up started in a new thread (API 166; phone.ts carryOn too):
+// `{ threadId, index, text }`, the source thread, the row's place on its
+// card and the row's words, and nothing else.
+const CARRY_ON_TEXT_MAX = 2000;
+export function carryOnArg(raw: unknown): { threadId: string; index: number; text: string } {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const bad = (why: string) => new ConvexError({ kind: 'badArgs', message: why });
+  if (!isThreadId(o.threadId)) throw bad('carryOn names the thread the follow-up is on');
+  if (typeof o.index !== 'number' || !Number.isSafeInteger(o.index) || o.index < 0) throw bad("carryOn's index is a non-negative integer");
+  if (typeof o.text !== 'string' || !o.text.trim() || o.text.length > CARRY_ON_TEXT_MAX) throw bad(`carryOn's text is the follow-up's words, 1 to ${CARRY_ON_TEXT_MAX} characters`);
+  return { threadId: o.threadId, index: o.index, text: o.text };
+}
+
 function str(x: unknown): string | undefined {
   return typeof x === 'string' ? x : undefined;
 }
@@ -402,6 +415,16 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
       if ((out.archive === true || out.unarchive === true) && typeof a.why === 'string' && a.why.trim()) out.why = a.why.trim().slice(0, 300);
       break;
     case 'create':
+      // A done-card follow-up started in a new thread (API 166): only the
+      // source thread, the row's place and its words, as the runner there
+      // picks the rest from that thread (runner threads.carryOn). Its text
+      // is empty, so a runner from before refuses it ("nothing to send").
+      // An agent's mark stays, so that runner refuses it (only Mike's apps
+      // start one) rather than taking it as his.
+      if (a.carryOn !== undefined) {
+        out = { text: '', ...(a.by === 'agent' ? { by: 'agent' } : {}), carryOn: carryOnArg(a.carryOn) };
+        break;
+      }
       // Pictures alone will do (API 63), as a new thread from this Mac's own composer.
       if (str(a.text) === undefined || (!str(a.text)!.trim() && !(Array.isArray(a.images) && a.images.length))) throw bad('a new thread needs text');
       out = pick(a, ['text', 'cwd', 'accountId', 'model', 'effort']);
@@ -561,12 +584,18 @@ export const queueCommand = mutation({
       if (owner !== runnerId) throw forbidden("queue that: the thread isn't that runner's");
     } else if (kind !== 'create' && kind !== 'call') {
       throw new ConvexError({ kind: 'badArgs', message: `a ${kind} needs a thread` });
-    } else if (kind === 'create' && runner.box) {
-      // A box runs its one thread: a new one on a virtual runner is boxes:startThread's.
+    }
+    // A box runs its one thread: a new one on a virtual runner is
+    // boxes:startThread's, and a follow-up's (naming its thread) has nowhere to go.
+    if (kind === 'create' && runner.box) {
       throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
     }
     const images = kind === 'send' || kind === 'create' || kind === 'respondReview' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
     const checkedArgs = commandArgs(kind, args);
+    // A follow-up's new thread goes to the runner with its source thread, named on the command.
+    if (kind === 'create' && checkedArgs.carryOn && (checkedArgs.carryOn as { threadId: string }).threadId !== threadId) {
+      throw new ConvexError({ kind: 'badArgs', message: 'carryOn goes to the runner of the thread it names, with that thread' });
+    }
     if (kind === 'respondReview') {
       const replyImages = (checkedArgs.draft as { replyImages?: number[] } | undefined)?.replyImages;
       if (replyImages?.some((idx) => idx >= images.length)) {

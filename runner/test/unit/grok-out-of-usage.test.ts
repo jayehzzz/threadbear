@@ -332,7 +332,7 @@ test('in its pool, the thread moves off the Grok login that ran out and carries 
   const t = h.runner.get(thread.id);
   assert.equal(t.accountId, 'claude-main');
   assert.equal(h.claude.last.opts.account.id, 'claude-main');
-  assert.match(notesOf(h, thread.id).find((n) => n.startsWith('Moved'))!, /^Moved to main@example\.com: Grok hit its usage limit\./);
+  assert.match(notesOf(h, thread.id).find((n) => n.startsWith('Out of'))!, /^Out of room: now on main@example\.com\.\nGrok hit its usage limit\. The pool carried on with main@example\.com, with a summary of the thread so far\.\nLogin: Grok → main@example\.com\.\nGrok back: /);
 });
 
 test('with nothing else in its pool with room, it waits for room rather than going to another pool', async () => {

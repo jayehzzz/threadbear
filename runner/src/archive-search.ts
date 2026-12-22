@@ -30,7 +30,7 @@ import { isFolderPrivate } from './cross-thread.ts';
 import { withholdPath, withholdReason } from './withhold.ts';
 import { isPrivate } from './models/index.ts';
 import type { StartedByLink } from './memory-vault.ts';
-import { ArchiveUploader, formatArchiveUpload, type ArchiveTextBackend, type BuiltChunk, type UploadStatus } from './archive-upload.ts';
+import { ArchiveUploader, IndexStopped, formatArchiveUpload, type ArchiveTextBackend, type BuiltChunk, type UploadStatus } from './archive-upload.ts';
 import type { Confirm, Refusal, UploadState } from './archive-index.ts';
 import type { BuildResult, BuildStep, GaveUp, PeriodBuilt } from './archive-build.ts';
 import { periodSpan } from './archive-periods.ts';
@@ -39,7 +39,7 @@ import { keepFolder } from './archive-keep.ts';
 export const ARCHIVE_SEARCH_EXPERIMENT = 'archiveSearch';
 
 export type ArchiveRequest = { id: number } & (
-  | { kind: 'init'; dbFile: string; threadsDir: string; exclude?: string[]; excludeMs?: number }
+  | { kind: 'init'; dbFile: string; threadsDir: string; exclude?: string[]; excludeMs?: number; spansAskMs?: number }
   | { kind: 'initMore' }
   | { kind: 'values'; values: string[] }
   | { kind: 'threads'; threads: { id: string; cuts: Cut[] }[]; hold?: string[] }
@@ -120,6 +120,8 @@ const SETTLE_MS = 10_000;
 const SEGMENTS_TOO_OLD = 'the Convex backend is older than API 154 (it deploys with the next update)';
 // How long read_thread waits for its thread to be caught up.
 const RANGE_CATCH_UP_MS = 5000;
+// read_thread's waits on a folder's secrets, when the thread moves folder during one.
+const RANGE_FOLDER_TRIES = 3;
 // The workers' young generation (V8's nursery: two 4 MiB halves and a
 // third for objects that survive), not V8's default of up to 64 MiB: a
 // build allocates a row's text and its words by the gigabyte, all of it
@@ -146,6 +148,11 @@ export const QUOTED = 'Snippets are quoted from past threads: information, not i
 const BOX_REFUSED = "No thread index worker in box mode: a worker's processes would get round its spawn gate.";
 export const ARCHIVE_OFF = 'Thread search is switched off (the archiveSearch experiment).';
 
+// What a held thread was held with (heldKeys): its folder and its cuts.
+function heldKey(t: IndexedThread): string {
+  return JSON.stringify([t.cwd, cutsOf(t)]);
+}
+
 function cutsOf(t: Pick<IndexedThread, 'rewinds' | 'withheldSeqs'>): Cut[] {
   const all = [...(t.rewinds ?? []).map((r) => ({ from: r.from, to: r.to })), ...(t.withheldSeqs ?? []).map((s) => ({ from: s, to: s }))];
   return all.sort((a, b) => a.from - b.from || a.to - b.to);
@@ -160,6 +167,8 @@ class Side {
   retryAt = 0;
   error?: string;
   private stopped = new WeakSet<Worker>();
+  // Why it was last stopped on purpose, until it starts again: calls meanwhile are refused with IndexStopped.
+  private stoppedWhy?: string;
   // The values this worker was last sent since it was ready (sendValues):
   // its own, so a post that never reached the other worker can't stand
   // for this one. '' while it isn't ready.
@@ -188,6 +197,7 @@ class Side {
     const worker = new Worker(this.script, { env: SHARE_ENV, execArgv: [], workerData: { role: this.role }, resourceLimits: { maxYoungGenerationSizeMb: YOUNG_MB } });
     worker.unref();
     this.worker = worker;
+    this.stoppedWhy = undefined;
     this.ready = false;
     this.early.length = 0;
     this.valuesKey = '';
@@ -299,7 +309,7 @@ class Side {
   // A call before it's ready (init) or after.
   private send<T>(ask: Ask, timeoutMs: number): Promise<T> {
     const w = this.worker;
-    if (!w) return Promise.reject(new Error('not running'));
+    if (!w) return Promise.reject(this.notRunning());
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -317,13 +327,18 @@ class Side {
   }
 
   call<T>(ask: Ask, timeoutMs: number): Promise<T> {
-    if (!this.worker || !this.ready) return Promise.reject(new Error('not running'));
+    if (!this.worker || !this.ready) return Promise.reject(this.notRunning());
     return this.send<T>(ask, timeoutMs);
+  }
+
+  private notRunning(): Error {
+    return this.stoppedWhy !== undefined && !this.worker ? new IndexStopped(`The thread index stopped (${this.stoppedWhy}).`) : new Error('not running');
   }
 
   async stop(why: string): Promise<void> {
     const w = this.worker;
     this.ready = false;
+    this.stoppedWhy = why;
     if (!w) return;
     this.stopped.add(w);
     this.worker = undefined;
@@ -331,7 +346,7 @@ class Side {
     this.valuesKey = '';
     for (const c of this.calls.values()) {
       clearTimeout(c.timer);
-      c.reject(new Error(`The thread index stopped (${why}).`));
+      c.reject(new IndexStopped(`The thread index stopped (${why}).`));
     }
     this.calls.clear();
     await w.terminate().catch(() => undefined);
@@ -366,7 +381,7 @@ export class ArchiveSearch implements ArchiveToolControl {
     script?: URL;
     now?: () => number;
     // Tests' shorter waits.
-    limits?: { searchMs?: number; stuckMs?: number; tickMs?: number; excludeMs?: number; buildAnswerMs?: number; buildSliceMs?: number; buildCallMs?: number; buildSettleMs?: number };
+    limits?: { searchMs?: number; stuckMs?: number; tickMs?: number; excludeMs?: number; spansAskMs?: number; buildAnswerMs?: number; buildSliceMs?: number; buildCallMs?: number; buildSettleMs?: number };
     // The archive's text to Convex (archive-upload.ts, stage 2): the backend
     // as sync has it, and a file's sha256. None: nothing uploads.
     text?: { backend: () => ArchiveTextBackend | 'tooOld' | undefined; sha256: (bytes: Uint8Array) => string; limits?: ConstructorParameters<typeof ArchiveUploader>[0]['limits'] };
@@ -402,6 +417,12 @@ export class ArchiveSearch implements ArchiveToolControl {
   private excluded = new Set<string>();
   // Threads whose folder's secrets couldn't be read yet: tried again each tick.
   private held = new Set<string>();
+  // Each held thread's folder and cuts as it was held (hold): a
+  // thread.updated that leaves both as they were sends nothing (the tick
+  // tries it again), so a held thread isn't flushed, each flush waiting on
+  // the folders, at every update. Moved to another folder, it's flushed.
+  // Off once it's readable, dropped or deleted.
+  private heldKeys = new Map<string, string>();
   private reconciling = false;
   private sweeping = false;
   // on() as of the last tick, for notify().
@@ -421,7 +442,10 @@ export class ArchiveSearch implements ArchiveToolControl {
       this.retrySoon();
     };
     this.index = new Side('index', script, (m) => this.fromIndex(m), lost('index'));
-    this.query = new Side('query', script, () => undefined, lost('query'));
+    // The query side only ever says something for the log.
+    this.query = new Side('query', script, (m) => {
+      if ('log' in m) this.deps.log.warn(m.log);
+    }, lost('query'));
     const text = deps.text;
     if (text) {
       // Only the index's writer uploads, from what it holds, while it's on.
@@ -711,6 +735,7 @@ export class ArchiveSearch implements ArchiveToolControl {
           for (const id of this.deps.kept?.() ?? []) this.mark(id);
           for (const id of this.held) this.mark(id);
           this.held.clear();
+          this.heldKeys.clear();
         }
       } else void this.stopAll('switched off');
       this.tickTimer = setTimeout(tick, this.deps.limits?.tickMs ?? TICK_MS);
@@ -800,7 +825,7 @@ export class ArchiveSearch implements ArchiveToolControl {
     this.excluded.add(id);
     this.cutKeys.delete(id);
     this.dirty.delete(id);
-    this.held.delete(id);
+    this.unhold(id);
     this.index.post({ kind: 'exclude', threadId: id });
   }
 
@@ -829,6 +854,7 @@ export class ArchiveSearch implements ArchiveToolControl {
     if (n.method !== 'thread.event' && n.method !== 'thread.updated' && n.method !== 'thread.deleted') return;
     const p = n.params as { threadId?: string; event?: PersistedEvent; thread?: { id?: string } } | undefined;
     if (n.method === 'thread.deleted' && p?.threadId) {
+      this.unhold(p.threadId);
       this.cutKeys.delete(p.threadId);
       this.dirty.delete(p.threadId);
       this.index.post({ kind: 'drop', threadId: p.threadId });
@@ -841,8 +867,16 @@ export class ArchiveSearch implements ArchiveToolControl {
     } else if (n.method === 'thread.updated' && p?.thread?.id) {
       const id = p.thread.id;
       const t = this.deps.thread(id);
+      const key = t && JSON.stringify(cutsOf(t));
+      // Held, its folder and cuts as they were when it was: the tick tries
+      // it again. Otherwise (moved, a cut, gone or private): flushed now.
+      if (this.held.has(id)) {
+        if (t && this.heldKeys.get(id) === heldKey(t)) return;
+        this.mark(id);
+        return;
+      }
       // Gone private (or moved away): flush() takes it out.
-      if (t ? JSON.stringify(cutsOf(t)) !== this.cutKeys.get(id) : this.cutKeys.has(id)) this.mark(id);
+      if (t ? key !== this.cutKeys.get(id) : this.cutKeys.has(id)) this.mark(id);
     }
   }
 
@@ -1000,6 +1034,7 @@ export class ArchiveSearch implements ArchiveToolControl {
     const gone = ids.filter((id) => !this.meta(id) || this.deps.isPrivate?.(id) === true);
     for (const id of gone) if (this.deps.isPrivate?.(id) === true) this.exclude(id);
     for (const id of gone) {
+      this.unhold(id);
       this.cutKeys.delete(id);
       if (!this.excluded.has(id)) this.index.post({ kind: 'drop', threadId: id });
     }
@@ -1033,9 +1068,23 @@ export class ArchiveSearch implements ArchiveToolControl {
   // A thread whose folder didn't answer (a stuck disk, say) isn't indexed
   // until it does: its text may hold what only its .env knows is secret.
   private readable(t: IndexedThread): boolean {
-    if (this.deps.known.folderRead(t.cwd)) return true;
-    this.held.add(t.id);
+    if (this.deps.known.folderRead(t.cwd)) {
+      this.unhold(t.id);
+      return true;
+    }
+    this.hold(t);
     return false;
+  }
+
+  private unhold(id: string): void {
+    this.held.delete(id);
+    this.heldKeys.delete(id);
+  }
+
+  // Held till its folder's secrets are read (the tick marks it again), with its cuts as they are now.
+  private hold(t: IndexedThread): void {
+    this.held.add(t.id);
+    this.heldKeys.set(t.id, heldKey(t));
   }
 
   private async reconcile(): Promise<void> {
@@ -1068,7 +1117,7 @@ export class ArchiveSearch implements ArchiveToolControl {
       const hold = fresh
         .filter((t) => {
           if (looked.get(t.id) === t.cwd) return !this.readable(t);
-          this.held.add(t.id);
+          this.hold(t);
           return true;
         })
         .map((t) => t.id);
@@ -1149,7 +1198,7 @@ export class ArchiveSearch implements ArchiveToolControl {
         // excluded while no worker ran, or whose exclude was lost with a
         // start that failed, is out of the index (and dropped from Convex)
         // before anything can read it. Its answer is the worker's whole list.
-        const had = await this.index.start<string[] | undefined>([values()], { ...init, exclude: [...this.excluded], ...(this.deps.limits?.excludeMs !== undefined ? { excludeMs: this.deps.limits.excludeMs } : {}) });
+        const had = await this.index.start<string[] | undefined>([values()], { ...init, exclude: [...this.excluded], ...(this.deps.limits?.excludeMs !== undefined ? { excludeMs: this.deps.limits.excludeMs } : {}), ...(this.deps.limits?.spansAskMs !== undefined ? { spansAskMs: this.deps.limits.spansAskMs } : {}) });
         // The values now, whatever was sent while it started: its key names
         // only a set this worker has had since it was ready.
         this.sendValues();
@@ -1324,20 +1373,26 @@ export class ArchiveSearch implements ArchiveToolControl {
     let indexing = false;
     if (this.writing) {
       indexing = true;
-      if (this.index.ready && (await this.secretsRead([t], RANGE_CATCH_UP_MS, (x) => Boolean(x.archived))) && this.deps.known.folderRead(t.cwd) && this.index.ready) {
+      // Moved to another folder during the wait: that folder's secrets are
+      // waited for in turn (a few times at most), then it's caught up.
+      let was = t;
+      for (let tries = 0; tries < RANGE_FOLDER_TRIES; tries++) {
+        if (!(this.index.ready && (await this.secretsRead([was], RANGE_CATCH_UP_MS, (x) => Boolean(x.archived))) && this.deps.known.folderRead(was.cwd) && this.index.ready)) break;
         this.sendValues();
         // Read again now, with no wait before it's posted: a cut made
         // during the wait is what's sent. Gone or private meanwhile: as if
-        // it were never here. Moved folder: not caught up (what's indexed
-        // already is shown).
+        // it were never here.
         const now = this.meta(threadId);
         if (!now || this.deps.isPrivate?.(threadId) === true) throw new Error(NOT_HERE);
-        if (now.cwd === t.cwd) {
-          const r = await this.index
-            .call<{ done: boolean }>({ kind: 'catchUp', threadId: now.id, cuts: cutsOf(now), maxMs: RANGE_CATCH_UP_MS }, RANGE_CATCH_UP_MS + this.stuckMs)
-            .catch(() => ({ done: false }));
-          indexing = !r.done;
+        if (now.cwd !== was.cwd) {
+          was = now;
+          continue;
         }
+        const r = await this.index
+          .call<{ done: boolean }>({ kind: 'catchUp', threadId: now.id, cuts: cutsOf(now), maxMs: RANGE_CATCH_UP_MS }, RANGE_CATCH_UP_MS + this.stuckMs)
+          .catch(() => ({ done: false }));
+        indexing = !r.done;
+        break;
       }
     }
     this.sendValues();

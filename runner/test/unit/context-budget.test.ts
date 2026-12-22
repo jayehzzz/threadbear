@@ -36,7 +36,8 @@ function norm(s: string): string {
 const bytes = (s: string) => Buffer.byteLength(norm(s), 'utf8');
 
 // Every optional tool on (schedules, projects, app restarts, secrets): the most
-// a thread gets. Nothing is called while building.
+// a thread gets. Nothing is called while building. The memory vault's
+// remember and propose_rule go to every thread (main.ts, vaultTools).
 function stub<T extends object>(): T {
   return new Proxy({}, { get: () => () => undefined }) as T;
 }
@@ -46,6 +47,7 @@ function tools(provider: 'claude' | 'codex', oneReply: boolean): ToolDefinition[
     multiReview:true,
     oneReply: () => oneReply,
     bulletReplies: () => true,
+    memory: () => stub(),
   }) as unknown as ToolDefinition[];
 }
 

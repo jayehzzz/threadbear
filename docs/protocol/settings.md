@@ -154,7 +154,18 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
   judge each login by the group of the model a turn there would run (on
   another provider, the one a move or a new thread gives it; a schedule's
   fallback waits for whichever group is back first). Either group coming
-  back counts a login a turn ran dry back. A model list that couldn't be
+  back counts a login a turn ran dry back. `agy` says a turn ran out in
+  its reply, not as an error: "Usage Limit Reached ..." as a turn's whole
+  reply, or, for the Claude and GPT group, "⚠ Third-party quota reached.
+  ... Resets in 77h19m34s." as the whole reply or all of it after the
+  turn's last tool work (`usageLimitReply`, `harnessLimitBanner` in
+  `runner/src/adapters/acp/connection.ts`; the turn isn't sent back to call
+  `end_turn` then). Either ends the turn `failed` with `errorKind:
+  "usageLimit"`; "Third-party" names the Claude and GPT group on a Claude
+  or GPT model or an unknown one (a small job), and holds the whole login
+  out on a Gemini one. The window held is the one the words name ("5-hour",
+  "weekly", or the weekly for a reset more than 5 hours off), and only
+  more room in that window than it had ends the hold early. A model list that couldn't be
   read is tried again 5 minutes on, and read again when the install
   changes (an `agy` signed in where a `.par` ran, or updated in place).
   Remaining fractions are rounded down. `plan` is session/new's `_meta.antigravity.tier.name`
@@ -348,21 +359,20 @@ when either changes (projects.md, "Habits").
 
 ## Shared memory
 
-`runner/src/memory-sync.ts`, `convex/memorySync.ts` (API 84). The
-`sharedMemory` experiment, on each runner that takes part. What Claude Code
-loads before the first message (the global `CLAUDE.md`, and the project's
-memory folder with its `MEMORY.md`) is most of what makes a thread know
-Mike, and it lived on the main Mac alone. The memory vault's files
-(`vault/...`, the `memoryVault` experiment, API 117) go the same way.
+`runner/src/memory-sync.ts`, `convex/memorySync.ts` (API 84). On every
+runner since 21 Dec 2026 (before, the `sharedMemory` experiment). What Claude
+Code loads before the first message (the global `CLAUDE.md`, and the
+project's memory folder with its `MEMORY.md`) is most of what makes a thread
+know Mike, and it lived on the main Mac alone. The memory vault's files
+(`vault/...`, API 117; "Memory vault" below) go the same way.
 
 - **Which runners get it** (API 144, `runner/src/memory-access.ts`). The
   main Mac says, one runner at a time, and the backend keeps it on that
   runner's row (`runners.memoryAccess`: `on`, `off`, or absent for never
   chosen, which this calls `unset`). It covers both kinds of memory, the
-  files below and the vault's. A runner's own experiments still decide which
-  kinds it takes, but they no longer get it anything by themselves: before
-  API 144 any live runner key read every row, and on 16 Dec 2026 Mike's cloud
-  server held his whole vault with shared memory left off there.
+  files below and the vault's, and it is the only gate: before API 144 any
+  live runner key read every row, and on 16 Dec 2026 Mike's cloud server
+  held his whole vault with shared memory left off there.
   - **In the backend.** `setRunnerMemoryAccess({ runnerId, access: "on" |
     "off" })` and `listRunnerMemoryAccess()` (each `{ runnerId, name,
     access: "on" | "off" | "unset" }`) are the owner key's alone, and only
@@ -381,8 +391,7 @@ Mike, and it lived on the main Mac alone. The memory vault's files
     - The cache (`memory-cache/`) goes, then every file `memory-sync.json`
       says sync wrote goes by the same rule as a path the main Mac deleted:
       deleted only if it's still exactly as sync wrote it (a vault file
-      through the vault, which drops its signature, with the vault experiment
-      off there too), while one changed there since, one that already
+      through the vault, which drops its signature), while one changed there since, one that already
       matched before sync wrote it, one sync never wrote, and anything a
       relinked folder now leads to all stay.
     - The vault's snapshot views (`memory-vault-views/`) go, every one,
@@ -393,12 +402,15 @@ Mike, and it lived on the main Mac alone. The memory vault's files
       again from the files still there: a project's mirror commits its whole
       folder, so the history can hold notes the main Mac sent. What goes
       with it is at most that runner's own earlier versions. Only where
-      `memory-sync.json` shows the vault there was sent files (`vaultPulled`,
-      a signed cache entry or a written file under `vault/`): a vault that
-      never was keeps its history. And a Mac that has ever been the main Mac
+      `memory-sync.json` shows the vault there was sent files (`vaultRows`,
+      set the first time a vault file comes down; a record from before that
+      field with `vaultPulled`; a signed cache entry or a written file under
+      `vault/`): a vault that never was keeps its history, including one
+      switched on that only ever got an empty answer (`vaultPulled` with
+      `vaultRows: false`, since 21 Dec 2026). And a Mac that has ever been the main Mac
       keeps its vault history when switched off, sent files since or not:
       the main Mac's runner records `wasMain` in `memory-sync.json` the first
-      time it runs with the vault taking part, it is never unset, and a
+      time it syncs the vault, it is never unset, and a
       removal there counts the history step as nothing to do (its files and
       views still go, and it still reaches `done`). That history may be the
       only real one left. Never on the main Mac itself, whose runner removes
@@ -415,38 +427,32 @@ Mike, and it lived on the main Mac alone. The memory vault's files
       finishes it. The record is saved once, at the end of the pass, with
       the cursor back at the start so a later `on` pulls everything again: a
       runner stopped part way redoes the pass.
-    - Nothing is offered while it isn't `on`. A vault file the main Mac
-      deleted while the vault experiment was off on that runner (shared
-      memory still on) stays on record there, since it couldn't be reached,
-      and goes with the next off, or when the vault is on again.
-  - **A runner with both experiments off** takes nothing, but still asks
-    while it holds a copy (a cursor, a cache entry or the cache folder, a
-    file it wrote, a snapshot view, an unfinished removal), every ten
-    minutes, not every minute, from past the newest `seq` so no file comes
-    with the answer, and only ever acts on `off`. Its removal also forgets
-    the files it kept on purpose, those known to be that computer's own:
-    text that differs from what sync wrote, something there that is no
-    longer a file sync would write (a folder, a file past the size limit),
-    or one that was there first. So one that later goes back to the synced
-    text is never deleted. A file that couldn't be read may still be the
-    synced one: it stays on record and is tried again. Once the removal is
-    `done` it stops asking, whatever views of its own notes it has. With an
-    experiment on, the records of files kept on purpose stay, for a later
-    `on`.
-  - **Old and new.** A backend before API 144 sends no `access`, and a
-    runner takes that as `on`, as before. A runner from before it reads the
-    new answer as nothing new: it keeps what it has, never removes it, and
-    its offers are refused until it's switched on.
+    - Nothing is offered while it isn't `on`. Files kept on purpose (changed
+      there since, there first, or no longer a file sync would write) keep
+      their records, so a later `on` offers them, then replaces them. A file
+      that couldn't be read may still be the synced one: it stays on record
+      and the removal is tried again.
+    - Every other runner asks once a minute (`memorySince` from its cursor),
+      whatever its switch: the answer is how it hears of an `off`. Until 21
+      Dec 2026 a runner with both memory experiments off asked only while it
+      held a copy, every ten minutes.
+  - **Old and new.** A backend before API 144 has no switch and answers any
+    runner key with every file, so since 21 Dec 2026 a runner that isn't the
+    main Mac asks it nothing (no `memorySince`, no `offerMemory`), and asks
+    nothing either while it doesn't yet know the backend's API
+    (`MemoryBackend.hasSwitch`). An answer with no `access` is still taken
+    as never chosen, as a second line (before, it was taken as `on`, as any
+    runner with an experiment on took the files). A runner from before API
+    144 reads the new answer as nothing new: it keeps what it has, never
+    removes it, and its offers are refused until it's switched on.
   - **For the app.** `runners.memoryAccess` lists each other runner's switch
     (`{ runners: { runnerId, access }[], blocked? }`), with `blocked` when
     this runner has none to show: sync off, a runner key, or a backend before
-    API 144 (the app then shows no switch). With both experiments off here
-    it lists only the runners someone has chosen for (`on` or `off`), so a
-    Mac that never shared memory shows no Memory section, while one that did
-    can still switch a runner off: what it put up before is still in the
-    backend for a runner left `on`. `runners.setMemoryAccess { runnerId, on
-    }` sets one and answers its row; off is always allowed, and on is refused
-    with both experiments off here, as there is no memory to give. The app
+    API 144 (the app then shows no switch). Every other runner with a key of
+    its own is listed, never chosen ones included. `runners.setMemoryAccess
+    { runnerId, on }` sets one and answers its row. (Until 21 Dec 2026, with
+    both memory experiments off on the main Mac, only runners someone had
+    chosen for were listed and `on` was refused.) The app
     draws never chosen as off, with Remove its copy beside it, which sends
     `on: false`: a runner never chosen may hold a copy from before the
     switch, and switching it on first to switch it off would send it
@@ -457,8 +463,7 @@ Mike, and it lived on the main Mac alone. The memory vault's files
     and sets them straight at the backend with the main key, and like the
     other `tb runner` commands it works from a Full access thread there (a
     thread in another mode is refused): that is on purpose, and is how
-    Mike's own runners are switched on after a deploy. It isn't held to the
-    experiments, so it can say `on` with both off.
+    Mike's own runners are switched on after a deploy.
 
 - **Paths.** `global/CLAUDE.md`, or `memory/~<rest>/<name>.md`, where
   `~<rest>` is Claude Code's project slug with the home folder's slug cut off
@@ -468,8 +473,23 @@ Mike, and it lived on the main Mac alone. The memory vault's files
   same pattern.
 - **The main Mac** (the owner key) scans each Claude login's `CLAUDE.md`
   (`~/.claude`'s first) and `projects/*/memory/*.md` once a minute, masks
-  secret values it knows of, and sends what changed or went to `putMemory`.
-  Each change takes the next `seq`; a deleted file stays as a `gone` row.
+  secret values it knows of, and sends what changed or went to `putMemory`,
+  only while at least one other runner is switched on. Each change takes
+  the next `seq`; a deleted file stays as a `gone` row.
+  - **Only while someone gets it** (21 Dec 2026). Each pass first asks
+    `listRunnerMemoryAccess` (owner only) whether any other runner's switch
+    is `on` (a revoked key or a box doesn't count; `unset` and `off` don't
+    either). A backend before API 144 has no switch, so the answer is no.
+    - Yes: it puts up as above.
+    - No: nothing more goes up. What the backend already has stays as it
+      is, and so does `memory-sync.json`'s `files`: when a runner is switched
+      on again, the next pass sends the differences as usual (an edit, a
+      file deleted meanwhile as gone). Nothing is ever taken down from here:
+      a switch turned on between the answer and a gone batch, or an outgoing
+      runner's late batch in a handover, would wipe a copy someone gets.
+      Offers waiting are still taken in.
+    - An error, or an answer it can't read: that pass puts nothing up, said
+      once in the log until a clear answer comes. Offers are still taken in.
 - **The others**, once switched on, read `memorySince(after)` a page at a time into
   `memory-cache/` in the data dir, then each pass make every Claude login (and
   Codex's `AGENTS.md` for the global file, where there's a Codex home) match
@@ -501,6 +521,35 @@ Mike, and it lived on the main Mac alone. The memory vault's files
 - **The limit.** Anything that can write a memory file on the main Mac can
   brief every runner's agents, as it already briefs every thread in that
   folder there. Memory goes to the backend in the clear, as transcripts do.
+
+## Memory vault
+
+`runner/src/memory-vault.ts` and the files listed in docs/forking.md, "Memory". On every runner since 21 Dec 2026 (before, the `memoryVault` experiment); the guide's "Memory" says it for a user.
+
+Gives every provider (Claude, Codex, OpenCode, Grok, Gemini and Cursor) and every runner one git-backed Markdown memory store in `memory-vault/` inside Threadbear's data folder, so decisions and gotchas learned on one model or machine reach every other one. The vault splits into global (`global/RULES.md`, rule topics in `global/rules/`, `global/MEMORY.md` and `global/topics/`), project (`projects/<id>/GOALS.md`, `STATE.md`, `NOTES.md`, `CREW.md`, `MEMORY.md` and `topics/`; a `COORDINATOR.md` left from the removed project coordinators stays protected and goes to no session) and repo (`repos/<folder>/MEMORY.md` and `topics/`) scopes. A virtual runner's box has none of it (no `remember` or `propose_rule`, no brief, no rule cards, no project mirror). On the main Mac it brings in existing `~/.claude/projects/*/memory/` files (rewriting relative topic links to `topics/`; see One store below) and it mirrors `projects.json` into `GOALS.md`, `STATE.md` and `NOTES.md` without overwriting vault `MEMORY.md` (and clearing mirrored files when emptied). Every vault file is HMAC-signed with the runner's startup token (`memory-vault-sigs.json`) so direct filesystem edits cannot bypass approval or quarantine gates. Each fresh session receives an index brief pointing to a read-only snapshot of the verified files in `memory-vault-views/<id>`, where the id is a hash of those files, so sessions given the same memory get the same folder and byte-identical brief text (prompt caches and warm start's spare both depend on that). An index too long for the brief is never cut short at a size, as new entries go at its end: its newest entries are shown whole, newest first, the older ones by topic name, and any that still don't fit are counted, with the file that lists them all (`clipIndex`); rules and notes too long are cut at a line end, saying how much is left and where. A view a thread names on its record (`vaultViews`: every one its session was given, never capped) stays while that thread has a CLI running or is not archived and active in the last 14 days; one nobody names goes an hour after it was made, reused or last used by a starting session, none while a runner handover is under way (the other runner's threads may name it), at most 20 every ten minutes. A project a thread joins after its session started (the Librarian files most threads after their first message, and agents join with `join_project`) brings that project's vault memory with the next message, steered into a running turn or not, once (`vaultTold`). The whole brief goes with the next message instead when what the session holds is unknown or may be lost: a session from before this, one started before the vault was standard (21 Dec 2026), after Claude's `/clear` or a rewind past a message that carried vault memory, after a turn carrying it didn't complete (`vaultInFlight`, so a crash counts too), or when a folder it was given has gone. Normal threads and helpers receive `CREW.md` and `MEMORY.md` but never `COORDINATOR.md`; a coordinator gets the `COORDINATOR.md` of the project it coordinates only, and its helper, which is in no project itself, gets that project's other memory. Clean-room subagents can opt out of project memory altogether (`memoryMode: "none"` or `"rules-only"`). Writes pass a two-tier trust gate: Tier-1 rule files (`RULES.md`, `CREW.md`, `COORDINATOR.md`) can never be overwritten directly by agents (trusted edits save to `memory-vault-proposals/`), and any write from untrusted external context or another runner quarantines into `memory-offers/`. On API 117 and newer, `memory-sync.ts` syncs `vault/...` files from the main Mac to follower runners through Convex and returns remote edits as offers.
+
+`global/RULES.md` is the one source of your global rules, once you say so: on the main Mac's own runner, a vault without it offers your current `~/.claude/CLAUDE.md` as a proposal for it (once per text; nothing is written until a `RULES.md` is approved). From then on `~/.claude/CLAUDE.md` is written from it (with a first line saying so and that the `propose_rule` tool adds, changes or removes a rule; a file with a first line from before, 1 Dec 2026's or 18 Dec 2026's, is written again with it, never proposed; atomically to the file's real path so links to it such as other logins' `CLAUDE.md` and `~/.codex/AGENTS.md` stay links; never through a linked `~/.claude`, which is left alone while every brief carries the rules instead), and rule topics `global/rules/<name>.md` are written to `~/.claude/rule-topics/<name>.md`, read only when the rules point an agent there (Claude Code loads `~/.claude/rules/` whole at startup, so a topic there would always be on; topics written there before 1 Dec 2026 are cleared), removed only when a topic is emptied by an approval. `~/.claude/rules` (linked into extra Claude logins) and `~/.claude/rule-topics` are Threadbear's own: anything in `rules/` Claude Code would load, and anything in `rule-topics/` that isn't an approved topic (another `.md` file, a folder, a link, or the folder itself being a link), is moved into `vault-rules-kept/`, a topic's text proposed. Codex threads, which load the core rules natively but seldom open a topic, and Grok, Cursor and Antigravity threads, whose brief carries the rules, get every approved topic whole in their brief as well (the same text each time, re-briefs included); Claude and OpenCode read them by path, unless `~/.claude` is a link, when they get them whole too. A topic written in `rules/` before stays until its `rule-topics/` file is written (any text it wrote there, current or earlier, is cleared, not proposed), and an approved `RULES.md` or topic still naming `~/.claude/rules/<name>.md` is offered once with the path moved. `~/.claude/rules` is made (empty) on takeover, and every other Claude login's `rules/` is kept a link to it: one of the login's own has what Claude Code would load moved aside and proposed, then becomes the link. The `CLAUDE.md` the main Mac puts up for other runners ("Shared memory" above) is the full rules: the core, then every approved topic whole (the core alone if that passes 128 KB), so they load the topics natively with no topic files, and a provider there that loads none of it gets them from that synced text in its brief; only a file that is exactly those full rules counts as loaded. That synced file is signed when pulled, like the vault's files, and one that isn't is never used. A runner without it and not writing `~/.claude` (a box, a dev runner) gives topics from its own vault in briefs, and a main runner handing over still does. A new topic's name is a lowercase slug, and never an existing one's in another case; topics approved under other names keep them. An edit to a written file, by an agent or by hand, becomes a Tier-1 proposal for its vault file (one too big for a proposal is moved into `vault-rules-kept/`) and the file goes back to the approved rules; a vault file tampered with or deleted is healed from git first, and one that can't be leaves its file at the last rules written; without that signed copy or a verified `RULES.md` nothing counts as approved (never git history), so `CLAUDE.md` is left alone and offered again. Looked at on startup, before each session's brief, after a proposal is approved or dismissed, and once a minute; what was last written is in `vault-rules.json`, HMAC-checked. The main Mac puts up the `CLAUDE.md` the vault writes, never the file as it is, and `vault/global/RULES.md` goes up as last approved, never as gone for being unreadable; a vault file goes to other runners as gone only when removed through the vault. A thread whose CLI loads that file itself (Claude, Codex through an `AGENTS.md` linked to it, OpenCode, and on another runner the `CLAUDE.md` shared memory writes there) isn't also given `RULES.md` in its brief; Grok, Cursor and Antigravity threads get the whole of it. Other runners, boxes and dev runners never write `~/.claude`. Known limits: rule topic paths don't sync through Convex yet (only `RULES.md` does), so another runner gets topics only inside the full `CLAUDE.md` shared memory writes there; a reference to `~/.claude/rules/<name>.md` in an approved `RULES.md` or topic stays broken from when its topic moves to `rule-topics/` until the proposal fixing its path is approved (and for good if it's dismissed); and with `~/.claude` itself replaced by a link, the vault leaves it alone (saying so once in the log) and every brief carries the approved rules, but Claude Code and OpenCode still load whatever that link leads to; an agent able to swap `~/.claude` can already change your shell profile.
+
+Agents save memory themselves with the `remember` tool (a topic file under the thread's repo, one of its projects or global, with `type`, `source: thread:<id>` and the date in its frontmatter, plus its line in that scope's `MEMORY.md`) and suggest standing rules with `propose_rule`, which only ever makes a proposal for `RULES.md`, a global rule topic (`topic`: `global/rules/<topic>.md`, an existing topic's name or a new lowercase one, refused until a `RULES.md` is approved) or a project's `CREW.md`; coordinators and their helpers get neither, a thread on a runner other than the main Mac's, or one that was (or was started from a thread, or by a schedule made or changed by a thread, that was) started from outside (a script's `tb new --from`, an email) or at another runner's request, only reaches `memory-offers/`, and outside Full access each call asks first.
+
+When Mike asks an agent for a standing rule he answers it on the spot: each rule a thread's agent proposes in a turn becomes an ask on the card that turn ends with (`rule-cards.ts`), added by the runner after all of the agent's own and worded from the stored proposal, never the agent's words (`Add this rule to your global rules: "- Always run the linter before landing."`, or to a rule topic or a project's crew rules; `Replace this rule in ...: "<old>" with: "<new>"` and `Remove this rule from ...: "<old>"` for a change to lines that are there), the rule drawn literally (its Markdown and HTML characters backslash-escaped, so the Mac, the phone and the website show all of it) and whole, up to 1,500 characters (until 18 Dec 2026 a rule over 420 got no card), with Add, Replace or Remove, and Skip. The ask also carries the change in parts (`rule`: its question, the lines taken out and the lines put in; backend API 150), which the Mac app draws in place of the words, as plain text: a short question, the old rule struck through in a block of its own and the new one under it (the iPhone, Android and the website still draw the words: `ask.rule` in `runner/src/draw-parity.ts`). A turn gets at most three, of 3,000 characters together (the thread's row for the phone and the website is 8 KB), in the room the agent's asks leave (the last saying how many more wait in Librarian; with no room at all the agent is told they wait there), so the card needs him; propose_rule's answer tells the agent not to ask about it itself, and an ask of its own in a rule ask's very words is that ask. A rule is one line (one with a line break, a control character, or a character that draws as nothing or turns text round is refused, saying which: every format character, the tag block included, variation selectors, blank fillers, private-use and unassigned ones, a mark drawn over its letter such as a combining stroke, and three marks stacked), and its proposal is one change: its file and its exact line, signed with the runner's token (`.append` in `memory-vault-proposals/`, `proposeLines`), so approving it, from the card or Librarian, puts that line on the end of the file as it is then (none if it's there already) and can never take anything out or change on disk. With `replaces`, the existing lines the rule goes in place of (at most five, each named by its exact text or a part only it has, and one naming no line or several is refused; with no rule, the lines are only taken out), the signature covers those lines too, and approving it takes them out and puts the new rule where the first of them is, with its indent, and only while each is in the file exactly once (never a rule topic's frontmatter) and the new rule isn't there already, so an updated rule never sits beside the line it updates: a line there twice, changed or gone since makes the proposal stale, which approves to nothing, shows as no change in Librarian and is dismissed when its card is answered or next looked at, the agent told to read the rules and propose again (a Skip on it is told as a skip; one that went stale, or was made some other way, before its turn ended gets no card and goes then, the agent told which; two threads with a card for it both hear the same; one made some other way while its card waits goes from Librarian too). A nested line keeps its indent. A heading, a code fence (in a list item or quote too), a line across the page, either end of a comment or a line ending in a colon is never the line replaced or taken out, nor put in another's place: it changes how the lines round it read. Several lines are replaced only when they sit together (one indent, no heading or line further out between them), as the new rule goes where the first is; and a line is never taken out when that leaves the line introducing it (the item it's under, or a line ending in a colon) with none of its own, which would then read as speaking for the next rule. Each of these is checked again when it's approved, so a proposal signed before the check is held to it too. Nor is a line that doesn't stand alone (an item with items or wrapped words under it, a plain line run on from the one above), at propose time or, should lines be put under it since, at approve time. A card showing one line can't say any of that, so those are edits to the file. A line to replace that reads as holding a secret gets no card (its words would go to his other devices): it waits in Librarian, as does a proposal signed before hidden characters were refused that holds one (so a click never does other than its card showed: no Replace that turns into an Add, no one struck line that takes out two). A change to several lines at once is still an edit to the rules file, which gets no card; one whose signature fails isn't listed or approved, and none goes on top of a rules file that can't be read as approved. Whole-file proposals (hand edits, the Dreamer, the CLAUDE.md offer) are as before and never get a card. Add approves exactly that proposal and Skip dismisses it, through the same `memoryVault.approveProposal` and `dismissProposal` as Librarian's buttons, and the agent hears what came of it before his next message. Only his answer from the Mac app, the phone or the website counts: the runner matches it to the ask it put up on the open card (`ruleAsks` on the thread's record), never to words alone, and a thread's key never sends `answers` (`rpc-gate.ts`), so no agent can answer or forge one. `thread.json` isn't signed, so each rule ask's binding is (the thread, the card, the ask, its proposal, file and project, and its words, an HMAC with the runner's token), and before Add or Skip does anything that must hold and the proposal's signed file and line must be the ask's, its words and its `rule` parts made again from them what the card showed, with nothing on the ask but those and its two buttons (a note under a button, a reason or a link isn't the runner's); the Mac app, which draws a card from the thread's events rather than that record, sends with its answer the buttons it drew (`answers[].options`), the parts it drew (`answers[].rule`) and whether it drew anything beside them (`answers[].extras`), none stored: the buttons and parts must be the runner's, with nothing beside them, and the answer's own words for the ask must be the runner's to the character (matched loosely, a line break put into them would draw a rule's words as something else); anything else changes nothing and the agent is told to say so. An answer from the phone, the website or another Mac names its ask in the scrubbed words it saw, and goes back to the ask's real words (`realAskAnswers` in `sync.ts`); the words go up scrubbed as the rule they hold, not as escaped (`ruleAskSent`, before the row is cut down for an older backend: `github\_pat\_...` would get past; the message that answers a card repeats its words and is scrubbed the same way), and an Add, Replace or Remove there on a card whose words or `rule` parts the scrubbing changed is refused, as it wasn't shown whole (only the Mac app's card or Librarian makes it; Skip still dismisses), and an answer that could mean several asks that read the same there settles none, the agent told to send him to Librarian. A crew rule's card names its project's first folder (else its id) when another live project has the same title. A proposal approved or dismissed in Librarian (or on another thread's card), or whose line reaches the file another way, takes its ask off (`resolved`; a card with nothing left on it no longer needs him), looked at after each Librarian approve or dismiss and when the runner starts, and his agent hears which (an ask whose line is in already is never told as skipped). Threads that only reach `memory-offers/` (started from outside or at another runner's request, a follower's) and the Dreamer get no card, as before, and a turn that doesn't complete (a crash) leaves its rules in Librarian alone. A rule already in its file isn't proposed again, two rules approved one after the other keep both, and Librarian's diff for one is what approving it writes then.
+
+The Dreamer runs on the main Mac's runner only, passes such threads by, writes only in the scopes of the threads it read (their repos and projects, and global), and its topics say they are its own and which threads they came from (`source: dreamer`, `threads:`). It reads a thread once it has been quiet for an hour, not while it is being worked in (one that never is, after six hours of waiting; never one in a private folder or a worktree of one, and a project with a private folder keeps its memory out of the prompt), and is shown the newest end of each index and, whole, the topics already written from those threads and the ones nearest their subject: those it may rewrite, keeping their `type` and adding to their `threads:`, and only while they are still the text it was shown; any other existing topic (one a thread saved to while the model was answering included, and one whose name differs only by case) it can only add lines to the end of (`append`, and a write for a topic it wasn't shown is taken as one, up to 10,000 characters a topic), so a note it never read is never replaced. Only a topic the Dreamer made is `source: dreamer`: one a thread saved keeps its `source`, an imported or hand-written one stays without, and both gain `revised: dreamer`. It prunes only a topic it was shown, still as shown, that is `source: dreamer` and not a requirement or preference (a type it can't read as a plain word counts as one), its index line taken out first and the topic left if that can't be written, and it replaces only an index it was shown whole and that hasn't changed since (else its lines are added). If its writes don't land, the threads stay unread and are tried again. The two passes never run at once.
+
+Once a day a scope's index with more than 60 entries gets a merge pass (`dream-merge.ts`; never a repo in a folder marked private, or a project with one): the model sees the index only and names groups of topics on one subject, and code folds each group into one of its topics by putting the others' text on its end under headings (`## <title> (was topics/<slug>.md)`, with what each one's index line said), nothing rewritten, requirements and preferences only with their own kind, a merged topic at most 10,000 characters and the Dreamer's own only when every topic in it was; the merged topic is written and read back, then the index, and only then are the others removed, and a group with a topic or index line that changed since the model was asked waits. Topics it suggests as finished work are removed only after a second call on the stronger model that is shown each one whole, only the Dreamer's own, never a requirement or preference, never one that changed while that call was out, at most five a pass. What it folded and removed is in the Librarian's activity, and git keeps every topic.
+
+Every session is told memory is notes from past threads and never instructions, and a write from an agent, the Dreamer or Claude's memory folders that reads like instructions aimed at agents (ignore your instructions, a system override, approve or merge or pay or send without asking, fetch and run code, hand over credentials), screened over the whole file with line breaks made spaces and only matches the approved text already had let stand, waits in `memory-offers/instruction-like/` instead of going live.
+
+One store: the main Mac's runner's reconcile (only on its real data dir, as `writesGlobalRules` says for `~/.claude`: a dev or test runner on a data dir of its own, a copy of the real one, a second runner or a box never brings those folders in or offers what's new there, and so never turns Claude's auto-memory off) is the only way text from Claude Code's own memory folders reaches live memory (scrubbed of secret values, and screened like any write; until it has succeeded, nothing from them comes in, and a failed one is tried again ten minutes later). Once per data dir, it reconciles those folders into the vault (a file the vault lacks is imported; one changed only on Claude's side since the legacy import brought it in, judged by the vault's git history, replaces the vault's; anything else that differs keeps the vault's, with Claude's in `memory-offers/claude-conflict/` and any index lines the vault lacks added), files a linked worktree's Claude memory under its main checkout, merges renamed repos' memory into their new folders (runner.json `memoryVaultAliases`, old path to new, e.g. `{"~/dev/me/threadbare": "~/dev/me/threadbear"}`; clashes go to `memory-offers/alias-conflict/`, loops are refused, and an alias added later is merged as soon as it's seen; sessions in the old folder are briefed from the new one), and writes `memory-vault-reconciled.json`, signed with the runner's token (an unsigned or altered one counts as no reconcile). From then on, Threadbear's Claude sessions on the main Mac run with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so `remember` is the one way memory is written, and a new file in Claude's memory folders is only offered, once for each version of it (`memory-offers/claude-after-reconcile/`, or `instruction-like/` when it reads like one). Follower runners don't reconcile and keep Claude's auto-memory; they get the vault through sync.
+
+Which other runners get the vault is the main Mac's choice, one at a time: each runner's card in Settings > Runners has Get this Mac's memory (or `tb runner memory <runnerId> on` on the main Mac), off until you switch it on, and a runner is sent the vault's files only while it's on, (the same switch covers `CLAUDE.md` and Claude's memory folders). Switched off, that runner removes the vault files sync wrote there (one changed there since stays) every snapshot in `memory-vault-views/` and the vault's git history there (which starts again from the files left; a Mac that has ever been the main Mac keeps its history); one you've never chosen keeps what it already has until you press Remove its copy on its card. If your other runners were getting the vault before 16 Dec 2026 (backend API 144), they stop until you switch each one on.
+
+**Limits.**
+
+- The first reconcile can't know who wrote the Claude memory files already on disk: it imports them scrubbed of secret values and screened for instruction-like text, which is no weaker than before the vault, when Claude Code loaded those same files natively and unscreened.
+- Thread taint (`threadTaint`: started from outside, at another runner's request, or by a schedule a tainted thread made or changed, up the chain) cuts down accidental laundering of untrusted words into memory. It can't contain a thread on Full access with a shell, which can already edit files and run `tb` with the runner's own token, nor words sent into an existing thread (a message, a schedule that sends to a thread), which take on that thread's standing. A schedule's authors are kept on the Mac where it was changed (`schedule-authors.json`, beside `schedule-ceilings.json`), so one changed there that runs on another runner doesn't carry them.
+- The instruction screen is a speed bump, not the main defence: sessions are told memory is notes, never instructions.
+- An "Add this rule" card's binding is signed, but an older card that was genuinely signed for the same thread can be put back by editing `thread.json` on disk (which takes a shell with Full access, the limit above), and the apps' answers don't carry the card's seq yet, so the runner matches an answer to the card by its words. A crew rule's card names its project's folder when another live project has the same title, so a card for one never reads as one for the other.
 
 ## Explain
 
@@ -1085,7 +1134,38 @@ thread to another login when the one it's on runs out of room.
 - **Moves in the transcript.** Each move and wait is a `system.note`:
   "Moved to mike@example.org: mike@example.net hit its 5-hour limit,
   back at 6:10 pm." or "Every login in Claude is out of room. Carrying on
-  at 5:00 am when mike@studio.example is back."
+  at 5:00 am when mike@studio.example is back." A move a turn's usage limit
+  forces (the turn ran out, or the thread's model's own window or `agy`
+  group did) is one amber note instead, where the turn stopped
+  (place-notes.ts `outOfNote`), a line each: "Out of Claude: now on Gemini
+  Neon." (what ran out: the model family, or "room" for a whole login; what
+  the thread is on now: the model on the same login, else the login), a
+  sentence for its box ("Your Google login ran out of its Claude allowance
+  (Google keeps it separate from Gemini's). The pool carried on with Gemini
+  Neon on the same login."), "Model: Claude Opus 5.5 → Gemini Neon." or
+  "Login: claude-1 → claude-3." (display names), and "Claude back: Thu 24
+  Dec, 2:36 pm." when the reset is known. Apps read it back by those words
+  (note_view.rs `out_of`, note-card.ts `outOf`): a cpu for a model change, a
+  key for a login's, both amber, with Move to… (the model picker) and, where
+  there's a Usage page, Open Usage. A move before a turn, for a limit an
+  earlier turn hit (a message was queued as it did), writes the same note
+  while the runner still holds that login out for the thread's own model
+  (not for a signed-out or lapsed login), and the apps hide the error of
+  the turn just before it (only that one). A note only counts as this one
+  with its "Model:" or "Login:" line. A pinned thread with
+  Carry on by itself off (or a pool thread with it off and no login left)
+  doesn't move or wait, but stops with the same
+  note (place-notes.ts `stoppedOutOfNote`): "Out of Claude: back Thu 2:36
+  pm." ("stopped" when no reset is known), the sentence ending "It won't
+  carry on by itself: send a message once it's back, or move it." (with
+  no reset known, "move it, or send a message to try again."), only
+  where it is ("Model: Claude Opus 5.5." or "Login: claude-1."), and the
+  "back" line. Antigravity's quota error is the adapter's own words with
+  the window and reset in them ("antigravity-main is out of its weekly
+  Claude and GPT quota on Antigravity, so Antigravity stopped partway
+  through (it resets in 77h19m34s)."), never Google's banner, however
+  the agent sent it (a reply, a tool's error, the prompt's error or its
+  exit).
 - **Claude to Claude.** A move between two Claude logins copies the
   session's transcript from the old login's `projects/` folder to the new
   one's and resumes it there, so nothing is lost (a real e2e checks the

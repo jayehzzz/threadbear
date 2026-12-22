@@ -1,4 +1,4 @@
-// The rule card (experiments/memoryVault.md). Each rule change a thread's
+// The rule card (docs/protocol/settings.md, "Memory vault"). Each rule change a thread's
 // agent proposed with propose_rule during a turn becomes an ask on the card
 // that turn ends with, written here from the stored proposal (a signed
 // change: its file, its exact line and the lines it replaces, if any,
@@ -37,8 +37,6 @@ const MAX_CARD_WORDS = 3000; // bytes
 
 // What the runner needs of the vault (main.ts, from MemoryVault and its RPC methods).
 export type RuleProposalHost = {
-  // The memoryVault experiment is on: while it's off, cards are left as they are.
-  on?(): boolean;
   // A pending line proposal, its signature checked, or undefined once it's gone.
   change(id: string): LineProposal | undefined;
   // Mike's Add (or Replace, or Remove) or Skip: memoryVault.approveProposal or dismissProposal, as Librarian's.
@@ -53,16 +51,14 @@ export type RuleProposalHost = {
 };
 
 /**
- * The host as main.ts makes it, and the tests too: proposals only while the
- * experiment is on, and Add or Skip through the vault's own RPC methods
+ * The host as main.ts makes it, and the tests too: Add or Skip through the vault's own RPC methods
  * (memoryVaultMethods: Librarian's approve and dismiss, which also write
  * the approved rules out and tell the apps).
  */
-export function ruleProposalHost(o: { on: () => boolean; vault: Pick<MemoryVault, 'lineProposal' | 'read' | 'signRuleCard' | 'lineChangeMade'>; methods: () => Record<string, ((p: Record<string, unknown>) => unknown) | undefined> }): RuleProposalHost {
+export function ruleProposalHost(o: { vault: Pick<MemoryVault, 'lineProposal' | 'read' | 'signRuleCard' | 'lineChangeMade'>; methods: () => Record<string, ((p: Record<string, unknown>) => unknown) | undefined> }): RuleProposalHost {
   return {
     sign: (text) => o.vault.signRuleCard(text),
-    on: o.on,
-    change: (id) => (o.on() ? o.vault.lineProposal(id) : undefined),
+    change: (id) => o.vault.lineProposal(id),
     settle: (id, add) => {
       try {
         const m = o.methods()[add ? 'memoryVault.approveProposal' : 'memoryVault.dismissProposal'];

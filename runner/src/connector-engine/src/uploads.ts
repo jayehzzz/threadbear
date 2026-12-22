@@ -1,7 +1,7 @@
 // Files an agent uploads for an email attachment (POST /uploads), so it
 // can attach a screenshot by id instead of typing the file out as base64
 // in a tool call, which costs a token per few characters. The gateway
-// writes them; the built-in Gmail server and the approval page read them.
+// writes them; the built-in Gmail server reads them.
 // Each is two files in state/uploads: <id>.bin (the bytes) and <id>.json
 // (what it is). Nothing here is a secret, but the folder is 0700 anyway,
 // and an upload is gone a day after it came in.
@@ -13,7 +13,7 @@ import { join } from "node:path";
 // One upload, and also every attachment on one email together: Gmail takes
 // the whole message as one JSON field, and the Gmail server's heap is small.
 export const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
-// Long enough for a held send: a day to approve it, an hour to pick it up.
+// A little over a day, so an upload made early still works for a send later on.
 const UPLOAD_TTL_MS = 26 * 60 * 60 * 1000;
 // All uploads together, so a loop can't fill the disk.
 const MAX_UPLOADS_TOTAL_BYTES = 200 * 1024 * 1024;

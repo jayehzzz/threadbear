@@ -1305,7 +1305,7 @@ final class AppModel {
             // -ThreadbearOffline: the Mac's been asleep for hours, so messages wait, and a3 has two waiting.
             let offline = args.contains("-ThreadbearOffline")
             // -ThreadbearManyThreads: and a long inbox, a few more running and starred, to scroll.
-            let fake = FakeBackend(runnerOnline: !offline, listDelay: args.contains("-ThreadbearSlowLoad") ? .seconds(6) : .zero, pictures: args.contains("-ThreadbearPictures"), long: args.contains("-ThreadbearLong"), secret: args.contains("-ThreadbearSecret"), diagrams: args.contains("-ThreadbearDiagrams"), code: args.contains("-ThreadbearCode"), runners: args.contains("-ThreadbearRunners"), queued: offline, many: args.contains("-ThreadbearManyThreads"), loginMoved: args.contains("-ThreadbearLoginNote"), notes: args.contains("-ThreadbearNotes"), tasks: args.contains("-ThreadbearTasks") || args.contains("-ThreadbearTaskWorkspace"))
+            let fake = FakeBackend(runnerOnline: !offline, listDelay: args.contains("-ThreadbearSlowLoad") ? .seconds(6) : .zero, pictures: args.contains("-ThreadbearPictures"), long: args.contains("-ThreadbearLong"), secret: args.contains("-ThreadbearSecret"), diagrams: args.contains("-ThreadbearDiagrams"), code: args.contains("-ThreadbearCode"), runners: args.contains("-ThreadbearRunners"), queued: offline, many: args.contains("-ThreadbearManyThreads"), loginMoved: args.contains("-ThreadbearLoginNote"), notes: args.contains("-ThreadbearNotes"), tasks: args.contains("-ThreadbearTasks") || args.contains("-ThreadbearTaskWorkspace"), done: args.contains("-ThreadbearDone"))
             // -ThreadbearSlowStart: a new thread takes a minute to start, so its Starting row stays.
             if args.contains("-ThreadbearSlowStart") { fake.startDelay = .seconds(60) }
             // -ThreadbearShortInbox: one thread in the inbox, one running, one of each put away.
@@ -1471,6 +1471,7 @@ final class AppModel {
         case let .rename(title): return rename(threadId, to: title)
         case let .settings(settings): return updateSettings(threadId: threadId, change: settings)
         case let .taskClosing(taskId, on): return tickDoneTask(threadId, DoneTaskTick(.close(taskId: taskId), on: on))
+        case .taskNotFinished: (key, value, verb) = (.doneTask(threadId), nil, "change that task on")
         }
         // Brought back: an archive of it from here that's done but not yet let go mustn't hide it.
         if key == .unarchive(threadId) {
@@ -1509,6 +1510,60 @@ final class AppModel {
             self?.said(state, failing: "The Mac couldn't change that task.")
         }
         if started { UISelectionFeedbackGenerator().selectionChanged() }
+    }
+
+    /// Start it in a new thread on done card follow-ups (`phone:carryOn`, API 166).
+    /// Not on a thread's box on a virtual runner, which starts nothing new.
+    func canCarryOn(_ thread: PhoneThread) -> Bool {
+        BackendCompatibility.offersCarryOn(apiVersion: apiVersion, fake: isFake, runner: runners.first { $0.runnerId == thread.runnerId })
+    }
+
+    /// The new threads done card follow-ups were started in, this launch, by
+    /// thread, card, row and words (a new card's row isn't it, even with the
+    /// same words): the new thread's id, or nil when the runner didn't say.
+    /// Only each thread's latest card's are kept.
+    private(set) var carriedOn: [CarryOnRow: String?] = [:]
+
+    /// Start it in a new thread: the runner makes it, pointing back here, and
+    /// the phone stays on this thread (Mike may start two or three). The row
+    /// spins until the runner has it, then says so with a way to open it.
+    /// False when one for that row is already on its way. `failed` hears the
+    /// runner refuse it (not a time-out: it may still go).
+    @discardableResult
+    func carryOn(_ row: CarryOnRow, failed: (() -> Void)? = nil) -> Bool {
+        let started = commands.start(row.key, send: {
+            try await $0.carryOn(threadId: row.threadId, index: row.index, text: row.text)
+        }) { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case let .done(_, result):
+                // Only older cards' go: a late one for an old card never
+                // wipes a newer card's, nor goes in over it.
+                let others = carriedOn.keys.filter { $0.threadId == row.threadId }.map(\.card)
+                guard !CarryOnTaken.isLate(row.card, after: others) else { break }
+                carriedOn = carriedOn.filter { $0.key.threadId != row.threadId || !CarryOnTaken.isLate($0.key.card, after: [row.card]) }
+                carriedOn[row] = .some(result?.threadId)
+            case .failed:
+                failed?()
+            default:
+                break
+            }
+            said(state, failing: "The Mac couldn't start a new thread for that.")
+        }
+        if started { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        return started
+    }
+
+    /// Where Start it in a new thread is for a row: starting, started, or neither.
+    func carryOnState(_ row: CarryOnRow) -> CarryOnState {
+        // Made first: the command stays locked a moment after it's done.
+        if let made = carriedOn[row] { return .started(made) }
+        let command = commands[row.key]
+        if command.locked { return .starting }
+        // Timed out with the backend holding it: it may yet start, so no
+        // second start (and the row stays off the next message).
+        if case .timedOut(id: _?, taken: _) = command { return .waiting }
+        return .none
     }
 
     /// The Tasks strip tick on its way for a thread, if any.

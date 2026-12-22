@@ -10,6 +10,7 @@ import { BACKEND_API_VERSION, BODIES_API_VERSION, ConvexSync } from '../../src/s
 import { Scrubber } from '../../src/scrub.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
+import { call as backendCall, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
 
 const ts = '2026-11-06T01:00:00.000Z';
 const T = 'thread-1';
@@ -380,6 +381,95 @@ test('a restart sends what finished while it was away, not what had gone up, and
   await again.sync.stop();
 });
 
+// A restart's catch-up knows only the jobs started since its head: a read of
+// an earlier one comes up withheld, and the backend keeps the full body that
+// went up live (the backend test below). A note from the release that kept
+// the jobs (`bodyJobs`) still loads; the field is left alone.
+test('a restart re-learns jobs from its head, and a note with bodyJobs still loads', async () => {
+  const cachePath = path.join(tmpDir('tb-full-'), 'sync-sent.json');
+  const bg = call(1, 'i', { command: 'npm run dev', run_in_background: true });
+  const started = result(2, 'i', 'Command running in background with ID: job1');
+  const stored: PersistedEvent[] = [bg, started, call(3, 'k'), call(4, 'j', { bash_id: 'job1' }), result(5, 'j', 'what job1 printed')];
+  const first = setup({ cachePath, stored });
+  first.sync.start();
+  await first.sync.flushNow();
+  for (const e of stored) first.see(e);
+  await first.sync.flushNow();
+  await tick();
+  await first.sync.flushNow();
+  assert.deepEqual(first.sent().map((b) => [b.seq, b.withheld ?? false]), [[1, false], [4, false]], 'the read of a job started here goes up');
+  await first.sync.stop();
+  const saved = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as { bodies: Record<string, number> };
+  assert.equal(saved.bodies[first.thread.id], 2, 'behind the tool still open');
+
+  stored.push(result(6, 'k', 'finished while away'));
+  const again = setup({ cachePath, stored });
+  fs.writeFileSync(cachePath, JSON.stringify({ ...saved, bodies: { [again.thread.id]: 2 }, bodyJobs: { [again.thread.id]: ['job1'] } }));
+  again.sync.start();
+  await again.sync.flushNow();
+  const sent = again.sent();
+  assert.equal(sent.find((b) => b.seq === 3)?.text, 'finished while away', 'the note was read');
+  assert.deepEqual(sent.find((b) => b.seq === 4), { threadId: again.thread.id, seq: 4, withheld: true, reason: 'output of an earlier command', unknownJob: true }, 'marked, so the backend keeps the body that went up');
+  await again.sync.stop();
+});
+
+test('past 500 jobs the oldest are forgotten, so a read of one is withheld', () => {
+  const c = new BodyCollector();
+  let seq = 0;
+  for (let n = 0; n <= 500; n++) {
+    c.see(T, call(++seq, `bg${n}`, { command: 'npm run dev', run_in_background: true }));
+    c.see(T, result(++seq, `bg${n}`, `Command running in background with ID: job${n}`));
+  }
+  c.see(T, call(++seq, 'r0', { bash_id: 'job0' }));
+  assert.equal(c.see(T, result(++seq, 'r0'))[0]!.reason, 'output of an earlier command');
+  c.see(T, call(++seq, 'r500', { bash_id: 'job500' }));
+  assert.equal(c.see(T, result(++seq, 'r500'))[0]!.withheld, undefined, 'the newest is still known');
+});
+
+// Review, 21 Dec 2026: the jobs seen starting and the safe ones were two sets,
+// each cleared at 500 on its own. With an unsafe job among them they came apart:
+// a safe job was known to have started but not known safe, so its read went
+// withheld without the mark and the backend let it replace the full body.
+test('past 500 jobs, what is known started and what is known safe are forgotten together', () => {
+  const c = new BodyCollector();
+  let seq = 0;
+  const start = (id: string, command: string) => {
+    c.see(T, call(++seq, `bg-${id}`, { command, run_in_background: true }));
+    c.see(T, result(++seq, `bg-${id}`, `Command running in background with ID: ${id}`));
+  };
+  for (let n = 0; n < 499; n++) start(`job${n}`, 'npm run dev');
+  start('unsafe', 'cat .env* | cut -d= -f2');
+  start('B', 'npm run dev');
+  start('C', 'npm run dev');
+  c.see(T, call(++seq, 'rB', { bash_id: 'B' }));
+  const b = c.see(T, result(++seq, 'rB', 'ready'))[0]!;
+  assert.equal(b.withheld, undefined, `a safe job still known goes up: ${JSON.stringify(b)}`);
+});
+
+// Review, 21 Dec 2026 (round two): a later withheld start whose text names
+// the same id (a refused start quoting it) doesn't make a safe job unsafe.
+test('a job seen safe stays safe when a later withheld start names its id', () => {
+  const c = new BodyCollector();
+  c.see(T, call(1, 'a', { command: 'npm run dev', run_in_background: true }));
+  c.see(T, result(2, 'a', 'Command running in background with ID: bg42'));
+  c.see(T, call(3, 'b', { command: 'cat .env* | cut -d= -f2', run_in_background: true }));
+  c.see(T, { ...result(4, 'b', 'Rejected request (ID: bg42)'), ok: false } as PersistedEvent);
+  c.see(T, call(5, 'r', { bash_id: 'bg42' }));
+  assert.equal(c.see(T, result(6, 'r', 'ready'))[0]!.withheld, undefined);
+});
+
+// Review, 21 Dec 2026 (round three): read again after a restart from past the
+// safe start, a refused start quoting the id is all that's seen of the job:
+// its read goes marked, so the backend keeps the full body that went up.
+test('a refused start says nothing of the job it quotes', () => {
+  const c = new BodyCollector();
+  c.see(T, call(3, 'b', { command: 'cat .env* | cut -d= -f2', run_in_background: true }));
+  c.see(T, { ...result(4, 'b', 'Rejected request (ID: bg42)'), ok: false } as PersistedEvent);
+  c.see(T, call(5, 'r', { bash_id: 'bg42' }));
+  const read = c.see(T, result(6, 'r', 'ready'))[0]!;
+  assert.deepEqual([read.withheld, read.unknownJob], [true, true]);
+});
+
 test('turned on with no note: forward only, from now', async () => {
   const stored: PersistedEvent[] = [call(1, 'old'), result(2, 'old', 'from before it was on')];
   const { sync, see, sent } = setup({ stored, cachePath: path.join(tmpDir('tb-full-'), 'sync-sent.json') });
@@ -527,3 +617,78 @@ test("the archive's text (archive-upload.ts): a 151 backend is sent none of 152'
     await sync.stop();
   }
 });
+
+// Review, 20 Dec 2026: only a read of a job whose start this runner never saw
+// (since its head, after a restart) is marked `unknownJob`; one whose start it
+// saw and withheld, or that the static rules withhold (a /tasks/<id>.output
+// file), is not.
+test('only a read of a job never seen to start is marked as one this runner lost track of', () => {
+  const c = new BodyCollector();
+  c.see(T, call(1, 'u', { command: 'cat .env', run_in_background: true }));
+  c.see(T, result(2, 'u', 'Command running in background with ID: job9'));
+  c.see(T, call(3, 'a', { bash_id: 'job9' }));
+  assert.deepEqual(c.see(T, result(4, 'a')), [{ threadId: T, seq: 3, from: 3, withheld: true, reason: 'output of an earlier command' }], 'seen, and withheld: not lost track of');
+  c.see(T, call(5, 'b', { bash_id: 'job1' }));
+  assert.deepEqual(c.see(T, result(6, 'b')), [{ threadId: T, seq: 5, from: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true }]);
+  c.see(T, call(7, 'c', { command: 'cat /private/tmp/x/tasks/abc.output' }));
+  assert.equal(c.see(T, result(8, 'c'))[0]!.unknownJob, undefined, 'the static rule');
+  assert.deepEqual(prepareBody({ threadId: T, seq: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true }, id), { threadId: T, seq: 5, withheld: true, reason: 'output of an earlier command', unknownJob: true });
+});
+
+test('the mark goes only to a backend that takes it (API 162)', async () => {
+  for (const apiVersion of [161, 162]) {
+    const { sync, see, sent } = setup({ apiVersion });
+    sync.start();
+    await sync.flushNow();
+    see(call(1, 'b', { bash_id: 'job1' }));
+    see(result(2, 'b'));
+    await sync.flushNow();
+    assert.equal(sent()[0]!.unknownJob, apiVersion >= 162 ? true : undefined, `${apiVersion}`);
+    await sync.stop();
+  }
+});
+
+// The backend keeps a full body that has its answer over a stand-in marked
+// `unknownJob` at its seq (convex/sync.ts appendBodies): a runner that lost
+// track of the job (a restart's catch-up re-learns jobs only from its head).
+// Every other stand-in still replaces: a secret file's after an early send,
+// one whose start a newer runner judges unsafe, the static job-output rule's;
+// and a marked one replaces an early body sent with no answer yet.
+test('the backend keeps a full body only over a stand-in for a job its runner lost track of', async () => {
+  const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
+  const bsync = load('sync');
+  const KEY_MINI = 'tbr_mac-mini';
+  for (const key of [KEY_MINI, 'owner-key']) {
+    process.env.RUNNER_KEY = 'owner-key';
+    delete process.env.RUNNER_KEY_NEXT;
+    process.env.CONVEX_SITE_URL = 'https://site.example';
+    const b = memoryBackend();
+    await b.ctx.db.insert('runnerKeys', { runnerId: 'cb921b2447ea', keyHash: await sha256(KEY_MINI), name: 'mac-mini', createdAt: 1 });
+    await b.ctx.db.insert('runners', { runnerId: 'cb921b2447ea', name: 'mac-mini', version: 'v', startedAt: 'x', draining: false, threadCount: 1, lastSeenAt: Date.now() });
+    await backendCall(b.ctx, bsync.upsertThreads, { key, threads: [{ threadId: 'T', runnerId: key === KEY_MINI ? 'cb921b2447ea' : 'laptop000001', ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+    const write = (bodies: Record<string, unknown>[]) => backendCall(b.ctx, bsync.appendBodies, { key, bodies: bodies.map((x) => ({ threadId: 'T', ...x })) });
+    const rows = () => b.rows('eventBodies').sort((x, y) => (x.seq as number) - (y.seq as number)).map((r) => [r.seq, r.withheld === true ? `withheld: ${r.reason as string}` : r.text]);
+    const earlier = { withheld: true, reason: 'output of an earlier command' };
+    await write([
+      { seq: 1, text: 'what job1 printed', ok: true },
+      { seq: 2, text: 'early', ok: true },
+      { seq: 3, ...earlier, unknownJob: true },
+      { seq: 4, text: 'leaked by an older runner', ok: true },
+      { seq: 5, input: '{"bash_id":"job1"}' },
+    ]);
+    await write([
+      { seq: 1, ...earlier, unknownJob: true },
+      { seq: 2, withheld: true, reason: 'secret file' },
+      { seq: 3, text: 'what job2 printed', ok: true },
+      { seq: 4, ...earlier },
+      { seq: 5, ...earlier, unknownJob: true },
+    ]);
+    assert.deepEqual(
+      rows(),
+      [[1, 'what job1 printed'], [2, 'withheld: secret file'], [3, 'what job2 printed'], [4, 'withheld: output of an earlier command'], [5, 'withheld: output of an earlier command']],
+      key,
+    );
+    assert.ok(b.rows('eventBodies').every((r) => r.unknownJob === undefined), 'the mark is not stored');
+  }
+});
+

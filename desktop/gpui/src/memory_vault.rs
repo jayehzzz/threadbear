@@ -1,4 +1,4 @@
-// Memory Vault section inside the Librarian page (`memoryVault` experiment):
+// Memory Vault section inside the Librarian page:
 // shows the verified file count, Librarian Dreamer's latest summary, an
 // "Open folder" Finder shortcut, "Update memory now", and inline diff cards
 // to approve or dismiss pending Tier-1 standing-rule proposals.
@@ -153,7 +153,8 @@ impl Threadbear {
     }
 
     /// The `Memory` section shown inside `LibrarianHome` right above Settings
-    /// when the `memoryVault` experiment is enabled.
+    /// whenever the runner has a vault (`memoryVault.status`'s `enabled`,
+    /// false only from a runner from before 21 Dec 2026 with it off).
     pub(crate) fn render_librarian_memory_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(status) = self.memory_vault.status.clone() else {
             return div().into_any_element();

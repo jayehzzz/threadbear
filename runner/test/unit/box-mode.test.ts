@@ -183,7 +183,11 @@ test('with no save, the box clones its repo on the base branch and the thread st
   const home = tmpDir('tb-box-home-');
   const workRoot = tmpDir('tb-box-work-');
   let clones = 0;
-  const clone: Cloner = async (u, to) => (clones++, localClone(u, to));
+  const clone: Cloner = async (u, to, destination) => {
+    assert.equal(destination, 'box');
+    clones++;
+    return localClone(u, to);
+  };
   const s = secretsFor(origin, { repo: { origin, subfolder: 'runner', baseBranch: 'dev' } });
   writeBoxSecrets(home, s);
   const got = await prepareBoxFolder({ secrets: s, fresh: true, home, claudeDir: tmpDir(), workRoot, log: nullLogger, clone });

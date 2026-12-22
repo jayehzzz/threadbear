@@ -664,3 +664,64 @@ test('private Fly usage checks cover boot, a crash without bye and delayed stops
   assert.deepEqual(s.jobs('wake'), []);
   assert.equal(JSON.stringify(s.jobs('sample')).includes(s.grant.token), false);
 });
+
+// The done card's "Start it in a new thread" from the phone and the website
+// (API 166): a create naming the thread, on the runner that has it, with the
+// row only inside carryOn, and answered with the new thread once it's made.
+test('phone:carryOn queues a create with carryOn on the thread\'s runner, refuses a row not on its card, and gives back the new thread', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...THREAD_BASICS, threadId: 'B', runnerId: MINI, title: 'T', view: 'inbox', needsYou: false, next: ['Ship it', 'Check it'] }] });
+  for (const [index, text] of [[0, 'Check it'], [2, 'Check it'], [-1, 'Ship it'], [0.5, 'Ship it'], [0, ''], [0, 'x'.repeat(2001)]] as const) {
+    assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'B', index, text })), 'badArgs', `${index} ${text.slice(0, 10)}`);
+  }
+  assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'nope', index: 0, text: 'Ship it' })), 'notFound');
+  assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: 'not-a-token', threadId: 'B', index: 0, text: 'Ship it' })), 'auth');
+  const id = (await call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'B', index: 1, text: 'Check it' })) as string;
+  const row = s.row(id);
+  assert.equal(row.runnerId, MINI);
+  assert.equal(row.threadId, 'B');
+  assert.equal(row.kind, 'create');
+  assert.deepEqual(row.args, { text: '', carryOn: { threadId: 'B', index: 1, text: 'Check it' } });
+  // Not a message waiting to send in the thread.
+  assert.deepEqual(await call(s.ctx, phone.waiting, { token: TOKEN, threadId: 'B' }), []);
+  assert.equal(await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id, attempt: ATTEMPT }), true);
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...THREAD_BASICS, threadId: 'C', runnerId: MINI, title: 'Check it', view: 'inbox', needsYou: false }] });
+  await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: id, ok: true, resultThreadId: 'C' });
+  const seen = (await s.seen(id)) as { state: string; threadId?: string };
+  assert.equal(seen.state, 'done');
+  assert.equal(seen.threadId, 'C');
+  assert.equal(s.row(id).args.carryOn, undefined, "the row's words go once it's done");
+});
+
+test("relay:queueCommand keeps a create's carryOn as only its thread, place and words, and only for the thread it names", async () => {
+  const s = await setup();
+  const { commandArgs } = relay as { commandArgs: (kind: string, a: unknown) => Record<string, unknown> };
+  assert.deepEqual(commandArgs('create', { text: 'ignored', cwd: '/x', permissionMode: 'full', carryOn: { threadId: 'B', index: 0, text: 'Ship it', extra: 1 } }), { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } });
+  // An agent's mark stays, so that runner refuses it rather than taking it as the user's.
+  assert.deepEqual(commandArgs('create', { text: '', by: 'agent', starter: 'abc', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } }), { text: '', by: 'agent', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } });
+  for (const carryOn of [{ threadId: 'B', index: -1, text: 'x' }, { threadId: 'B', index: '0', text: 'x' }, { threadId: 'B b', index: 0, text: 'x' }, { threadId: 'B', index: 0, text: ' ' }, null, 'B']) {
+    assert.throws(() => commandArgs('create', { text: '', carryOn }), /carryOn/, JSON.stringify(carryOn));
+  }
+  assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, kind: 'create', args: { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } } })), 'badArgs');
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...THREAD_BASICS, threadId: 'D', runnerId: MINI, title: 'D', view: 'inbox', needsYou: false }] });
+  assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'D', kind: 'create', args: { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } } })), 'badArgs');
+  const id = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'create', args: { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } } });
+  assert.deepEqual(s.row(id as string).args, { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' }, from: 'mac' });
+  // A box runs its one thread: no create for it, naming a thread or not.
+  await s.ctx.db.patch(s.rows('runners').find((r) => r.runnerId === MINI)!._id, { box: { serviceId: 'svc' } });
+  assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'create', args: { text: '', carryOn: { threadId: 'B', index: 0, text: 'Ship it' } } })), 'badArgs');
+});
+
+test("phone:carryOn refuses a thread whose row in the backend has no follow-ups, and one on a box, which phone:runners marks", async () => {
+  const s = await setup();
+  const boxed = async () => ((await call(s.ctx, phone.runners, { token: TOKEN })) as { runnerId: string; box?: boolean }[]).find((r) => r.runnerId === MINI)!.box;
+  assert.equal(await boxed(), undefined);
+  // B's row has no next: nothing to check the row against, so it's refused.
+  assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'B', index: 0, text: 'Ship it' })), 'badArgs');
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ ...THREAD_BASICS, threadId: 'B', runnerId: MINI, title: 'T', view: 'inbox', needsYou: false, next: ['Ship it'] }] });
+  assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'B', index: 0, text: 'Ship it' })), 'ok');
+  await s.ctx.db.patch(s.rows('runners').find((r) => r.runnerId === MINI)!._id, { box: { serviceId: 'svc' } });
+  assert.equal(await outcome(call(s.ctx, phone.carryOn, { token: TOKEN, threadId: 'B', index: 0, text: 'Ship it' })), 'badArgs');
+  // So the apps can leave "Start it in a new thread" out of a box thread's menu.
+  assert.equal(await boxed(), true);
+});

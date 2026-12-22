@@ -32,6 +32,10 @@ const view = {
   reviews: [{ author: { login: 'bot' }, state: 'APPROVED', body: '', submittedAt: '2026-11-17T08:00:00Z' }],
 };
 const repo = { viewerPermission: 'ADMIN', rebaseMergeAllowed: true, squashMergeAllowed: true, mergeCommitAllowed: false };
+// The GraphQL read fetchPr makes for the repo's merge settings and who wrote
+// each comment and review.
+const authors = (comments: object[] = [], reviews: object[] = []) => ({ comments: { nodes: comments }, reviews: { nodes: reviews } });
+const graph = (pullRequest: object | null = authors(), r: object = repo) => JSON.stringify({ data: { repository: { ...r, pullRequest } } });
 const patch = [
   'diff --git a/src/a.ts b/src/a.ts',
   'index 1..2 100644',
@@ -84,11 +88,11 @@ test('fetchPr reads the PR, its repo and its diff through gh -R, outside any rep
   const calls: string[][] = [];
   const gh = fakeGh(calls, {
     'pr view': { ok: true, stdout: JSON.stringify(view) },
-    'repo view': { ok: true, stdout: JSON.stringify(repo) },
+    'api graphql': { ok: true, stdout: graph() },
     'pr diff': { ok: true, stdout: patch },
   });
   const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh);
-  for (const c of calls) assert.ok(c.includes('acme/app') && (c[0] === 'repo' || c.includes('-R')), c.join(' '));
+  for (const c of calls) assert.ok((c.includes('acme/app') && c.includes('-R')) || (c[1] === 'graphql' && c.includes('owner=acme') && c.includes('name=app') && c.includes('number=72')), c.join(' '));
   assert.equal(pr.state, 'open');
   assert.equal(pr.author, 'ian');
   assert.equal(pr.head, 'approvals-fixes');
@@ -116,11 +120,73 @@ test('fetchPr still answers when the diff or repo read fails', async () => {
   assert.equal(pr.filesError, 'unexpected');
 });
 
+test("fetchPr marks bots and gives avatars by login, with merge settings as gh repo view gave them", async () => {
+  const many = {
+    ...view,
+    comments: [
+      { author: { login: 'deploy-bot' }, body: 'Preview ready.', createdAt: '2026-11-17T07:30:00Z' },
+      { author: { login: 'mike' }, body: 'Thanks!', createdAt: '2026-11-17T09:00:00Z' },
+      // Made after the GraphQL read: in neither list it reads.
+      { author: { login: 'newcomer' }, body: 'Late to this.', createdAt: '2026-11-17T09:30:00Z' },
+    ],
+    reviews: [{ author: { login: 'review-bot' }, state: 'COMMENTED', body: 'Looks fine.', submittedAt: '2026-11-17T08:00:00Z' }],
+  };
+  // In another order from gh pr view's, and one more: joined by login, not place.
+  const pullRequest = authors(
+    [
+      { author: { login: 'mike', avatarUrl: 'https://avatars.githubusercontent.com/u/1?s=64&v=4', __typename: 'User' } },
+      { author: { login: 'deploy-bot', avatarUrl: 'https://avatars.githubusercontent.com/in/2?s=64&v=4', __typename: 'Bot' } },
+      { author: null },
+    ],
+    [{ author: { login: 'review-bot', avatarUrl: 'http://example.com/not-https.png', __typename: 'Bot' } }],
+  );
+  const calls: string[][] = [];
+  const gh = fakeGh(calls, {
+    'pr view': { ok: true, stdout: JSON.stringify(many) },
+    'api graphql': { ok: true, stdout: graph(pullRequest, { viewerPermission: 'MAINTAIN', rebaseMergeAllowed: false, squashMergeAllowed: true, mergeCommitAllowed: true }) },
+  });
+  const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+  const graphql = calls.find((c) => c[1] === 'graphql')!;
+  assert.ok(graphql.some((a) => a.startsWith('query=query($owner:String!,$name:String!,$number:Int!)')), 'names passed as variables');
+  assert.ok(!graphql.find((a) => a.startsWith('query='))!.includes('acme'), 'not in the query text');
+  assert.ok(graphql.includes('-F') && graphql.includes('number=72'), 'the number as a number');
+  assert.equal(pr.canMerge, true);
+  assert.deepEqual(pr.mergeMethods, ['squash', 'merge']);
+  assert.deepEqual(
+    pr.activity.map((a) => [a.author, a.bot, a.avatar]),
+    [
+      ['deploy-bot', true, 'https://avatars.githubusercontent.com/in/2?s=64&v=4'],
+      ['review-bot', true, undefined],
+      ['mike', false, 'https://avatars.githubusercontent.com/u/1?s=64&v=4'],
+      ['newcomer', undefined, undefined],
+    ],
+  );
+  assert.ok(!('bot' in pr.activity[3]) && !('avatar' in pr.activity[3]), 'a login it never saw has neither field');
+});
+
+test('fetchPr without its GraphQL read: no merge methods and no bot or avatar fields, as without gh repo view', async () => {
+  for (const out of [{ ok: false, stdout: '', stderr: 'HTTP 502' }, { ok: true, stdout: 'not json' }, { ok: true, stdout: JSON.stringify({ data: { repository: null } }) }]) {
+    const gh = fakeGh([], { 'pr view': { ok: true, stdout: JSON.stringify(view) }, 'api graphql': out });
+    const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+    assert.equal(pr.canMerge, false);
+    assert.deepEqual(pr.mergeMethods, []);
+    assert.equal(pr.activity.length, 2);
+    for (const a of pr.activity) assert.ok(!('bot' in a) && !('avatar' in a));
+  }
+  // The PR part refused (gh exits non-zero) with the repo's part there: that's used.
+  const partial = JSON.stringify({ data: { repository: { ...repo, pullRequest: null } }, errors: [{ message: 'Could not resolve to a PullRequest' }] });
+  const gh = fakeGh([], { 'pr view': { ok: true, stdout: JSON.stringify(view) }, 'api graphql': { ok: false, stdout: partial } });
+  const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
+  assert.deepEqual(pr.mergeMethods, ['rebase', 'squash']);
+  assert.equal(pr.canMerge, true);
+  for (const a of pr.activity) assert.ok(!('bot' in a));
+});
+
 test('without its files, fetchPr skips the diff and says they come later', async () => {
   const calls: string[][] = [];
   const gh = fakeGh(calls, {
     'pr view': { ok: true, stdout: JSON.stringify(view) },
-    'repo view': { ok: true, stdout: JSON.stringify(repo) },
+    'api graphql': { ok: true, stdout: graph() },
   });
   const pr = await fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh, { files: false });
   assert.ok(!calls.some((c) => c[1] === 'diff'), 'no gh pr diff');

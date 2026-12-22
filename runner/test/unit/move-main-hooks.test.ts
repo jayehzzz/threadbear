@@ -9,7 +9,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +36,10 @@ type Run = { status: number | null; stdout: string; stderr: string };
 const run = (env: NodeJS.ProcessEnv, cwd: string, ...args: string[]): Run => spawnSync('git', args, { cwd, env, encoding: 'utf8' });
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env: person, encoding: 'utf8', stdio: 'pipe' }).trim();
 
+// The repo's own install.sh in `main`. Its hooks are copied in untracked,
+// so THREADBEAR_HOOKS_FROM points it at them rather than at main's commit.
+const install = (main: string, env: NodeJS.ProcessEnv = person) => spawnSync('bash', [path.join(main, 'scripts', 'git-hooks', 'install.sh')], { cwd: main, env: { ...env, THREADBEAR_HOOKS_FROM: path.join(main, 'scripts', 'git-hooks') }, encoding: 'utf8' });
+
 // A bare origin, a main checkout with two files and an uncommitted edit to
 // one of them, and a thread's worktree whose commit changes the other and
 // adds a third. The repo's hooks are installed by its own install.sh.
@@ -63,7 +66,7 @@ function repos() {
   fs.copyFileSync(SYNC, path.join(main, 'scripts', 'sync-main.sh'));
   for (const f of [...fs.readdirSync(HOOKS).map((n) => `git-hooks/${n}`), 'sync-main.sh']) fs.chmodSync(path.join(main, 'scripts', f), 0o755);
   fs.writeFileSync(path.join(main, '.git', 'info', 'exclude'), 'scripts/\n');
-  const installed = spawnSync('bash', [path.join(main, 'scripts', 'git-hooks', 'install.sh')], { cwd: main, env: person, encoding: 'utf8' });
+  const installed = install(main);
   assert.equal(installed.status, 0, installed.stderr);
   // Somebody's uncommitted work in main's checkout, in a file nothing below changes.
   fs.writeFileSync(path.join(main, 'other.txt'), 'as landed\nan edit not committed\n');
@@ -447,18 +450,10 @@ test("scripts/sync-main.sh still brings GitHub's main in from an agent's shell, 
 
 test("each hook is installed by itself: someone else's is left alone and said once, and ours carry their marker", POSIX, () => {
   const { main } = repos();
-  const install = () => spawnSync('bash', [path.join(main, 'scripts', 'git-hooks', 'install.sh')], { cwd: main, env: person, encoding: 'utf8' });
-  assert.equal(install().stdout, '', 'nothing to do, nothing said, the second time');
-  // install.sh puts a hook over another of the same number, so an older
-  // worktree's setup would put back a hook that was changed and not
-  // renumbered, for every worktree (both commits of 10 Dec 2026 said 1).
-  // A changed hook gets the next number on its second line, then its row here.
-  const NUMBERED: Record<string, [number, string]> = { 'pre-push': [2, 'b51b8dcb000d30f0'], 'reference-transaction': [3, '8582e6973782e118'], 'pre-rebase': [2, '4c891e7fd2ca82d9'] };
-  for (const [name, [number, hash]] of Object.entries(NUMBERED)) {
-    const text = fs.readFileSync(path.join(HOOKS, name), 'utf8');
-    assert.equal(text.split('\n')[1], `# threadbear-${name} ${number}`, name);
-    assert.equal(crypto.createHash('sha256').update(text).digest('hex').slice(0, 16), hash, `${name} changed: give its second line the next number, then put that and its new hash here`);
-  }
+  const again = () => install(main);
+  assert.equal(again().stdout, '', 'nothing to do, nothing said, the second time');
+  // A changed hook needs no new number: install.sh compares bytes, and puts
+  // main's copy over any other (pre-push-hook.test.ts).
   for (const name of ['reference-transaction', 'pre-rebase']) {
     const ours = fs.readFileSync(path.join(HOOKS, name), 'utf8');
     assert.match(ours.split('\n')[1]!, new RegExp(`^# threadbear-${name} \\d+$`), `${name}: the marker is its second line`);
@@ -466,23 +461,23 @@ test("each hook is installed by itself: someone else's is left alone and said on
     assert.equal(fs.readFileSync(hook, 'utf8'), ours);
     assert.ok(fs.statSync(hook).mode & 0o100, `${name} can run`);
     fs.writeFileSync(hook, '#!/bin/sh\n# mine\nexit 0\n', { mode: 0o755 });
-    const r = install();
+    const r = again();
     assert.match(r.stdout, new RegExp(`^${name}: not installed \\(.*is someone else's, and was left as it is\\)`, 'm'));
     assert.doesNotMatch(r.stdout, /refused from here on/, 'the other hooks are as they were');
-    assert.equal(install().stdout, '', 'said once');
+    assert.equal(again().stdout, '', 'said once');
     assert.equal(fs.readFileSync(hook, 'utf8'), '#!/bin/sh\n# mine\nexit 0\n');
     fs.rmSync(hook);
-    assert.match(install().stdout, new RegExp(`^${name}: .* is refused from here on`, 'm'));
+    assert.match(again().stdout, new RegExp(`^${name}: .* is refused from here on`, 'm'));
     // Ours with its run bit off is one git skips: setup puts the bit back.
     fs.chmodSync(hook, 0o644);
-    assert.match(install().stdout, new RegExp(`^${name}: .* is refused again \\(its run bit was off\\)$`, 'm'));
+    assert.match(again().stdout, new RegExp(`^${name}: .* is refused again \\(its run bit was off\\)$`, 'm'));
     assert.ok(fs.statSync(hook).mode & 0o100);
   }
   // Run from inside another repo's git hook, it still installs here and not there.
   const { main: elsewhere } = repos();
   for (const name of ['reference-transaction', 'pre-rebase', 'pre-push']) fs.rmSync(path.join(elsewhere, '.git', 'hooks', name));
   fs.rmSync(path.join(main, '.git', 'hooks', 'pre-rebase'));
-  const inHook = spawnSync('bash', [path.join(main, 'scripts', 'git-hooks', 'install.sh')], { cwd: main, env: { ...person, GIT_DIR: path.join(elsewhere, '.git'), GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: path.join(elsewhere, '.git', 'index') }, encoding: 'utf8' });
+  const inHook = install(main, { ...person, GIT_DIR: path.join(elsewhere, '.git'), GIT_WORK_TREE: elsewhere, GIT_INDEX_FILE: path.join(elsewhere, '.git', 'index') });
   assert.match(inHook.stdout, /^pre-rebase: .* is refused from here on/m);
   assert.deepEqual([fs.existsSync(path.join(main, '.git', 'hooks', 'pre-rebase')), fs.existsSync(path.join(elsewhere, '.git', 'hooks', 'pre-rebase'))], [true, false]);
 });

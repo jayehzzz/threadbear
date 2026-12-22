@@ -20,7 +20,7 @@ import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, physica
 import { exposure } from '../../patch-exposure.ts';
 import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply, needsFromText, replyAsks } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
-import { providerInfo, providerName } from '../../providers.ts';
+import { cliName, providerInfo, providerName } from '../../providers.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import type { SlashCommand } from '../../slash-commands.ts';
 import { cliEnv } from '../claude/adapter.ts';
@@ -35,7 +35,7 @@ import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, Questio
 import { MODEL_LIST_REFRESH_MS, SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, isAntigravityCli, newConfigScan, readScannedConfig, type AcpAgent, type ConfigScan } from './agents.ts';
 import { agyPlan, isAgyAuthError } from './agy-usage.ts';
-import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
+import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_TEXT_MAX, harnessLimitBanner, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
 import { AcpNormalizer, absolutePath, canonicalToolName, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpenAcpTool, type OpencodeChildSession } from './normalize.ts';
 import { antigravityMcpCall } from './agy-mcp-call.ts';
@@ -738,6 +738,14 @@ type Turn = {
   hadToolActivity?: boolean;
   assistantText?: string;
   assistantTextOverflow?: boolean;
+  // The reply since the turn's last tool work, for a harness banner that
+  // comes after it (harnessLimitBanner); undefined once past
+  // USAGE_LIMIT_TEXT_MAX.
+  textSinceTool?: string;
+  textSinceToolOverflow?: boolean;
+  // The text item the last delta was in: a new one starts a new line, as
+  // separate messages can come with no newline between them.
+  textItem?: string;
 };
 // A greeting can get a stock offer of help even when asked to answer briefly.
 // Match the whole reply and only on a bare greeting. A real decision still
@@ -746,6 +754,13 @@ const GREETING = /^(?:hi|hey|hello)(?: there)?[.!]*$/i;
 const COURTESY_REPLY = /^(?:(?:hi|hey|hello)(?:[, ]+[\p{L}'’-]+)?[!. ,—–-]+)?(?:how can I (?:help|assist)(?: you)?(?: today)?|what would you like to (?:do|work on)(?: today| next)?|quick question on what you[’']d like to do next)\?$/iu;
 
 const LOCAL_END_TURN = 'After using any tool, or for asks, follow-ups, waits or other cards, call the Threadbear end_turn tool (in Code Mode use execute with await tools.threadbear.end_turn(args)) and follow its result.';
+
+function noteToolWork(turn: Turn): void {
+  turn.hadToolActivity = true;
+  turn.textSinceTool = undefined;
+  turn.textSinceToolOverflow = undefined;
+}
+
 // How long a newly spawned OpenCode sub-agent may be absent from `session_v2`
 // before we assume it never started or was removed (WAL visibility grace).
 const SUBAGENT_MISSING_GRACE_MS = 5_000;
@@ -929,9 +944,7 @@ export class AcpSession implements AgentSession {
           return;
         }
         if (outOfUsage({ message: err.message })) {
-          const name = providerName(this.deps.agent.provider);
-          const msg = `${this.opts.account.id} is out of ${name} usage, so ${name} stopped before doing anything (${err.message.replace(/[.\s]+$/, '')}).`;
-          this.exited(new SessionUsageLimitError(msg, { cause: err }));
+          this.exited(new SessionUsageLimitError(this.limitError(err.message, true), { cause: err }));
           return;
         }
         if (fail && this.watch.state.kind === 'diagnosing') {
@@ -1293,18 +1306,31 @@ export class AcpSession implements AgentSession {
     if (this.turn && !this.turn.unsolicited && this.turn.dispatched) {
       if (updateKind === 'agent_message_chunk' && isPlainObject(update) && isPlainObject(update.content) && update.content.type !== 'text') this.turn.plainTextAllowed = false;
       if (updateKind === 'tool_call' || updateKind === 'tool_call_update' || updateKind === 'plan') {
-        this.turn.hadToolActivity = true;
+        noteToolWork(this.turn);
       }
       for (const o of outputs) {
         if (o.kind === 'event' && (o.event.type === 'tool.call' || o.event.type === 'tool.result' || o.event.type === 'edit.diff' || o.event.type === 'plan.updated')) {
-          this.turn.hadToolActivity = true;
-        } else if (o.kind === 'delta' && o.delta.type === 'assistant.text.delta' && !this.turn.assistantTextOverflow) {
-          const next = (this.turn.assistantText ?? '') + o.delta.text;
-          if (next.length > USAGE_LIMIT_REPLY_MAX) {
-            this.turn.assistantTextOverflow = true;
-            this.turn.assistantText = undefined;
-          } else {
-            this.turn.assistantText = next;
+          noteToolWork(this.turn);
+        } else if (o.kind === 'delta' && o.delta.type === 'assistant.text.delta') {
+          const text = this.turn.textItem !== undefined && this.turn.textItem !== o.delta.itemId ? `\n${o.delta.text}` : o.delta.text;
+          this.turn.textItem = o.delta.itemId;
+          if (!this.turn.assistantTextOverflow) {
+            const next = (this.turn.assistantText ?? '') + text;
+            if (next.length > USAGE_LIMIT_TEXT_MAX) {
+              this.turn.assistantTextOverflow = true;
+              this.turn.assistantText = undefined;
+            } else {
+              this.turn.assistantText = next;
+            }
+          }
+          if (this.turn.hadToolActivity && !this.turn.textSinceToolOverflow) {
+            const tail = (this.turn.textSinceTool ?? '') + text;
+            if (tail.length > USAGE_LIMIT_TEXT_MAX) {
+              this.turn.textSinceToolOverflow = true;
+              this.turn.textSinceTool = undefined;
+            } else {
+              this.turn.textSinceTool = tail;
+            }
           }
         }
       }
@@ -1861,6 +1887,13 @@ export class AcpSession implements AgentSession {
 
   private emit(outs: AcpOutput[]): void {
     for (const o of outs) {
+      // Antigravity's own words that the login ran out, as a message of
+      // their own: never the agent's reply (the turn fails with usageLimit
+      // and the pool's note says it), so they go as a usage.banner.
+      if (o.kind === 'event' && o.event.type === 'assistant.text' && this.isLimitBanner(o.event.text)) {
+        this.sink.output({ kind: 'event', event: { type: 'usage.banner', itemId: o.event.itemId, text: o.event.text } });
+        continue;
+      }
       if (this.mcpOwnsEndTurn && o.kind === 'event') {
         if (o.event.type === 'tool.call' && o.event.name === END_TURN_FULL_NAME) {
           this.suppressedToolIds.add(o.event.itemId);
@@ -1909,7 +1942,7 @@ export class AcpSession implements AgentSession {
     // to the user's pending turn.
     if (!turn.unsolicited && !turn.dispatched) return undefined;
     this.emit(this.normalizer.flush());
-    turn.hadToolActivity = true;
+    noteToolWork(turn);
     const itemId = `mcp-end-turn-${crypto.randomUUID()}`;
     this.openMcpCalls.set(itemId, turn);
     this.watch.send({ kind: 'changed' });
@@ -1960,7 +1993,7 @@ export class AcpSession implements AgentSession {
   // An approval or a form the agent asks for: work in the turn, and after
   // end_turn, work again, though no tool_call frame may have come for it.
   private noteAsked(turn: Turn): void {
-    turn.hadToolActivity = true;
+    noteToolWork(turn);
     if (turn.afterEndTurn) turn.afterEndTurn = 'work';
   }
 
@@ -2787,9 +2820,40 @@ export class AcpSession implements AgentSession {
   // Not in plan mode (the plan is the last text), nor when an unread
   // message is queued as the next prompt, nor
   // while OpenCode background shells or sub-agents are running or waking.
+  // A turn that ended on the agent's own usage-limit words: the whole reply
+  // of a turn with no tool work, or, on Antigravity after tool work, its
+  // warning banner after the last of it (its "⚠ Third-party quota reached.
+  // ... Resets in 77h19m34s." when its Claude and GPT quota ran out).
+  private limitReply(turn: Turn): { text: string; before: boolean } | undefined {
+    const agy = this.deps.agent.provider === 'antigravity';
+    const before = !turn.hadToolActivity && !turn.assistantTextOverflow ? usageLimitReply(turn.assistantText, { thirdParty: agy }) : undefined;
+    if (before) return { text: before, before: true };
+    if (!turn.hadToolActivity || turn.textSinceToolOverflow || !agy) return undefined;
+    const after = harnessLimitBanner(turn.textSinceTool);
+    return after ? { text: after, before: false } : undefined;
+  }
+
+  // A message that is only Antigravity's usage-limit banner, said once or a
+  // few times over, read as limitReply reads the turn's: after tool work only
+  // its "⚠" warning line (harnessLimitBanner), as the model quoting the words
+  // then is its answer.
+  // The turn's text so far (its deltas came first) has to read as the
+  // banner too, as limitReply will read it: a message that only quotes the
+  // banner after words of the agent's own stays the reply (Codex's review).
+  private isLimitBanner(text: string): boolean {
+    if (this.deps.agent.provider !== 'antigravity') return false;
+    const turn = this.turn;
+    if (turn?.hadToolActivity) return !turn.textSinceToolOverflow && harnessLimitBanner(text) !== undefined && harnessLimitBanner(turn.textSinceTool ?? text) !== undefined;
+    if (turn?.assistantTextOverflow) return false;
+    return usageLimitReply(text, { thirdParty: true }) !== undefined && usageLimitReply(turn?.assistantText ?? text, { thirdParty: true }) !== undefined;
+  }
+
   private owesEndTurn(turn: Turn, stop: string | undefined): boolean {
     if (turn.interrupted || turn.endTurnTaken || turn.unreadYield || turn.backgroundWork || this.grokTask) return false;
     if (turn.failure || turn.quota || this.mode === 'plan') return false;
+    // Out of usage: asking again only gets the same refusal, and its words
+    // could hide the first.
+    if (this.limitReply(turn)) return false;
     if (stop !== undefined && stop !== 'end_turn') return false;
     if (this.held.length > 0 || this.backgroundShells.size > 0 || this.backgroundSubagents.size > 0) return false;
     return this.ownTools.has('threadbear__end_turn');
@@ -3372,8 +3436,24 @@ export class AcpSession implements AgentSession {
     // runner waits and carries on, as for Claude and Codex (onNetworkLost).
     if (httpStatus === undefined && ACP_NETWORK_TEXT.test(detail)) return { error: detail, errorKind: 'network' };
     if (!outOfUsage({ message: detail, httpStatus })) return { error: detail };
-    const name = providerName(this.deps.agent.provider);
-    return { error: `${this.opts.account.id} is out of ${name} usage, so ${name} stopped before doing anything (${detail.replace(/[.\s]+$/, '')}).`, errorKind: 'usageLimit' };
+    return { error: this.limitError(detail, true), errorKind: 'usageLimit' };
+  }
+
+  // The error for a turn its login's limit stopped. Antigravity's Claude
+  // and GPT models have a quota of their own, and for that it's in our
+  // words, never Google's banner ("Third-party quota reached..."), which
+  // Mike never sees: the window it names ("5-hour", "weekly") and the
+  // reset, which the pool reads (runner/pools.ts antigravityGroupLimit,
+  // parseResetIn). Any other limit quotes what the agent said.
+  private limitError(said: string, before: boolean): string {
+    const thirdParty = this.deps.agent.provider === 'antigravity' && /third-party/i.test(said);
+    const name = thirdParty ? cliName(this.deps.agent.provider) : providerName(this.deps.agent.provider);
+    const stopped = `so ${name} stopped ${before ? 'before doing anything' : 'partway through'}`;
+    if (!thirdParty) return `${this.opts.account.id} is out of ${name} usage, ${stopped} (${said.replace(/[.\s]+$/, '')}).`;
+    const span = /\b(5-hour|weekly)\s+third-party\b/i.exec(said)?.[1]?.toLowerCase();
+    // Only the duration ("77h19m34s", "2 days, 17 hours"), not what follows it.
+    const resets = /\bresets? in ((?:\d+\s*(?:weeks?|days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|[wdhms](?![a-z]))[\s,]*(?:and\s+)?)+)/i.exec(said)?.[1]?.replace(/[\s,]*(?:and\s*)?$/i, '');
+    return `${this.opts.account.id} is out of its ${span ? `${span} ` : ''}Claude and GPT quota on ${name}, ${stopped}${resets ? ` (it resets in ${resets})` : ''}.`;
   }
 
   // A reading of the login's limits on this thread's own process, for an
@@ -3416,16 +3496,10 @@ export class AcpSession implements AgentSession {
         return { outcome: 'failed', durationMs, ...this.failureFor(turn) };
       default: {
         if (turn.quota && !turn.interrupted) return { outcome: 'failed', durationMs, ...this.failureFor(turn) };
-        if (!turn.interrupted && !turn.hadToolActivity && !turn.assistantTextOverflow) {
-          const limitText = usageLimitReply(turn.assistantText);
+        if (!turn.interrupted) {
+          const { text: limitText, before } = this.limitReply(turn) ?? {};
           if (limitText) {
-            const name = providerName(this.deps.agent.provider);
-            return {
-              outcome: 'failed',
-              durationMs,
-              error: `${this.opts.account.id} is out of ${name} usage, so ${name} stopped before doing anything (${limitText.replace(/[.\s]+$/, '')}).`,
-              errorKind: 'usageLimit',
-            };
+            return { outcome: 'failed', durationMs, error: this.limitError(limitText, Boolean(before)), errorKind: 'usageLimit' };
           }
         }
         return { outcome: turn.interrupted ? 'interrupted' : 'completed', durationMs };

@@ -222,6 +222,23 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   saying "Next is Peter's review of the live site" and three follow-ups
   never answered, and Mike nearly archived it. He didn't want old questions
   carried onto cards by rule, as some no longer apply.
+- **Done with a PR still open.** A Done card (`needs: "nothing"`, or needs
+  left out with no asks) is refused once a turn, with an error result that
+  starts `Not ended: this card says Done, but a pull request this thread
+  opened or pushed to is still open` (`openPrNudge`), while a PR the thread
+  made with `gh pr create` (its Highlights, even once pinned) or one open on
+  a branch it pushed commits to (not main or master) is open or a draft on
+  GitHub (`openPrsOf`, `runner/src/loose-ends.ts`). It names up to three by
+  title and URL, and says to ask the user to approve the merge, merge it,
+  or wait on it (waitForRuns, snooze, schedule_message). A card that
+  archives, snoozes or waits, one with work of its own still running or a
+  check-in booked, and a sub-agent's call are left alone, as for a project
+  still going above. The states come from one fresh `gh api graphql` call
+  (never the 30-second cache, so a PR just merged isn't open), plus one
+  `gh api` pulls lookup per pushed branch, up to three; a failure or no
+  answer in 8 seconds leaves it out. Called again, it's taken as it is.
+  Since 21 Dec 2026: a thread said Done with its draft PR unmerged and the
+  merge still Mike's to approve.
 - **Bullet replies off.** `Settings.bulletReplies: false` (runner.json
   only since 2 Nov; Mike, 30 Oct 2026: he liked the folded working but not always
   the bullets in place of the agent's message). `end_turn`'s description
@@ -430,7 +447,9 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   there lets the model's empty reply end the turn quietly (CLI 2.1.312;
   older CLIs ignore it and nudge as before). A refused `end_turn` is an
   error result, which doesn't count.
-- **Next steps.** With `needs: "nothing"`, `end_turn` takes `next?: string[]` (up to three distinct strings ≤ 120 chars on `turn.completed`, dropped on `needs: "you"`), plus `nextPick?: "any" | "one"` and `nextSuggested?: number` (backend API 103). `nextPick: "one"` is emitted only when `next.length > 1` (absent means multi-pick `"any"`), and `nextSuggested` only with `nextPick: "one"` as a valid index into deduplicated `next`. Absent `nextPick` renders under "Or carry on" with multi-select ticks; `"one"` renders under "Or pick one" with radio circles and a star "Recommended" mark on `nextSuggested`. Clicking selects rather than sending. Pending `next`/`nextPick`/`nextSuggested` persist on `ThreadRecord.needs`: on a non-Mike wake (review, another thread, schedule, restart, waitFor), the runner reminds the agent once per turn and carries them forward if a Done turn omits `next` (`next: [...]` replaces, `next: []` clears, `needs: "you"` drops, and any message from Mike clears). Encourage real follow-ups and next-direction forks without filler (Mike, 30 Oct & 26 Nov 2026).
+- **Next steps.** With `needs: "nothing"`, `end_turn` takes `next?: { text, why }[]` (up to three distinct rows, text ≤ 120 chars on `turn.completed`, dropped on `needs: "you"`), plus `nextPick?: "any" | "one"` and `nextSuggested?: number` (backend API 103). `nextPick: "one"` is emitted only when `next.length > 1` (absent means multi-pick `"any"`), and `nextSuggested` only with `nextPick: "one"` as a valid index into deduplicated `next`. Absent `nextPick` renders under "Or carry on" with multi-select ticks; `"one"` renders under "Or pick one" with radio circles and a star "Recommended" mark on `nextSuggested`. Clicking selects rather than sending. Pending `next`/`nextPick`/`nextSuggested` persist on `ThreadRecord.needs`: on a non-Mike wake (review, another thread, schedule, restart, waitFor), the runner reminds the agent once per turn and carries them forward if a Done turn omits `next` (`next: [...]` replaces, `next: []` clears, `needs: "you"` drops, and any message from Mike clears). Encourage real follow-ups and next-direction forks without filler (Mike, 30 Oct & 26 Nov 2026).
+  - **Why each row.** A row's `why` (about 90 characters asked, clipped at 200) says what the row doesn't: what's unverified, still broken or now unblocked, or the evidence, never the row reworded. Every client draws it as a muted second line under the row, styled like an answer's `does` (weekly step back 9c3f2cf1, 21 Dec 2026: 12 Explain presses on rows in a week). An object row with a blank or missing `why` is refused with `NEXT_WHY_REQUIRED`, as an answer with no `does` is; a bare string row is still taken, as a resumed session keeps the schema it loaded first, and has no why. On the wire `next` stays `string[]`, with a parallel `nextNotes?: string[]` (`""` for a row without one, present only when some row has one) on `turn.completed`, `ThreadRecord.needs` (carried forward with `next`, cleared with it), the carry-on reminder, the Convex thread row (backend API 163; dropped before `next` when the row is too big) and relay rows. Old runners send none and old apps ignore it. Ticking a row still sends only its text; Save as task puts the why in the task's details (on the Mac passed as details, not into the capture box, which would rewrite it into a title).
+  - **A row's menu.** Each row has one quiet ⋯ button (tooltip "More for this follow-up"; always shown on touch screens) in place of the separate Save as task and Explain icons, and clicking it doesn't tick the row. Its menu, in order: "Add to my next message" (checked when ticked; toggles the tick, as clicking the row does), "Start it in a new thread", "Save as a task" (where the app has it), a separator, then "Ask what this means" (the Explain toggle, checked when open). "Start it in a new thread" is `threads.carryOn { threadId, index, text }` on the Mac (connection.md), and from the phone and the website `phone:carryOn { token, threadId, index, text }` (backend API 166, `CARRY_ON_API_VERSION`; shown only from 166), which queues a `create` naming the thread, with `text: ""` and `carryOn: { threadId, index, text }`, on the thread's runner (runners.md); the backend refuses one for a thread whose row has no follow-ups or that's on a box. The runner does the rest, so every app gets the same thread: the row's text plus a line pointing back at this one, in this thread's folder (its main checkout if it has a worktree), on its login or pool, model, effort, mode (the held mode while outside content holds it back) and projects, as Mike's own, once per row (a repeat gives back the thread already made). This thread gets a note saying so, whose pill on the Mac whose runner made the thread opens the new thread (`startedThreadId`; on the phone, the website and another Mac it's words only), and keeps its card; the app stays on this thread and says "Started a new thread" with a way to open it, as Mike may start two or three.
 - **Archiving itself.** `end_turn` also takes `archive?: true`. With
   `needs: "nothing"`, a turn that completes archives its own thread once
   it's over, with a `system.note` saying why; the thread can't archive
@@ -916,12 +935,12 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   keeps `answers` on the `user.message` and otherwise treats it as a
   normal `threads.send` (but for Rule asks, below); the next turn closes the card as usual.
   Only Mike's apps send `answers`: the gate drops them from a thread's key.
-- **Rule asks.** With the memoryVault experiment on, each rule the agent proposed with `propose_rule`
+- **Rule asks.** Each rule the agent proposed with `propose_rule`
   that turn gets an ask the runner adds after all the agent's own, in the room left (at most three; none for a tainted thread),
   worded from the signed proposal (`Add this rule to <where>: "<line>"`, `Replace this rule in <where>: "<old>" with: "<line>"` or `Remove this rule from <where>: "<old>"` (`these rules`, each quoted, for several old lines), each line Markdown-escaped and whole, up to 1,500 characters; options `Add`, `Replace` or `Remove`, and `Skip`),
   so the card needs Mike. The ask's `rule` (`AskRule`, backend API 150) says the same in parts, for an app that draws the change in a block of its own in place of the words: `title` (the question), `remove` (the lines taken out) and `add` (the lines put in), each drawn as plain text, never Markdown. An app that draws the parts draws nothing else of the ask but its buttons (no `why`, `where`, links or option notes: a rule ask has none), and sends the parts it drew back with its answer (`answers[].rule`), since they aren't in the words an answer names its ask by, with the buttons it drew (`answers[].options`, for any ask) and `answers[].extras: true` when it drew anything else of an ask (a reason, a note under a button, a link), which stops a rule ask's answer doing anything.
   Its button or Skip in `answers` approves or dismisses it once the ask's signed binding holds and the proposal is what its words and its `rule` showed, on the card's record and in the answer's `rule` when it has one (nothing approved from a phone view the scrubbing changed);
-  settled in Librarian, already in the rules, or no longer possible (a line it replaces changed, went or doubled, when the proposal is dismissed), the ask is `resolved`. More in runner/src/experiments/memoryVault.md.
+  settled in Librarian, already in the rules, or no longer possible (a line it replaces changed, went or doubled, when the proposal is dismissed), the ask is `resolved`. More in settings.md, "Memory vault".
 - **Asks settled elsewhere.** An ask on an idle inbox thread's open card
   that Mike has already settled by what he said in another thread (he made that decision there, or started or turned
   down the job it offers) is `resolved` by the runner (`settleAsksElsewhere`), once the librarian's small model has
@@ -1048,10 +1067,15 @@ top-level messages by that member in that DM, including a message to oneself. DM
 carry `directMessage: true` on the source in the summary. Missing means the usual
 threaded reply. The reader returns metadata only, never message text.
 
+A chat source takes `label` (the app, like Messenger) and `chatId`, the `threadId`
+the email watcher's command gives that chat's messages. It matches the first item
+with that `threadId` and a `source` (an email never does), so it needs the email
+watcher running. It always carries `directMessage: true` in the summary.
+
 ThreadSummary.eventWatch is optional. It has id (revision string), title, since and until (ISO), sources
 and optional person (display name), photo (local thumbnail path), undo (true when undo is
 available) and stopped (true for a cancelled watch that can be restored). Each source has
-kind (slack, email, github or thread), label (target name), optional url, threadId, condition, status and
+kind (slack, email, chat, github or thread), label (target name), optional url, threadId, condition, status and
 checkedAt (ISO). The local desktop sends threads.editWatch with threadId, id, action
 (only, remove, stop or undo) and indices (zero-based source positions for only/remove).
 The runner refuses stale revisions. Removing the last source stops the watch. It returns

@@ -1264,7 +1264,7 @@ const storedTaskBytes = (s: S, runnerId = MINI) =>
   s
     .rows('projectTasks')
     .filter((t) => t.runnerId === runnerId)
-    .reduce((n, { _id, _creationTime, runnerId: _r, ...t }) => n + Buffer.byteLength(JSON.stringify(t)), 0);
+    .reduce((n, { _id, _creationTime, runnerId: _r, changedMs: _c, ...t }) => n + Buffer.byteLength(JSON.stringify(t)), 0);
 
 test('Daybreak 231: a runner key can keep only so many project tasks, in rows and bytes, refused per task', async () => {
   const s = await setup();

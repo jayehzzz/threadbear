@@ -500,6 +500,11 @@ let lastMove;
 let lastSendSpeed = {};
 // The last archive's thread and verdict, for the specs (mock.lastArchive).
 let lastArchive;
+// The last follow-up started in a new thread, for the specs (mock.lastCarryOn).
+let lastCarryOn;
+let refuseCarryOn;
+// While set, threads.carryOn waits for mock.releaseCarryOn.
+let carryOnHold;
 // The quiet inbox's "Should have shown me" (docs/protocol/threads.md, "Inbox
 // guess"): the last one asked for, and whether the next is refused.
 let lastWrongHide;
@@ -1037,6 +1042,29 @@ function addLivePageDemo(page) {
 // GitHub for the PR tab, made up: one open PR whose checks
 // have a failure, which Close turns closed a moment later, as gh would.
 const MOCK_PR_URL = 'https://github.com/acme/app/pull/72';
+// TB_MOCK_PR_AVATARS: GitHub's own pictures for them (fetched from GitHub),
+// for a screenshot; without it every one shows its letter, and no spec
+// reaches out to GitHub.
+function mockPrActivity() {
+  const at = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const avatar = (path) => (process.env.TB_MOCK_PR_AVATARS ? { avatar: `https://avatars.githubusercontent.com/${path}?s=64&v=4` } : {});
+  const bot = (author, path) => ({ author, bot: true, ...avatar(path) });
+  const review = (minutes, files) => ({
+    kind: 'review', review: 'commented', ...bot('review-bot', 'in/15368'), at: at(minutes),
+    body: `**No issues found** across ${files} file${files === 1 ? '' : 's'}.\n\n<details>\n<summary>Prompt for agents</summary>\n\n\`\`\`\nCheck each finding is real before you fix it.\n\`\`\`\n\n</details>\n\n<sub>Reply to ask review-bot about it.</sub>`,
+  });
+  return [
+    { kind: 'comment', ...bot('deploy-bot', 'u/9919'), at: at(300), body: '<!-- deploy-bot -->\n### Preview is ready\n\n| Project | Status | Preview |\n|---|---|---|\n| app | Ready | [Open it](https://example.com/preview) |\n\n<sub>Updated for the latest commit.</sub>' },
+    review(280, 2),
+    review(260, 3),
+    review(240, 1),
+    review(220, 2),
+    { kind: 'comment', ...bot('ci-bot', 'in/15368'), at: at(200), body: '> [!IMPORTANT]\n> This PR changes a file other teams use, so one of them should look at it too.[^1]\n\n[^1]: The shared files are listed in `CODEOWNERS`.' },
+    { kind: 'review', review: 'commented', ...bot('review-bot', 'in/15368'), at: at(150), body: '**1 issue found** in `runner/src/swift-changes.ts`: a commit touching only `desktop/` now returns `ported` before it checks for Swift files. A very long line so the row has to cut it short with an ellipsis at its end.' },
+    { kind: 'comment', author: 'ianmacartney', bot: false, ...(process.env.TB_MOCK_PR_AVATARS ? { avatar: 'https://avatars.githubusercontent.com/u/583231?s=64&v=4' } : {}), at: at(60), body: 'Good catch from the bot:\n\n> a commit touching only `desktop/` now returns `ported`\n\nFixed in the last push.' },
+    { kind: 'comment', author: 'mikecann', at: at(30), body: 'Thanks, looking now.' },
+  ];
+}
 // Set once a TB_MOCK_PR_DRAFT draft is marked ready, so it stays open.
 let mockPrReadied = false;
 // The PRs whose auto-fix wand is on (`prWatch.set`).
@@ -1044,13 +1072,16 @@ const mockPrWatched = new Set();
 const mockPr = {
   url: MOCK_PR_URL, owner: 'acme', repo: 'app', number: 72, title: 'Fewer approvals when a fork brings in a release', author: 'ianmacartney',
   state: 'open', head: 'approvals-fixes', base: 'main', additions: 33, deletions: 11, changedFiles: 2,
-  body: 'Changes from a fork bringing in a release while switching to the new app.\n\n- A Swift commit that also changed `desktop/` now counts as ported.',
+  body: 'Changes from a fork bringing in a release while switching to the new app.\n\n- A Swift commit that also changed `desktop/` now counts as ported.\n\n<details>\n<summary>How I tested it</summary>\n\nBrought a release into a fork with two Swift commits waiting, and checked each was marked ported.\n\n</details>',
   createdAt: new Date(Date.now() - 3600_000).toISOString(), review: '', mergeable: 'yes', canMerge: true, mergeMethods: ['rebase', 'squash'],
   checks: [
     { name: 'Windows', state: 'failed', url: 'https://github.com/acme/app/actions/runs/1', seconds: 451 },
     { name: 'Quick check', state: 'passed', url: 'https://github.com/acme/app/actions/runs/2', seconds: 64 },
   ],
-  activity: [{ kind: 'comment', author: 'mikecann', body: 'Thanks, looking now.', at: new Date(Date.now() - 1800_000).toISOString() }],
+  // Made-up bots and people (the PR panel's Activity, pr_activity.rs): a
+  // deploy bot, a reviewer bot's run of four, a CI bot's alert, the
+  // reviewer again, then people.
+  activity: mockPrActivity(),
   files: [{ path: 'runner/src/swift-changes.ts', additions: 3, deletions: 1, hunks: [{ oldStart: 41, oldLines: 3, newStart: 41, newLines: 5, lines: ['   const touched = files.filter(isSwift)', "-  if (touched.length) return 'port'", "+  if (!touched.length) return 'none'", "+  if (files.some((f) => f.startsWith('desktop/'))) return 'ported'", "+  return 'port'"] }] }],
 };
 
@@ -1599,6 +1630,53 @@ async function dispatch(client, method, p) {
       setTimeout(() => fakeTurn(threadId, p.text, p.images ?? []), 10);
       return { thread: summary };
     }
+    // The done card's Start it in a new thread (protocol `threads.carryOn`):
+    // a thread of Mike's from one of the open card's follow-ups, in the
+    // source's folder and login, with a line pointing back; the source gets
+    // a note naming it. A moment's wait, so the row's spinner shows.
+    case 'threads.carryOn': {
+      const src = need(p.threadId);
+      const done = [...src.events].reverse().find((e) => e.type === 'turn.completed' || e.type === 'turn.started' || e.type === 'user.message');
+      const next = done?.type === 'turn.completed' && done.needs === 'nothing' ? done.next ?? [] : [];
+      if (!Number.isInteger(p.index) || p.index < 0 || next[p.index] !== p.text) throw rpcError(-32602, "That follow-up isn't on the card any more.");
+      await sleep(300);
+      await carryOnHold?.promise;
+      if (refuseCarryOn) {
+        const message = refuseCarryOn;
+        refuseCarryOn = undefined;
+        throw rpcError(-32602, message);
+      }
+      const s = src.summary;
+      const why = done.nextNotes?.[p.index];
+      const text = `${p.text}\n\n(Carried on from "${s.title}", thread ${s.id.slice(0, 8)}.${why ? ` Why: ${why}` : ''} Use read_thread on it for the context.)`;
+      const { thread } = await dispatch(client, 'threads.create', {
+        text, title: safeSlice(p.text, 0, 60), cwd: s.cwd,
+        ...(s.poolId ? { poolId: s.poolId, provider: s.provider } : { accountId: s.accountId }),
+        model: s.model, effort: s.effort, permissionMode: s.permissionMode,
+      });
+      // Cut as the runner's cutSafely(text, 120, '...') does.
+      const said = p.text.length <= 120 ? p.text : `${safeSlice(p.text, 0, 117).trimEnd()}...`;
+      persist(s.id, { type: 'system.note', text: `Started a new thread from a follow-up: "${said}".`, startedThreadId: thread.id });
+      lastCarryOn = { threadId: p.threadId, index: p.index, text: p.text, startedThreadId: thread.id };
+      return { thread };
+    }
+    case 'mock.lastCarryOn':
+      return { params: lastCarryOn ?? null };
+    // The next threads.carryOn is refused with these words.
+    case 'mock.refuseCarryOn':
+      refuseCarryOn = p.message;
+      return {};
+    // The next threads.carryOn waits until mock.releaseCarryOn.
+    case 'mock.holdCarryOn': {
+      let release;
+      const promise = new Promise((done) => (release = done));
+      carryOnHold = { promise, release };
+      return {};
+    }
+    case 'mock.releaseCarryOn':
+      carryOnHold?.release();
+      carryOnHold = undefined;
+      return {};
     // The Usage panel's Find work for it (protocol `accounts.findWork`): a
     // thread pinned to that login, or the one already open for it. A moment's
     // wait, so the button's spinner shows.
@@ -2124,6 +2202,9 @@ async function dispatch(client, method, p) {
     }
     case 'mock.taskByTitle':
       return { task: tasksOf().find((task) => task.title === p.title) };
+    // What the app last sent tasks.parseView: its sentence and `current`.
+    case 'mock.lastParseView':
+      return { request: lastParseView };
     case 'mock.taskTouched': {
       // Nobody has changed this task for `daysAgo` days.
       const task = tasksOf().find((x) => x.title === p.title);
@@ -3196,7 +3277,7 @@ async function dispatch(client, method, p) {
     }
     case 'mock.updates': {
       // The runner's own update, as hello and runner.updates carry it:
-      // { state, commit?, subject?, reason?, oldRunners?, launcherChanged?, launcherReason?, upstream? }.
+      // { state, commit?, subject?, reason?, hostWait?, oldRunners?, launcherChanged?, launcherReason?, upstream? }.
       // Threads named in oldRunners get onOldRunner in their summaries, as
       // the real primary marks a draining runner's threads.
       updates = { state: p.state ?? 'idle', oldRunners: Array.isArray(p.oldRunners) ? p.oldRunners : [] };
@@ -3205,6 +3286,8 @@ async function dispatch(client, method, p) {
       // Like the real runner since 15 Nov: its update of the launcher stages.
       if (p.launcherChanged && p.launcherStages !== false) updates.launcherStages = true;
       if (p.reinstall && typeof p.reinstall === 'object') updates.reinstall = p.reinstall;
+      // Main's build waiting for a check host (protocol hostWait), as given.
+      if (p.hostWait && typeof p.hostWait === 'object') updates.hostWait = p.hostWait;
       // Mike's releases (protocol "Mike's releases"), as given.
       if (p.tour && typeof p.tour === 'object') updates.tour = p.tour;
       if (p.upstream && typeof p.upstream === 'object') updates.upstream = p.upstream;
@@ -3372,6 +3455,37 @@ async function dispatch(client, method, p) {
         needsYou: false, createdAt: now, updatedAt: now, lastActivityAt: now, preview: '', lastSeq: 0, lastSeenSeq: 0,
       };
       threads.set(threadId, { summary, events: [], inProgress: new Map(), timers: [] });
+      if (p.loginChange) {
+        persist(threadId, { type: 'user.message', text: 'Why did my meeting appear twice?', images: [] });
+        persist(threadId, { type: 'system.note', text: 'Login changed by an agent in thread 8a30a7b3 on Mon 21 Dec, 8:15 am: Claude 1 → Claude 2.', login: true });
+      }
+      // A usage limit's switch (runner/pools.ts moveLogin with what ran out):
+      // the provider's banner, taken back as a usage.banner, then the pool's
+      // one amber Out-of note.
+      if (p.ranOut) {
+        persist(threadId, { type: 'user.message', text: 'Write the intro', images: [] });
+        persist(threadId, { type: 'usage.banner', itemId: 'banner-1', text: '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 77h19m34s.' });
+        persist(threadId, {
+          type: 'system.note',
+          text: "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm.",
+          login: true,
+        });
+      }
+      // A pinned thread with Carry on by itself off, stopped at the quota:
+      // the failed turn (its error in the adapter's own words), then the
+      // amber note saying when it's back.
+      if (p.ranOutStopped) {
+        persist(threadId, { type: 'user.message', text: 'Write the intro', images: [] }, 'turn_stopped');
+        persist(threadId, { type: 'usage.banner', itemId: 'banner-2', text: '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 77h19m34s.' }, 'turn_stopped');
+        const stoppedWhy = 'antigravity-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped partway through (it resets in 77h19m34s).';
+        persist(threadId, { type: 'error', message: stoppedWhy }, 'turn_stopped');
+        persist(threadId, { type: 'turn.completed', turnId: 'turn_stopped', outcome: 'failed', durationMs: 900, error: stoppedWhy, errorKind: 'usageLimit' }, 'turn_stopped');
+        persist(threadId, {
+          type: 'system.note',
+          text: "Out of Claude: back Thu 2:36 pm.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). It won't carry on by itself: send a message once it's back, or move it.\nModel: Claude Opus 5.5.\nClaude back: Thu 24 Dec, 2:36 pm.",
+          login: true,
+        });
+      }
       broadcastSummary(threadId);
       return { thread: summary };
     }
@@ -4776,10 +4890,45 @@ function parseOrView(said) {
   const filter = { all: clauses.length > 1 ? [{ any: clauses }] : clauses };
   return { view: { name: said.charAt(0).toUpperCase() + said.slice(1), filter }, unused: [] };
 }
-function parseView(text) {
+// With `current`, a change to that view: a few fixed sentences, each
+// answered with the whole view after it and `changed: true`, read or not.
+// "old runner" answers as a runner from before changes did, with no
+// `changed`, so a spec can see the app refuse it.
+const VIEW_CHANGES = {
+  // "also X": another choice beside the first condition.
+  'also anything urgent': (filter) => addChoice(filter, { field: 'priority', op: 'is', values: ['urgent'] }),
+  'not in the backlog': (filter) => filter.all.push({ field: 'list', op: 'isNot', values: ['Backlog'] }),
+  'only ones with no due date': (filter) => filter.all.push({ field: 'due', op: 'is', values: ['none'] }),
+};
+function addChoice(filter, clause) {
+  const first = filter.all[0];
+  if (!first) filter.all.push(clause);
+  else if (first.any) first.any.push(clause);
+  else filter.all[0] = { any: [first, clause] };
+}
+function changeView(said, current) {
+  const f = current && typeof current === 'object' ? current.filter : undefined;
+  if (!f || typeof f !== 'object' || !(Array.isArray(f.all) || Array.isArray(f.any))) {
+    throw rpcError(-32602, 'current must be a view: { name, filter: { all: [...] } or { any: [...] } }.');
+  }
+  const [key, unused] = said.endsWith(' by friday') ? [said.slice(0, -' by friday'.length), ['by friday']] : [said, []];
+  if (key === 'old runner') return PARSED_VIEWS['high priority with no due date'];
+  const change = VIEW_CHANGES[key];
+  if (!change) return { unused: [], reason: 'Nothing in that could be read as a change.', changed: true };
+  const view = structuredClone({ name: current.name, filter: current.filter, sort: current.sort, group: current.group });
+  // An "or" view: the change applies to the whole of it, as one group beside the new condition.
+  if (Array.isArray(view.filter.any) && view.filter.any.length) view.filter = { all: [{ any: view.filter.any }] };
+  if (!Array.isArray(view.filter.all)) view.filter.all = [];
+  change(view.filter);
+  return { view, unused, changed: true };
+}
+let lastParseView = null;
+function parseView(text, current) {
   const said = typeof text === 'string' ? text.trim() : '';
   if (!said || said.length > 500) throw rpcError(-32602, 'Say what the view shows, in 1 to 500 characters.');
   const key = said.toLowerCase().replace(/[.!?]+$/, '');
+  lastParseView = { text: said, current: current ?? null };
+  if (current !== undefined) return structuredClone(changeView(key, current));
   const known = PARSED_VIEWS[key] ?? parseOrView(key);
   return known ? structuredClone(known) : { unused: [], reason: 'Nothing in that could be read as a filter.' };
 }
@@ -4844,7 +4993,7 @@ function taskRequest(method, p) {
   if (method === 'tasks.list') return { on: true, workspace, tasks: tasksOf(p.projectId) };
   if (method === 'tasks.parseView') {
     if (!workspace) throw rpcError(-32601, 'Unknown method tasks.parseView');
-    return parseView(p.text);
+    return parseView(p.text, p.current);
   }
   // Gone for good, with everything under it (project-tasks-store.ts remove).
   if (method === 'tasks.delete') {

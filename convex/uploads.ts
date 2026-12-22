@@ -15,8 +15,12 @@
 // Convex's own and a test can play a route with the in-memory backend.
 import { hasImageSignature, imageBudget } from '../runner/src/image-budget.ts';
 
-/** What a claim mutation answers: the claim to finish with, or why not. */
-export type Claimed = { claim: string } | false | 'later';
+/**
+ * What a claim mutation answers: the claim to finish with, or why not.
+ * `raw`: bytes that are never a picture and never served by URL (an index
+ * segment's part, cut anywhere in it), so not looked at as one.
+ */
+export type Claimed = { claim: string; raw?: true } | false | 'later';
 /** What a finish mutation answers: kept, refused, or over an allowance for now. */
 export type Finished = boolean | 'later';
 
@@ -58,7 +62,8 @@ export async function takeUpload(ctx: UploadCtx, request: Request, route: Upload
     return body === 'tooBig' ? refuse(413, 'too big') : refuse(400, 'the upload broke off');
   }
   const bytes = new Uint8Array(await body.arrayBuffer());
-  if (body.type.startsWith('image/') || hasImageSignature(bytes)) {
+  if (claimed.raw) body = new Blob([bytes], { type: 'application/octet-stream' });
+  else if (body.type.startsWith('image/') || hasImageSignature(bytes)) {
     const image = imageBudget(bytes);
     if (!image) {
       await ctx.runMutation(route.finish, { ticket, claim, bytes: body.size });

@@ -1,7 +1,7 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import type { Dump } from '../support/driver.ts';
+import { okValue, type Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 // What the composer's dump says about the open card and its picks.
@@ -29,8 +29,22 @@ Then('the card offers the follow-up {string}', async function (this: ThreadbearW
   await this.until(`the card offering "${followUp}"`, (d) => cardLines(d).some((l) => l.includes(followUp)));
 });
 
+// The muted line under a follow-up: its reason (end_turn's nextNotes), as
+// the dump gives it on the line after the row's.
+Then('the follow-up {string} says why {string}', async function (this: ThreadbearWorld, followUp: string, why: string) {
+  await this.until(`"${followUp}" saying why`, (d) => {
+    const lines = cardLines(d);
+    const at = lines.findIndex((l) => /^\[[ x]\] /.test(l) && l.includes(followUp));
+    return at >= 0 && lines[at + 1] === `    why: ${why}`;
+  });
+});
+
 Then('the follow-up {string} is ticked', async function (this: ThreadbearWorld, followUp: string) {
   await this.until(`"${followUp}" ticked`, (d) => cardLines(d).some((l) => l.startsWith('[x] ') && l.includes(followUp)));
+});
+
+Then("the follow-up {string} isn't ticked", async function (this: ThreadbearWorld, followUp: string) {
+  await this.until(`"${followUp}" not ticked`, (d) => cardLines(d).some((l) => l.startsWith('[ ] ') && l.includes(followUp)));
 });
 
 When('I pick answer {int} of ask {int} on the card', async function (this: ThreadbearWorld, choice: number, ask: number) {
@@ -359,6 +373,128 @@ Then('the done card shows {string} still open', async function (this: Threadbear
 // Through the window's hit testing, as a real click goes, by the chip's words.
 When('I click the chip {string} on the done card', async function (this: ThreadbearWorld, label: string) {
   await this.app.do({ cmd: 'click', title: label });
+});
+
+// A follow-up's ⋯ (A of Mike's mockups, 21 Dec 2026), clicked where it's
+// drawn, through the window's hit testing, so the row under it has its say.
+When('I open the menu of follow-up {int} on the card', async function (this: ThreadbearWorld, number: number) {
+  let point = '';
+  await this.until(`follow-up ${number}'s ⋯ on screen`, async () => {
+    try {
+      point = await this.app.do({ cmd: 'decide', morePoint: number });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const [x, y] = okValue(point).split(/\s+/).map(Number);
+  assert.ok(Number.isFinite(x) && Number.isFinite(y), point);
+  await this.app.do({ cmd: 'click-at', x, y });
+});
+
+// A note's pill, clicked where it's drawn: the runner's note that a
+// follow-up started a thread opens that thread (rows/note.rs).
+When('I click the pill of the note starting {string}', async function (this: ThreadbearWorld, start: string) {
+  const row = await this.until(`the note "${start}"`, (d) => d.transcript.rows.find((r) => r.kind === 'note' && !r.inGroup && r.text.startsWith(start)));
+  let point = '';
+  await this.until(`the pill of the note "${start}" on screen`, async () => {
+    try {
+      point = await this.app.do({ cmd: 'decide', notePoint: row.id });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  const [x, y] = okValue(point).split(/\s+/).map(Number);
+  assert.ok(Number.isFinite(x) && Number.isFinite(y), point);
+  await this.app.do({ cmd: 'click-at', x, y });
+});
+
+// The menu's items, in order, as drawn (a separator has no title).
+Then("the follow-up's menu offers {string}", async function (this: ThreadbearWorld, list: string) {
+  const wanted = list.split(' | ');
+  let menus: string[][] = [];
+  await this.until(`a menu offering ${wanted.join(', ')}`, async () => {
+    menus = JSON.parse(okValue(await this.app.do({ cmd: 'context-menus' }))) as string[][];
+    return menus.some((items) => JSON.stringify(items) === JSON.stringify(wanted));
+  });
+});
+
+When("I choose {string} in the follow-up's menu", async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" in the open menu`, async () => {
+    const menus = JSON.parse(okValue(await this.app.do({ cmd: 'context-menus' }))) as string[][];
+    return menus.some((items) => items.includes(title));
+  });
+  await this.app.do({ cmd: 'click', title });
+});
+
+// Ask what this means is on for the row: the dump marks it " (?)".
+const followUpLine = (d: Dump, followUp: string) => cardLines(d).find((l) => /^\[[ x]\] /.test(l) && l.includes(followUp));
+
+Then('the follow-up {string} asks what it means', async function (this: ThreadbearWorld, followUp: string) {
+  await this.until(`"${followUp}" asking what it means`, (d) => followUpLine(d, followUp)?.includes(' (?)') ?? false);
+});
+
+Then("the follow-up {string} doesn't ask what it means", async function (this: ThreadbearWorld, followUp: string) {
+  await this.until(`"${followUp}" not asking what it means`, (d) => followUpLine(d, followUp)?.includes(' (?)') === false);
+});
+
+type CarryOn = { threadId?: string; index?: number; text?: string; startedThreadId?: string };
+
+async function lastCarryOn(world: ThreadbearWorld): Promise<CarryOn | null> {
+  const out = await world.app.do({ cmd: 'mock', method: 'lastCarryOn', params: {} });
+  return (JSON.parse(okValue(out)) as { params?: CarryOn | null }).params ?? null;
+}
+
+Then('the runner was asked to start follow-up {int} {string} of {string} in a new thread', async function (this: ThreadbearWorld, number: number, text: string, title: string) {
+  let last: CarryOn | null = null;
+  await this.until('the runner asked to carry a follow-up on', async () => Boolean((last = await lastCarryOn(this))));
+  const d = await this.app.dump();
+  assert.deepEqual(
+    { threadId: last!.threadId, index: last!.index, text: last!.text },
+    { threadId: this.thread(d, title)?.id, index: number - 1, text },
+  );
+});
+
+// The row's own line once the runner's made the thread ("new thread: <id>"
+// in the dump, under its why).
+Then('the follow-up {string} links to the thread it started', async function (this: ThreadbearWorld, followUp: string) {
+  let started: string | undefined;
+  await this.until('the runner to start a thread', async () => Boolean((started = (await lastCarryOn(this))?.startedThreadId)));
+  await this.until(`"${followUp}" linking to its new thread`, (d) => {
+    const lines = cardLines(d);
+    const at = lines.findIndex((l) => /^\[[ x]\] /.test(l) && l.includes(followUp));
+    return at >= 0 && lines.slice(at + 1, at + 3).includes(`    new thread: ${started}`);
+  });
+});
+
+Then('the follow-up {string} links to no new thread', async function (this: ThreadbearWorld, followUp: string) {
+  await this.until(`"${followUp}" with no new thread`, (d) => {
+    const lines = cardLines(d);
+    const at = lines.findIndex((l) => /^\[[ x]\] /.test(l) && l.includes(followUp));
+    return at >= 0 && !lines.slice(at + 1, at + 3).some((l) => l.startsWith('    new thread:'));
+  });
+});
+
+Given('the runner refuses the next follow-up started in a new thread with {string}', async function (this: ThreadbearWorld, message: string) {
+  await this.app.do({ cmd: 'mock', method: 'refuseCarryOn', params: { message } });
+});
+
+Given('the runner holds the next follow-up started in a new thread', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'holdCarryOn', params: {} });
+});
+
+When('the runner lets the follow-up start', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'releaseCarryOn', params: {} });
+});
+
+// While the runner's still making the thread ("new thread: starting").
+Then('the follow-up {string} is starting in a new thread', async function (this: ThreadbearWorld, followUp: string) {
+  await this.until(`"${followUp}" starting in a new thread`, (d) => {
+    const lines = cardLines(d);
+    const at = lines.findIndex((l) => /^\[[ x]\] /.test(l) && l.includes(followUp));
+    return at >= 0 && lines.slice(at + 1, at + 3).includes('    new thread: starting');
+  });
 });
 
 Then('no follow-up on the card is ticked', async function (this: ThreadbearWorld) {

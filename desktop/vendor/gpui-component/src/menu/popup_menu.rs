@@ -66,6 +66,9 @@ pub enum PopupMenuItem {
         detail: Option<SharedString>,
         // Threadbear: tint the icon and the label on the right together.
         accent: Option<gpui::Hsla>,
+        // Threadbear: the icon's own colour (a Tasks badge's dot), not the
+        // label's.
+        icon_color: Option<gpui::Hsla>,
     },
     /// A menu item with custom element render.
     ElementItem {
@@ -82,6 +85,8 @@ pub enum PopupMenuItem {
         label: SharedString,
         disabled: bool,
         menu: Entity<PopupMenu>,
+        // Threadbear: as an item's.
+        icon_color: Option<gpui::Hsla>,
     },
 }
 
@@ -102,6 +107,7 @@ impl PopupMenuItem {
             shortcut: None,
             detail: None,
             accent: None,
+            icon_color: None,
         }
     }
 
@@ -109,6 +115,18 @@ impl PopupMenuItem {
     pub fn detail_color(mut self, color: gpui::Hsla) -> Self {
         if let PopupMenuItem::Item { accent, .. } = &mut self {
             *accent = Some(color);
+        }
+        self
+    }
+
+    /// Threadbear: the icon in a colour of its own, which the highlight
+    /// keeps. For an item or a submenu.
+    pub fn icon_color(mut self, color: gpui::Hsla) -> Self {
+        match &mut self {
+            PopupMenuItem::Item { icon_color, .. } | PopupMenuItem::Submenu { icon_color, .. } => {
+                *icon_color = Some(color);
+            }
+            _ => {}
         }
         self
     }
@@ -167,6 +185,7 @@ impl PopupMenuItem {
             label: label.into(),
             disabled: false,
             menu,
+            icon_color: None,
         }
     }
 
@@ -288,6 +307,7 @@ impl PopupMenuItem {
             shortcut: None,
             detail: None,
             accent: None,
+            icon_color: None,
         }
     }
 
@@ -853,6 +873,16 @@ impl PopupMenu {
         self
     }
 
+    /// Threadbear: the last line's icon in a colour of its own
+    /// (`PopupMenuItem::icon_color`), for a submenu added with
+    /// `submenu_with_icon`.
+    pub fn last_icon_color(mut self, color: gpui::Hsla) -> Self {
+        if let Some(last) = self.menu_items.pop() {
+            self.menu_items.push(last.icon_color(color));
+        }
+        self
+    }
+
     /// Add menu item.
     pub fn item(mut self, item: impl Into<PopupMenuItem>) -> Self {
         let item: PopupMenuItem = item.into();
@@ -1377,6 +1407,10 @@ impl PopupMenu {
             PopupMenuItem::Item { disabled: false, accent, .. } => *accent,
             _ => None,
         };
+        let icon_color = match item {
+            PopupMenuItem::Item { icon_color, .. } | PopupMenuItem::Submenu { icon_color, .. } => *icon_color,
+            _ => None,
+        };
         // A key is grey, and white on the highlight with the title.
         let secondary = if selected { look.highlight_label } else { look.secondary };
 
@@ -1436,7 +1470,7 @@ impl PopupMenu {
                     .into_any_element()
             });
             let icon = columns.icon.zip(icon).map(|(x, icon)| {
-                let color = if disabled { look.disabled } else { accent.unwrap_or(look.icon) };
+                let color = if disabled { look.disabled } else { icon_color.or(accent).unwrap_or(look.icon) };
                 at(x - mac_look::ICON_BEARING).child(icon.with_size(mac_look::ICON_SIZE).text_color(color)).into_any_element()
             });
             check.into_iter().chain(icon).collect()
@@ -1564,6 +1598,7 @@ impl PopupMenu {
                 label,
                 menu,
                 disabled,
+                ..
             } => this
                 .when(!disabled, |this| {
                     this.on_click(cx.listener(move |this, event, window, cx| {

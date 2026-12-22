@@ -85,6 +85,15 @@ final class TasksStore {
     var projects: [ProjectName] = [] { didSet { if projects != oldValue { recompute() } } }
     /// From backend API 155 anything can change; before, only ticking off.
     var canEdit = false
+    /// The open tasks an agent says it finished, by task, with the thread
+    /// whose Done card it waits on (the runner's heartbeat, backend API 161).
+    var agentFinished: [String: String] = [:] {
+        didSet { if agentFinished != oldValue { settling.formIntersection(agentFinished.keys) } }
+    }
+    /// From 161 the user can say one isn't finished; before, only a new status settles it.
+    var canSettle = false
+    /// Said isn't finished here, till the runner's list drops it.
+    private(set) var settling: Set<String> = []
 
     // Month
     /// The first of the month shown.
@@ -187,6 +196,7 @@ final class TasksStore {
             self.runnerId = runnerId
             serverTasks = nil
             pending = [:]
+            ownSteps = [:]
             recompute()
         }
         loadNote = nil
@@ -210,6 +220,10 @@ final class TasksStore {
     private struct PendingEdit {
         var id = UUID()
         var edits: [TaskEdit]
+        /// The rev of the copy it was made on: a sheet left open while
+        /// another device changed the task sends from it, and is refused
+        /// rather than writing over that change.
+        var baseRev: Int
         /// The rev the server answered with; shown until the list has it.
         var landedRev: Int?
     }
@@ -217,6 +231,11 @@ final class TasksStore {
     @ObservationIgnored private var pending: [String: [PendingEdit]] = [:]
     /// Each task's changes go one after another, each from the rev the last one made.
     @ObservationIgnored private var chains: [String: Task<Void, Never>] = [:]
+    /// Each task's changes from here that landed, by the rev each went from
+    /// to the rev it made. A change goes from the rev it was made on, moved
+    /// on only through these, so one made before an earlier one landed still
+    /// goes, and one made on a copy another device has since changed doesn't.
+    @ObservationIgnored private var ownSteps: [String: [Int: Int]] = [:]
     /// Ticked off just now: kept in sight a moment, ticked, before going.
     private var lingering: Set<String> = []
 
@@ -224,8 +243,13 @@ final class TasksStore {
     func change(_ task: PhoneTask, _ edits: [TaskEdit], backend: (any Backend)?) {
         guard let backend, let runnerId, !edits.isEmpty else { return }
         guard canEdit || edits.allSatisfy(\.isTick) else { return }
-        let entry = PendingEdit(edits: edits)
+        let entry = PendingEdit(edits: edits, baseRev: task.rev)
         pending[task.id, default: []].append(entry)
+        // A new status settles "Agent finished": gone now, not when the
+        // runner's next heartbeat says so (put back if the change is).
+        if agentFinished[task.id] != nil, edits.contains(where: { if case .state(_) = $0 { true } else { false } }) {
+            settling.insert(task.id)
+        }
         if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !shownShow.closed {
             lingering.insert(task.id)
             Task {
@@ -243,14 +267,35 @@ final class TasksStore {
         }
     }
 
+    /// Whether the row says "Agent finished": an open task the runner lists,
+    /// with no new status on its way from here (any status settles it).
+    func isAgentFinished(_ task: PhoneTask) -> Bool {
+        !task.isClosed && agentFinished[task.id] != nil && !settling.contains(task.id)
+    }
+
+    /// The status it already has, picked again: the user says it isn't
+    /// finished, as on the Mac. The runner drops its note; the mark goes at once.
+    func notFinished(_ task: PhoneTask, backend: (any Backend)?) {
+        guard canSettle, let backend, let threadId = agentFinished[task.id], !settling.contains(task.id) else { return }
+        settling.insert(task.id)
+        Task {
+            do {
+                _ = try await backend.update(threadId: threadId, change: .taskNotFinished(taskId: task.id))
+            } catch {
+                settling.remove(task.id)
+                editNote = error.localizedDescription
+            }
+        }
+    }
+
     func tick(_ task: PhoneTask, backend: (any Backend)?) {
         change(task, TaskEdits.listTickEdits(task), backend: backend)
     }
 
     private func send(_ entryId: UUID, taskId: String, runnerId: String, backend: any Backend, canEdit: Bool) async {
         guard let entry = pending[taskId]?.first(where: { $0.id == entryId }) else { return }
-        let server = serverTasks?.first { $0.id == taskId }
-        let rev = max(server?.rev ?? 0, pending[taskId]?.compactMap(\.landedRev).max() ?? 0)
+        var rev = entry.baseRev
+        while let next = ownSteps[taskId]?[rev], next > rev { rev = next }
         do {
             let answer: Int?
             if canEdit {
@@ -260,10 +305,13 @@ final class TasksStore {
                 answer = try await backend.setTaskState(runnerId: runnerId, taskId: taskId, rev: rev, done: done)
             }
             guard let answer else {
+                // Every change after it too: one made while it was on its
+                // way was made on top of it (a tag list, say).
                 putBack(taskId, note: "That task changed on another device. Here's how it is now.")
                 return
             }
             if let i = pending[taskId]?.firstIndex(where: { $0.id == entryId }) { pending[taskId]?[i].landedRev = answer }
+            ownSteps[taskId, default: [:]][rev] = answer
             prune()
             recompute()
         } catch {
@@ -275,6 +323,7 @@ final class TasksStore {
     /// the server has it.
     private func putBack(_ taskId: String, note: String) {
         pending[taskId] = nil
+        settling.remove(taskId)
         lingering.remove(taskId)
         editNote = note
         recompute()

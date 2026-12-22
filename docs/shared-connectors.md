@@ -96,23 +96,33 @@ in signed requests. Clients that omit the provider get
 no services on a restricted host.
 
 These limits cover Threadbear's shared tools. Other plugins, a provider's own
-connections and messages already in the thread are separate. Switching
-providers doesn't ask for approval. The new provider can only check or use
-a pending approval for an account it can access. Existing remote sessions
-keep their own signed grants until expiry or runner revocation.
+connections and messages already in the thread are separate. A new provider
+in the same thread gets only the services it may use. Existing remote
+sessions keep their own signed grants until expiry or runner revocation.
 
-## Who can approve a call
+## What agents may call
+
+Each rule in the policy either allows a tool or denies it. Rules are checked
+in order and the first one that matches decides, then the default. A denied
+tool is left out of the agent's tool list when the policy refuses it
+whatever the arguments, and calling it by name is refused and written to
+the call history.
 
 The [default policy](../runner/src/connector-engine/config/policy.example.json)
-asks about tools with names such as send and delete, and about scheduling a
-message, but lets Slack's `slack_send_message_draft` through: a draft waits
-for you to send it. A `config/policy.json` of your own doesn't pick up later
-changes to the default, so copy those rules across if you want them. Check
-the names your server uses. To require approval for every call on a new service, put
-`{"tool":"example__*","action":"ask"}` first in the rules in your copy at
-`config/policy.json`. Local requests appear as one-time approvals in the
-thread. When switching providers, keep the approval ID to check the same
-request. Repeating a completed send is a new request.
+allows everything except sending, replying, forwarding, posting and
+scheduling messages, deleting and trashing, sharing, changing permissions,
+inviting, and calendar events with attendees (which invite people). Drafts
+and label changes are allowed: Slack's `slack_send_message_draft` and Gmail's
+drafts wait for you to send them. A `config/policy.json` of your own doesn't
+pick up later changes to the default, so copy those rules across if you want
+them. Check the names your server uses. To keep agents off a new service
+entirely, put `{"tool":"example__*","action":"deny"}` first in the rules in
+your copy at `config/policy.json`.
+
+Older versions had a third action, `ask`, which held a call until you
+approved it. That's gone. A policy that still says `ask` still loads, reads
+it as `deny` so nothing gets wider access, and the host logs a warning
+naming the file. Change each `ask` to `allow` or `deny`.
 
 ## One search across your services
 
@@ -132,8 +142,8 @@ keep their own tools.
 
 A search never reaches further than the session could. Each call it makes is
 checked against your policy and written to the call history, like any call
-from that agent. A call your policy would ask you about, or deny, is skipped
-instead of held, and the answer says that service wasn't searched. A service
+from that agent. A call your policy denies is skipped, and the answer says
+that service wasn't searched. A service
 that takes more than 12 seconds or fails is named in one line and the rest
 still answer. The whole search counts as one of the agent's calls. `since`
 and `until` are read in the host's time zone, and times in results are
@@ -208,14 +218,8 @@ The host checks each session grant for up to 12 hours. Start a new session
 to renew it. Settings lists the services this runner can use. **Connect**
 opens a sign-in page on the host. With older hosts you may see only the address.
 
-By default, remote approvals open on the host's private approval page.
-After upgrading both runners, add `"approvals":true` to an entry in the host's
-`runners.json` to let that runner show and answer its own requests in the
-originating thread. Only do this for a machine you trust to make these
-decisions. A pending request can include the entire message and recipient.
-When the card cannot show the full request on a remote device, use the
-private approval link in the thread to review it on the host.
-
+An `"approvals"` field left in a `runners.json` entry from an older version
+does nothing and can be removed.
 
 Local duplicate detection currently covers Gmail's List labels on Codex.
 Different accounts, uncertain matches, other providers and remotely
@@ -248,6 +252,6 @@ have their own IDs. Keep the old service available for rollback.
    the old `connectors` registration for this host, set `"replaceGateway":true`
    in Threadbear's private `choices.json` and reload. Start a fresh thread.
    This hides the old tools in Claude and disables the matching Codex server
-   just for the session. Grok keeps its configured server and the host's
-   approval page while that registration exists. Standalone clients keep
+   just for the session. Grok keeps its configured server while that
+   registration exists. Standalone clients keep
    their settings. Check background jobs before retiring any registration.
