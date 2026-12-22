@@ -35,6 +35,8 @@ function fake(dir = tmpDir('far-reports')) {
     active: true,
     now: START,
     rowReads: 0,
+    fullReads: 0,
+    probes: 0,
     failDeliver: false,
     page: 200,
     pagesRead: 0,
@@ -48,7 +50,11 @@ function fake(dir = tmpDir('far-reports')) {
         return s.row;
       },
       // The newest page has no notes, as the backend's (relay.ts, notes).
-      rows: async () => s.rows.filter((r) => r.role !== 'note'),
+      rows: async (_id, after?: number) => {
+        if (after === undefined) s.fullReads++;
+        else s.probes++;
+        return s.rows.filter((r) => r.role !== 'note' && (after === undefined || r.seq > after));
+      },
       rowsAfter: async (_id, after) => {
         s.pagesRead++;
         // Rows the backend let go between the two reads.
@@ -308,6 +314,53 @@ test('kept across a restart, waits for a starter not here yet, and a quiet threa
   f.s.here.clear();
   await f.tick(fr, 25 * 60 * MIN);
   assert.deepEqual(fr.watching(), []);
+});
+
+test('one day of quiet watches needs only hourly full pages and still checks for replies every five minutes', async () => {
+  const f = fake();
+  const fr = f.make();
+  fr.add({ threadId: 'far1', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  f.set('idle', '2026-11-20T10:01:00Z', turn(1, ['First']));
+  await f.tick(fr);
+  await f.tick(fr);
+  for (let i = 0; i < 120; i++) await f.tick(fr);
+  assert.ok(f.s.fullReads <= 15, 'no repeated 100-row reads after a reply settles');
+  const before = f.s.fullReads;
+  const checks = f.s.rowReads;
+  for (let i = 0; i < 288; i++) await f.tick(fr, 5 * MIN);
+  assert.equal(f.s.rowReads - checks, 288);
+  assert.equal(f.s.fullReads - before, 24);
+  assert.equal(f.sent.length, 1);
+});
+
+test('quiet reports probe for appends across restarts and still catch late edits and status changes', async () => {
+  const f = fake();
+  const fr = f.make();
+  fr.add({ threadId: 'far1', runnerName: 'Pixel', starter: 'starter1', by: 'full' });
+  const at = '2026-11-20T10:01:00Z';
+  f.set('idle', at, turn(1, ['First']));
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 1);
+  const reads = f.s.fullReads;
+  await f.tick(f.make(), 31 * MIN);
+  assert.equal(f.s.fullReads, reads);
+  assert.equal(f.s.probes, 1);
+  f.s.rows.push(...turn(2, ['Second']));
+  await f.tick(fr, 5 * MIN);
+  await f.tick(fr);
+  assert.equal(f.sent.length, 2);
+  f.s.rows = [...turn(1, ['First']), ...turn(2, ['Correction'])];
+  await f.tick(fr, 61 * MIN);
+  await f.tick(fr);
+  assert.match(f.sent.at(-1)!.text, /Correction$/);
+  f.set('running', at, [...f.s.rows, ...turn(3, ['Third'])]);
+  await f.tick(fr, 5 * MIN);
+  assert.equal(f.sent.length, 3);
+  f.s.row!.status = 'idle';
+  await f.tick(fr);
+  await f.tick(fr);
+  assert.match(f.sent.at(-1)!.text, /Third$/);
 });
 
 test("a thread already watched keeps its starter, and one gone a month is forgotten", async () => {

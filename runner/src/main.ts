@@ -2525,10 +2525,10 @@ async function main(): Promise<void> {
       if (!src) throw new Error('sync is off');
       return (await src.post('query', 'relay:remoteThread', { key: src.key, threadId })) as { status: string; runnerId?: string; lastActivityAt?: string; title?: string } | null;
     },
-    rows: async (threadId) => {
+    rows: async (threadId, afterSeq) => {
       const src = sync.relaySource();
       if (!src) throw new Error('sync is off');
-      return ((await src.post('query', 'relay:remoteMessages', { key: src.key, threadId, limit: FAR_ROWS })) as { messages: FarRow[] }).messages;
+      return ((await src.post('query', 'relay:remoteMessages', { key: src.key, threadId, ...(afterSeq === undefined ? { limit: FAR_ROWS } : { afterSeq, limit: 1 }) })) as { messages: FarRow[] }).messages;
     },
     rowsAfter: async (threadId, afterSeq) => {
       const src = sync.relaySource();

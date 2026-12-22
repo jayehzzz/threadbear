@@ -50,6 +50,8 @@ type Rec = {
   activity?: string;
   changedAt?: number;
   nextAt?: number;
+  // The newest message in the last full page, never the notes cursor.
+  page?: { seq: number; at: number; status: string };
   // The newest turn passed on, and a hash of the reply that went with each
   // of the last few: if a turn's rows change later (its last reply reached
   // the backend late, even with the next turn's) the new reply follows.
@@ -69,8 +71,8 @@ export type FarReportsDeps = {
   file: string;
   // That thread's row, or null when the backend has none.
   row: (threadId: string) => Promise<{ status: string; runnerId?: string; lastActivityAt?: string; title?: string } | null>;
-  // Its newest message rows, oldest first.
-  rows: (threadId: string) => Promise<FarRow[]>;
+  // Its newest message rows, oldest first. With a cursor, just check for an append.
+  rows: (threadId: string, afterSeq?: number) => Promise<FarRow[]>;
   // A page of its rows after `afterSeq`, the runner's notes among them,
   // oldest first, and whether there are more.
   rowsAfter: (threadId: string, afterSeq: number) => Promise<{ rows: FarRow[]; hasMore: boolean }>;
@@ -98,6 +100,8 @@ const HOLDS_KEPT = 200;
 // A thread quiet this long is looked at every five minutes, not every tick.
 const HOT_MS = 30 * 60_000;
 const COLD_MS = 5 * 60_000;
+const SETTLED_MS = 2 * 60_000;
+const RECHECK_MS = 60 * 60_000;
 // Gone from the backend, or quiet, this long and it's forgotten; a starter
 // gone from here (deleted) a day.
 const FORGET_MS = 30 * 24 * 3600_000;
@@ -301,16 +305,21 @@ export class FarReports {
     const now = this.deps.now();
     let before = start;
     const row = await this.deps.row(rec.threadId);
-    if (!row) return now - (rec.seenAt ?? rec.at) <= FORGET_MS;
+    if (!row) {
+      rec.page = undefined;
+      return now - (rec.seenAt ?? rec.at) <= FORGET_MS;
+    }
     // Moved to this Mac: its own send_message reaches the starter from
     // here. Moved to another runner, it's followed there.
     if (row.runnerId && row.runnerId === this.deps.self()) return false;
     if (row.runnerId && row.runnerId !== rec.runnerId) {
+      rec.page = undefined;
       rec.runnerId = row.runnerId;
       rec.runnerName = this.deps.runnerName(row.runnerId) ?? rec.runnerName;
     }
     rec.seenAt = now;
     if (row.lastActivityAt !== rec.activity) {
+      rec.page = undefined;
       rec.activity = row.lastActivityAt;
       rec.changedAt = now;
     }
@@ -322,7 +331,21 @@ export class FarReports {
     // gone a day was deleted.
     if (this.deps.has(rec.starter)) rec.starterAt = now;
     else return now - (rec.starterAt ?? rec.at) <= STARTER_GONE_MS;
+    // A quiet thread can stay here for a month. An empty indexed range
+    // costs no message bytes. Still reread periodically for a late change
+    // below the cursor, and always confirm pending deliveries in full.
+    const page = rec.page;
+    const interval = quiet >= HOT_MS ? RECHECK_MS : COLD_MS;
+    if (page && !running && !rec.pending && quiet >= SETTLED_MS && page.status === row.status && now >= page.at && now - page.at < interval) {
+      const newer = await this.deps.rows(rec.threadId, page.seq);
+      if (!newer.length) return true;
+    }
     const rows = await this.deps.rows(rec.threadId);
+    const newest = rows.at(-1);
+    // Writes inside the delivery loop are partial progress. Never skip the
+    // rest of that page on retry if a later delivery fails or we hand over.
+    rec.page = undefined;
+    const checked = newest ? { seq: newest.seq, at: now, status: row.status } : undefined;
     const turns = turnsOf(rows);
     // While it runs, its newest turn isn't done.
     const done = running ? turns.slice(0, -1) : turns;
@@ -335,6 +358,7 @@ export class FarReports {
     const changed = done.filter((t, i) => i <= from && hashes[t] !== undefined && hashes[t] !== hash(replyOf(rows, t)));
     const todo = [...changed, ...done.slice(from + 1)];
     if (!todo.length) {
+      rec.page = checked;
       rec.pending = undefined;
       return true;
     }
@@ -372,6 +396,7 @@ export class FarReports {
       this.write(rec);
       before = mark(rec);
     }
+    rec.page = checked;
     return true;
   }
 }

@@ -283,7 +283,8 @@ output cannot renew image work. Rejected oversized output imports no images.
   turn passed on and when, the most access that thread may have when a
   reply reaches it, and when an email held it back there, from its
   runner's notes, read on from the last one seen), read from your Convex backend every 15 seconds
-  while one is busy (every five minutes once it's quiet),
+  while one is busy (every five minutes once it's quiet, checking for
+  messages after the saved sequence and rereading the page at least hourly),
   `schedules.json`, the schedules and up to 100
   recent outcomes per schedule seen here (times, results, thread ids and
   short reasons for skips or failures). This history stays on this Mac.

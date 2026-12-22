@@ -590,6 +590,29 @@ test('accounts: only the login that changed goes, and a reading time alone is no
   await sync.stop();
 });
 
+test('refreshing the reset timestamp alone does not rewrite a login and its model list', async () => {
+  const s = setup();
+  const sync = s.make();
+  sync.start();
+  await settle();
+  const send = async (readAt: string, available: number) => {
+    const usage = { windows: [], readAt, source: 'live', resets: { available, readAt } };
+    const accounts = [{ id: 'a', provider: 'codex', title: 'a', usage }];
+    s.h.runner.publish({ method: 'accounts.updated', params: { accounts } } as never);
+    await sync.flushNow();
+  };
+  await send('2026-12-01T00:00:00Z', 2);
+  s.calls.length = 0;
+  await send('2026-12-01T00:01:00Z', 2);
+  assert.deepEqual(s.named('sync:upsertAccounts'), []);
+  await send('2026-12-01T00:02:00Z', 1);
+  const writes = s.named('sync:upsertAccounts');
+  assert.equal(writes.length, 1);
+  const [login] = writes[0]!.args.accounts as { usage: { resets: unknown } }[];
+  assert.deepEqual(login!.usage.resets, { available: 1, readAt: '2026-12-01T00:02:00Z' });
+  await sync.stop();
+});
+
 test('a reading copied from another runner goes at most every ten minutes; its own at once', async () => {
   const s = setup();
   const acct = (remainingPercent: number, source: string, blocked = false) => ({ id: 'a', provider: 'claude', title: 'a', usage: { windows: [{ kind: 'week', title: 'Week', remainingPercent }], readAt: 'x', source, ...(blocked ? { blocked: true } : {}) } });

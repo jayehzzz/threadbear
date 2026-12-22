@@ -632,7 +632,13 @@ runner that's this one is the usual create.
   (`relay:remoteMessages`) straight from the backend: the sidebar's list
   is only watched while an app is connected, and the relay knows a thread
   only once that list has it. A thread quiet for half an hour is read
-  every five minutes. The turns (rows' `turn`) after the last one passed
+  every five minutes. After two minutes of inactivity the runner first checks
+  the message index for anything after the newest sequence it saw. A new
+  message, changed activity, status or runner, a running turn or a pending
+  reply calls for the full page. To catch older rows that changed, it also
+  reads the full page every five minutes for the first half hour and
+  hourly thereafter.
+  The turns (rows' `turn`) after the last one passed
   on, in order, each go to the starter, the newest only once it isn't
   running and a second look finds the same reply (the row can say the
   turn ended before its last reply reaches the backend). If one of the

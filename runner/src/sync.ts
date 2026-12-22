@@ -5065,6 +5065,12 @@ export class ConvexSync {
       const u = d.usage as Record<string, unknown> | undefined;
       if (!u) return digest(JSON.stringify(d));
       const { readAt: _readAt, source: _source, ...usage } = u;
+      // Codex stamps the reset count on every poll too. Keep both times
+      // in the actual payload when a count, expiry or other value changes.
+      if (usage.resets) {
+        const { readAt: _resetReadAt, ...resets } = usage.resets as Record<string, unknown>;
+        usage.resets = resets;
+      }
       return digest(JSON.stringify({ ...d, usage }));
     };
     const sent = this.accountsSent;

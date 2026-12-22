@@ -946,9 +946,15 @@ hash so releases adding a thread field don't rewrite the den.
 Also since then: a row whose only change is its preview or unread waits 20
 seconds (73% of row changes on the M5, each re-running a 30 to 40 KB
 `phone:threads` for every open client); a project moving only by
-`lastActivityAt` goes every 10 minutes; `sync:upsertAccounts` writes one login
-rather than all of them, and a new reading time alone isn't a change; the
-website watches a 30-row tail, reads older pages once, watches pictures apart
+`lastActivityAt` goes every 10 minutes. `sync:upsertAccounts` reads the
+login list for the runner key's cap only on an insert. A new reading time
+alone, including the reset count's timestamp, leaves the login and model
+list untouched. The heartbeat reuses the view count and migration check
+and excludes its own runner from the name check. For remote replies see
+[Reporting back](protocol/runners.md), where checking for new messages
+avoids repeated reads of the last 100 rows.
+
+The website watches a 30-row tail, reads older pages once, watches pictures apart
 (`phone:images`) and lets go of its live queries after a minute hidden. The
 iPhone app watched `phone:thread` then, about 70 KB for each message that
 arrives while a thread is open; it now watches an 80-row page of

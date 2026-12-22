@@ -226,3 +226,32 @@ test('sharedUsage reads usageReadings once filled, and they follow every account
   assert.deepEqual(await owner(), [['desk00000001', OTHER, 60]], 'setAccounts replaces the runner\'s readings; one with no reading has none');
   assert.equal(((await s.ctx.db.query('usageReadings').collect()) as unknown as Reading[]).filter((r) => r.runnerId === 'desk00000001').length, 1);
 });
+
+test('an existing login update reads only that login while a batch of inserts still respects the runner cap', async () => {
+  const s = await setup();
+  const args = { key: MINI_KEY, runnerId: MINI };
+  const login = (i: number) => ({ id: 'a' + i, provider: 'claude', title: 'Name ' + i });
+  await call(s.ctx, sync.setAccounts, { ...args, accounts: Array.from({ length: 19 }, (_, i) => login(i)) });
+  s.resetReads();
+  await call(s.ctx, sync.upsertAccounts, { ...args, accounts: [{ ...login(1), title: 'Updated' }], removed: [] });
+  assert.ok(s.reads() <= 4, 'rows read for one changed login: ' + s.reads());
+  assert.equal(s.rows('accounts').find((a) => a.id === 'a1')?.title, 'Updated');
+  await call(s.ctx, sync.upsertAccounts, { ...args, accounts: [login(19), login(20), { ...login(0), title: 'Still updated' }], removed: [] });
+  assert.equal(s.rows('accounts').length, 20);
+  assert.equal(s.rows('accounts').some((a) => a.id === 'a20'), false);
+  assert.equal(s.rows('accounts').find((a) => a.id === 'a0')?.title, 'Still updated');
+});
+
+test('a steady heartbeat reads each existing runner and migration marker only once', async () => {
+  const s = await setup();
+  const beat = () => call(s.ctx, sync.heartbeat, {
+    key: MINI_KEY,
+    runner: { runnerId: MINI, name: 'Mini', version: 'v', startedAt: iso(Date.now()), draining: false, threadCount: 0 },
+  });
+  await s.ctx.db.insert('backendMarks', { name: 'limits-2026-11-07-done' });
+  await beat();
+  s.resetReads();
+  await beat();
+  // One runner key, runner, view count, project seed, limits and share rekey marks.
+  assert.ok(s.reads() <= 6, 'rows read for a steady heartbeat: ' + s.reads());
+});
