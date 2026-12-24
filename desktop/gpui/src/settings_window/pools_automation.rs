@@ -22,7 +22,14 @@ impl SettingsWindow {
     /// The section in the dump: the pools as Settings lists them, top to
     /// bottom. Empty while another section is showing.
     pub(super) fn pools_dump(&self) -> Value {
-        json!({ "rows": DRAWN.with(|drawn| drawn.borrow().clone()) })
+        let kept: Vec<&str> = self
+            .pools
+            .list
+            .iter()
+            .filter(|p| p.keep_threads)
+            .map(|p| p.title.as_str())
+            .collect();
+        json!({ "rows": DRAWN.with(|drawn| drawn.borrow().clone()), "kept": kept })
     }
 }
 

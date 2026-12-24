@@ -572,7 +572,10 @@ impl Threadbear {
                     SidebarMode::Projects => due.push(Intro::Projects),
                     SidebarMode::Librarian => due.push(Intro::Librarian),
                     SidebarMode::Recipes => due.push(Intro::Recipes),
-                    SidebarMode::Inbox | SidebarMode::Tasks | SidebarMode::LivePages => {}
+                    SidebarMode::Inbox
+                    | SidebarMode::Tasks
+                    | SidebarMode::LivePages
+                    | SidebarMode::Plugins => {}
                 }
             }
             for (on, w, intro) in [(now.1, was.1, Intro::Usage), (now.2, was.2, Intro::Updates)] {

@@ -70,15 +70,17 @@ public struct TaskShow: Equatable, Sendable {
 public struct TaskLine: Hashable, Sendable {
     public var task: PhoneTask
     public var status: TaskStatus
+    public var needsYou: Bool
     public var subtasks: (done: Int, total: Int)?
 
     public static func == (a: Self, b: Self) -> Bool {
-        a.task == b.task && a.status == b.status && a.subtasks?.done == b.subtasks?.done && a.subtasks?.total == b.subtasks?.total
+        a.task == b.task && a.status == b.status && a.needsYou == b.needsYou && a.subtasks?.done == b.subtasks?.done && a.subtasks?.total == b.subtasks?.total
     }
 
     public func hash(into h: inout Hasher) {
         h.combine(task)
         h.combine(status)
+        h.combine(needsYou)
     }
 }
 
@@ -113,7 +115,7 @@ public struct TaskCounts: Equatable, Sendable {
 }
 
 public enum TaskView {
-    public typealias Pair = (task: PhoneTask, status: TaskStatus)
+    public typealias Pair = (task: PhoneTask, status: TaskStatus, needsYou: Bool)
 
     static let week: TimeInterval = 7 * 86_400
     /// How long an agent's subtask goes untouched before it sinks into its
@@ -184,17 +186,6 @@ public enum TaskView {
         t.projectIds ?? (t.projectId == "unfiled" ? [] : [t.projectId])
     }
 
-    /// The status heading a task sits under: a To do one by its list.
-    public static func heading(_ t: PhoneTask, _ status: TaskStatus) -> String {
-        if status == .todo, t.list == "Backlog" { return "Backlog" }
-        if status == .todo, t.list == "Up next" { return "Up next" }
-        return status == .doing ? "In progress" : status.heading
-    }
-
-    static let statusOrder = ["Needs you", "In progress", "Waiting", "Up next", "To do", "Backlog", "Done", "Dropped"]
-
-    private static func isClosed(_ s: TaskStatus) -> Bool { s == .done || s == .dropped }
-
     private static func isChild(_ child: PhoneTask, of parent: PhoneTask) -> Bool {
         child.projectId == parent.projectId && child.parentId == parent.id
     }
@@ -204,7 +195,7 @@ public enum TaskView {
     static func folded(_ task: PhoneTask, _ all: [Pair]) -> (done: Int, total: Int)? {
         var done = 0
         var total = 0
-        for (kid, status) in all where isChild(kid, of: task) && status != .dropped {
+        for (kid, status, _) in all where isChild(kid, of: task) && status != .dropped {
             total += 1
             if status == .done { done += 1 }
         }
@@ -213,10 +204,11 @@ public enum TaskView {
 
     /// An agent's subtask that is open, isn't waiting on the user or being
     /// worked on, has nothing open under it, and nobody has touched for two weeks.
-    static func isQuiet(_ task: PhoneTask, _ status: TaskStatus, _ all: [Pair], now: Date) -> Bool {
-        guard let by = task.by, by != "you", status == .todo || status == .waiting,
+    static func isQuiet(_ pair: Pair, _ all: [Pair], now: Date) -> Bool {
+        let (task, status, needsYou) = pair
+        guard let by = task.by, by != "you", !needsYou, status.group == .toDo || status == .waiting,
               let changed = changed(task), now.timeIntervalSince(changed) > quietAfter else { return false }
-        return !all.contains { isChild($0.task, of: task) && !isClosed($0.status) }
+        return !all.contains { isChild($0.task, of: task) && !$0.status.isClosed }
     }
 
     /// The list's rows in order. `matching` is what the sheet's filter lets
@@ -224,27 +216,29 @@ public enum TaskView {
     /// switches hide. A subtask that needs you keeps its own row: folded
     /// away, nothing on the sheet would say so.
     public static func lines(_ matching: [Pair], all: [Pair], show: TaskShow, sort: TaskSort) -> [TaskLine] {
-        let visible = matching.filter { (show.closed || !isClosed($0.status)) && (show.agentAdded || $0.task.by == nil || $0.task.by == "you") }
+        let visible = matching.filter { (show.closed || !$0.status.isClosed) && (show.agentAdded || $0.task.by == nil || $0.task.by == "you") }
         let shown = Set(visible.map { "\($0.task.projectId)\n\($0.task.id)" })
         return visible
             .filter { pair in
-                show.subtaskRows || pair.status == .needsYou
+                show.subtaskRows || pair.needsYou
                     || pair.task.parentId.map { !shown.contains("\(pair.task.projectId)\n\($0)") } ?? true
             }
-            .map { TaskLine(task: $0.task, status: $0.status, subtasks: show.subtaskRows ? nil : folded($0.task, all)) }
+            .map { TaskLine(task: $0.task, status: $0.status, needsYou: $0.needsYou, subtasks: show.subtaskRows ? nil : folded($0.task, all)) }
             .sorted { before(sort, $0.task, $1.task) }
     }
 
     /// The lines under their headings. `projects` gives each project's name,
     /// in the order the headings take; a task in two projects shows under both.
+    /// By status is a heading per group, its rows by status inside it.
     public static func sections(_ lines: [TaskLine], group: TaskGroup, projects: [(id: String, title: String)]) -> [TaskSection] {
         var out: [TaskSection]
         switch group {
         case .none:
             return [TaskSection(key: "", title: "", lines: lines)]
         case .status:
-            out = statusOrder.map { title in
-                TaskSection(key: "status:\(title)", title: title, lines: lines.filter { heading($0.task, $0.status) == title })
+            out = TaskStatusGroup.listOrder.map { group in
+                TaskSection(key: "status:\(group.rawValue)", title: group.title,
+                            lines: group.statuses.flatMap { s in lines.filter { $0.status == s } })
             }
         case .priority:
             out = priorityTitles.enumerated().map { rank, title in
@@ -270,7 +264,7 @@ public enum TaskView {
     /// show only with done and dropped tasks switched on.
     public static func rows(_ lines: [TaskLine], all: [Pair], unfolded: Set<String>, show: TaskShow, now: Date) -> [TaskViewRow] {
         var out: [TaskViewRow] = []
-        func under(_ p: Pair) -> TaskLine { TaskLine(task: p.task, status: p.status, subtasks: folded(p.task, all)) }
+        func under(_ p: Pair) -> TaskLine { TaskLine(task: p.task, status: p.status, needsYou: p.needsYou, subtasks: folded(p.task, all)) }
         func push(_ line: TaskLine, depth: Int, quiet: Bool) {
             let open: Bool? = line.subtasks == nil ? nil : depth < depthMax && unfolded.contains(line.task.id)
             out.append(.task(line, depth: depth, open: open, quiet: quiet))
@@ -278,11 +272,11 @@ public enum TaskView {
             let kids = all
                 .filter { isChild($0.task, of: line.task) && (show.closed || $0.status != .dropped) }
                 .sorted { a, b in
-                    if isClosed(a.status) != isClosed(b.status) { return !isClosed(a.status) }
+                    if a.status.isClosed != b.status.isClosed { return !a.status.isClosed }
                     if a.task.order != b.task.order { return a.task.order < b.task.order }
                     return a.task.number < b.task.number
                 }
-            let sunk = kids.filter { isQuiet($0.task, $0.status, all, now: now) }
+            let sunk = kids.filter { isQuiet($0, all, now: now) }
             let sunkIds = Set(sunk.map(\.task.id))
             for kid in kids where !sunkIds.contains(kid.task.id) { push(under(kid), depth: depth + 1, quiet: false) }
             guard !sunk.isEmpty else { return }
@@ -297,9 +291,9 @@ public enum TaskView {
     /// The numbers under the title.
     public static func counts(_ matching: [Pair], now: Date) -> TaskCounts {
         var c = TaskCounts()
-        for (task, status) in matching {
-            if !isClosed(status) { c.open += 1 }
-            if status == .needsYou { c.needsYou += 1 }
+        for (task, status, needsYou) in matching {
+            if !status.isClosed { c.open += 1 }
+            if needsYou { c.needsYou += 1 }
             if let added = added(task), now.timeIntervalSince(added) < week { c.addedThisWeek += 1 }
         }
         return c

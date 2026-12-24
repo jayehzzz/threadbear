@@ -1,5 +1,5 @@
 {
-  "about": "How a thread's turns fold, as the iPhone (Turns.fold, ios/ThreadbearKit/Sources/ThreadbearKit/Turns.swift), Android (Turns.fold, android-native/kit/.../Turns.kt) and the website (fold, web/src/turns.ts) show a thread from its Convex message rows: the message that started a turn, one Worked line holding its work, then the reply. input: busy (the thread's last turn still going) and the rows: seq, role (user, assistant, tool, note), text, at (seconds after the thread began), and origin, wakeReason (why the runner sent its own message), summary, plan, turn and wokeBy when set. expect: what's shown, in order: m<seq> a message, tools <seqs> a run of tool lines, note <seq> a login's note, gap <label> the divider before a turn the agent woke up for (or the runner's message started, with its wake reason), and a folded turn as its title (\"Worked for 2m 13s\", or \"Worked\" with no start on the page), a colon, then its items. The desktop app isn't here: it folds the runner's own events, not these rows, and desktop/core/tests/golden holds its cases (shared with the old Swift Mac app).",
+  "about": "How a thread's turns fold, as the iPhone (Turns.fold, ios/ThreadbearKit/Sources/ThreadbearKit/Turns.swift), Android (Turns.fold, android-native/kit/.../Turns.kt) and the website (fold, web/src/turns.ts) show a thread from its Convex message rows: the message that started a turn, one Worked line holding its work, then the reply. input: busy (the thread's last turn still going) and the rows: seq, role (user, assistant, tool, note), text, at (seconds after the thread began), and origin, wakeReason (why the runner sent its own message), summary, plan, turn and wokeBy when set. expect: what's shown, in order: m<seq> a message, tools <seqs> a run of tool lines, note <seq> a login's note, reply <seq> the email or message that woke the thread (the row's `reply`), drawn as its sender's, gap <label> the divider before a turn the agent woke up for (or the runner's message started, with its wake reason), and a folded turn as its title (\"Worked for 2m 13s\", or \"Worked\" with no start on the page), a colon, then its items. The desktop app isn't here: it folds the runner's own events, not these rows, and desktop/core/tests/golden holds its cases (shared with the old Swift Mac app).",
   "platforms": ["ios", "android", "web"],
   "cases": [
     {
@@ -315,6 +315,67 @@
         {"seq": 7, "role": "assistant", "text": "Fixed #1 from Codex.", "at": 600, "turn": "t2"}
       ] },
       "expect": ["Worked: m5, tools 6", "m7"]
+    },
+    {
+      "name": "the message that woke a thread is on show as its sender's, under its divider and never in the work",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Ask Priya", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "assistant", "text": "Asked.", "at": 10, "turn": "t1"},
+        {"seq": 3, "role": "note", "text": "Woke up: a Slack message came in that looks like what it was waiting for.", "at": 609},
+        {"seq": 4, "role": "user", "text": "You hibernated this thread until Priya replies", "at": 610, "turn": "t2", "origin": "runner", "wakeReason": "A Slack message it was waiting for came in", "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}},
+        {"seq": 5, "role": "note", "text": "Held after outside content.", "at": 611},
+        {"seq": 6, "role": "tool", "text": "Open the files", "at": 612, "turn": "t2"},
+        {"seq": 7, "role": "assistant", "text": "They're here.", "at": 620, "turn": "t2"}
+      ] },
+      "expect": ["m1", "Worked for 10m 20s: tools 6", "m2", "gap 10 min later · A Slack message it was waiting for came in", "reply 4", "note 5", "m7"]
+    },
+    {
+      "name": "the same while the turn it started is going",
+      "input": { "busy": true, "messages": [
+        {"seq": 1, "role": "user", "text": "Ask Priya", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "assistant", "text": "Asked.", "at": 10, "turn": "t1"},
+        {"seq": 4, "role": "user", "text": "You hibernated this thread until Priya replies", "at": 610, "turn": "t2", "origin": "runner", "wakeReason": "A Slack message it was waiting for came in", "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}},
+        {"seq": 6, "role": "tool", "text": "Open the files", "at": 612, "turn": "t2"}
+      ] },
+      "expect": ["m1", "m2", "gap 10 min later · A Slack message it was waiting for came in", "reply 4", "tools 6"]
+    },
+    {
+      "name": "a page starting at it keeps it over the work it started",
+      "input": { "busy": false, "messages": [
+        {"seq": 4, "role": "user", "text": "You hibernated this thread until Priya replies", "at": 610, "turn": "t2", "origin": "runner", "wakeReason": "A Slack message it was waiting for came in", "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}},
+        {"seq": 6, "role": "tool", "text": "Open the files", "at": 612, "turn": "t2"},
+        {"seq": 7, "role": "assistant", "text": "They're here.", "at": 620, "turn": "t2"}
+      ] },
+      "expect": ["reply 4", "Worked: tools 6", "m7"]
+    },
+    {
+      "name": "notes from before it stay over it, and the work it started under it",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Wait for Priya", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "note", "text": "Hibernating until Priya writes.", "at": 60},
+        {"seq": 3, "role": "note", "text": "Woke up: a Slack message came in.", "at": 609},
+        {"seq": 4, "role": "user", "text": "You hibernated this thread until Priya replies", "at": 610, "turn": "t2", "origin": "runner", "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}},
+        {"seq": 5, "role": "tool", "text": "Open the files", "at": 612, "turn": "t2"},
+        {"seq": 6, "role": "assistant", "text": "They're here.", "at": 620, "turn": "t2"}
+      ] },
+      "expect": ["m1", "note 2", "reply 4", "Worked for 10m 20s: tools 5", "m6"]
+    },
+    {
+      "name": "one kept for an agent that waits for the user is drawn from its note",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Ask Priya", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "assistant", "text": "Asked.", "at": 10, "turn": "t1"},
+        {"seq": 3, "role": "note", "text": "A Slack message came in that looks like what this thread was waiting for.", "at": 610, "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}}
+      ] },
+      "expect": ["m1", "m2", "reply 3"]
+    },
+    {
+      "name": "a user's own message can't be one",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Hi", "at": 0, "reply": {"id": "r1", "from": "Priya", "app": "Slack", "text": "Here are the files."}},
+        {"seq": 2, "role": "assistant", "text": "Hello.", "at": 1}
+      ] },
+      "expect": ["m1", "m2"]
     }
   ]
 }

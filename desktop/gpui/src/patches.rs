@@ -865,6 +865,8 @@ impl SidePane {
                 "Trusting it. The runner loads its patches again, which takes a few seconds."
             } else if patch.source == "claude" {
                 "Let this folder's Claude Code hooks, status line and MCP servers run on your Mac, and its environment settings (which can change where Claude sends your messages) and permission rules apply, from your next message. Open the files below to read them first."
+            } else if patch.is_setup() {
+                "Trust this repo's setup: each new thread gets its own copy of the code, and the script named here runs on your Mac to set it up. Any patches the repo has load too. A script that changes asks you again. Open the file below to read it first."
             } else {
                 "Trust this repo's patches: they load and run on your Mac from now on, and so do later versions your edits or a pull bring, like an installed extension. Open the files below to read them first."
             };
@@ -946,6 +948,11 @@ impl SidePane {
                     .child(error.clone()),
             );
         } else {
+            let gives = if patch.is_setup() {
+                "Sets up each new thread's own copy of the code".to_owned()
+            } else {
+                gives
+            };
             if !gives.is_empty() {
                 row = row.child(
                     div()
@@ -1694,7 +1701,11 @@ fn chip_tip(action: &Action) -> String {
         .as_deref()
         .map(|f| format!(", in {}", threadbear_core::inbox::folder_name(f)))
         .unwrap_or_default();
-    format!("{what}\nFrom the {} patch{folder}", action.patch)
+    let from = match action.patch.strip_prefix("plugin:") {
+        Some(name) => format!("{} plugin", words::plain(name)),
+        None => format!("{} patch", action.patch),
+    };
+    format!("{what}\nFrom the {from}{folder}")
 }
 
 /// A changed file's lines since it was last trusted: `-` red, `+` green,
@@ -1744,6 +1755,8 @@ fn trust_label(waiting: &[PatchInfo]) -> String {
     let patches = waiting.len() - usize::from(claude);
     if patches == 0 {
         "Hooks to trust".to_owned()
+    } else if waiting.iter().all(PatchInfo::is_setup) {
+        "Setup script to trust".to_owned()
     } else if claude {
         format!("{} to trust", waiting.len())
     } else if patches == 1 {
@@ -1759,7 +1772,9 @@ fn trust_tip(waiting: &[PatchInfo]) -> String {
             return tip;
         }
     }
-    if waiting.iter().any(|p| p.source == "claude") {
+    if waiting.iter().all(PatchInfo::is_setup) {
+        "This repo says how to set up each new thread's own copy of the code, and can name a script that does it on your Mac. None of it is used until you trust it. Open Patches to read it first".to_owned()
+    } else if waiting.iter().any(|p| p.source == "claude") {
         "This folder has Claude Code hooks, environment settings or patch files that haven't been used, because you haven't trusted them yet. Each can run code on your Mac. Open Patches to read and trust them".to_owned()
     } else {
         "This repo has patch files that haven't run, because you haven't trusted its patches yet. A patch is code that runs on your Mac. Open Patches to read them and trust the repo".to_owned()

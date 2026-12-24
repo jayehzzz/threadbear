@@ -4,11 +4,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { checkHostSet, land, landLimits, type LandTarget } from '../../src/worktrees.ts';
+import { checkHostSet, clashesWith, land, landLimits, watchForClash, type LandTarget } from '../../src/worktrees.ts';
 import { CARRY_MS, joinQueue, leaveQueue, queueDir, readEntry, readRunning, setRunning, waiting, waitingLine, writeEntry, type QueueEntry } from '../../src/land-queue.ts';
-import { PATCH, capture, commit, holdUntil, makeBranch, makeRepo, sh, startTb, until, write } from '../helpers/worktrees-harness.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { PATCH, capture, commit, holdUntil, makeBranch, makeRepo, sh, startTb, until, wrapGit, write } from '../helpers/worktrees-harness.ts';
 
 // A check that writes down which of the files it saw, and holds the first
 // landing (a.txt alone) until the test lets it go, so the rest queue up.
@@ -83,6 +84,85 @@ echo checked >> '${root}/checks'
   commit(t.path, { 'runner/src/helper.ts': '' }, 'Remove the unused helper');
   assert.equal(await queued(), 0, opts.err.join('\n'));
   assert.equal(fs.readFileSync(path.join(root, 'checks'), 'utf8').trim(), 'checked');
+});
+
+test('the quick tests turn a broken branch away before the queue, and leave anything else to the full check', async () => {
+  const { root, main } = makeRepo();
+  const helpers = path.resolve(import.meta.dirname, '../helpers');
+  const lock = (version: string) => JSON.stringify({ packages: { '': {}, 'node_modules/zod': { version }, 'node_modules/other-os': { version: '1.0.0', optional: true } } });
+  const guard = (body: string) => `import { test } from 'node:test'; import fs from 'node:fs';\ntest('guard', () => { ${body} });\n`;
+  commit(main, {
+    'runner/package.json': '{"type":"module"}',
+    'package-lock.json': lock('4.0.0'),
+    'runner/package-lock.json': lock('4.0.0'),
+    'runner/test/helpers/clean-env.ts': '',
+    'runner/test/helpers/failed-files-reporter.mjs': fs.readFileSync(path.join(helpers, 'failed-files-reporter.mjs'), 'utf8'),
+    'runner/test/quick-guards.txt': '# why\ntest/unit/whole-repo.test.ts\ntest/unit/flaky.test.ts\ntest/unit/gone.test.ts\n../../../escape.test.ts\n',
+    'runner/test/unit/whole-repo.test.ts': guard("if (fs.existsSync('../broken.txt')) throw Error('broken.txt is here');"),
+    // Fails the first time it runs, as a test under load does.
+    'runner/test/unit/flaky.test.ts': guard(`if (!fs.existsSync('${root}/ran-once')) { fs.writeFileSync('${root}/ran-once', ''); throw Error('slow'); }`),
+    'check.sh': `#!/bin/sh\necho checked >> '${root}/checks'\n`,
+  }, 'Install the quick tests');
+  sh(main, 'git update-index --chmod=+x check.sh && git commit -qm executable');
+  fs.appendFileSync(path.join(main, '.git', 'info', 'exclude'), '\nnode_modules\n');
+  const checks = () => (fs.existsSync(path.join(root, 'checks')) ? fs.readFileSync(path.join(root, 'checks'), 'utf8').trim().split('\n').length : 0);
+  const go = async (t: LandTarget, more = {}) => {
+    const c = capture();
+    return { code: await land(t, { ...c.opts, readCheck: async () => './check.sh --quick', ...more }), said: c.err.join('\n') };
+  };
+  const t = makeBranch(main);
+  const packages = (at: string) => ['.', 'runner'].forEach((d) => {
+    fs.mkdirSync(path.join(at, d, 'node_modules'), { recursive: true });
+    fs.writeFileSync(path.join(at, d, 'node_modules', '.package-lock.json'), JSON.stringify({ packages: { 'node_modules/zod': { version: '4.0.0' } } }));
+  });
+  packages(t.path);
+  commit(t.path, { 'broken.txt': 'x\n' }, 'Break it');
+  const refused = await go(t);
+  assert.equal(refused.code, 1);
+  assert.match(refused.said, /Quick tests failed before the full check, twice: test\/unit\/whole-repo\.test\.ts\. .*nothing landed/);
+  assert.match(refused.said, /broken\.txt is here/);
+  assert.equal(checks(), 0);
+  assert.equal(fs.existsSync(path.join(main, '.git', 'threadbear-land-queue')), false, 'never in the line');
+  const row = JSON.parse(fs.readFileSync(path.join(main, '.git', 'threadbear-land-times.log'), 'utf8').trim());
+  assert.deepEqual([row.quickGuards, 'ok' in row, 'seconds' in row], [['test/unit/whole-repo.test.ts'], false, false]);
+  // Told to go on, the full check decides.
+  assert.equal((await go(t, { again: true, dryRun: true })).code, 0);
+  assert.equal(checks(), 1);
+  // Fixed, and one that fails only once isn't held against it.
+  fs.rmSync(path.join(root, 'ran-once'));
+  sh(t.path, 'git rm -q broken.txt && git commit -qm Fix');
+  commit(t.path, { 'fine.txt': 'x\n' }, 'Fine');
+  const landed = await go(t);
+  assert.equal(landed.code, 0, landed.said);
+  assert.ok(fs.existsSync(path.join(root, 'ran-once')), 'the flaky one ran');
+  // With no packages there's nothing to run them with.
+  const bare = makeBranch(main, 'bare0000000');
+  commit(bare.path, { 'broken.txt': 'x\n' }, 'Break it');
+  assert.equal((await go(bare)).code, 0);
+  sh(main, 'git rm -q broken.txt && git commit -qm "Fix main"');
+  // Nor with others than the lock asks for: only the full check installs them.
+  const other = makeBranch(main, 'other000000');
+  packages(other.path);
+  commit(other.path, { 'broken.txt': 'x\n', 'runner/package-lock.json': lock('5.0.0') }, 'New packages');
+  assert.equal((await go(other)).code, 0);
+  sh(main, 'git rm -q broken.txt && git checkout -q HEAD~1 -- runner/package-lock.json && git commit -qm "Fix main again"');
+  // And when main moves while they run, they said nothing about what lands.
+  const moved = makeBranch(main, 'moved000000');
+  packages(moved.path);
+  commit(moved.path, {
+    'runner/test/unit/whole-repo.test.ts': `import { test } from 'node:test'; import { execSync } from 'node:child_process';\ntest('guard', () => { execSync('git commit -q --allow-empty -m "Main moves"', { cwd: '${main}' }); throw Error('no'); });\n`,
+  }, 'Move main');
+  const before = checks();
+  const on = await go(moved);
+  assert.equal(on.code, 0, on.said);
+  assert.equal(checks(), before + 1);
+});
+
+test('the quick tests listed are all there', () => {
+  const runner = path.resolve(import.meta.dirname, '../..');
+  const listed = fs.readFileSync(path.join(runner, 'test/quick-guards.txt'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
+  assert.ok(listed.length > 0);
+  assert.deepEqual(listed.filter((f) => !/^test\/unit\/[A-Za-z0-9._-]+\.test\.ts$/.test(f) || !fs.existsSync(path.join(runner, f))), []);
 });
 
 test('everyone waiting lands in one check, each branch moved to what landed', async () => {
@@ -325,6 +405,280 @@ test('a landing its group has landed stops waiting for the lock', async () => {
   }
 });
 
+const README = (two: string) => ({ 'README.md': `one\n${two}\nthree\n` });
+
+// On 22 Dec one landing waited 90, 50 and 50 minutes, each time to be told at
+// its turn of a clash with a commit that had been on main most of that time.
+test('a landing that clashes with what lands while it waits is told then, not at its turn', async () => {
+  const { root, main } = makeRepo();
+  const t = makeBranch(main);
+  const common = path.join(main, '.git');
+  commit(t.path, { 'fine.txt': 'x\n' }, 'Goes on');
+  commit(t.path, README('TWO from the thread'), 'Thread edit');
+  const before = sh(t.path, 'git rev-parse HEAD');
+  const looks = path.join(root, 'looks');
+  const looked = () => (fs.existsSync(looks) ? fs.statSync(looks).size : 0);
+  const goneMs = landLimits.goneMs;
+  const drop = await lockHeld(root, common);
+  const restore = wrapGit('merge-tree', `echo >> '${looks}'`);
+  const cap = capture();
+  let mainNow = '';
+  try {
+    landLimits.goneMs = 50;
+    let over = false;
+    const landing = land({ ...t, check: 'true' }, cap.opts).finally(() => { over = true; });
+    await until(() => cap.out.some((l) => l.startsWith('Waiting for another landing')), 'it waiting');
+    // One it still goes on after: looked at, and it keeps its place.
+    commit(main, { 'other.txt': 'x\n' }, 'Other work');
+    await until(() => looked() === 1, 'it to look at the new main');
+    assert.equal(over, false);
+    commit(main, README('TWO on main'), 'Main edit');
+    mainNow = sh(main, 'git rev-parse main');
+    await until(() => over, 'it to leave the line');
+    assert.ok(!fs.existsSync(path.join(root, 'lock-drop')), 'with the lock still held by the other');
+    assert.equal(await landing, 1);
+  } finally {
+    landLimits.goneMs = goneMs;
+    restore();
+    await drop();
+  }
+  const text = cap.err.join('\n');
+  assert.match(text, /^Rebasing thread\/abcd1234 on main ran into conflicts in:\n {2}README\.md\nThis was noticed while it waited in the line, as main had moved\. Nothing was changed: thread\/abcd1234 is as it was and main wasn't touched\. Run git rebase main in /);
+  assert.match(text, /Then run tb land again\.$/);
+  assert.equal(sh(t.path, `git rev-parse ${t.branch}`), before);
+  assert.equal(sh(t.path, 'git status --porcelain --branch'), `## ${t.branch}`, 'no rebase begun');
+  assert.equal(sh(main, 'git rev-parse main'), mainNow);
+  assert.deepEqual(waiting(common), [], 'out of the line');
+  // Its turn would have named the same files.
+  const turn = capture();
+  assert.equal(await land(t, turn.opts), 1);
+  assert.deepEqual(turn.err.join('\n').split('\n').slice(0, 2), text.split('\n').slice(0, 2));
+});
+
+// Both with a file to format and the list that says how; returns what makes
+// the format commit.
+function formatted(main: string, t: LandTarget, root: string): (dir: string) => void {
+  const fmt = path.join(root, 'fmt.mjs');
+  fs.writeFileSync(fmt, "import fs from 'node:fs'; fs.writeFileSync('src/a.rs', fs.readFileSync('src/a.rs', 'utf8').replace(/ {2,}/g, ' '));");
+  const list = `# format-subject: Format src\n# format-command: node '${fmt}'\n# format-paths: src\n# format-config: fmt.toml\n`;
+  commit(main, { 'src/a.rs': 'fn  a()  {}\n', 'fmt.toml': 'x = 1\n', '.git-blame-ignore-revs': list }, 'Code');
+  sh(t.path, 'git reset -q --hard main');
+  return (dir) => sh(dir, `node '${fmt}' && git commit -qam 'Format src'`);
+}
+
+// Each lands at its turn, so it's no clash, though all of them clash when main
+// and the branch are simply merged. (land() across a format commit is slow and
+// has its own tests, format-replay.test.ts, so those two aren't landed here.)
+const landsAnyway: Record<string, (main: string, t: LandTarget, root: string) => () => void> = {
+  'a commit of its own is on main already, and changed since': (main, t) => {
+    commit(t.path, README('TWO from the thread'), 'Thread edit');
+    const picked = sh(t.path, 'git rev-parse HEAD');
+    commit(t.path, { 'b.txt': 'b\n' }, 'Add b');
+    return () => {
+      // Under it, so it never gets the same id, as it can within a second.
+      commit(main, { 'other.txt': 'x\n' }, 'Other work');
+      sh(main, `git cherry-pick ${picked} >/dev/null`);
+      commit(main, README('TWO changed again'), 'Main edit');
+    };
+  },
+  'an earlier tb of it landed, and that was changed since': (main, t) => {
+    commit(t.path, README('TWO'), 'Thread edit');
+    commit(t.path, README('TWO from the thread'), 'Thread edit 2');
+    return () => {
+      sh(main, `git merge -q --squash ${t.branch} && git commit -qm 'As it landed'`);
+      write(main, { [`.git/threadbear-land-done/${sh(t.path, 'git rev-parse HEAD')}`]: sh(main, 'git rev-parse HEAD') });
+      commit(main, README('TWO changed again'), 'Main edit');
+    };
+  },
+  'main has a new way to merge the file': (main, t) => {
+    commit(t.path, README('TWO from the thread'), 'Thread edit');
+    return () => commit(main, { ...README('TWO on main'), '.gitattributes': 'README.md merge=union\n' }, 'Keep both sides');
+  },
+  'a commit of its own has another way to merge the file, taken out after': (main, t) => {
+    commit(t.path, { '.gitattributes': 'README.md merge=union\n' }, 'Keep both sides');
+    commit(t.path, README('TWO from the thread'), 'Thread edit');
+    sh(t.path, "git rm -q .gitattributes && git commit -qm 'As it was'");
+    return () => commit(main, README('TWO on main'), 'Main edit');
+  },
+  'git is set to compare another way': (main, t) => {
+    sh(main, 'git config diff.algorithm myers');
+    const x = (n: number) => 'x\n'.repeat(n);
+    commit(main, { f: `A\n${x(8)}` }, 'A first');
+    sh(t.path, 'git reset -q --hard main');
+    commit(t.path, { f: `A\n${x(4)}Y\n${x(3)}` }, 'Thread edit');
+    return () => commit(main, { f: `${x(8)}A\n` }, 'A last');
+  },
+  'main was formatted': (main, t, root) => {
+    const format = formatted(main, t, root);
+    commit(t.path, { 'src/a.rs': 'fn  a()  { b() }\n' }, 'Thread edit');
+    return () => format(main);
+  },
+  'it brings in the formatting itself': (main, t, root) => {
+    formatted(main, t, root)(t.path);
+    return () => commit(main, { 'src/a.rs': 'fn  a()  { b() }\n' }, 'Main edit');
+  },
+  'its clash was sorted out meanwhile': (main, t) => {
+    commit(t.path, README('TWO from the thread'), 'Thread edit');
+    return () => {
+      commit(main, README('TWO on main'), 'Main edit');
+      sh(t.path, 'git reset -q --hard main');
+      commit(t.path, README('TWO from both'), 'Thread edit');
+    };
+  },
+};
+// Whether this git's own rebase onto main goes through, put back after.
+function rebases(dir: string): boolean {
+  const was = sh(dir, 'git rev-parse HEAD');
+  try {
+    sh(dir, 'git rebase -q main');
+  } catch {
+    sh(dir, 'git rebase --abort');
+    return false;
+  }
+  sh(dir, `git reset -q --hard ${was}`);
+  return true;
+}
+for (const [why, set] of Object.entries(landsAnyway)) test(`a waiting landing isn't said to clash when ${why}`, async () => {
+  const { root, main } = makeRepo();
+  const t = makeBranch(main);
+  const move = set(main, t, root);
+  const asked = { base: sh(main, 'git rev-parse main'), commit: sh(t.path, 'git rev-parse HEAD') };
+  move();
+  assert.throws(() => sh(t.path, `git merge-tree --write-tree main ${asked.commit}`), 'simply merged, it clashes');
+  assert.equal(await clashesWith(t, path.join(main, '.git'), asked, sh(main, 'git rev-parse main')), undefined);
+  if (why.includes('format')) return;
+  // An older git's rebase (2.43, on the Hetzner check host) ignores
+  // diff.algorithm, so there this one does clash at its turn.
+  if (why.includes('compare') && !rebases(t.path)) return;
+  const c = capture();
+  assert.equal(await land(t, c.opts), 0, c.err.join('\n'));
+});
+
+test("a waiting landing isn't said to clash when git can't tell", async () => {
+  const { main } = makeRepo();
+  const t = makeBranch(main);
+  commit(t.path, README('TWO from the thread'), 'Thread edit');
+  const asked = { base: sh(main, 'git rev-parse main'), commit: sh(t.path, 'git rev-parse HEAD') };
+  commit(main, README('TWO on main'), 'Main edit');
+  const look = () => clashesWith(t, path.join(main, '.git'), asked, sh(main, 'git rev-parse main'));
+  assert.deepEqual(await look(), ['README.md']);
+  // A refusal of untrustedGit's own exits 1 too, as a conflict does.
+  for (const [match, body] of [['merge-tree', 'exit 128'], ['merge-tree', 'exit 1'], ['rev-list --max-count=1', 'exit 128'], ['config --get', 'exit 128'], ['rev-list --reverse --right-only', 'exit 128']]) {
+    const restore = wrapGit(match, body);
+    try {
+      assert.equal(await look(), undefined, `${match}: ${body}`);
+    } finally {
+      restore();
+    }
+  }
+});
+
+// watchForClash alone, over a line and branches that are only files, with what
+// each look says given to it.
+function watching(before?: (common: string, asked: { branch: string; path: string; base: string; commit: string }) => void) {
+  const common = tmpDir('tb-watch-clash-');
+  const branch = 'thread/x';
+  const at = (name: string, id: string) => write(common, { [`refs/heads/${name}`]: `${id.repeat(40)}\n` });
+  at('main', '0');
+  at(branch, 'b');
+  const asked = { branch, path: common, base: '0'.repeat(40), commit: 'b'.repeat(40) };
+  before?.(common, asked);
+  const entry = joinQueue(common, asked);
+  const looks: { main: string; say: (files?: string[]) => Promise<void> }[] = [];
+  const ask = watchForClash({ branch, path: common, mainCheckout: common }, common, asked, entry, (_t, _c, _r, main) =>
+    new Promise((resolve) => looks.push({ main: main[0], say: async (files) => { resolve(files); await new Promise(setImmediate); } })));
+  return { common, branch, entry, at, looks, ask, inLine: () => waiting(common).some((e) => e.id === entry.id) };
+}
+
+test('a waiting landing looks each time main moves, one look at a time', async () => {
+  const w = watching();
+  assert.equal(w.ask(), undefined);
+  assert.equal(w.looks.length, 0, 'main is where it was');
+  w.at('main', '1');
+  w.ask();
+  w.at('main', '2');
+  w.ask();
+  assert.deepEqual(w.looks.map((l) => l.main), ['1'], 'the first is still looking');
+  await w.looks[0].say();
+  w.ask();
+  w.ask();
+  assert.deepEqual(w.looks.map((l) => l.main), ['1', '2']);
+  await w.looks[1].say();
+  w.ask();
+  assert.equal(w.looks.length, 2, 'it goes on, and main has not moved');
+  assert.ok(w.inLine());
+});
+
+test('a waiting landing leaves the line only when two looks at the same main say it clashes', async () => {
+  const w = watching();
+  w.at('main', '1');
+  w.ask();
+  await w.looks[0].say(['f']);
+  assert.equal(w.ask(), undefined);
+  await w.looks[1].say(undefined);
+  assert.equal(w.ask(), undefined, 'the second says it goes on');
+  assert.equal(w.looks.length, 2);
+  w.at('main', '2');
+  w.ask();
+  await w.looks[2].say(['f']);
+  await w.looks[3].say(['f']);
+  w.at('main', '3');
+  assert.equal(w.ask(), undefined, 'main has moved since');
+  assert.ok(w.inLine());
+  assert.equal(w.looks[4].main, '3');
+  await w.looks[4].say(['f']);
+  await w.looks[5].say(['f']);
+  assert.deepEqual(w.ask(), ['f']);
+  assert.ok(!w.inLine());
+});
+
+// Its check passed, main moves to it, and only then is the note written that
+// says the branch has landed, by when anyone may have tidied its place away.
+test('a landing whose earlier tb was killed in a check is left to its turn', () => {
+  const gone = spawnSync('true').pid;
+  const w = watching((common, asked) => {
+    const earlier = joinQueue(common, asked);
+    writeEntry(common, { ...earlier, pid: gone, inCheckAt: Date.now() });
+  });
+  assert.deepEqual(waiting(w.common).map((e) => e.id), [w.entry.id], 'the earlier one is tidied away');
+  w.at('main', '1');
+  assert.equal(w.ask(), undefined);
+  assert.equal(w.looks.length, 0);
+  assert.ok(w.inLine());
+});
+
+// Each stops one that's known to clash from leaving, until it's undone.
+const keepsItsPlace: Record<string, (w: ReturnType<typeof watching>) => () => void> = {
+  'marked in a check': (w) => {
+    writeEntry(w.common, { ...w.entry, inCheckAt: Date.now() });
+    return () => writeEntry(w.common, w.entry);
+  },
+  'in the check running now': (w) => {
+    setRunning(w.common, { startedAt: Date.now(), branches: [w.branch], pid: process.pid, entries: [w.entry.id] });
+    return () => setRunning(w.common, undefined);
+  },
+  'whose branch has moved since': (w) => {
+    w.at(w.branch, 'c');
+    return () => w.at(w.branch, 'b');
+  },
+};
+for (const [which, set] of Object.entries(keepsItsPlace)) test(`a landing ${which} isn't taken out of the line for a clash`, async () => {
+  const w = watching();
+  w.at('main', '1');
+  w.ask();
+  await w.looks[0].say(['f']);
+  await w.looks[1].say(['f']);
+  const undo = set(w);
+  assert.equal(w.ask(), undefined);
+  assert.ok(w.inLine());
+  w.at('main', '2');
+  assert.equal(w.ask(), undefined);
+  assert.equal(w.looks.length, 2, 'nor is main looked at again for it');
+  w.at('main', '1');
+  undo();
+  assert.deepEqual(w.ask(), ['f']);
+});
+
 // Stopped before its check starts, a landing still leaves the line: it may
 // have been stopped on purpose, and nobody would hear how it went. The tb
 // that was run passes the signal on to the landing's own process, or, killed
@@ -520,8 +874,24 @@ test('the waiting line counts only landings outside the running group as ahead',
   me.at = Math.max(active.at, ahead.at, me.at) + 1;
   setRunning(common, { startedAt: now - 120_000, branches: ['thread/holder', active.branch] });
   assert.equal(waitingLine(common, times, me, now), ': the check for thread/holder and 1 more has been running 2 min; 1 more waiting ahead of this one, all checked together with it next, so roughly 10 min to go (a check takes about 6 min here).');
-  // A caller without an entry (such as a dry run) is outside this check.
-  assert.equal(waitingLine(common, times, undefined, now), ': the check for thread/holder and 1 more has been running 2 min; 2 more waiting ahead of this one, all checked together with it next, so roughly 10 min to go (a check takes about 6 min here).');
+});
+
+test('the waiting line of one with no entry counts only who came before it, and says it is checked by itself', () => {
+  const { main } = makeRepo();
+  const common = path.join(main, '.git');
+  const times = path.join(common, 'threadbear-land-times.log');
+  fs.writeFileSync(times, JSON.stringify({ ok: true, seconds: 360 }) + '\n');
+  const now = Date.now();
+  const first = joinQueue(common, { branch: 'thread/first', path: '/first', base: 'b', commit: 'c' });
+  const later = joinQueue(common, { branch: 'thread/later', path: '/later', base: 'b', commit: 'c' });
+  writeEntry(common, { ...first, at: now - 60_000 });
+  writeEntry(common, { ...later, at: now - 20_000 });
+  setRunning(common, { startedAt: now - 120_000, branches: ['thread/holder'] });
+  const running = ': the check for thread/holder has been running 2 min; ';
+  // Those ahead have a check of their own before this one's.
+  assert.equal(waitingLine(common, times, { waitingSince: now - 40_000 }, now), `${running}1 more waiting ahead of this one, then it's checked by itself, so roughly 16 min to go (a check takes about 6 min here).`);
+  // Both joined after it: neither is ahead.
+  assert.equal(waitingLine(common, times, { waitingSince: now - 90_000 }, now), `${running}this one is checked next, by itself, so roughly 10 min to go (a check takes about 6 min here).`);
 });
 
 test('the waiting line distinguishes a new entry on a branch already being checked', () => {

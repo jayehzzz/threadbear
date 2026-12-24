@@ -55,14 +55,14 @@ function secretsFor(origin: string, over: Partial<BoxSecrets> = {}): BoxSecrets 
 }
 
 // A box: its data dir, its claude-main folder, its clone, and a runner on it.
-async function boxOn(origin: string, save: BoxSecrets['save'], stored?: Map<string, Buffer>, opts: { holdForSetup?: boolean } = {}) {
+async function boxOn(origin: string, save: BoxSecrets['save'], stored?: Map<string, Buffer>, opts: { holdForSetup?: boolean; useRunnerTrust?: boolean } = {}) {
   const home = tmpDir('tb-box-home-');
   const claudeDir = path.join(tmpDir('tb-box-claude-'), '.claude');
   const workRoot = tmpDir('tb-box-work-');
   const s = secretsFor(origin, { save });
   writeBoxSecrets(home, s);
   const folder = await prepareBoxFolder({ secrets: s, fresh: true, home, claudeDir, workRoot, log: nullLogger, clone: localClone, download: async (url) => stored!.get(url)! });
-  const h = makeHarness(home, { defaults: { cwd: folder.cwd } as never }, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, boxThread: THREAD, boxHolds: opts.holdForSetup ? ['setup'] : [] });
+  const h = makeHarness(home, { defaults: { cwd: folder.cwd } as never }, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000, boxThread: THREAD, boxHolds: opts.holdForSetup ? ['setup'] : [], ...(opts.useRunnerTrust ? { patchTrust: undefined } : {}) });
   // As main.ts makes it: the thread held from a save's start until the backend says.
   const hold = new SaveHold({ hold: () => h.runner.holdTurns(THREAD, 'save'), release: () => h.runner.releaseTurns(THREAD, 'save') });
   return { home, claudeDir, folder, h, hold };
@@ -367,8 +367,8 @@ test("a save past what a restore takes (files, or size unpacked) fails before it
 const FAILING_PATCH = 'export default { worktree: { setup: "test -f runner/ok.txt || exit 3; mkdir -p node_modules" } };\n';
 
 test("a restored thread's turns wait for its worktree's setup; one that fails says so, and the turn goes ahead", async () => {
-  for (const passes of [true, false]) {
-    const origin = originRepo({ patch: passes ? WORKTREE_PATCH : FAILING_PATCH });
+  for (const setup of ['success', 'failure', 'untrusted']) {
+    const origin = originRepo({ patch: setup === 'failure' ? FAILING_PATCH : WORKTREE_PATCH });
     const a = await boxOn(origin, null);
     a.h.runner.create({ text: 'Go', accountId: 'claude-main', cwd: a.folder.cwd, id: THREAD });
     await until(() => a.h.adapter.sessions.length === 1, 'the CLI to start');
@@ -377,7 +377,7 @@ test("a restored thread's turns wait for its worktree's setup; one that fails sa
     const backend = fakeBackend();
     await save(a.h, a, backend);
     const [url, sealed] = [...backend.stored][0]!;
-    const b = await boxOn(origin, { url, at: Date.now(), bytes: sealed.length }, backend.stored, { holdForSetup: true });
+    const b = await boxOn(origin, { url, at: Date.now(), bytes: sealed.length }, backend.stored, { holdForSetup: true, useRunnerTrust: setup === 'untrusted' });
     // Held: recovery, a carry-on or a message can't start a turn before the setup.
     b.h.runner.carryOnStopped();
     b.h.runner.send(THREAD, 'next', []);
@@ -386,7 +386,10 @@ test("a restored thread's turns wait for its worktree's setup; one that fails sa
     await b.h.runner.setUpRestored(THREAD);
     await until(() => b.h.adapter.sessions.length === 1, 'the turn after the setup');
     const notes = b.h.events(THREAD).filter((e) => e.type === 'system.note').map((e) => String(e.text));
-    if (passes) assert.ok(!notes.some((n) => /setup failed/.test(n)));
+    if (setup === 'untrusted') {
+      assert.ok(notes.some((n) => /missing or unapproved/.test(n)), notes.join('\n'));
+      assert.ok(!fs.existsSync(path.join(b.h.runner.get(THREAD).worktree!.path, 'node_modules', 'ran')));
+    } else if (setup === 'success') assert.ok(!notes.some((n) => /setup failed/.test(n)));
     else assert.ok(notes.some((n) => /setup failed after this thread was restored/.test(n)), notes.join('\n'));
   }
 });
@@ -722,6 +725,22 @@ test("a box whose thread never reached it makes it again, so it saves and the ne
   assert.equal(b.h.runner.get(THREAD).title, 'Test message');
   const events = b.h.runner.events(THREAD, {}).events as { type: string; text?: string }[];
   assert.ok(events.some((e) => e.type === 'system.note' && /earlier messages are gone/.test(e.text ?? '')), 'it says what was lost');
+});
+
+// Its record there but not to be read as the box started, so it has none loaded.
+test("a box never makes its thread again over a record it couldn't read", async () => {
+  const a = await boxOn(originRepo(), null);
+  // A folder in its place can't be read, whoever runs this.
+  const file = path.join(a.h.home, 'threads', THREAD, 'thread.json');
+  fs.mkdirSync(file, { recursive: true });
+  const lost = { id: THREAD, cwd: a.folder.cwd, title: 'Test message' };
+  assert.throws(() => a.h.runner.boxThreadLost(lost), /nothing was written over it/);
+  assert.throws(() => a.h.runner.create({ ...lost, text: 'go', accountId: 'claude-main', worktree: false }), /nothing was written over it/);
+  assert.ok(fs.statSync(file).isDirectory());
+  assert.equal(a.h.runner.has(THREAD), false);
+  fs.rmdirSync(file);
+  a.h.runner.boxThreadLost(lost);
+  assert.equal(a.h.runner.get(THREAD).title, 'Test message');
 });
 
 test('boxThreadLost fails closed to ask when permissionMode is unknown, preserves plan, seeds seqs past mirrored history, and mirrors the loss note', async () => {

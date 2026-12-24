@@ -370,6 +370,11 @@ export const ACCESS: Record<string, Access> = {
   // Deleting an archived thread on a virtual runner, from the Mac app.
   deleteThread: 'owner',
   boxSaved: 'own',
+  // cloudHost.ts (docs/cloud-runner.md): the owner's cloud runner is the
+  // main Mac's to make and delete. cloudHost:exchange takes a boot token.
+  setUpCloud: 'owner',
+  removeCloud: 'owner',
+  cloud: 'owner',
 };
 
 // A runner name as lists show it, for a runner key's heartbeat: folded to
@@ -503,7 +508,7 @@ export function holdThreadTimes(t: Record<string, any>, ok: (value: unknown) => 
     t.lastActivityAt = new Date(Number.isFinite(ms) && ms >= 0 && ms <= 8.64e15 ? ms : Date.now()).toISOString();
   }
   if (!ok(t.createdAt)) t.createdAt = t.lastActivityAt;
-  for (const f of ['snoozedUntil', 'archivedAt', 'starredAt']) if (t[f] !== undefined && !ok(t[f])) delete t[f];
+  for (const f of ['snoozedUntil', 'archivedAt', 'starredAt', 'turnStartedAt']) if (t[f] !== undefined && !ok(t[f])) delete t[f];
   if (t.woke && !ok(t.woke.at)) delete t.woke;
   else if (t.woke?.since !== undefined && !ok(t.woke.since)) t.woke = { at: t.woke.at };
 }

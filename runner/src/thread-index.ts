@@ -45,6 +45,8 @@ export type IndexRow = {
   permissionMode?: string;
   // What it's waiting on (API 99), so another Mac sorts it as this one does.
   waitState?: string;
+  // When its turn under way started (API 170), for the row's timer.
+  turnStartedAt?: string;
 };
 
 // What the Mac app gets (docs/protocol/runners.md, "Other runners' threads").
@@ -112,7 +114,7 @@ function boxReachable(state: unknown): boolean {
 const WATCH_CHECK_MS = 15_000;
 const UNWATCH_AFTER_MS = 2 * 60_000;
 
-export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true, withKeywords = true, withMode = true, withWaitState = true, withPool = true): IndexRow {
+export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = true, withAsked = true, withKeywords = true, withMode = true, withWaitState = true, withPool = true, withTurnStart = true): IndexRow {
   const row: IndexRow = {
     threadId: t.id,
     title: t.title,
@@ -140,6 +142,8 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
   if (withMode && t.permissionMode) row.permissionMode = t.permissionMode;
   // Moves with the status, mostly, and the sections need it.
   if (withWaitState && t.waitState && !t.archivedAt) row.waitState = t.waitState;
+  // Moves only as a turn starts or ends, which moves the status anyway.
+  if (withTurnStart && t.turnStartedAt && !t.archivedAt) row.turnStartedAt = t.turnStartedAt;
   if (withStartedBy && t.startedBy) {
     // Not the thread's id: only the row's tooltip uses this, by that title.
     const { kind, label, icon, threadTitle, why } = t.startedBy;
@@ -171,6 +175,7 @@ export const INDEX_ROW_SHAPE = {
   keywords: 1,
   permissionMode: 1,
   waitState: 1,
+  turnStartedAt: 1,
 } as const satisfies DeepShape<Omit<IndexRow, 'preview' | 'lastActivityAt'>>;
 
 type IndexTakes = {
@@ -181,12 +186,13 @@ type IndexTakes = {
   mode: boolean;
   waitState: boolean;
   pool: boolean;
+  turnStart: boolean;
 };
 
 const indexSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
 
 function indexSchemaFor(takes: IndexTakes): { sid: string; shape: FieldShape } {
-  const key = `${+takes.startedBy}${+takes.stars}${+takes.asked}${+takes.keywords}${+takes.mode}${+takes.waitState}${+takes.pool}`;
+  const key = `${+takes.startedBy}${+takes.stars}${+takes.asked}${+takes.keywords}${+takes.mode}${+takes.waitState}${+takes.pool}${+takes.turnStart}`;
   const cached = indexSchemaMemo.get(key);
   if (cached) return cached;
   const s: Record<string, FieldShape> = { ...INDEX_ROW_SHAPE };
@@ -197,6 +203,7 @@ function indexSchemaFor(takes: IndexTakes): { sid: string; shape: FieldShape } {
   if (!takes.mode) delete s.permissionMode;
   if (!takes.waitState) delete s.waitState;
   if (!takes.pool) delete s.poolId;
+  if (!takes.turnStart) delete s.turnStartedAt;
   const out = { sid: schemaId(s), shape: s as FieldShape };
   indexSchemaMemo.set(key, out);
   return out;
@@ -207,7 +214,7 @@ function legacyWriteKey(r: IndexRow): string {
   return digest(JSON.stringify(rest));
 }
 
-export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, stars: true, asked: true, keywords: true, mode: true, waitState: true, pool: true }): { entry: string; sid: string; shape: FieldShape } {
+export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, stars: true, asked: true, keywords: true, mode: true, waitState: true, pool: true, turnStart: true }): { entry: string; sid: string; shape: FieldShape } {
   const { preview: _p, lastActivityAt: _l, ...rest } = r;
   const archived = Boolean(r.archivedAt);
   const { sid, shape } = indexSchemaFor(takes);
@@ -239,6 +246,8 @@ export class ThreadIndex {
     // Whether it knows `waitState` (API 99).
     takesWaitState?: () => boolean;
     takesPool?: () => boolean;
+    // Whether it knows `turnStartedAt` (API 170).
+    takesTurnStart?: () => boolean;
     // Whether the backend can answer with only the rows changed since the
     // last answer (API 29). Without it, every re-run reads every row.
     takesSince?: () => boolean;
@@ -263,6 +272,8 @@ export class ThreadIndex {
   private fullAt = 0;
   private removing: string[] = []; // on their way: saved with the rest
   private dirty = new Map<string, IndexRow>();
+  // The threads whose rows are in the write under way.
+  private writing = new Set<string>();
   private removed = new Set<string>();
   private full = true;
   private timer?: TimerHandle;
@@ -680,15 +691,18 @@ export class ThreadIndex {
       mode: this.deps.takesMode?.() ?? true,
       waitState: this.deps.takesWaitState?.() ?? true,
       pool: this.deps.takesPool?.() ?? true,
+      turnStart: this.deps.takesTurnStart?.() ?? true,
     };
   }
 
   private mark(t: ThreadSummary): void {
     const takes = this.takes();
-    const row = toIndexRow(t, takes.startedBy, takes.stars, takes.asked, takes.keywords, takes.mode, takes.waitState, takes.pool);
+    const row = toIndexRow(t, takes.startedBy, takes.stars, takes.asked, takes.keywords, takes.mode, takes.waitState, takes.pool, takes.turnStart);
     const curr = writeKey(row, takes);
     const have = this.sent.get(t.id);
-    if (have === curr.entry) {
+    // Not while an earlier row is on its way there: what's `sent` is from
+    // before it, so a short turn's end was dropped and it stayed Working.
+    if (have === curr.entry && !this.writing.has(t.id)) {
       this.dirty.delete(t.id);
       return;
     }
@@ -757,6 +771,7 @@ export class ThreadIndex {
     const full = this.full;
     this.dirty.clear();
     this.removed.clear();
+    this.writing = new Set(rows.map((r) => r.threadId));
     try {
       const keep = full ? this.deps.host.list(['inbox', 'snoozed', 'archived']).map((t) => t.id) : undefined;
       const takes = this.takes();
@@ -791,11 +806,13 @@ export class ThreadIndex {
       for (const id of this.removing) this.removed.add(id);
       this.removing = [];
       this.flushFails++;
+      this.writing.clear();
       this.deps.log.warn('could not write the thread index; trying again', { error: String(e) });
       this.flushing = false;
       this.schedule(15_000);
       return;
     }
+    this.writing.clear();
     this.flushing = false;
     if (this.dirty.size || this.removed.size) this.schedule();
   }

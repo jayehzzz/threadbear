@@ -9,7 +9,7 @@ import type { ConvexReactClient } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { followCommand } from './review-backend';
 import { isOnline } from './view-logic';
-import { NO_ANSWER, readParseReply, type ParseReply } from './task-view-edit';
+import { explainRefusal, NO_ANSWER, readParseReply, type ParseReply } from './task-view-edit';
 
 // phone:parseView({ token, runnerId, text, current? }), which queues the
 // command and returns its id, as phone:slashCommands does.
@@ -25,14 +25,16 @@ export type Reading = 'yes' | 'offline' | 'old';
 // The runner the website asks: the one Tasks shows (task-workspace.tsx: the
 // one picked, else the main Mac's, else the first with Tasks on), which is
 // the runner that writes taskViews. `parseView` is set on a runner that
-// reads sentences for the website; it's read as an optional field.
-export type ReaderRunner = { runnerId: string; lastSeenAt: string; draining: boolean; parseView?: boolean };
+// reads sentences for the website, `askTask` on one that answers a task's
+// Ask librarian box; each is read as an optional field.
+export type ReaderRunner = { runnerId: string; lastSeenAt: string; draining: boolean; parseView?: boolean; askTask?: boolean };
 
-// Whether that runner can read a sentence now: one without the flag never
+// Whether that runner can read a sentence (or `can` do what else its flag
+// says) now: one without the flag never
 // answers (too old), and one that's offline or shutting down won't in time.
-export function findReading(runner: ReaderRunner | undefined, nowMs: number): Reading {
+export function findReading(runner: ReaderRunner | undefined, nowMs: number, can: 'parseView' | 'askTask' = 'parseView'): Reading {
   if (!runner) return 'offline';
-  if (runner.parseView !== true) return 'old';
+  if (runner[can] !== true) return 'old';
   return isOnline(runner, nowMs) && !runner.draining ? 'yes' : 'offline';
 }
 
@@ -50,8 +52,8 @@ export function makeConvexParser(client: ConvexReactClient, token: string, runne
       const id = await client.mutation(parseViewMutation, { token, runnerId, text, ...(current ? { current } : {}) });
       const o = await followCommand(client, token, id, PARSE_WAIT_MS);
       if (o.kind === 'timedOut') throw new Error(NO_ANSWER);
-      // A plain sentence from the runner or the backend, shown as it is.
-      if (o.kind === 'failed') throw new Error(o.note);
+      // A plain sentence from the runner or the backend.
+      if (o.kind === 'failed') throw new Error(explainRefusal(o.note, current));
       return readParseReply(o.result);
     },
   };

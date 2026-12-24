@@ -24,6 +24,30 @@ Then('the second thread in the Inbox is open', async function (this: ThreadbearW
   await this.until('the second inbox thread to open', (now) => now.selection?.id === second);
 });
 
+// The demo threads have several waiting: the rest are finished here, so the
+// spec says which two the key goes between.
+async function onlyNeedMe(world: ThreadbearWorld, titles: string[]) {
+  const d = await world.until('the demo threads', (now) => (titles.every((t) => world.thread(now, t)) ? now : undefined));
+  const keep = new Set(titles.map((t) => world.thread(d, t)?.id));
+  const inbox = d.sidebar.sections.filter((s) => s.name === 'Inbox' || s.name === 'Starred').flatMap((s) => s.threads);
+  for (const t of inbox) {
+    if (keep.has(t.id)) continue;
+    await world.app.do({ cmd: 'mock', method: 'status', params: { threadId: t.id, status: 'idle', needsYou: false, needs: 'nothing', reviewed: true } });
+  }
+}
+
+Given('only {string} and {string} need me', async function (this: ThreadbearWorld, first: string, second: string) {
+  await onlyNeedMe(this, [first, second]);
+});
+
+Given('only {string} needs me', async function (this: ThreadbearWorld, title: string) {
+  await onlyNeedMe(this, [title]);
+});
+
+Then('a note says no other thread is waiting on me', async function (this: ThreadbearWorld) {
+  await this.until('the nothing-else-waiting note', (d) => d.inboxEndNote === 'only-this-waits');
+});
+
 When('shortcuts.json gives {string} the key {string}', async function (this: ThreadbearWorld, command: string, key: string) {
   const out = await this.app.do({ cmd: 'data-dir' });
   const dir = okValue(out);

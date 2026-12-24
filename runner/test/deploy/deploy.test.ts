@@ -1798,6 +1798,68 @@ test('a handover: the new release starts beside the old runner, which exits once
   assert.ok(state().boots.some((b: any) => b.pid === oldPid && b.clean), 'its exit counts as clean');
 });
 
+test('Mac uninstall only reports removal when launchd confirms the job is gone', () => {
+  const label = `${LABEL}.uninstall`;
+  const plist = path.join(agents, `${label}.plist`);
+  const stub = path.join(root, 'uninstall-launchctl');
+  const args = ['--uninstall', '--home', path.join(root, 'uninstall-home'), '--label', label];
+  fs.mkdirSync(agents, { recursive: true });
+  fs.writeFileSync(plist, 'keep on failure');
+  fs.writeFileSync(stub, `#!/bin/sh
+case "$1" in
+  print)
+    case "$2" in
+      *.reinstall)
+        if [ "$UPDATE_STATE" = late ] && [ ! -f "$0.checked" ]; then touch "$0.checked"; exit 113; fi
+        if [ "$UPDATE_STATE" = absent ]; then exit 113; fi
+        echo "  state = $UPDATE_STATE"
+        exit 0 ;;
+    esac
+    if [ -f "$0.gone" ]; then exit 113; fi
+    if [ -f "$0.stopping" ]; then mv "$0.stopping" "$0.gone"; fi
+    exit "$PRINT_STATUS" ;;
+  bootout)
+    if [ "$BOOT_STATUS" = 36 ]; then touch "$0.stopping"; fi
+    exit "$BOOT_STATUS" ;;
+esac
+exit 1
+`, { mode: 0o755 });
+  const uninstall = (status: number, updater = 'absent', bootStatus = 5) =>
+    sh('install-runner.sh', args, {
+      THREADBEAR_LAUNCHCTL: stub,
+      PRINT_STATUS: String(status),
+      UPDATE_STATE: updater,
+      BOOT_STATUS: String(bootStatus),
+    });
+  // bootout refused, or the service's state can't be read.
+  for (const status of [0, 1, 112]) {
+    const r = uninstall(status);
+    assert.equal(r.status, 1, out(r));
+    assert.doesNotMatch(r.stdout, /Removed /);
+    assert.ok(fs.existsSync(plist));
+  }
+  // The separate one-shot job can put the login plist back after the runner stops.
+  for (const state of ['running', 'waiting', '', 'late']) {
+    const r = uninstall(113, state);
+    assert.equal(r.status, 1, out(r));
+    assert.match(r.stderr, /reinstall/);
+    assert.ok(fs.existsSync(plist));
+  }
+  // Teardown in progress, then still loaded for one poll.
+  const delayed = uninstall(0, 'absent', 36);
+  assert.equal(delayed.status, 0, out(delayed));
+  assert.ok(fs.existsSync(`${stub}.gone`));
+  assert.ok(!fs.existsSync(plist));
+  // A completed update remains loaded until logout. It won't run again.
+  fs.unlinkSync(`${stub}.gone`);
+  for (const state of ['not running', 'absent']) {
+    fs.writeFileSync(plist, 'stale login file');
+    const r = uninstall(113, state);
+    assert.equal(r.status, 0, out(r));
+    assert.ok(!fs.existsSync(plist));
+  }
+});
+
 test('uninstall boots the job out and removes the plist', { timeout: 30_000 }, async () => {
   const sup = Number(fs.readFileSync(path.join(launchd, 'supervisor.pid'), 'utf8'));
   const r = sh('install-runner.sh', ['--uninstall', '--home', home, '--label', LABEL]);

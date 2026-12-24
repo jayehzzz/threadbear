@@ -1714,6 +1714,30 @@
       }
     },
     {
+      "name": "thread row: turnStartedAt, a working row's timer (API 170)",
+      "input": {
+        "kind": "thread",
+        "row": {
+          "threadId": "th-169",
+          "runnerId": "mac",
+          "title": "Long turn",
+          "cwd": "/Users/alex/dev/app",
+          "accountId": "claude-main",
+          "provider": "claude",
+          "status": "running",
+          "needsYou": false,
+          "unread": false,
+          "preview": "Still going.",
+          "turnStartedAt": 1795136400000,
+          "lastActivityAt": 1795139760000
+        }
+      },
+      "expect": {
+        "turnStartedAt": 1795136400000,
+        "lastActivityAt": 1795139760000
+      }
+    },
+    {
       "name": "runner row: usagePools and defaults (API 107)",
       "input": {
         "kind": "runner",

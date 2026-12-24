@@ -699,7 +699,7 @@ impl Threadbear {
         self.shortcuts.key(command).map(|k| k.display())
     }
 
-    /// The Inbox's thread count, for the Threads badge and pinned Inbox heading.
+    /// How much is in the Inbox, threads and tasks, for the Threads badge and pinned Inbox heading.
     pub(crate) fn inbox_count(&self, cx: &App) -> usize {
         if let Some(count) = self.inbox_count_cache.get() {
             return count;
@@ -709,7 +709,8 @@ impl Threadbear {
             .shown_sections(cx, now)
             .iter()
             .find(|s| s.key == "inbox")
-            .map_or(0, |s| s.rows.len());
+            .map_or(0, |s| s.rows.len())
+            + self.inbox_tasks(cx).len();
         self.inbox_count_cache.set(Some(count));
         count
     }
@@ -741,9 +742,14 @@ impl Threadbear {
                 .filter(|b| self.left_bar_offers(**b) && self.left_bar_shows(**b, cx))
                 .count()
         };
-        // Threads, then Settings, always.
-        let views = 1 + shown(&LeftButton::ALL[..6]);
-        let foot = 1 + usize::from(self.setup_shows_icon()) + shown(&LeftButton::ALL[6..]);
+        // Threads, then Settings, always. The foot's start at Updates.
+        let foot_at = LeftButton::ALL
+            .iter()
+            .position(|b| *b == LeftButton::Updates)
+            .unwrap_or(LeftButton::ALL.len());
+        let (views, foot) = LeftButton::ALL.split_at(foot_at);
+        let views = 1 + shown(views);
+        let foot = 1 + usize::from(self.setup_shows_icon()) + shown(foot);
         (views, foot)
     }
 
@@ -774,6 +780,7 @@ impl Threadbear {
             SidebarMode::Librarian => "rail-librarian",
             SidebarMode::Recipes => "rail-recipes",
             SidebarMode::LivePages => "rail-live-pages-page",
+            SidebarMode::Plugins => "rail-plugins",
         }
         .into();
         let sliding = lit(Some(lit_id.clone()), cx.reduce_motion());
@@ -879,54 +886,13 @@ impl Threadbear {
         // Recipes (recipes.rs): how many are on, plus a blue star when any
         // recipe needs attention (e.g. updated habit wording to approve).
         if shows(self, LeftButton::Recipes, cx) {
-            let attention = self
-                .recipes
-                .list
-                .as_ref()
-                .map_or(0, |l| threadbear_core::recipes::attention_count(l));
-            let mut button = view_button(
+            let button = view_button(
                 "rail-recipes",
                 "book",
                 "Recipes",
                 mode == SidebarMode::Recipes,
             );
-            button.tip = if attention > 0 {
-                format!(
-                    "Recipes: {} waiting for your approval",
-                    if attention == 1 {
-                        "1 recipe has updated wording".to_owned()
-                    } else {
-                        format!("{attention} recipes have updated wording")
-                    }
-                )
-            } else {
-                self.shortcut_tip("Recipes", ShortcutCommand::ShowRecipes)
-            };
-            button.hint = self.shortcut_display(ShortcutCommand::ShowRecipes);
-            button.badge = self
-                .recipes
-                .list
-                .as_ref()
-                .map(|l| threadbear_core::recipes::on_count(l))
-                .filter(|n| *n > 0);
-            button.star = attention > 0;
-            let el = rail_button(
-                button,
-                |this, window, cx| {
-                    this.unfold_threads(cx);
-                    let page = this.recipes.open.clone();
-                    this.show_recipes(page, cx);
-                    window.focus(&this.sidebar.focus, cx);
-                    crate::web_panels::keyboard_to_app(window);
-                },
-                cx,
-            );
-            views.push(self.with_left_bar_menu(
-                el,
-                "rail-recipes-wrap",
-                Some(LeftButton::Recipes),
-                cx,
-            ));
+            views.push(self.recipes_view(button, cx));
         }
         // Live pages (live_pages_list.rs): how many pages are on the list.
         if self.live_pages.on && shows(self, LeftButton::LivePages, cx) {
@@ -959,7 +925,116 @@ impl Threadbear {
                 cx,
             ));
         }
+        // The quilt (quilt.rs): only there for a new square, unless kept.
+        if self.quilt_on() && shows(self, LeftButton::Quilt, cx) {
+            let button = view_button(
+                "rail-quilt",
+                "square.grid.2x2",
+                threadbear_core::quilt::TITLE,
+                self.quilt.is_open(),
+            );
+            views.push(self.quilt_view(button, cx));
+        }
+        views.extend(self.plugins_view(&view_button, cx));
         views
+    }
+
+    /// The quilt's button, with its right-click menu.
+    fn quilt_view(&mut self, mut button: RailButton, cx: &mut Context<Self>) -> AnyElement {
+        button.dot = self.has_new_square();
+        button.tip = if button.dot {
+            "Quilt: a new square".to_owned()
+        } else {
+            "Quilt".to_owned()
+        };
+        let el = rail_button(button, |this, _, cx| this.show_quilt(cx), cx);
+        self.with_left_bar_menu(el, "rail-quilt-wrap", Some(LeftButton::Quilt), cx)
+    }
+
+    /// The Recipes button, with its right-click menu.
+    fn recipes_view(&mut self, mut button: RailButton, cx: &mut Context<Self>) -> AnyElement {
+        let attention = self
+            .recipes
+            .list
+            .as_ref()
+            .map_or(0, |l| threadbear_core::recipes::attention_count(l));
+        button.tip = if attention > 0 {
+            format!(
+                "Recipes: {} waiting for your approval",
+                if attention == 1 {
+                    "1 recipe has updated wording".to_owned()
+                } else {
+                    format!("{attention} recipes have updated wording")
+                }
+            )
+        } else {
+            self.shortcut_tip("Recipes", ShortcutCommand::ShowRecipes)
+        };
+        button.hint = self.shortcut_display(ShortcutCommand::ShowRecipes);
+        button.badge = self
+            .recipes
+            .list
+            .as_ref()
+            .map(|l| threadbear_core::recipes::on_count(l))
+            .filter(|n| *n > 0);
+        button.star = attention > 0;
+        let el = rail_button(
+            button,
+            |this, window, cx| {
+                this.unfold_threads(cx);
+                let page = this.recipes.open.clone();
+                this.show_recipes(page, cx);
+                window.focus(&this.sidebar.focus, cx);
+                crate::web_panels::keyboard_to_app(window);
+            },
+            cx,
+        );
+        self.with_left_bar_menu(el, "rail-recipes-wrap", Some(LeftButton::Recipes), cx)
+    }
+
+    /// Plugins (plugins_page.rs), while the runner has the page: a dot while
+    /// one you've added wants to reach more. What your repos suggest is only
+    /// counted on the page.
+    fn plugins_view(
+        &mut self,
+        view_button: &dyn Fn(&'static str, &'static str, &'static str, bool) -> RailButton,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.plugins_page.on || !self.left_bar_shows(LeftButton::Plugins, cx) {
+            return None;
+        }
+        let mut button = view_button(
+            "rail-plugins",
+            LeftButton::Plugins.symbol(),
+            threadbear_core::plugins_page::TITLE,
+            self.mode == SidebarMode::Plugins,
+        );
+        button.tip = self.plugins_tip();
+        button.hint = self.shortcut_display(ShortcutCommand::ShowPlugins);
+        button.dot = self.plugins_needing_you() > 0;
+        let el = rail_button(
+            button,
+            |this, window, cx| {
+                this.unfold_threads(cx);
+                this.show_plugins_page(cx);
+                window.focus(&this.sidebar.focus, cx);
+                crate::web_panels::keyboard_to_app(window);
+            },
+            cx,
+        );
+        Some(self.with_left_bar_menu(el, "rail-plugins-wrap", Some(LeftButton::Plugins), cx))
+    }
+
+    /// Its name and key, or what's waiting on you.
+    fn plugins_tip(&self) -> String {
+        match self.plugins_needing_you() {
+            0 => self.shortcut_tip(
+                threadbear_core::plugins_page::TITLE,
+                ShortcutCommand::ShowPlugins,
+            ),
+            1 => "Plugins: 1 wants to reach more, and waits for your OK".to_owned(),
+            n => format!("Plugins: {n} want to reach more, and wait for your OK"),
+        }
     }
 
     /// The Librarian's button, with its right-click menu.
@@ -1372,6 +1447,21 @@ impl Threadbear {
                 "tip": self.shortcut_tip(threadbear_core::live_pages::TITLE, ShortcutCommand::ShowLivePages),
                 "badge": self.live_pages.pages.len(),
                 "active": mode == SidebarMode::LivePages,
+            }));
+        }
+        if self.quilt_on() {
+            activity.push(json!({
+                "title": threadbear_core::quilt::TITLE,
+                "dot": self.has_new_square(),
+                "active": self.quilt.is_open(),
+            }));
+        }
+        if self.plugins_page.on {
+            activity.push(json!({
+                "title": threadbear_core::plugins_page::TITLE,
+                "tip": self.plugins_tip(),
+                "dot": self.plugins_needing_you() > 0,
+                "active": mode == SidebarMode::Plugins,
             }));
         }
         // The foot's panels, with their dots: `dot` the accent, `quietDot` the grey.

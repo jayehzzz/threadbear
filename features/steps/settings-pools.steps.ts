@@ -5,7 +5,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-type PoolsSection = { rows: string[] };
+type PoolsSection = { rows: string[]; kept: string[] };
 const section = (d: Dump) => (d as unknown as { settingsWindow?: { pools?: PoolsSection | null } | null }).settingsWindow?.pools;
 const names = (words: string) => words.split(',').map((w) => w.trim());
 const listed = (d: Dump) => section(d)?.rows ?? [];
@@ -46,4 +46,21 @@ When('I drag the {string} pool clear of every row and let go in Settings', async
 When('I close the Settings window', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'settings', close: true });
   await this.until('the Settings window gone', (d) => (d as unknown as { settingsWindow?: unknown }).settingsWindow == null);
+});
+
+When('I choose the {string} pool in Settings', async function (this: ThreadbearWorld, name: string) {
+  await rowsReady(this, name);
+  await this.app.do({ cmd: 'click', tipPrefix: `Edit ${name}`, settings: true });
+});
+
+When('I switch on Keep their threads on this pool for {string}', async function (this: ThreadbearWorld, name: string) {
+  await this.app.do({ cmd: 'click', tip: `Never run these folders' threads outside ${name}`, settings: true });
+});
+
+Then('no pool keeps its folders\' threads', async function (this: ThreadbearWorld) {
+  await this.until('no pool keeping threads', (d) => section(d)?.kept.length === 0);
+});
+
+Then('the {string} pool keeps its folders\' threads', async function (this: ThreadbearWorld, name: string) {
+  await this.until(`${name} keeping its folders' threads`, (d) => section(d)?.kept.join() === name);
 });

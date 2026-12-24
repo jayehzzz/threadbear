@@ -57,8 +57,8 @@ fi
 # Everything below runs under the landing lock, in one process: GitHub's
 # has moved too, so this Mac's main may have to.
 if [ "${THREADBEAR_SYNC_LOCKED:-}" != 1 ]; then
-  # With landings going, waiting for the lock may never end (17 Nov: over an
-  # hour, as lockf isn't a fair queue and landings kept coming). When this
+  # With landings going, waiting for the lock can take very long (17 Nov: over an
+  # hour, with landings still coming). When this
   # repo is in runner.json's pushAfterLanding, the landing that holds the
   # lock merges GitHub's in, checks it and pushes once it has landed
   # (worktrees.ts, pushMain), so there's nothing to wait for. Only with a

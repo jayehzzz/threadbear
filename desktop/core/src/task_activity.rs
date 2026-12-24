@@ -159,6 +159,8 @@ fn phrase(part: &str) -> Phrase {
         "Changed description" => return Phrase::said("edited the description"),
         "Changed order" => return Phrase::said("reordered this"),
         "Changed parent" => return Phrase::said("moved this under another task"),
+        // The librarian's, when told to in its box on the task.
+        "Asked by you" => return Phrase::said("as you asked"),
         _ => {}
     }
     if let Some(what) = part.strip_prefix("Changed ") {
@@ -200,6 +202,55 @@ pub fn phrases(body: &str) -> Vec<Phrase> {
         .filter(|p| !p.trim().is_empty())
         .map(|p| phrase(p.trim()))
         .collect()
+}
+
+/// An entry's phrases as its author's row says them. The librarian filling in
+/// a new task sets several fields at once, each already on show as a chip
+/// above, so that's one phrase naming them.
+pub fn said_by(by: &str, body: &str) -> Vec<Phrase> {
+    let all = phrases(body);
+    if by != "librarian" {
+        return all;
+    }
+    let parts: Vec<&str> = body
+        .split(" · ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let named: Option<Vec<&str>> = parts.iter().map(|p| filled_field(p)).collect();
+    match named.as_deref() {
+        Some([first @ .., last]) if !first.is_empty() => {
+            vec![Phrase::said(format!(
+                "filled in the {} and {last}",
+                first.join(", ")
+            ))]
+        }
+        _ => all,
+    }
+}
+
+/// The field a part set, None for anything but setting one for the first
+/// time (a renamed task counts: long text starts with a rough title).
+fn filled_field(part: &str) -> Option<&'static str> {
+    if part.starts_with("Renamed “") {
+        return Some("title");
+    }
+    match part {
+        "Changed tags" => return Some("tags"),
+        "Changed projects" => return Some("projects"),
+        _ => {}
+    }
+    let (field, now) = part.split_once(" none → ")?;
+    if now == "none" {
+        return None;
+    }
+    Some(match field {
+        "priority" => "priority",
+        "due" => "due date",
+        "list" => "list",
+        "kind" => "type",
+        _ => return None,
+    })
 }
 
 /// Who made an entry: "You", "Librarian", the model for an agent that
@@ -277,6 +328,52 @@ mod tests {
 
     fn texts(body: &str) -> Vec<String> {
         phrases(body).iter().map(Phrase::text).collect()
+    }
+
+    #[test]
+    fn a_change_the_librarian_was_told_to_make_says_so() {
+        let said: Vec<String> = said_by(
+            "librarian",
+            "due none → 2027-01-09 · list Up next → Backlog · Asked by you",
+        )
+        .iter()
+        .map(Phrase::text)
+        .collect();
+        assert_eq!(
+            said,
+            [
+                "set the due date to 9 Jan",
+                "moved this to Backlog from Up next",
+                "as you asked"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_librarian_filling_in_a_task_is_one_phrase() {
+        let texts = |by, body| {
+            said_by(by, body)
+                .iter()
+                .map(Phrase::text)
+                .collect::<Vec<_>>()
+        };
+        let body =
+            "Renamed “Rough” to “Neat” · due none → 2026-12-22 · kind none → feature · Changed tags";
+        assert_eq!(
+            texts("librarian", body),
+            ["filled in the title, due date, type and tags"]
+        );
+        // The user's own changes, a single one and a real change of mind keep
+        // their words.
+        assert_eq!(texts("you", body).len(), 4);
+        assert_eq!(
+            texts("librarian", "due none → 2026-12-22"),
+            ["set the due date to 22 Dec"]
+        );
+        assert_eq!(
+            texts("librarian", "Changed tags · priority low → high"),
+            ["changed the tags", "raised priority to High from Low"]
+        );
     }
 
     #[test]

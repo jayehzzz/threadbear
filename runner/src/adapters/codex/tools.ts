@@ -17,6 +17,7 @@ import { FILING_PROJECTS, guideLine, SERVER_NAME, SHOWING_THE_USER } from '../..
 import { gateThreadbearTool, type ToolGateDeps } from '../tool-gate.ts';
 import { userLine } from '../../user-name.ts';
 import { CODEX_ONE_REPLY_DESCRIPTION, END_TURN_TOOL } from '../../needs.ts';
+import { settleToolArgs } from '../../tool-args.ts';
 import type { DynamicToolCallParams, DynamicToolCallResponse, DynamicToolSpec } from './types.ts';
 
 // What the SDK's tool() makes (buildThreadbearTools' array), loosely typed
@@ -118,7 +119,11 @@ export class CodexTools {
         false,
       );
     }
-    const raw = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
+    const sent = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
+    // end_turn checks its own (formFor).
+    const settled = name === END_TURN_TOOL ? { args: sent } : settleToolArgs(name, Object.keys(known.inputSchema), sent);
+    if ('problem' in settled) return text(settled.problem, false);
+    const raw = settled.args;
     const tool = known.formFor?.(raw) ?? known;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const parsed = z.object(tool.inputSchema as any).safeParse(raw);

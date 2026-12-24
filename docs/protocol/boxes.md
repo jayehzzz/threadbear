@@ -181,9 +181,10 @@ the machine stops.
   only) into `THREADBEAR_BOX_WORK` (default `~/work`) under its own name,
   on `baseBranch`. With no save, that's all: the thread's `create` command
   makes the thread under the id the backend named, in `subfolder`, on
-  claude-main, and its first turn makes a worktree as a new thread in that
-  repo would, its patch trusted as the runner's own checkout is. With a
-  save, it's restored on top of the clone (below), and the thread's next
+  claude-main. The box starts in the clone. Cloning or restoring a repo
+  gives its patches no trust, so a worktree patch in the clone won't
+  make a worktree on first turn. With a save, the thread is restored on
+  top of the clone (below), and the thread's next
   turn resumes the same Claude session. Done once per box (`box.json`'s
   `prepared`), only by the start that traded the token and only into an
   empty place; nothing is ever deleted to make room. A box whose folder
@@ -212,7 +213,7 @@ the machine stops.
   Its key isn't the owner's (`ownerKey()` is false for `tbb_`, as for
   `tbr_`), so `create_thread` naming another runner files a request the
   main Mac asks the user about. A repo's patch code never runs in the
-  box's runner process: each patch file is imported in a short-lived child
+  box's runner process: each trusted patch file is imported in a short-lived child
   process (`runner/src/patch-child.ts`) that sends back what's static in it
   as one line of JSON on a channel of its own (fd 3; what the patch prints
   on stdout or stderr is thrown away) and exits. The loader runs in a
@@ -294,8 +295,8 @@ the machine stops.
   commits origin doesn't have and one more of every uncommitted and
   untracked file, in a git bundle; ignored files stay behind, and so do
   files under a `node_modules` folder that the checkout's own index doesn't
-  have, which a restore refuses: the worktree's setup makes them again; a
-  change there to a tracked or staged file fails the command, saying so.
+  have, which a restore refuses. Reinstall packages on the new machine
+  if needed. A change there to a tracked or staged file fails the command.
   Its index is built from HEAD, with no stat data to trust, and every file
   hashed afresh (`core.checkStat` default, `core.trustctime` on, whatever
   the repo says), plus the paths the checkout's own index has staged that
@@ -328,10 +329,10 @@ the machine stops.
   dir, its git work put back on the clone (`unpackGit`), in a worktree at
   `<clone>-threads/<the folder name it had>` on `thread/<id8>` if it had
   one, and its transcript put where Claude Code looks for the folder it
-  now runs in. Once the runner is up, the worktree's setup runs again
-  (installed packages weren't saved), and no turn starts in the thread
-  (recovery, a carry-on or a message) until it's done; one that fails
-  says so in the thread, and the turns go ahead. That it has run is kept
+  now runs in. The runner checks the worktree's setup again because
+  installed packages weren't saved. It runs only if the patch is trusted
+  on this machine. Turns wait for that check and any setup. A skipped
+  or failed setup leaves a note and the turns go ahead. That it has run is kept
   apart (`box.json`'s `setUp`): a runner that stops before it has runs it
   again, holding the turns again, on its next start.
 

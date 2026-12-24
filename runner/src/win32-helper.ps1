@@ -237,6 +237,11 @@ while ($true) {
         }
         $result = ($rows -join "`n")
       }
+      'servePeer' {
+        $service = CimCmdlets\Get-CimInstance Win32_Service -Filter "Name='Tailscale' AND State='Running'" -ErrorAction Stop
+        $owners = @(NetTCPIP\Get-NetTCPConnection -State Established -LocalAddress $req.client -LocalPort ([int]$req.clientPort) -RemoteAddress $req.server -RemotePort ([int]$req.serverPort) -ErrorAction Stop)
+        $result = if ($owners.Count -eq 1 -and $service.ProcessId -gt 0 -and $owners[0].OwningProcess -eq $service.ProcessId) { 'yes' } else { 'no' }
+      }
       'snapshot' {
         # Each established connection to the port, as its client sees it
         # ("c localAddress localPort remoteAddress remotePort pid"), then

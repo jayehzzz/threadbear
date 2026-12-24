@@ -3,7 +3,7 @@
 // values before the shape rules, as a known value may be one no rule would
 // recognise. The runner's own copy of a thread is never changed.
 import { redactSecrets, scrubDoc, SCRUB_RULES_VERSION } from './redaction.ts';
-import { KnownValues } from './secret-values.ts';
+import { KnownValues, type Split } from './secret-values.ts';
 import type { Logger } from './log.ts';
 
 export type ScrubStatus = {
@@ -21,6 +21,16 @@ export type ScrubStatus = {
   valuesAsText?: number;
   valuePatterns?: number;
 };
+
+/**
+ * The log's words for the values' pattern in parts (S1d): counts go
+ * alongside, never a value. Some looked for as text only when they are.
+ */
+export function splitLine(split: Split): string {
+  return split.literals
+    ? 'secret check: some known values are looked for as text, as the regex engine refused a pattern of them'
+    : 'secret check: the known values are matched as several patterns, as the regex engine refused one of them all';
+}
 
 export class Scrubber {
   readonly known: KnownValues;
@@ -43,7 +53,7 @@ export class Scrubber {
       folders: opts.folders,
       onError: (what) => this.log?.debug('secret check could not read a file', { what }),
       // Why masking may be slower: counts only, never a value (S1d).
-      onSplit: (split) => this.log?.info('secret check: some known values are looked for as text, as the regex engine refused one pattern of them all', { asText: split.literals, patterns: split.groups }),
+      onSplit: (split) => this.log?.info(splitLine(split), { asText: split.literals, patterns: split.groups }),
     });
     if (opts.secretsDir || opts.answersDir) void this.known.refresh();
   }

@@ -181,7 +181,7 @@ fn follow_paused_while_selecting(
 
 /// Where the window's selection starts and ends, as its words last drew it:
 /// each end's caret, at the middle of its line.
-fn painted_ends(window: &Window, cx: &App) -> Option<(Point<Pixels>, Point<Pixels>)> {
+pub(crate) fn painted_ends(window: &Window, cx: &App) -> Option<(Point<Pixels>, Point<Pixels>)> {
     TextSelection::painted_edges(window, cx).map(|(start, end)| {
         (
             point(start.left(), start.center().y),
@@ -309,7 +309,7 @@ pub(crate) fn selection_now(
     })
 }
 
-fn plain_for_copy(raw: &str, source: &str) -> String {
+pub(crate) fn plain_for_copy(raw: &str, source: &str) -> String {
     if source == raw {
         return raw.to_owned();
     }
@@ -433,71 +433,18 @@ pub(crate) fn overlay(
     let (first, last) = placed.unwrap_or((first, last));
     let weak = cx.weak_entity();
     let moved_pane = weak.clone();
-    let line = gpui_kit::px(style::zoomed(size::BODY_LINE));
-    let height = gpui_kit::px(style::zoomed(BAR_HEIGHT));
-    let gap = gpui_kit::px(style::zoomed(GAP));
-    // Above the selection's first line, starting where it starts; below its
-    // last line when there's no room above (the top of the window).
-    let above = first.y - line / 2. - gap - height;
-    let at = if above >= gpui_kit::px(0.) {
-        point(first.x, above)
-    } else {
-        point(first.x, last.y + line / 2. + gap)
-    };
+    let at = bar_spot(first, last);
     let item = |id: &'static str,
                 title: &'static str,
                 symbol: &'static str,
                 tip: &'static str,
                 action: Action,
                 cx: &mut Context<ThreadPane>| {
-        let hover = style::primary_opacity(cx, 0.08);
         let weak = weak.clone();
-        crate::highlights::tipped(
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(gpui_kit::px(5.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover)),
-            tip,
-        )
-        .on_click(move |_, window, cx| act(&weak, action, window, cx))
-        .child(
-            crate::icons::symbol(symbol)
-                .size(px(size::DETAIL))
-                .text_color(style::label_text(cx)),
-        )
-        .child(
-            div()
-                .text_size(px(size::DETAIL))
-                .line_height(px(style::natural_line(size::DETAIL)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(style::label_text(cx))
-                .child(title),
-        )
+        bar_item(id, title, symbol, tip, cx)
+            .on_click(move |_, window, cx| act(&weak, action, window, cx))
     };
-    let divider = |cx: &App| {
-        div()
-            .w(gpui_kit::px(0.5))
-            .h(px(14.))
-            .bg(style::secondary_label(cx).opacity(0.25))
-    };
-    let bar = h_flex()
-        .id("selection-bar")
-        .occlude()
-        .items_center()
-        .p(px(3.))
-        .rounded(px(8.))
-        .bg(cx.theme().popover)
-        .border(gpui_kit::px(0.5))
-        .border_color(style::card_border(cx))
-        .shadow_lg()
-        // A press here is on the bar, not the start of another selection.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    let bar = bar_frame("selection-bar", cx)
         .child(item(
             "selection-explain",
             "Explain",
@@ -506,7 +453,7 @@ pub(crate) fn overlay(
             Action::Explain,
             cx,
         ))
-        .child(divider(cx))
+        .child(bar_divider(cx))
         .child(item(
             "selection-quote",
             "Quote",
@@ -515,7 +462,7 @@ pub(crate) fn overlay(
             Action::Quote,
             cx,
         ))
-        .child(divider(cx))
+        .child(bar_divider(cx))
         .child(item(
             "selection-copy",
             "Copy",
@@ -548,16 +495,93 @@ pub(crate) fn overlay(
             .absolute()
             .inset_0(),
         );
-    Some(
-        deferred(
-            anchored()
-                .position(at)
-                .snap_to_window_with_margin(px(4.))
-                .child(bar),
-        )
-        .with_priority(2)
-        .into_any_element(),
+    Some(float_bar(at, bar))
+}
+
+/// Above the selection's first line, starting where it starts; below its
+/// last line when there's no room above (the top of the window).
+pub(crate) fn bar_spot(first: Point<Pixels>, last: Point<Pixels>) -> Point<Pixels> {
+    let line = gpui_kit::px(style::zoomed(size::BODY_LINE));
+    let height = gpui_kit::px(style::zoomed(BAR_HEIGHT));
+    let gap = gpui_kit::px(style::zoomed(GAP));
+    let above = first.y - line / 2. - gap - height;
+    if above >= gpui_kit::px(0.) {
+        point(first.x, above)
+    } else {
+        point(first.x, last.y + line / 2. + gap)
+    }
+}
+
+/// One of a bar's buttons, for the caller's click: here and over a PR's
+/// words (pr_view/select.rs).
+pub(crate) fn bar_item(
+    id: &'static str,
+    title: &'static str,
+    symbol: &'static str,
+    tip: &'static str,
+    cx: &App,
+) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+    let hover = style::primary_opacity(cx, 0.08);
+    crate::highlights::tipped(
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(gpui_kit::px(5.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(
+                crate::icons::symbol(symbol)
+                    .size(px(size::DETAIL))
+                    .text_color(style::label_text(cx)),
+            )
+            .child(
+                div()
+                    .text_size(px(size::DETAIL))
+                    .line_height(px(style::natural_line(size::DETAIL)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(style::label_text(cx))
+                    .child(title),
+            ),
+        tip,
     )
+}
+
+pub(crate) fn bar_divider(cx: &App) -> Div {
+    div()
+        .w(gpui_kit::px(0.5))
+        .h(px(14.))
+        .bg(style::secondary_label(cx).opacity(0.25))
+}
+
+/// The bar with nothing in it yet.
+pub(crate) fn bar_frame(id: &'static str, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .occlude()
+        .items_center()
+        .p(px(3.))
+        .rounded(px(8.))
+        .bg(cx.theme().popover)
+        .border(gpui_kit::px(0.5))
+        .border_color(style::card_border(cx))
+        .shadow_lg()
+        // A press here is on the bar, not the start of another selection.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
+pub(crate) fn float_bar(at: Point<Pixels>, bar: impl IntoElement) -> AnyElement {
+    deferred(
+        anchored()
+            .position(at)
+            .snap_to_window_with_margin(px(4.))
+            .child(bar),
+    )
+    .with_priority(2)
+    .into_any_element()
 }
 
 /// The bar's height: its 3 of padding round a button's 4, a line of 12 pt

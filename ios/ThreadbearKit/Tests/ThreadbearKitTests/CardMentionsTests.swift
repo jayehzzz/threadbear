@@ -12,6 +12,17 @@ struct CardMentionsTests {
         #expect(CardMentions.find(in: "[c](https://notion.so.evil.com/t3) [d](http://www.notion.so/t3)").isEmpty)
     }
 
+    @Test func pullRequestsAreChipsToo() throws {
+        let pull = "https://github.com/acme/app/pull"
+        let found = CardMentions.find(in: "rebase [#72 Fix \\[beta\\] totals when the tax rate changes](\(pull)/72) not [an issue](https://github.com/acme/app/issues/3) or [x](https://github.com.example.com/a/b/pull/1)")
+        #expect(found.map(\.url) == ["\(pull)/72"])
+        let pr = try #require(found.first?.pr)
+        #expect(PRName(chip: found[0].title, pr: pr) == PRName(chip: "Fix [beta] totals when the tax rate changes #72", pr: pr))
+        #expect(PRName(chip: found[0].title, pr: pr).label == "#72")
+        #expect(PRName(chip: found[0].title, pr: pr).words == "Fix [beta] totals when…")
+        #expect(PRName(chip: "#72", pr: pr).words == nil)
+    }
+
     @Test func threadLinksAreChipsToo() {
         let found = CardMentions.find(in: "See [Fix the chip](thread:0cf430ac-f429) and [x](thread:a b)")
         #expect(found.map(\.title) == ["Fix the chip"])

@@ -32,14 +32,13 @@ export function parsePath(pathname: string): Route {
   }
   if (/^\/new\/?$/.test(pathname)) return { page: 'new' };
   if (/^\/machines\/?$/.test(pathname)) return { page: 'machines' };
-  if (/^\/tasks\/?$/.test(pathname)) return { page: 'tasks' };
   const p = pathname.match(/^\/projects\/([^/]+)\/([^/]+)\/?$/);
   if (p) {
     const runnerId = decode(p[1]);
     const id = decode(p[2]);
     return runnerId === undefined || id === undefined ? { page: 'list' } : { page: 'projects', runnerId, id };
   }
-  const v = pathname.match(/^\/(scheduled|projects|runners|usage)(?:\/([^/]+))?\/?$/);
+  const v = pathname.match(/^\/(tasks|scheduled|projects|runners|usage)(?:\/([^/]+))?\/?$/);
   if (v) {
     if (!v[2]) return { page: v[1] as RailView };
     const id = decode(v[2]);

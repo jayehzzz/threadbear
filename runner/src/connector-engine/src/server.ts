@@ -21,6 +21,7 @@ import { createGuardedFetch } from "./ssrf.ts";
 import { TokenStore } from "./tokens.ts";
 import { UpstreamManager } from "./upstreams.ts";
 import { sweepUploads } from "./uploads.ts";
+import { isServePeer } from "./serve-peer.ts";
 import { VERSION } from "./version.ts";
 
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -161,6 +162,7 @@ function run(
     publicUrl,
     mode,
     adminLogins,
+    isServePeer,
     // The port the pages answer on, for the local-mode host check.
     port: settings.port,
     sessions: mode === "local" ? AdminSessions.fromFile(layout.adminKey, store) : undefined,

@@ -5,6 +5,10 @@ Mac you're running on, for the person you're working with. Follow these steps
 in order. Stop and ask them at the points marked **Ask**; everything else you
 can do yourself. `README.md` says what Threadbear is.
 
+Before setup, tell them the Mac runner starts at login and keeps working
+after they quit the app. It can start update threads on their Claude or Codex
+login. Show them [how to stop it and uninstall](docs/uninstall-mac.md).
+
 ## 1. Check the Mac
 
 Run these and fix what's missing before going on:

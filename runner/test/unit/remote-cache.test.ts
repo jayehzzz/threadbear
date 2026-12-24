@@ -2,7 +2,7 @@
 // filled the cloud box on 9 Nov, and that box also runs a runner, whose saves
 // then failed (THREADBEAR-1R). An age limit alone doesn't help when four
 // checkouts are all in use, so low disk has to give room back as well.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type TestContext } from 'node:test';
@@ -11,8 +11,8 @@ import { testSkippedOnWindows } from '../helpers/platform.ts';
 import { closedTmpParent } from '../helpers/closed-tmp.ts';
 
 // These run Mike's build-host scripts for a Linux or Mac box with a stand-in
-// df and du on PATH, so there is nothing on Windows to run them against.
-const test = testSkippedOnWindows("desktop/scripts/remote.sh and trim-remote-cache.sh are for a Linux or Mac build host, and the tests fake df and du with bash scripts on PATH");
+// df on PATH, so there is nothing on Windows to run them against.
+const test = testSkippedOnWindows("desktop/scripts/remote.sh and trim-remote-cache.sh are for a Linux or Mac build host, and the tests fake df with a bash script on PATH");
 // The runs that invoke remote.sh need ps (perf-children.pl finds the guardian
 // with it). A sandboxed shell (macOS Seatbelt) can't run ps at all; skip only
 // those four tests there while running them everywhere ps works.
@@ -58,14 +58,13 @@ f=$(( (${freeGib} + (${targets} - n) * 6) * 1048576 ))
 [ "$f" -ge 0 ] || f=0
 echo "fake 0 0 $f 0% /"
 `, { mode: 0o755 });
-  // A built target is many GiB and these are tiny, so du goes by whether one
-  // has a build in it.
-  fs.writeFileSync(path.join(bin, 'du'), '#!/bin/bash\nif [ -f "$2/debug/out" ]; then echo "6000000 $2"; else echo "100 $2"; fi\n', { mode: 0o755 });
   // remote.sh prepends Node's directory. Keep the host's df and cargo
   // ahead of any installed alongside the real Node.
   const node = path.join(bin, 'node');
   fs.symlinkSync(process.execPath, node);
-  const env = { ...process.env, THREADBEAR_NODE: node, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home') };
+  const env = { ...process.env, THREADBEAR_NODE: node, PATH: `${bin}:${process.env.PATH}`, HOME: path.join(root, 'home'),
+    // A built target is many GiB and these are tiny: one with anything in it is warm.
+    THREADBEAR_WARM_KB: '1' };
   const left = () => fs.readdirSync(base).filter((n) => /^target(-|$)/.test(n)).sort();
   const trim = (own = 'aaa') => spawnSync('/bin/bash', [TRIM, own], { cwd: base, env, encoding: 'utf8', timeout: STUCK });
   return { root, bin, base, env, left, trim };
@@ -602,4 +601,79 @@ test("a check that holds the host's check lock itself still gets room back (held
   const own = run('- held');
   assert.equal(own.status, 0, own.stderr);
   assert.deepEqual(h.strayLeft(), []);
+});
+
+// Before the copy, a run holds none of the host's locks, so marking its folders
+// as used mustn't give anything back: that could be in someone's measurement.
+test('marking a checkout before its copy deletes nothing, and says when there is no room to copy', (t) => {
+  const mark = (h: ReturnType<typeof host>) => spawnSync('/bin/bash', [TRIM, 'aaa', 'target-aaa', 'mark'], { cwd: h.base, env: h.env, encoding: 'utf8', timeout: STUCK });
+  const roomy = host(t, 4, { ...MANY, 'src-aaa': 20, 'target-aaa': 20, 'src-old': 200, 'target-old': 200 });
+  const before = fs.readdirSync(roomy.base).sort();
+  const r = mark(roomy);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readdirSync(roomy.base).sort(), before);
+  for (const n of ['src-aaa', 'target-aaa']) assert.ok(Date.now() - fs.statSync(path.join(roomy.base, n)).mtimeMs < HOUR, `${n} looks used`);
+  const full = host(t, 2, WORK);
+  assert.equal(mark(full).status, 4);
+  assert.deepEqual(full.left(), ['target-aaa', 'target-bbb', 'target-ccc', 'target-ddd']);
+  // An older remote.sh's age limit may be deleting one this old, holding only
+  // the host's lock, so it's left for a turn under that.
+  const old = host(t, 40, { 'src-aaa': 200, 'target-aaa': 200 });
+  assert.equal(mark(old).status, 4);
+  assert.ok(Date.now() - fs.statSync(path.join(old.base, 'src-aaa')).mtimeMs > 100 * HOUR, 'not marked as used');
+  // Once it has begun, the folder looks new, but its rm is there to see.
+  fs.writeFileSync(path.join(old.bin, 'ps'), '#!/bin/bash\necho "rm -rf .cache/threadbear-check/gpui/src-aaa"\n', { mode: 0o755 });
+  fs.utimesSync(path.join(old.base, 'src-aaa'), new Date(), new Date());
+  assert.equal(mark(old).status, 4);
+  fs.writeFileSync(path.join(old.bin, 'ps'), '#!/bin/bash\necho "rm -rf .cache/threadbear-check/gpui/src-aaab"\n', { mode: 0o755 });
+  assert.equal(mark(old).status, 0, "another checkout's");
+});
+
+// A dropped ssh ends remote.sh, so its turn on the Mac goes while its command
+// is still being stopped on the host. The next run mustn't copy over that.
+test("a retry after a dropped ssh waits for the last run's command to stop before it copies", needsPs, async (t) => {
+  const h = host(t, 40, { 'src-aaa': 0, 'target-aaa': 0 });
+  const src = path.join(h.base, 'src-aaa');
+  const [started, ended] = ['started', 'ended'].map((n) => path.join(h.root, n));
+  // Its command takes no notice of being asked to stop, for 3 s.
+  const last = spawn('perl', [path.join(SCRIPTS, '..', '..', 'scripts', 'perf-lock.pl'), '-', 'bash', '-c', `trap '' TERM; touch ${JSON.stringify(started)}; for i in 1 2 3 4 5 6; do sleep 0.5; done; touch ${JSON.stringify(ended)}`], { env: { ...h.env, THREADBEAR_PERF_LOCK_OWNER: '', THREADBEAR_REMOTE_SOURCE: src }, stdio: ['pipe', 'ignore', 'ignore'] });
+  t.after(() => last.kill('SIGKILL'));
+  const end = Date.now() + STUCK;
+  while (!fs.existsSync(started)) {
+    assert.ok(Date.now() < end, 'the last run never started');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  // Only the guard on the host is left to say its command is still going.
+  last.kill('SIGKILL');
+  const r = spawnSync('/bin/bash', [TRIM, 'aaa', 'target-aaa', 'mark'], { cwd: h.base, env: h.env, encoding: 'utf8', timeout: STUCK });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /Waiting for this checkout's last run on this host to finish stopping/);
+  assert.ok(fs.existsSync(ended), 'marked while the last command was still going');
+});
+
+test("a copy that can't be marked to build again stops the run, before the copy and in its turn", needsPs, (t) => {
+  const h = host(t, 40, {});
+  const log = path.join(h.root, 'rsync-ran');
+  const failing = path.join(h.root, 'touch-fails');
+  fs.writeFileSync(path.join(h.bin, 'ssh'), FAKE_SSH, { mode: 0o755 });
+  fs.writeFileSync(path.join(h.bin, 'find'), `#!/bin/bash\ncase "$*" in *"-exec touch"*) [ ! -e ${JSON.stringify(failing)} ] || exit 1 ;; esac\nexec /usr/bin/find "$@"\n`, { mode: 0o755 });
+  // The first run gets past the copy, which takes its marker and has touching
+  // fail from then on. The second fails before its copy.
+  fs.writeFileSync(path.join(h.bin, 'rsync'), `#!/bin/bash
+dest="$HOME/\${!##*:}"
+mkdir -p "$dest/scripts"
+source="\${@: -2:1}"
+for helper in perf-lock.pl perf-children.pl hangup-guard.sh; do cp "$source/scripts/$helper" "$dest/scripts/"; done
+touch ${JSON.stringify(log)} ${JSON.stringify(failing)}
+rm -f "$HOME"/.cache/threadbear-check/gpui/target-*/.synced-by-content
+`, { mode: 0o755 });
+  const run = (where: string) => spawnSync('/bin/bash', [path.join(SCRIPTS, 'remote.sh'), where, '--', 'echo', 'the command ran'], { env: h.env, encoding: 'utf8', timeout: STUCK });
+  for (const [where, copies] of [['host1', true], ['host2', false]] as const) {
+    fs.rmSync(log, { force: true });
+    const r = run(where);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /may hold a stale build. Not running/);
+    assert.doesNotMatch(r.stdout, /the command ran/);
+    assert.equal(fs.existsSync(log), copies);
+  }
 });

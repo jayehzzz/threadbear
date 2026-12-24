@@ -72,7 +72,19 @@ const tokenState: Step = async (ctx, cursor) => {
   return { cursor: page.continueCursor, done: page.isDone };
 };
 
-const BACKFILLS: Record<string, Step> = { commandState, moveState, requestState, clearState, tokenState };
+// Preserve the link, visibility and timestamps. The same deployment already
+// writes new and replacement bodies separately while this walks older rows.
+const artifactBodies: Step = async (ctx, cursor) => {
+  const page = await ctx.db.query('artifacts').paginate({ numItems: PAGE, cursor, maximumBytesRead: PAGE_BYTES });
+  for (const row of page.page) {
+    if (typeof row.html !== 'string') continue;
+    const bodyId = row.storageId ? undefined : await ctx.db.insert('artifactBodies', { html: row.html });
+    await ctx.db.patch('artifacts', row._id, { bodyId, html: undefined });
+  }
+  return { cursor: page.continueCursor, done: page.isDone };
+};
+
+const BACKFILLS: Record<string, Step> = { commandState, moveState, requestState, clearState, tokenState, artifactBodies };
 const mark = (name: string) => `backfill-${name}-done`;
 
 /** One run of a backfill from where the last left off. Run it until it says done. */

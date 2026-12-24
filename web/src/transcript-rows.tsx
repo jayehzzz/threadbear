@@ -10,6 +10,7 @@ import { scheduleCard, sender } from './format';
 import { pastedOf } from './picture-chips';
 import { go } from './route';
 import { ReviewRow } from './review-row';
+import { WokenByRow } from './woken-by-row';
 import type { LabReviewLedger } from './lab-review';
 import { duration, startsTurn, type Item } from './turns';
 import { gapView, noteButtons, noteTime, noteView, scheduleView, type NoteThreadNow } from './note-card';
@@ -113,11 +114,19 @@ export function TranscriptRows({
       );
     }
     const m = item.m;
-    if (item.kind === 'note') {
-      const view = noteView(m.text, m.noteCard);
+    if (item.kind === 'reply') {
       return (
         <div key={m.seq} id={anchorId} data-seq={m.seq}>
-          <NoteRow view={view} time={noteTime(m.at)} buttons={noteActions ? noteButtons(view, m.seq, noteActions.now) : undefined} actions={noteActions} />
+          <WokenByRow m={m} unread={m.role === 'note' && !messages.some((x) => x.seq > m.seq && x.role === 'user') && !items.some((x) => x.kind === 'reply' && x.m.seq > m.seq)} />
+        </div>
+      );
+    }
+    if (item.kind === 'note') {
+      const view = noteView(m.text, m.noteCard);
+      const started = m.startedThreadId && threadPath ? threadPath(m.startedThreadId) : undefined;
+      return (
+        <div key={m.seq} id={anchorId} data-seq={m.seq}>
+          <NoteRow view={view} time={noteTime(m.at)} link={started ? { href: started, open: () => go(started) } : undefined} buttons={noteActions ? noteButtons(view, m.seq, noteActions.now) : undefined} actions={noteActions} />
         </div>
       );
     }

@@ -45,6 +45,59 @@ Feature: Getting around the app
     And I press "down" with "cmd,opt"
     Then the second thread in the Inbox is open
 
+  # From Andres Gutierrez's fork: ⌥⌘↓ stops at finished threads and never looks
+  # in Starred, so it could walk past the one waiting on you.
+  @nav.nextneedingyou
+  Scenario: Next Thread That Needs You skips finished threads and looks in Starred
+    Given only "Ship the beta to TestFlight" and "Draft the release notes for 0.4" need me
+    And I star the thread "Draft the release notes for 0.4"
+    When I open the thread "Ship the beta to TestFlight"
+    And I press "down" with "cmd,opt,shift"
+    Then the open thread is "Draft the release notes for 0.4"
+    When I press "down" with "cmd,opt,shift"
+    Then the open thread is "Ship the beta to TestFlight"
+
+  # Filming it found this: opening a thread marks it read, and a read one
+  # with no wait state dropped out, so the key never came back to it.
+  @nav.nextneedingyou
+  Scenario: Next Thread That Needs You comes back to a question I've read but not answered
+    Given the window is in front
+    And only "Ship the beta to TestFlight" and "Draft the release notes for 0.4" need me
+    And I star the thread "Draft the release notes for 0.4"
+    When I open the thread "Ship the beta to TestFlight"
+    Then "Ship the beta to TestFlight" is no longer unread
+    When I press "down" with "cmd,opt,shift"
+    Then the open thread is "Draft the release notes for 0.4"
+    When I press "down" with "cmd,opt,shift"
+    Then the open thread is "Ship the beta to TestFlight"
+
+  @nav.nextneedingyou
+  Scenario: Next Thread That Needs You opens the folded heading its thread is under
+    Given only "Ship the beta to TestFlight" and "Draft the release notes for 0.4" need me
+    And I star the thread "Draft the release notes for 0.4"
+    When I open the thread "Ship the beta to TestFlight"
+    And I click the "Starred" heading
+    And I press "down" with "cmd,opt,shift"
+    Then the open thread is "Draft the release notes for 0.4"
+    And the "Starred" section isn't folded
+
+  @nav.nextneedingyou
+  Scenario: Next Thread That Needs You opens the folded group its thread is in
+    Given only "Ship the beta to TestFlight" needs me
+    When I group the Inbox by folder
+    Then every Inbox group is folded
+    When I press "down" with "cmd,opt,shift"
+    Then the open thread is "Ship the beta to TestFlight"
+    And only the "misc" group is open
+
+  @nav.nextneedingyou
+  Scenario: Next Thread That Needs You stays put when no other thread is waiting
+    Given only "Ship the beta to TestFlight" needs me
+    When I open the thread "Ship the beta to TestFlight"
+    And I press "down" with "cmd,opt,shift"
+    Then a note says no other thread is waiting on me
+    And the open thread is "Ship the beta to TestFlight"
+
   @nav.shortcuts
   Scenario: A key changed in shortcuts.json shows in the menu straight away
     When I open the thread "Morning brief"
@@ -78,6 +131,7 @@ Feature: Getting around the app
     Then the "Go" menu has "Back" on "⌘["
     And the "Go" menu has "Forward" on "⌘]"
     And the "Go" menu has "Next Inbox Thread" on "⌥⌘↓"
+    And the "Go" menu has "Next Thread That Needs You" on "⌥⇧⌘↓"
 
   @menu.thread
   Scenario: The Thread menu has Archive, Stop and the views

@@ -7,6 +7,7 @@
 // slash palette's (slash::PaletteKey).
 use crate::composer::PICTURE_MARK;
 use crate::inbox::{folder_name, ThreadSummary};
+use crate::pull_requests::{PrRef, PrState};
 use crate::slash::PaletteKey;
 use std::sync::Arc;
 
@@ -74,22 +75,27 @@ pub fn shown_title(thread: &ThreadSummary) -> String {
 /// The threads to offer for `query`: not `current` (the box's own thread),
 /// and archived ones only once something's typed, after the rest. Latest
 /// first, at most `MAX_ROWS`. A thread matches when its title or folder has
-/// what's typed in it, whatever the case, or its id starts with it.
+/// what's typed in it, whatever the case, or its id starts with it. A number
+/// is a task's or a PR's, so it isn't looked for in a folder ("slot-63") or
+/// in an id until enough of one is there to mean it: "#63" listed a dozen
+/// threads with no 63 to be seen (Mike, 22 Dec 2026).
 pub fn matches(
     threads: &[Arc<ThreadSummary>],
     query: &str,
     current: Option<&str>,
 ) -> Vec<Arc<ThreadSummary>> {
     let query = query.to_lowercase();
+    let number = is_number(&query);
     let mut found: Vec<Arc<ThreadSummary>> = threads
         .iter()
         .filter(|t| Some(t.id.as_str()) != current)
         .filter(|t| !query.is_empty() || t.archived_at.is_none())
         .filter(|t| {
             query.is_empty()
-                || t.id.to_lowercase().starts_with(&query)
                 || t.title.to_lowercase().contains(&query)
-                || folder_name(&t.cwd).to_lowercase().contains(&query)
+                || ((!number || query.len() >= ID_DIGITS)
+                    && t.id.to_lowercase().starts_with(&query))
+                || (!number && folder_name(&t.cwd).to_lowercase().contains(&query))
         })
         .cloned()
         .collect();
@@ -103,9 +109,87 @@ pub fn matches(
     found
 }
 
-/// Avoid suggesting tasks when the number names an issue or pull request.
-pub fn task_query<'a>(text: &str, typed: &'a Typed) -> Option<&'a str> {
-    (!crate::task_mentions::named_otherwise(&text[..typed.start])).then_some(&typed.query)
+/// How many digits typed count as the start of a thread's id.
+const ID_DIGITS: usize = 6;
+
+pub fn is_number(query: &str) -> bool {
+    !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A pull request the picker can offer: one a thread links to, or one the
+/// app has read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownPr {
+    pub pr: PrRef,
+    /// GitHub's title, once it's known.
+    pub title: Option<String>,
+    pub state: Option<PrState>,
+    /// The box's own thread links to it.
+    pub here: bool,
+}
+
+impl KnownPr {
+    /// Its row's id. GitHub reads Acme/App and acme/app as one.
+    pub fn id(&self) -> String {
+        self.pr.url().to_lowercase()
+    }
+}
+
+/// The most pull requests offered at once, so they don't bury the threads.
+pub const MAX_PRS: usize = 5;
+
+/// The pull requests to offer for `query`: a number by its start, words by
+/// the title or repo, and this thread's for none ("PR #"). An exact number
+/// first, then this thread's, else in the order given. Never by their state,
+/// which comes a moment later and would move the pick from under Return.
+/// `keep`, the row Return would pick, isn't cut off by ones that come late.
+pub fn pr_matches(prs: Vec<KnownPr>, query: &str, keep: Option<&str>) -> Vec<KnownPr> {
+    let query = query.to_lowercase();
+    let number = is_number(&query);
+    let mut found: Vec<KnownPr> = prs
+        .into_iter()
+        .filter(|p| {
+            if query.is_empty() {
+                return p.here;
+            }
+            if number {
+                return p.pr.number.to_string().starts_with(&query);
+            }
+            let title = p.title.as_deref().unwrap_or_default().to_lowercase();
+            title.contains(&query) || p.pr.repo.to_lowercase().contains(&query)
+        })
+        .collect();
+    found.sort_by_key(|p| (p.pr.number.to_string() != query, !p.here));
+    let mut place = 0;
+    found.retain(|p| {
+        place += 1;
+        place <= MAX_PRS || keep == Some(p.id().as_str())
+    });
+    found
+}
+
+/// What a # lists, by the word before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    Anything,
+    /// "PR #27".
+    PullRequests,
+    /// "issue #27": GitHub's, and none of ours.
+    Nothing,
+}
+
+/// Words after the # ("this issue #login") are a search like any other.
+pub fn wanted(text: &str, typed: &Typed) -> Wanted {
+    let before = &text[..typed.start];
+    if !typed.query.is_empty() && !is_number(&typed.query) {
+        Wanted::Anything
+    } else if crate::task_mentions::names_pr(before) {
+        Wanted::PullRequests
+    } else if crate::task_mentions::named_otherwise(before) {
+        Wanted::Nothing
+    } else {
+        Wanted::Anything
+    }
 }
 
 /// Exact numbers first, then the current thread and its projects.
@@ -116,8 +200,7 @@ pub fn task_rank(
     linked: bool,
     local: bool,
 ) -> Option<(bool, bool, bool)> {
-    let digits = !query.is_empty() && query.bytes().all(|b| b.is_ascii_digit());
-    let exact = if digits {
+    let exact = if is_number(query) {
         let label = number.to_string();
         if !label.starts_with(query) {
             return None;
@@ -143,20 +226,37 @@ impl PickerItem for Arc<ThreadSummary> {
 }
 
 /// What the composer keeps for its # picker: the thread the arrows are on,
-/// and the text Esc closed it at (closed until the text changes).
+/// the row last drawn as the pick since the text changed, and the text Esc
+/// closed it at (closed until the text changes).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PickerState {
     pub selected: Option<String>,
+    /// Rows come late (a PR's title from GitHub), and one arriving on top
+    /// mustn't be what Return takes instead of the row that was highlighted.
+    pub shown: Option<String>,
     pub closed_at: Option<String>,
 }
 
+impl PickerState {
+    /// The row Return would pick, if it's still listed: the one drawn, as
+    /// the arrows' may have stopped matching.
+    pub fn pick(&self) -> Option<&str> {
+        self.shown.as_deref().or(self.selected.as_deref())
+    }
+}
+
+fn picked_index<T: PickerItem>(matches: &[T], state: &PickerState) -> usize {
+    [&state.selected, &state.shown]
+        .into_iter()
+        .flatten()
+        .find_map(|id| matches.iter().position(|t| t.picker_id() == id))
+        .unwrap_or(0)
+}
+
 /// The thread Return would pick: the one the arrows are on if it's still
-/// listed, else the first.
+/// listed, else the one drawn as the pick, else the first.
 pub fn picked<'a, T: PickerItem>(matches: &'a [T], state: &PickerState) -> Option<&'a T> {
-    matches
-        .iter()
-        .find(|t| state.selected.as_deref() == Some(t.picker_id()))
-        .or_else(|| matches.first())
+    matches.get(picked_index(matches, state))
 }
 
 /// What a key does: Up and Down move the pick, Esc closes the picker at
@@ -167,13 +267,11 @@ pub fn handle_key<T: PickerItem>(
     state: &mut PickerState,
     text: &str,
 ) -> Option<T> {
-    let index = matches
-        .iter()
-        .position(|t| state.selected.as_deref() == Some(t.picker_id()))
-        .unwrap_or(0);
+    let index = picked_index(matches, state);
     let mut select = |i: usize| {
         if let Some(t) = matches.get(i) {
             state.selected = Some(t.picker_id().to_owned());
+            state.shown = None;
         }
     };
     match key {
@@ -272,6 +370,95 @@ mod tests {
     }
 
     #[test]
+    fn a_number_isnt_looked_for_in_folders_or_the_start_of_an_id() {
+        let all = vec![
+            thread("639e3e2c", "Notion sync", "/r/slot-63", "1"),
+            thread("abc", "Review PR 463", "/r/misc", "2"),
+        ];
+        assert_eq!(ids(&matches(&all, "63", None)), ["abc"]);
+        assert_eq!(ids(&matches(&all, "639e", None)), ["639e3e2c"]);
+        assert_eq!(ids(&matches(&all, "slot-63", None)), ["639e3e2c"]);
+        let digits = vec![thread("63912345-a", "Notion sync", "/r", "1")];
+        assert_eq!(ids(&matches(&digits, "639123", None)), ["63912345-a"]);
+    }
+
+    fn pr(number: u64, title: Option<&str>, state: Option<PrState>, here: bool) -> KnownPr {
+        KnownPr {
+            pr: PrRef {
+                owner: "acme".into(),
+                repo: "app".into(),
+                number,
+            },
+            title: title.map(str::to_owned),
+            state,
+            here,
+        }
+    }
+
+    #[test]
+    fn pull_requests_match_by_number_title_or_repo() {
+        let all = vec![
+            pr(6390, Some("Tidy the docs"), Some(PrState::Merged), true),
+            pr(63897, Some("Retire ai-files"), Some(PrState::Open), true),
+            pr(6312, None, None, false),
+            pr(63, None, None, false),
+            pr(163, None, None, true),
+        ];
+        let numbers = |q: &str| {
+            pr_matches(all.clone(), q, None)
+                .iter()
+                .map(|p| p.pr.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            numbers("63"),
+            [63, 6390, 63897, 6312],
+            "a merged one keeps its place: states come late"
+        );
+        assert_eq!(numbers("63897"), [63897]);
+        assert_eq!(numbers("RETIRE"), [63897]);
+        assert_eq!(numbers("app").len(), MAX_PRS);
+        assert_eq!(numbers(""), [6390, 63897, 163], "PR # lists this thread's");
+        assert!(numbers("zzz").is_empty());
+        let many: Vec<_> = (1..=9).map(|n| pr(n, None, None, true)).collect();
+        let last = many[8].id();
+        let kept = pr_matches(many, "app", Some(&last));
+        assert_eq!(kept.len(), MAX_PRS + 1);
+        assert_eq!(kept[MAX_PRS].id(), last, "the pick is never cut off");
+    }
+
+    #[test]
+    fn a_row_arriving_on_top_doesnt_take_the_pick_from_the_one_drawn() {
+        let b = thread("b", "B", "/x", "2");
+        let mut state = PickerState {
+            shown: Some("b".into()),
+            ..Default::default()
+        };
+        let all = vec![thread("a", "A", "/x", "3"), b];
+        assert_eq!(picked(&all, &state).map(|t| t.id.as_str()), Some("b"));
+        let enter = handle_key(PaletteKey::Enter, &all, &mut state, "");
+        assert_eq!(enter.map(|t| t.id.clone()).as_deref(), Some("b"));
+        assert_eq!(handle_key(PaletteKey::Up, &all, &mut state, ""), None);
+        assert_eq!(picked(&all, &state).map(|t| t.id.as_str()), Some("a"));
+    }
+
+    #[test]
+    fn a_picked_pull_request_goes_in_as_a_link_the_box_draws_as_its_chip() {
+        let url = "https://github.com/acme/app/pull/72";
+        let link = crate::inline_chips::pr_reference(url, "Fix [the] deploy");
+        assert_eq!(link, format!("[Fix \\[the\\] deploy #72]({url})"));
+        assert!(crate::inline_chips::has_mentions(&link));
+        for odd in [r"Fix [a-z\]", r"Handle \\[foo\]", r"Fix #72 \", "\\"] {
+            let link = crate::inline_chips::pr_reference(url, odd);
+            assert!(crate::inline_chips::has_mentions(&link), "{link}");
+        }
+        assert_eq!(
+            crate::inline_chips::pr_reference(url, ""),
+            format!("[app #72]({url})")
+        );
+    }
+
+    #[test]
     fn archived_threads_only_once_something_is_typed_and_after_the_rest() {
         let mut old = (*thread("old", "Picker old", "/x", "2026-11-09")).clone();
         old.archived_at = Some("2026-11-10".into());
@@ -293,12 +480,13 @@ mod tests {
 
     #[test]
     fn numbers_rank_before_prefixes_and_github_numbers_stay_literal() {
-        assert!(task_query("check PR #27", &typed("check PR #27", 12).unwrap()).is_none());
-        assert!(task_query("issue #27", &typed("issue #27", 9).unwrap()).is_none());
-        assert_eq!(
-            task_query("see #27", &typed("see #27", 7).unwrap()),
-            Some("27")
-        );
+        let wanted = |text: &str| wanted(text, &typed(text, text.len()).unwrap());
+        assert_eq!(wanted("check PR #27"), Wanted::PullRequests);
+        assert_eq!(wanted("the pull request #"), Wanted::PullRequests);
+        assert_eq!(wanted("issue #27"), Wanted::Nothing);
+        assert_eq!(wanted("see #27"), Wanted::Anything);
+        assert_eq!(wanted("fix this issue #login"), Wanted::Anything);
+        assert_eq!(wanted("let's pull #deploy"), Wanted::Anything);
         assert!(
             task_rank("27", 27, "title", false, false) < task_rank("27", 270, "title", true, true)
         );

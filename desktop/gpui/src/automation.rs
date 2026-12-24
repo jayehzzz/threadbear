@@ -751,9 +751,19 @@ fn step(
         "shortcuts" => crate::settings_window::keyboard_automation(app, cmd, cx),
         // The sidebar's commands (sidebar.rs). Guarded ones only take the forms
         // that name a section, a row or a tip; the others fall through below.
-        "hover" | "sort" | "archive-more" | "should-have-shown" | "star" | "unstar"
-        | "unarchive" | "realMenu" | "menu-popover" | "group" | "inbox-group"
-        | "sidebar-scroll" => crate::sidebar::automation(app, cmd, window, cx),
+        "hover"
+        | "sort"
+        | "archive-more"
+        | "should-have-shown"
+        | "star"
+        | "unstar"
+        | "unarchive"
+        | "realMenu"
+        | "menu-popover"
+        | "group"
+        | "inbox-group"
+        | "sidebar-scroll"
+        | "sidebar-background-point" => crate::sidebar::automation(app, cmd, window, cx),
         "new" | "options" => crate::new_thread::automation(app, cmd, window, cx),
         // A threadbear:// link handed over as macOS hands one (deep_links.rs).
         "open-url" => crate::deep_links::automation(app, cmd, window.window_handle(), cx),
@@ -789,6 +799,14 @@ fn step(
             window.render_frame(cx);
             Ok(json!(said))
         }
+        // The reply box of the PR tab on show (pr_view/drive.rs).
+        "pr-reply" => {
+            let side = app.read(cx).side.clone();
+            window.render_frame(cx);
+            side.update(cx, |side, cx| side.reply_command(cmd, window, cx))?;
+            window.render_frame(cx);
+            Ok(json!("ok"))
+        }
         // Send the modifier through the focused view. Forcing the hints on
         // would miss a dialog that never hears Command.
         "hints" => {
@@ -809,6 +827,7 @@ fn step(
         "move" => crate::move_sheet::automation(app, cmd, window, cx),
         "anything" => crate::open_anything::automation(app, cmd, window, cx),
         "live-pages" => crate::live_pages_list::automation(app, cmd, window, cx),
+        "plugins" => crate::plugins_page::automation(app, cmd, cx),
         "terminal" => crate::terminal::automation(app, cmd, window, cx),
         // As the Swift app's: the window in front and key, for pictures on a
         // desktop of what only draws there (its Terminal's text).
@@ -868,6 +887,9 @@ fn step(
             crate::highlights::automation(app, cmd, window, cx)
         }
         "viewer" => {
+            // Its flights go by frames, which a window behind others draws
+            // only when asked.
+            window.render_frame(cx);
             let side = app.read(cx).side.clone();
             crate::viewer::viewer_command(&side, cmd, cx)
         }
@@ -999,7 +1021,14 @@ fn step(
                         .map(|images| (images, p.summary.runner_id.clone()))
                 })
             })??;
-            crate::viewer::open_from_tile(&images, index, runner.as_deref(), window, cx);
+            crate::viewer::open_from_tile(
+                &images,
+                index,
+                &crate::viewer::Places::default(),
+                runner.as_deref(),
+                window,
+                cx,
+            );
             let side = app.read(cx).side.clone();
             crate::viewer::viewer_command(&side, &json!({}), cx)
         }
@@ -1731,6 +1760,11 @@ fn step(
             app.update(cx, |t, cx| t.token_card_press(&press, cx))?;
             Ok(json!("ok"))
         }
+        // The card of a thread waiting for Cloud (cloud_card.rs).
+        "cloud-card" => {
+            app.update(cx, |t, cx| t.cloud_card_command(cmd, window, cx))?;
+            Ok(json!("ok"))
+        }
         "menu" => {
             let (row, click) = (
                 text(cmd, "row").to_string(),
@@ -1789,6 +1823,27 @@ fn step(
                 )));
             }
             // `"type": "html"`: the HTML beside the words, as a draft's Copy puts it.
+            // `"type": "image"`: how many bytes of picture are there, or 0.
+            if cmd["type"] == "image" {
+                let picture = cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|entry| match entry {
+                        ClipboardEntry::Image(image) => Some(image.bytes.len()),
+                        _ => None,
+                    })
+                });
+                return Ok(json!(format!("ok {}", picture.unwrap_or(0))));
+            }
+            // `"type": "file"`: the path of the file copied there, or "".
+            if cmd["type"] == "file" {
+                let file = cx.read_from_clipboard().and_then(|item| {
+                    item.entries().iter().find_map(|entry| match entry {
+                        ClipboardEntry::ExternalPaths(p) => p.paths().first().cloned(),
+                        _ => None,
+                    })
+                });
+                let file = file.unwrap_or_default();
+                return Ok(json!(format!("ok {}", file.to_string_lossy())));
+            }
             let words = if cmd["type"] == "html" {
                 crate::draft_boxes::clipboard_html().unwrap_or_default()
             } else {
@@ -1822,6 +1877,7 @@ fn step(
             "ok {}",
             serde_json::to_string(&crate::open_gate::take_opened()).unwrap_or_default()
         ))),
+        "quilt" => Ok(crate::quilt::automation(app, cmd, cx)),
         "milestone" => Ok(crate::milestones::automation(app, cmd, cx)),
         // Thread chips in a row's words, as the Swift app's `chip`.
         "chip" => crate::chips::chip_command(app, cmd, window, cx),
@@ -2020,6 +2076,12 @@ fn shell_step(
                 "livepages" => {
                     app.update(cx, |t, cx| {
                         t.run_command(shell::Command::ShowLivePages, window, cx)
+                    });
+                    return Ok(json!("ok"));
+                }
+                "plugins" => {
+                    app.update(cx, |t, cx| {
+                        t.run_command(shell::Command::ShowPlugins, window, cx)
                     });
                     return Ok(json!("ok"));
                 }

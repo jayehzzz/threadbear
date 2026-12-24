@@ -324,7 +324,9 @@ rest, and `tb <command> --help` explains one.
   it builds the app for the simulator with `xcodebuild` ("iphone app
   build": arm64 only, unsigned, no simulator booted, its derived data kept
   in `~/.cache/threadbear-check/build/iphone-app` on a check host),
-  skipping with a note on a host with no Xcode or no iOS Simulator SDK. It lints the code files a landing changed (everything
+  skipping with a note on a host with no Xcode or no iOS Simulator SDK.
+  Intel Macs skip both iPhone steps because the Convex library requires
+  Apple silicon. The check lints the code files a landing changed (everything
   when the lint setup or packages change) with mikecann-lint
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
@@ -424,6 +426,17 @@ rest, and `tb <command> --help` explains one.
   same trusted Mac. A new cache needs 20 GiB free. This keeps the app building
   if the main cache volume is waiting on a permission prompt. A transfer
   times out after three minutes without data. The host queue and the build have their usual time to finish.
+  A run waits in the host's queue once: it copies the checkout first, then
+  gives back idle build folders and runs in the same turn. It takes a turn
+  of its own before the copy only with `--try`, or when the host has under
+  3 GiB free or this checkout hasn't run there for days (it says so, and
+  then waits twice).
+- The shared build folders there clear out what old builds left behind twice
+  a day, after a build (`desktop/scripts/shared-cargo/tidy-target.pl`): object
+  files from all but the newest build of each crate, and incremental folders a
+  week old. By hand, only while holding that folder's `shared-<n>.lock`:
+  `tidy-target.pl <target> now`. Not under `taskpolicy -b`, which made it
+  about ten times slower.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting

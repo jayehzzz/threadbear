@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { GiB, SCRIPT, macDf, setup, shortHome, test } from '../helpers/check-remote-harness.ts';
 
 // THREADBEAR_NODE: find-node.sh finds the Node nvm installed in its home.
-function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: string; env?: Record<string, string>; body?: string; dfFile?: string; cargo?: { system: string; version: string; custom?: boolean } } = {}) {
+function onHost(checkExit: number, df: string, opts: { hang?: boolean; leave?: string; env?: Record<string, string>; body?: string; before?: (base: string) => void; dfFile?: string; cargo?: { system: string; version: string; custom?: boolean } } = {}) {
   const home = shortHome();
   const base = path.join(home, '.cache', 'threadbear-check');
   const copy = path.join(base, 'runs', '1-1-0');
@@ -41,6 +41,7 @@ echo 'cargo ${opts.cargo.version} (fixture)'
   if (opts.cargo) env.RUSTUP_HOME = opts.cargo.custom ? path.join(home, '.local/share/rustup') : undefined;
   delete env.THREADBEAR_NODE;
   delete env.NVM_DIR;
+  opts.before?.(base);
   const r = spawnSync('/bin/bash', [path.join(copy, 'scripts', 'check-remote.sh'), '--on-host', '1-1-0'], { encoding: 'utf8', env });
   return { r, base, kept: path.join(base, 'kept-1-1-0', 'free-kb') };
 }
@@ -65,6 +66,27 @@ test('--on-host records the free space of a failed run for this Mac, before clea
   assert.equal(fs.readFileSync(kept, 'utf8').trim(), String(GiB));
   assert.ok(!fs.existsSync(path.join(base, 'tmp-1-1-0')), 'temp files gone');
   assert.ok(!fs.existsSync(path.join(base, 'src')), 'copy gone');
+});
+
+// 23 Dec: 385 temp folders sat on the cloud box, each held by a plugin's kept
+// copy, a read-only folder rm can't empty.
+test('--on-host clears read-only folders, its own and ones left half a day ago', () => {
+  const lock = (dir: string) => {
+    fs.mkdirSync(path.join(dir, 'kept', 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'kept', 'lib', 'a.mjs'), '');
+    for (const at of ['kept/lib', 'kept']) fs.chmodSync(path.join(dir, at), 0o500);
+  };
+  const { r, base } = onHost(0, macDf(100 * GiB), {
+    body: 'mkdir -p "$TMPDIR/kept/lib" && touch "$TMPDIR/kept/lib/a.mjs" && chmod 500 "$TMPDIR/kept/lib" "$TMPDIR/kept" || exit 9\n',
+    before: (at) => {
+      for (const name of ['tmp-old', 'tmp-recent']) lock(path.join(at, name));
+      const old = new Date(Date.now() - 13 * 3600_000);
+      fs.utimesSync(path.join(at, 'tmp-old'), old, old);
+    },
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(fs.readdirSync(base).filter((name) => name.startsWith('tmp-')), ['tmp-recent']);
+  for (const at of ['kept', 'kept/lib']) fs.chmodSync(path.join(base, 'tmp-recent', at), 0o700);
 });
 
 // 20 Nov: the cloud box was at 0.1 GiB mid-check and 8.3 by the time anyone

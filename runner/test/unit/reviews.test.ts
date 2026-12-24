@@ -7,8 +7,8 @@ import zlib from 'node:zlib';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { makePng } from '../helpers/png.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
-import { stills, withCharset } from '../../src/review-media.ts';
-import { PASSED_OVER_TAIL, fitReview, keepPictureMarkers, webLinksOnly } from '../../src/reviews.ts';
+import { pageSize, pageSizeFor, stills, withCharset } from '../../src/review-media.ts';
+import { PASSED_OVER_TAIL, fitReview, keepPictureMarkers, picturesOfPages, webLinksOnly } from '../../src/reviews.ts';
 import type { ImageRef, ReviewDraft } from '../../src/protocol.ts';
 
 function fixture() {
@@ -458,6 +458,57 @@ function fakeMp4(): Buffer {
   box.write('ftypisom', 4, 'ascii');
   return box;
 }
+
+const SIZED='<!doctype html><meta name="viewport" content="width=1280, height=800"><p>A window';
+
+test('a page says its size in its viewport meta: both sides or neither, and only sane ones', () => {
+  assert.deepEqual(pageSize(SIZED),{width:1280,height:800});
+  assert.deepEqual(pageSize('<meta content="height=800,width=1280" name=viewport>'),{width:1280,height:800});
+  assert.equal(pageSize('<meta name="viewport" content="width=device-width, initial-scale=1">'),undefined);
+  assert.equal(pageSize('<meta name="viewport" content="width=1280">'),undefined);
+  assert.equal(pageSize('<meta name="viewport" content="width=1280, height=90000">'),undefined);
+  assert.equal(pageSize('<meta name="description" content="width=1280, height=800">'),undefined);
+  const start=Date.now();
+  pageSize('<meta '.repeat(1_000_000));
+  assert.ok(Date.now()-start<500);
+});
+
+test('a page that says its size keeps it, with a still in its shape; one that does not is named to the agent', async (t) => {
+  const asked:unknown[]=[];
+  t.mock.method(stills,'sizedPage',(_f:string,_o:string,size:unknown)=>{ asked.push(size); return undefined; });
+  t.mock.method(stills,'quickLook',()=>undefined);
+  const {h,thread}=fixture();
+  const sized=path.join(h.home,'sized.html'); fs.writeFileSync(sized,SIZED);
+  const bare=path.join(h.home,'bare.html'); fs.writeFileSync(bare,'<p>A window');
+  const tool=buildThreadbearTools(h.runner,thread.id).find(x=>x.name==='show_options')!;
+  const said=JSON.stringify(await tool.handler({title:'Pages',options:[{id:'A',title:'A',path:sized},{id:'B',title:'B',path:bare}]} as never,{} as never));
+  assert.match(said,/1024 x 1024 square[^:]*: B shot 1\./);
+  const {reviews}=h.runner.listReviews(thread.id);
+  const media=reviews[0]!.options.map(o=>o.shots![0]!.media!);
+  assert.deepEqual([media[0]!.width,media[0]!.height],[1280,800]);
+  assert.equal(media[1]!.width,undefined);
+  const card=reviews[0]!.options[0]!.image;
+  assert.equal(card.width!/card.height!,1.6);
+  if(process.platform==='darwin') assert.deepEqual(asked,[{width:1280,height:800}]);
+});
+
+test('show_options asks once for the page when given a picture of it', async (t) => {
+  t.mock.method(stills,'sizedPage',()=>undefined);
+  t.mock.method(stills,'quickLook',()=>undefined);
+  const {h,thread,input}=fixture();
+  fs.writeFileSync(path.join(h.home,'mockup.html'),SIZED);
+  const tool=buildThreadbearTools(h.runner,thread.id).find(x=>x.name==='show_options')!;
+  const first=await tool.handler(input as never,{} as never);
+  assert.equal(first.isError,true);
+  assert.match(JSON.stringify(first),/mockup\.png has mockup\.html beside it/);
+  assert.equal(h.runner.get(thread.id).pendingReviews??0,0);
+  const second=await tool.handler(input as never,{} as never);
+  assert.equal(second.isError,undefined,'the picture is meant');
+  // The mock kit's own picture of a page.
+  const check=path.join(h.home,'mockup.check.png');
+  fs.copyFileSync(path.join(h.home,'mockup.png'),check);
+  assert.deepEqual(picturesOfPages({title:'T',options:[{id:'A',title:'A',path:check}]},h.home),[{picture:check,page:path.join(h.home,'mockup.html')}]);
+});
 
 test('a shot can be a video or an HTML page: copied with a still, and the page brings what it names', (t) => {
   // Nothing here can draw the fake clip, and Quick Look hangs on it till its timeout.
@@ -1072,8 +1123,6 @@ test('one review across tabs, with a durable outstanding question and one reply 
   const { h, thread, input } = fixture();
   const options = input.options.map((o, i) => ({ ...o, question: i === 1 ? 'Light' : 'Shot', suggested: i < 2 }));
   const create = () => h.runner.createReview(thread.id, { title: 'Intro', options }).review;
-  assert.throws(create, /experiment/i);
-  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
   const review = create();
   const save = (draft: Partial<ReviewDraft>) => h.runner.respondReview(thread.id, review.id, 0, { notes: {}, ...draft });
   assert.throws(() => save({ pickedId: 'A' }), /Light/);
@@ -1098,8 +1147,7 @@ test('one review across tabs, with a durable outstanding question and one reply 
 
 test('related choices come through the agent tool as one card and an ordinary message leaves it open', async () => {
   const { h, thread, input, source } = fixture();
-  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
-  const tool = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, undefined, undefined, { multiReview: true }).find(
+  const tool = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, undefined, undefined).find(
     (t) => t.name === 'show_options',
   )!;
   const options = [
@@ -1124,10 +1172,26 @@ test('related choices come through the agent tool as one card and an ordinary me
   assert.match(done.queued!.text, /Less space/);
 });
 
+test('a message closes a review with one named question, not one put off with Decide later', () => {
+  const { h, thread, input } = fixture();
+  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
+  const ask = (questions: string[]) =>
+    h.runner.createReview(thread.id, { title: questions.join(), options: input.options.map((o, i) => ({ ...o, question: questions[i % questions.length] })) }).review;
+  const single = ask(['Faces']);
+  const several = ask(['Shot', 'Light']);
+  h.adapter.last.result();
+  h.runner.send(thread.id, 'They all said yes, no need to hide anyone');
+  assert.equal(h.runner.getReview(thread.id, single.id).review.status, 'superseded');
+  assert.equal(h.runner.getReview(thread.id, several.id).review.status, 'pending');
+  h.runner.respondReview(thread.id, several.id, 0, { pickedId: 'A', notes: {}, later: ['Light'] });
+  h.runner.send(thread.id, 'Carry on');
+  const open = h.runner.listReviews(thread.id).reviews;
+  assert.deepEqual(open.map((r) => r.options.map((o) => o.question)), [['Light']]);
+});
+
 test('deciding later keeps the offline page and its local files after a restart', (t) => {
   t.mock.method(stills, 'quickLook', () => undefined);
   const { h, thread, source } = fixture();
-  fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { multiReview: true } }));
   const page = path.join(h.home, 'look.html');
   fs.writeFileSync(page, '<link rel="stylesheet" href="look.css"><button>Try it</button>');
   fs.writeFileSync(path.join(h.home, 'look.css'), 'button { color: blue }');
@@ -1144,4 +1208,46 @@ test('deciding later keeps the offline page and its local files after a restart'
   assert.ok(copy.includes(remaining.id));
   assert.match(fs.readFileSync(copy, 'utf8'), /Try it/);
   assert.match(fs.readFileSync(path.join(path.dirname(copy), 'look.css'), 'utf8'), /blue/);
+});
+
+test("a page's size is read as a browser reads its viewport tag", () => {
+  const good='<meta name="viewport" content="width=1280, height=800">';
+  const size={width:1280,height:800};
+  assert.deepEqual(pageSize(`<!-- <meta name="viewport" content="width=500, height=500"> -->${good}`),size,'not one in a comment');
+  assert.deepEqual(pageSize(`<meta name="viewport" content="width=device-width">${good}`),size,'a later tag wins');
+  assert.deepEqual(pageSize("<meta content='height=800;width=1280' name=viewport>"),size);
+  assert.deepEqual(pageSize('<meta data-x="a>b" content="width=1280, height=800" name=viewport/>'),size);
+  for(const bad of [
+    `<template>${good}</template>`,
+    '<meta data-name="viewport" content="width=1280, height=800">',
+    '<meta name="viewport-fit" content="width=1280, height=800">',
+    '<meta name="viewport" content="min-width=1280, min-height=800">',
+    '<meta name="viewport" data-width="1280" data-height="800" content="width=device-width">',
+    '<meta name="viewport" content="width=1280.5, height=800">',
+    `<script>const a='${good}'</script>`,
+  ]) assert.equal(pageSize(bad),undefined,bad);
+});
+
+test("another runner's page has its size, unless marks are on a still of another shape", () => {
+  const {h}=fixture();
+  const page=path.join(h.home,'sized.html');
+  fs.writeFileSync(page,SIZED);
+  const still=(width:number,height:number)=>({path:'s.png',mediaType:'image/png',width,height});
+  assert.deepEqual(pageSizeFor(page,still(1600,1600),false),{width:1280,height:800});
+  assert.deepEqual(pageSizeFor(page,still(1600,1000),true),{width:1280,height:800});
+  assert.equal(pageSizeFor(page,still(1600,1600),true),undefined);
+  assert.equal(pageSizeFor(page,undefined,true),undefined);
+  assert.equal(pageSizeFor(path.join(h.home,'gone.html'),undefined,false),undefined);
+});
+
+test('a picture of a page is only asked about when the page is missing and nothing is marked on it',()=>{
+  const {h,source}=fixture();
+  const picture=path.join(h.home,'one.png'), page=path.join(h.home,'one.htm');
+  fs.copyFileSync(source,picture);
+  fs.writeFileSync(page,'<p>One</p>');
+  const asked=(...shots:object[])=>picturesOfPages({title:'T',options:[{id:'A',title:'A',shots}]} as never,h.home);
+  assert.deepEqual(asked({path:picture}),[{picture,page}]);
+  assert.deepEqual(asked({path:picture},{path:page}),[],'the page is there too');
+  assert.deepEqual(asked({path:picture,marks:[{kind:'circle',box:[0,0,1,1]}]}),[]);
+  assert.deepEqual(asked({path:path.join(h.home,'gone.png')}),[]);
 });

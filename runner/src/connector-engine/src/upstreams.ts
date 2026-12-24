@@ -34,7 +34,7 @@ import type {
 } from "./config.ts";
 import { agentCanUse } from "./access.ts";
 import { GoogleAccount, NeedsSetupError, OPTIONAL_SERVICE_SCOPES, SERVICE_NAMES, SERVICE_SCOPES, type GoogleEndpoints } from "./google/account.ts";
-import { AUTH_META_KEY, TOKEN_META_KEY } from "./google/api.ts";
+import { AGENT_META_KEY, AUTH_META_KEY, TOKEN_META_KEY } from "./google/api.ts";
 import type { Layout } from "./layout.ts";
 import { type Logger, errorMessage, silentLogger } from "./log.ts";
 import { type Separator, SEPARATORS, nameTools } from "./naming.ts";
@@ -649,7 +649,7 @@ export class UpstreamConnection {
   async callTool(
     original: string,
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; agentId?: string } = {},
   ): Promise<ToolResult> {
     if (this.state !== "ready" || !this.client) {
       if (this.state === "needs_sign_in") throw new NeedsSignInError(this.id);
@@ -680,11 +680,13 @@ export class UpstreamConnection {
   private async callOnce(
     original: string,
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal },
+    options: { signal?: AbortSignal; agentId?: string },
   ): Promise<ToolResult> {
     const request = async (forceRefresh = false) => {
       // The built-in Google server gets a fresh access token with each call.
-      const meta = this.account ? { [TOKEN_META_KEY]: await this.account.accessToken(forceRefresh) } : undefined;
+      const meta = this.account
+        ? { [TOKEN_META_KEY]: await this.account.accessToken(forceRefresh), [AGENT_META_KEY]: options.agentId }
+        : undefined;
       // Signed out or reconnected while the token was on its way: nothing
       // was sent, so the reconnect-and-retry below applies.
       const client = this.client;

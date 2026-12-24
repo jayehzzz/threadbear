@@ -6,9 +6,10 @@
 // and pools.list / pools.save.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
+import { CODEX_FLAGS, FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { readRunnerJson, writeRunnerJson } from '../../src/config.ts';
 import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts';
@@ -21,6 +22,8 @@ import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
 import { shortWhen } from '../../src/place-notes.ts';
 import { discoverAccounts } from '../../src/accounts.ts';
+import { keptForPool, reviewPicker } from '../../src/runner/lab-review.ts';
+import { keptFrom } from '../../src/runner/pools.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
 const MIN = 60_000;
@@ -2018,6 +2021,165 @@ test('Antigravity\'s Third-party quota banner puts its Claude and GPT quota out 
   assert.deepEqual(card.facts?.map((f) => f.label), ['Model', 'Claude back']);
 });
 
+// Mike, 22 Dec 2026: "When my Google login runs out of Claude, move Opus
+// threads to a Claude login instead of switching them to Gemini".
+test('a thread on Claude through a Google login keeps its model on a Claude login when Google\'s Claude quota runs out, and only then goes to Gemini', async () => {
+  const DAY = 24 * 60 * MIN;
+  const said = 'antigravity-main is out of its Claude and GPT quota on Antigravity, so Antigravity stopped partway through (Third-party quota reached. Resets in 77h19m34s).';
+  const titled = (id: string, model: string, title: string): ModelChoice => ({ id, model, title, effortLevels: ['low', 'medium', 'high', 'max'] });
+  const google = [titled('gemini-4-neon', 'gemini-4-neon', 'Gemini Neon'), titled('claude-opus-5-5', 'claude-opus-5-5', 'Claude Opus 5.5')];
+  const claudeModels = [titled('sonnet', 'claude-sonnet-5-5', 'Sonnet 5.5'), titled('opus', 'claude-opus-5-5', 'Opus 5.5')];
+  const usage = (weekly: number, resetDays: number, more: NonNullable<Account['usage']>['windows'] = []): NonNullable<Account['usage']> => ({
+    readAt: new Date(START).toISOString(), source: 'live',
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: weekly, resetsAt: new Date(START + resetDays * DAY).toISOString() }, ...more],
+  });
+  const googleLogin = (id: string, claudeLeft: number): Account => ({ ...listedLogin(id, 'antigravity', google), title: 'Gemini', defaultModel: 'gemini-4-neon',
+    usage: usage(93, 6, [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 93, resetsAt: new Date(START + 2 * 60 * MIN).toISOString() },
+      { kind: 'weekly_model', title: 'Weekly Claude and GPT', remainingPercent: claudeLeft, resetsAt: new Date(START + 3 * DAY).toISOString() },
+      { kind: 'other', title: '5-hour Claude and GPT', remainingPercent: 100 },
+    ]) });
+  const claudeLogin = (id: string, u: NonNullable<Account['usage']>, models = claudeModels): Account => ({ ...listedLogin(id, 'claude', models), usage: u });
+  const setup = (accounts: Account[], accountIds = accounts.map((a) => a.id)) => {
+    const agy = new FakeAdapter('antigravity');
+    const claude = new FakeAdapter('claude');
+    // Usage from a real UsageStore, so a limit a turn hits shows in the next look.
+    const dir = tmpDir();
+    let store!: UsageStore;
+    const fake = new FakeAccounts(accounts);
+    fake.list = () => accounts.map((b) => ({ ...b, usage: store.usageFor(b) }));
+    fake.get = (id) => fake.list().find((x) => x.id === id);
+    const h = makeHarness(tmpDir(), { pools: [{ id: 'main', title: 'Main', accountIds }] }, { accounts: fake, adapters: { antigravity: agy, claude } });
+    store = new UsageStore({ limitsFile: path.join(dir, 'limits.json'), dataDir: dir, clock: h.clock, log: nullLogger });
+    for (const x of accounts) store.record(x.id, { windows: x.usage!.windows, blocked: false, ...(x.provider === 'antigravity' ? { aside: ['Weekly Claude and GPT', '5-hour Claude and GPT'] } : {}) });
+    (h.runner as unknown as { usage: UsageStore }).usage = store;
+    // What a thread new to Claude would get: not what this one was on.
+    h.cfg.defaults.models = { claude: 'sonnet' };
+    return { h, agy, claude };
+  };
+  const start = (o: ReturnType<typeof setup>, more: Partial<Parameters<typeof o.h.runner.create>[0]> = {}) =>
+    o.h.runner.create({ text: 'Write the intro script', poolId: 'main', provider: 'antigravity', model: 'claude-opus-5-5', effort: 'max', ...more }).thread;
+  const runOut = async (o: ReturnType<typeof setup>) => {
+    o.agy.last.init();
+    o.agy.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+    await tick();
+  };
+  const outNotes = (o: ReturnType<typeof setup>, id: string) => notes(o.h, id).filter((n) => /^(?:Out of|Moved|Model changed)/.test(n));
+
+  // At the limit: the Claude login the pool would pick (soonest weekly
+  // reset with room), on Opus at the thread's own effort.
+  const a = setup([claudeLogin('claude-4', usage(0, 1)), googleLogin('antigravity-main', 60), claudeLogin('claude-1', usage(54, 5)), claudeLogin('claude-3', usage(74, 2))]);
+  const t1 = start(a);
+  assert.equal(t1.accountId, 'antigravity-main');
+  await runOut(a);
+  const moved = a.h.runner.get(t1.id);
+  assert.deepEqual([moved.accountId, moved.provider, moved.model, moved.effort], ['claude-3', 'claude', 'opus', 'max']);
+  assert.equal(a.claude.last.opts.model, 'opus');
+  assert.ok(a.claude.last.sent[0].text.endsWith(CARRY_ON_MOVED), 'and carries on there');
+  const resetAt = a.h.clock.now() + (77 * 60 + 19) * MIN + 34_000;
+  assert.deepEqual(outNotes(a, t1.id), [
+    `Out of Claude on Google: now on claude-3.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Opus 5.5 on claude-3, with a summary of the thread so far.\nLogin: Gemini (Claude Opus 5.5) → claude-3 (Opus 5.5).\nClaude on Google back: ${shortWhen(resetAt, Intl.DateTimeFormat().resolvedOptions().timeZone)}.`,
+  ]);
+
+  // A message queued as the limit hit: the next turn's own check moves it.
+  const q = setup([googleLogin('antigravity-main', 60), claudeLogin('claude-3', usage(74, 2))]);
+  const tq = start(q);
+  q.agy.last.init();
+  q.h.runner.send(tq.id, 'And a title', [], { queue: true });
+  q.agy.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+  await tick();
+  assert.deepEqual([q.h.runner.get(tq.id).accountId, q.h.runner.get(tq.id).model], ['claude-3', 'opus']);
+  assert.match(outNotes(q, tq.id)[0]!, /^Out of Claude on Google: now on claude-3\./);
+
+  // Its reading says the quota is out already: the first turn starts there.
+  const r = setup([googleLogin('antigravity-main', 0), claudeLogin('claude-3', usage(74, 2))]);
+  const tr = start(r);
+  assert.deepEqual([r.h.runner.get(tr.id).accountId, r.h.runner.get(tr.id).model], ['claude-3', 'opus']);
+  assert.equal(r.agy.sessions.length, 0);
+  assert.ok(notes(r.h, tr.id).includes("Your Google login can't run Claude right now, so this thread runs on claude-3."));
+  // The same when only the pool and the model are named (the phones).
+  const bare = r.h.runner.get(start(r, { provider: undefined }).id);
+  assert.deepEqual([bare.accountId, bare.model], ['claude-3', 'opus']);
+  // A strict schedule waits for its own login, as before.
+  assert.equal(start(r, { origin: 'schedule', modelFallback: false }).provider, 'antigravity');
+  // A Gemini thread there stays put.
+  assert.equal(start(r, { model: 'gemini-4-neon' }).accountId, 'antigravity-main');
+
+  // Another Google login with Claude left comes before a Claude login.
+  const two = setup([googleLogin('antigravity-main', 60), googleLogin('antigravity-2', 0), claudeLogin('claude-3', usage(74, 2))]);
+  const t2 = start(two);
+  await runOut(two);
+  assert.equal(two.h.runner.get(t2.id).accountId, 'claude-3', 'not the Google login whose Claude is out too');
+  const spare = setup([googleLogin('antigravity-main', 60), googleLogin('antigravity-2', 50), claudeLogin('claude-3', usage(74, 2))]);
+  const t3 = start(spare);
+  const first = t3.accountId;
+  await runOut(spare);
+  assert.equal(spare.h.runner.get(t3.id).provider, 'antigravity');
+  assert.notEqual(spare.h.runner.get(t3.id).accountId, first);
+
+  // Also for a queued message on a thread whose model was the runner's
+  // default, not picked: Opus on the spare, not Gemini where it is.
+  const spareQ = setup([googleLogin('antigravity-main', 60), googleLogin('antigravity-2', 50), claudeLogin('claude-3', usage(74, 2))]);
+  const t8 = start(spareQ);
+  const from = t8.accountId;
+  delete spareQ.h.runner.threads.get(t8.id)!.rec.explicitModel;
+  spareQ.agy.last.init();
+  spareQ.h.runner.send(t8.id, 'And a title', [], { queue: true });
+  spareQ.agy.last.result('failed', undefined, said, { errorKind: 'usageLimit' });
+  await tick();
+  const onSpare = spareQ.h.runner.get(t8.id);
+  assert.deepEqual([onSpare.provider, onSpare.accountId !== from, onSpare.model], ['antigravity', true, 'claude-opus-5-5']);
+
+  // On its login's default (Opus), a spare Google login that defaults to
+  // Gemini can't run it.
+  const byDefault = setup([{ ...googleLogin('antigravity-main', 60), defaultModel: 'claude-opus-5-5' }, googleLogin('antigravity-2', 60), claudeLogin('claude-3', usage(74, 2))]);
+  const t5 = byDefault.h.runner.create({ text: 'Write the intro script', accountId: 'antigravity-main' }).thread;
+  byDefault.h.runner.threads.get(t5.id)!.rec.poolId = 'main';
+  assert.equal(byDefault.h.runner.get(t5.id).model, undefined);
+  await runOut(byDefault);
+  assert.deepEqual([byDefault.h.runner.get(t5.id).accountId, byDefault.h.runner.get(t5.id).model], ['claude-3', 'opus']);
+
+  // A Claude login that no longer lists that version takes the family's own row.
+  const newer = setup([googleLogin('antigravity-main', 60), claudeLogin('claude-3', usage(74, 2), [titled('opus', 'claude-opus-5-6', 'Opus 5.6')])]);
+  const t4 = start(newer);
+  await runOut(newer);
+  assert.equal(newer.h.runner.get(t4.id).model, 'opus');
+  // Listed only with its long context: that row.
+  const long = setup([googleLogin('antigravity-main', 60), claudeLogin('claude-3', usage(74, 2), [titled('sonnet', 'claude-sonnet-5-5', 'Sonnet 5.5'), titled('claude-opus-5-6[1m]', 'claude-opus-5-6[1m]', 'Opus 5.6 (1M)')])]);
+  const t6 = start(long);
+  await runOut(long);
+  assert.equal(long.h.runner.get(t6.id).model, 'claude-opus-5-6[1m]');
+  // Google has no Gemini left either and Opus is out on the Claude login:
+  // another Claude model there, and the note still says whose Claude ran out.
+  const noOpus = usage(74, 2, [{ kind: 'weekly_model', title: 'Weekly Opus', remainingPercent: 0, resetsAt: new Date(START + 2 * DAY).toISOString() }]);
+  const dryGoogle = googleLogin('antigravity-main', 60);
+  dryGoogle.usage!.windows = dryGoogle.usage!.windows.map((w) => (w.title === 'Weekly' ? { ...w, remainingPercent: 0 } : w));
+  const other = setup([dryGoogle, claudeLogin('claude-3', noOpus)]);
+  const t7 = start(other);
+  await runOut(other);
+  assert.deepEqual([other.h.runner.get(t7.id).accountId, other.h.runner.get(t7.id).model], ['claude-3', 'sonnet']);
+  assert.match(outNotes(other, t7.id)[0]!, /^Out of Claude on Google: now on claude-3\./);
+
+  // No Claude login can run Opus (no room, its Weekly Opus out, signed out,
+  // or not in this pool): Gemini on the same login, as before.
+  const opusOut = usage(74, 2, [{ kind: 'weekly_model', title: 'Weekly Opus', remainingPercent: 0, resetsAt: new Date(START + 2 * DAY).toISOString() }]);
+  const cases: [string, Account, string[]?][] = [
+    ['no room', claudeLogin('claude-3', usage(0, 2))],
+    ['Weekly Opus out', claudeLogin('claude-3', opusOut)],
+    ['signed out', { ...claudeLogin('claude-3', usage(74, 2)), signedOut: true }],
+    ['outside the pool', claudeLogin('claude-2', usage(74, 2)), ['antigravity-main']],
+  ];
+  for (const [why, login, ids] of cases) {
+    const g = setup([googleLogin('antigravity-main', 60), login], ids);
+    const t = start(g);
+    await runOut(g);
+    const now = g.h.runner.get(t.id);
+    // No model of its own: the login's default, Gemini Neon.
+    assert.deepEqual([now.accountId, now.model ?? 'gemini-4-neon'], ['antigravity-main', 'gemini-4-neon'], why);
+    assert.match(outNotes(g, t.id)[0]!, /^Out of Claude: now on Gemini Neon\./, why);
+  }
+});
+
 test('Antigravity usageLimit with relative reset time blocks for that duration and fails over in the pool', async () => {
   const agy: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' };
   const claudeAdapter = new FakeAdapter('claude');
@@ -3729,4 +3891,358 @@ test('a text-only Fable limit naming an absolute reset time uses that reset inst
   );
   await tick();
   assert.equal(h.runner.get(thread.id).waitingForRoom?.until, '2026-10-29T16:01:00.000Z');
+});
+
+// ------------------------------------------------------- folders kept on a pool
+
+// ~/clients kept on Client work (claude-3), with Main (claude-main, Codex)
+// beside it.
+function keptHarness(keep = true, adapters?: Record<string, FakeAdapter>) {
+  const clients = tmpDir();
+  const pools: Pool[] = [
+    { id: 'main', title: 'Main', accountIds: ['claude-main', 'codex-main'] },
+    { id: 'client', title: 'Client work', accountIds: ['claude-3'], folders: [clients], ...(keep ? { keepThreads: true as const } : {}) },
+  ];
+  const h = poolHarness({ pools, ...(adapters ? { adapters } : {}) });
+  return { ...h, clients, pools };
+}
+const refused = (e: RpcError) => e.code === -32602 && /stays on Client work/.test(e.message);
+
+test("a folder's threads can't be moved off the pool that keeps them, and nothing else changes", () => {
+  const h = keptHarness();
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  assert.equal(h.runner.get(id).poolId, 'client');
+  for (const change of [{ poolId: 'main' }, { accountId: 'claude-main' }, { accountId: 'codex-main', carryOn: true }, { accountId: 'claude-main', byAgent: true }]) {
+    assert.throws(() => h.runner.update({ threadId: id, title: 'Renamed', ...change }), refused, JSON.stringify(change));
+  }
+  const t = h.runner.get(id);
+  assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3']);
+  assert.notEqual(t.title, 'Renamed');
+  // Its own pool's login is fine, and so is going back to the pool.
+  assert.equal(h.runner.update({ threadId: id, accountId: 'claude-3' }).thread.poolId, undefined);
+  assert.equal(h.runner.update({ threadId: id, poolId: 'client' }).thread.poolId, 'client');
+});
+
+test('a kept thread stays kept after it moves to another folder', () => {
+  const h = keptHarness();
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  h.runner.update({ threadId: id, cwd: tmpDir() });
+  assert.throws(() => h.runner.update({ threadId: id, poolId: 'main' }), refused);
+});
+
+test('with the switch off, a folder only decides where its threads start', () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  assert.equal(h.runner.get(id).poolId, 'client');
+  assert.equal(h.runner.update({ threadId: id, poolId: 'main' }).thread.poolId, 'main');
+  assert.equal(h.runner.create({ text: 'y', cwd: h.clients, accountId: 'claude-main' }).thread.accountId, 'claude-main');
+});
+
+test('a new thread in a kept folder runs on its pool whatever login, pool or model was named', () => {
+  const h = keptHarness();
+  for (const named of [{ accountId: 'claude-main' }, { poolId: 'main' }, { model: 'gpt-6-luna' }, { accountId: 'claude-main', origin: 'schedule' as const, scheduleId: 's1' }]) {
+    const { thread } = h.runner.create({ text: 'x', cwd: h.clients, ...named });
+    assert.deepEqual([thread.poolId, thread.accountId], ['client', 'claude-3'], JSON.stringify(named));
+  }
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, poolId: 'main' }).thread;
+  assert.ok(notes(h, id).some((n) => n.includes("kept on Client work")), notes(h, id).join());
+  assert.equal(h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-3' }).thread.poolId, undefined, 'its own login still pins');
+});
+
+test('a kept thread at its limit waits, though another pool has room', async () => {
+  const h = keptHarness();
+  h.setUsage('claude-main', room(90));
+  h.setUsage('claude-3', room(50, 60));
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  h.adapter.last.init();
+  h.setUsage('claude-3', room(0, 60, true));
+  limit(h.adapter.last);
+  await tick();
+  const t = h.runner.get(id);
+  assert.ok(t.waitingForRoom);
+  assert.equal(t.accountId, 'claude-3');
+});
+
+test('turning the switch on brings a thread already elsewhere onto the pool at its next turn, room or not', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+  h.setUsage('claude-3', room(0, 60, true));
+  await h.runner.savePools(h.pools.map((p) => (p.id === 'client' ? { ...p, keepThreads: true } : p)));
+  h.runner.send(id, 'more');
+  await tick();
+  const t = h.runner.get(id);
+  assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3']);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3', 'nothing ran on the old login');
+});
+
+test("a worktree of a kept repo is kept, and a kept thread can't go to another machine", async () => {
+  const h = keptHarness();
+  const slot = tmpDir();
+  assert.equal(h.runner.keptPoolFor(slot), undefined);
+  assert.equal(h.runner.keptPoolFor(slot, path.join(h.clients, 'acme'))?.pool.id, 'client');
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  await assert.rejects(() => h.runner.describeForMove(id, 0), /can't move to another machine/);
+});
+
+test('pools.save from a client that leaves keepThreads out keeps it; false turns it off', async () => {
+  const h = keptHarness();
+  const kept = () => h.runner.pools().find((p) => p.id === 'client')?.keepThreads;
+  const plain = h.pools.map(({ keepThreads: _k, ...p }) => p);
+  await h.runner.savePools(plain);
+  assert.equal(kept(), true);
+  await h.runner.savePools(plain.map((p) => ({ ...p, keepThreads: false })));
+  assert.equal(kept(), undefined);
+  // With no folders there's nothing to keep.
+  await h.runner.savePools([{ id: 'client', title: 'Client work', accountIds: ['claude-3'], keepThreads: true }]);
+  assert.equal(kept(), undefined);
+});
+
+// Codex's and Gemini's reviews, 22 Dec 2026: ways round the switch.
+const turnOn = (h: ReturnType<typeof keptHarness>) => h.runner.savePools(h.pools.map((p) => (p.id === 'client' ? { ...p, keepThreads: true } : p)));
+const finishTurn = async (h: ReturnType<typeof keptHarness>) => {
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+};
+
+test('a thread moved out before its next turn after the switch is still kept', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  await finishTurn(h);
+  await turnOn(h);
+  h.runner.update({ threadId: id, cwd: tmpDir() });
+  assert.throws(() => h.runner.update({ threadId: id, poolId: 'main' }), refused);
+});
+
+test('with a turn running elsewhere when the switch goes on, a message waits for the turn that moves it', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  const old = h.adapter.last;
+  old.init();
+  await turnOn(h);
+  h.runner.send(id, 'client secret');
+  await tick();
+  assert.equal(h.runner.mustGet(id).rec.queue.length, 1);
+  old.result('completed');
+  await tick();
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+  assert.ok(h.adapter.last.sent.some((m) => m.text.includes('client secret')));
+  assert.ok(!old.sent.some((m) => m.text.includes('client secret')));
+});
+
+test('editing a message goes back on the kept pool, not the login it was on', async () => {
+  const h = keptHarness(false);
+  h.adapter.rewind = async (req) => (h.adapter.rewound.push(req), { fresh: true });
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  await finishTurn(h);
+  await turnOn(h);
+  await h.runner.editMessage(id, userMessages(h, id)[0].seq, 'y');
+  await tick();
+  assert.deepEqual(h.adapter.rewound, []);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+  assert.ok(h.adapter.last.sent.some((m) => m.text.includes('y')));
+});
+
+test("a turn whose gone folder lands it in a kept one runs on that folder's pool", async () => {
+  const h = keptHarness();
+  h.runner.cfg.defaults.cwd = h.clients;
+  const gone = tmpDir();
+  const { id } = h.runner.create({ text: 'x', cwd: gone, accountId: 'claude-main' }).thread;
+  await finishTurn(h);
+  h.runner.releaseSession(h.runner.mustGet(id));
+  await tick();
+  fs.rmSync(gone, { recursive: true });
+  h.runner.send(id, 'more');
+  await tick();
+  const t = h.runner.get(id);
+  assert.deepEqual([t.cwd, t.accountId], [h.clients, 'claude-3']);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+test('a thread waiting for room elsewhere carries on in the kept pool once the switch is on', async () => {
+  const h = keptHarness(false);
+  h.setUsage('claude-main', room(50, 60));
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  h.adapter.last.init();
+  h.setUsage('claude-main', room(0, 60, true));
+  limit(h.adapter.last);
+  await tick();
+  assert.ok(h.runner.get(id).waitingForRoom);
+  h.setUsage('claude-3', room(90));
+  await turnOn(h);
+  await tick();
+  const t = h.runner.get(id);
+  assert.equal(t.waitingForRoom, undefined);
+  assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3']);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+test("a live Codex session isn't taken into a folder kept on another pool", async () => {
+  const claude = new FakeAdapter();
+  const codex = new FakeAdapter('codex', CODEX_FLAGS);
+  const h = keptHarness(true, { claude, codex });
+  const { id } = h.runner.create({ text: 'x', cwd: tmpDir(), accountId: 'codex-main' }).thread;
+  const s = codex.last;
+  s.init();
+  h.runner.update({ threadId: id, cwd: h.clients });
+  assert.deepEqual(s.cwds, []);
+  s.result('completed');
+  await tick();
+  h.runner.send(id, 'more');
+  await tick();
+  assert.equal(codex.sessions.length, 1);
+  assert.equal(claude.last.opts.account.id, 'claude-3');
+});
+
+test('what a kept thread starts is kept too, and only its pool reviews it, wherever it went', () => {
+  const h = keptHarness();
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients }).thread;
+  const away = tmpDir();
+  h.runner.update({ threadId: id, cwd: away });
+  const { rec } = h.runner.mustGet(id);
+  const pick = reviewPicker(h.runner, rec);
+  assert.equal(pick('codex'), undefined);
+  assert.equal(pick('claude')?.id, 'claude-3');
+  assert.equal(keptForPool(h.runner, rec), true);
+  const made = h.runner.create({ text: 'y', cwd: away, accountId: 'claude-main', ...keptFrom(h.runner, rec) }).thread;
+  assert.deepEqual([made.poolId, made.accountId, made.keptPoolId], ['client', 'claude-3', 'client']);
+});
+
+test('a message held for a compaction stays off the old login when the switch goes on meanwhile', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.out({ kind: 'context', contextTokens: 450_000 });
+  h.adapter.last.result('completed');
+  h.clock.advance(180 * MIN);
+  h.runner.send(id, 'client secret');
+  await tick(8);
+  const old = h.adapter.last;
+  assert.match(old.sent.at(-1)!.text, /^\/compact /);
+  await turnOn(h);
+  old.result('completed');
+  await tick(8);
+  assert.ok(!old.sent.some((m) => m.text.includes('client secret')));
+  h.runner.send(id, 'again');
+  await tick(8);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+test('nothing is sent to a live CLI on a login the thread was kept off while its turn got ready', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  await finishTurn(h);
+  await turnOn(h);
+  const old = h.adapter.last;
+  const before = old.sent.length;
+  assert.throws(() => h.runner.mustGet(id).rt.session!.send({ text: 'client secret', images: [] }), /now kept on Client work/);
+  assert.equal(old.sent.length, before);
+});
+
+test('a limit on the old login after the switch goes on takes the thread to the kept pool, not along the old one', async () => {
+  for (const named of [{ poolId: 'main' }, { accountId: 'claude-main' }]) {
+    const h = keptHarness(false);
+    const { id } = h.runner.create({ text: 'x', cwd: h.clients, ...named }).thread;
+    const s = h.adapter.last;
+    s.init();
+    await turnOn(h);
+    limit(s);
+    await tick();
+    const t = h.runner.get(id);
+    assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3'], JSON.stringify(named));
+    assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+  }
+});
+
+test('kept on a pool with no login here, a waiting thread says so once and stops', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  h.adapter.last.init();
+  h.setUsage('claude-main', room(0, 60, true));
+  limit(h.adapter.last);
+  await tick();
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.cfg.pools = h.pools.map((p) => (p.id === 'client' ? { ...p, keepThreads: true as const } : p));
+  h.runner.armRoomTimer();
+  h.runner.armRoomTimer();
+  await tick();
+  assert.equal(h.runner.get(id).waitingForRoom, undefined);
+  assert.equal(notes(h, id).filter((n) => /none of its logins are on this machine/.test(n)).length, 1);
+});
+
+test('a kept folder is known through a link, and by its repo before the folder its worktrees sit in', () => {
+  const h = keptHarness();
+  const link = path.join(tmpDir(), 'link');
+  fs.symlinkSync(h.clients, link);
+  assert.equal(h.runner.create({ text: 'x', cwd: link, accountId: 'claude-main' }).thread.accountId, 'claude-3');
+  const slots = tmpDir();
+  h.runner.cfg.pools = [...h.pools, { id: 'other', title: 'Other', accountIds: ['codex-main'], folders: [slots], keepThreads: true }];
+  assert.equal(h.runner.keptPoolFor(path.join(slots, 'slot-1'), h.clients)?.pool.id, 'client');
+});
+
+test("a kept pool whose only agent isn't installed still keeps its folders", async () => {
+  const h = keptHarness();
+  h.runner.cfg.pools = [h.pools[0]!, { id: 'grok', title: 'Grok', accountIds: ['grok-main'], folders: [h.clients], keepThreads: true }];
+  const refuses = () => assert.throws(() => h.runner.create({ text: 'x', cwd: h.clients }), /kept on Grok, and none of its logins/);
+  refuses();
+  // Saving the list a client sees, which it isn't in, leaves it be.
+  await h.runner.savePools([{ ...h.pools[0]!, title: 'Renamed' }]);
+  refuses();
+});
+
+test("a worktree of a repo goes by the same folder in the repo, before the repo's own pool", () => {
+  const h = keptHarness();
+  const repo = fs.realpathSync(tmpDir());
+  const slot = path.join(tmpDir(), 'slot-1');
+  const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'ignore' });
+  git('init');
+  fs.mkdirSync(path.join(repo, 'client'));
+  fs.writeFileSync(path.join(repo, 'client', 'a'), 'a');
+  git('add', '-A');
+  git('commit', '-m', 'a');
+  git('worktree', 'add', slot);
+  h.runner.cfg.pools = [
+    { ...h.pools[0]!, folders: [repo], keepThreads: true },
+    { ...h.pools[1]!, folders: [path.join(repo, 'client')] },
+  ];
+  assert.equal(h.runner.keptPoolFor(path.join(slot, 'client'), repo)?.pool.id, 'client');
+  assert.equal(h.runner.keptPoolFor(slot, repo)?.pool.id, 'main');
+});
+
+test('the switch goes on mid-turn for a login both pools have: a limit waits in the kept one', async () => {
+  const h = keptHarness(false);
+  h.runner.cfg.pools = [{ ...h.pools[0]!, accountIds: ['claude-3', 'claude-main', 'codex-main'] }, h.pools[1]!];
+  h.setUsage('claude-3', room(90, 60));
+  h.setUsage('claude-main', room(10));
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, poolId: 'main' }).thread;
+  assert.equal(h.runner.get(id).accountId, 'claude-3');
+  h.adapter.last.init();
+  h.runner.cfg.pools = h.runner.pools().map((p) => (p.id === 'client' ? { ...p, keepThreads: true as const } : p));
+  // A model only the old pool has doesn't take it off either.
+  assert.equal(h.runner.update({ threadId: id, model: 'gpt-6-luna' }).thread.accountId, 'claude-3');
+  h.setUsage('claude-3', room(0, 60, true));
+  const started = h.adapter.sessions.length;
+  limit(h.adapter.last);
+  await tick();
+  const t = h.runner.get(id);
+  assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3']);
+  assert.ok(t.waitingForRoom);
+  assert.equal(h.adapter.sessions.length, started);
+});
+
+test('a limit on the old login waits when the kept pool has no room either', async () => {
+  const h = keptHarness(false);
+  const { id } = h.runner.create({ text: 'x', cwd: h.clients, accountId: 'claude-main' }).thread;
+  h.adapter.last.init();
+  h.setUsage('claude-3', room(0, 60, true));
+  await turnOn(h);
+  limit(h.adapter.last);
+  await tick();
+  const t = h.runner.get(id);
+  assert.deepEqual([t.poolId, t.accountId], ['client', 'claude-3']);
+  assert.ok(t.waitingForRoom);
+  assert.equal(h.adapter.sessions.length, 1);
 });

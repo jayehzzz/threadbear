@@ -13,6 +13,8 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import type { Logger } from '../../log.ts';
+import { END_TURN_TOOL } from '../../needs.ts';
+import { settleToolArgs } from '../../tool-args.ts';
 import { gateThreadbearTool, type ToolGateDeps } from '../tool-gate.ts';
 import { jsonSchema, NAMESPACE, type ToolDefinition } from '../codex/tools.ts';
 
@@ -272,7 +274,12 @@ export class AcpMcpServer {
     const known = this.byName.get(name);
     if (!known) return this.text(`Threadbear has no tool called ${name || '(unnamed)'}. The threadbear tools it has are: ${[...this.byName.keys()].join(', ') || 'none'}.`, true);
     const raw = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? (params.arguments as Record<string, unknown>) : {};
-    let candidate = raw;
+    const settled = name === END_TURN_TOOL ? { args: raw } : settleToolArgs(name, Object.keys(known.inputSchema), raw);
+    if ('problem' in settled) {
+      this.deps.onResult?.(name, { ok: false, text: settled.problem }, raw);
+      return this.text(settled.problem, true);
+    }
+    let candidate = settled.args;
     let tool = known.formFor?.(candidate) ?? known;
     let parsed = z.object(tool.inputSchema as z.ZodRawShape).safeParse(candidate);
     for (let pass = 0; !parsed.success && pass < MAX_JSON_UNWRAP_PASSES; pass++) {

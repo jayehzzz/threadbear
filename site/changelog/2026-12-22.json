@@ -1,0 +1,146 @@
+{
+  "release": "2026-12-22",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Start a follow-up in its own thread",
+      "text": "On the Done card, open ⋯ beside a suggestion and choose Start it in a new thread. The original thread stays open with a link to the new one.",
+      "media": {
+        "type": "clip",
+        "src": "follow.mp4",
+        "alt": "The upload test starts in a new thread. The other suggestion stays on the Done card.",
+        "poster": "follow.webp",
+        "width": 996,
+        "height": 594
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Share memory across models and machines",
+      "text": "Threads can now use notes from earlier threads, even when you change models. To share your rules and notes with another machine, turn on Get this Mac’s memory in Settings > Runners.",
+      "media": {
+        "type": "clip",
+        "src": "memory.mp4",
+        "alt": "The switch for sharing memory with a second Mac goes from off to on.",
+        "poster": "memory.webp",
+        "width": 600,
+        "height": 70
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Read the comments between bot reviews",
+      "text": "In a pull request’s Activity, people’s comments appear in full. Click a bot’s summary to expand it, or choose Show bots in full.",
+      "media": {
+        "type": "clip",
+        "src": "bots.mp4",
+        "alt": "Four reviews from one bot expand into separate rows beside a person’s comment.",
+        "poster": "bots.webp",
+        "width": 1072,
+        "height": 716
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Why suggest that follow-up?",
+      "text": "A short line under each suggestion on the Done card explains why it’s worth doing.",
+      "media": {
+        "type": "image",
+        "src": "why.webp",
+        "alt": "The agent suggests testing a large upload because the unit tests only used tiny files.",
+        "width": 982,
+        "height": 454
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "See where a thread went when it hit a limit",
+      "text": "Open the amber note to see which model took over and when your allowance resets. On desktop, choose Move to… to pick another model.",
+      "media": {
+        "type": "clip",
+        "src": "quota.mp4",
+        "alt": "Out of Claude opens to show the switch to Gemini Neon and when Claude will be available again.",
+        "poster": "quota.webp",
+        "width": 1008,
+        "height": 454
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Know when a stopped thread can resume",
+      "text": "If a thread hits a usage limit and can’t switch automatically, the amber note shows when you can try again. Choose Move to… to carry on elsewhere.",
+      "media": {
+        "type": "clip",
+        "src": "stopped.mp4",
+        "alt": "The note shows when Claude will be back and offers Move to… and Open Usage.",
+        "poster": "stopped.webp",
+        "width": 1008,
+        "height": 358
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "See who changed a login",
+      "text": "Open Login changed or Model changed to see when it happened. If another thread on the same machine requested the change, the note tells you which one.",
+      "credit": "hdob-macko",
+      "media": {
+        "type": "clip",
+        "src": "login.mp4",
+        "alt": "An expanded note shows the agent’s thread, the time and both logins.",
+        "poster": "login.webp",
+        "width": 1008,
+        "height": 338
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Check a terminal before restarting",
+      "text": "If a command is running or you’ve left one half typed, Restart to Update lists the affected terminals. Select one to cancel the restart and go straight to that shell.",
+      "credit": "Wayne Sutton",
+      "media": {
+        "type": "clip",
+        "src": "restart.mp4",
+        "alt": "Choosing a terminal in the restart warning brings back the unfinished command.",
+        "poster": "restart.webp",
+        "width": 1740,
+        "height": 840
+      }
+    },
+    {
+      "kind": "fixed",
+      "audience": "public",
+      "title": "See what’s holding up an update",
+      "text": "When the runner is waiting for a machine to run checks, Updates names the machines and shows how long it’ll keep trying. It used to say the runner was up to date.",
+      "media": {
+        "type": "image",
+        "src": "checks.webp",
+        "alt": "The runner is waiting for two machines to become free and will retry until 3:12 pm.",
+        "width": 628,
+        "height": 194
+      }
+    }
+  ],
+  "added": [
+    "Open Memory in the Librarian to review changes to your standing rules. You decide which ones to keep."
+  ],
+  "changed": [
+    "Connector rules now allow or block an action. Anything that used to ask for approval is blocked. The default rules still let agents save drafts.",
+    "If a pull request the thread worked on is still open, Threadbear reminds the agent before it marks the work done.",
+    "In your own copy of Threadbear, the approval card warns you when a change would replace Git hooks.",
+    "If you haven’t set up a separate machine for checks, Threadbear checks one branch at a time on your computer."
+  ],
+  "fixed": [
+    "When Antigravity reports a limit on Claude or GPT, the pool can now carry on with another model instead of treating the warning as the reply.",
+    "Output from background jobs now stays visible on your other devices after the runner restarts.",
+    "Cancelled moves between machines no longer show as failed or leave a thread stuck.",
+    "Setting up an older working copy of Threadbear no longer replaces the repository’s Git hooks with older versions."
+  ]
+}

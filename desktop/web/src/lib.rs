@@ -17,6 +17,8 @@ pub mod preview_rules;
 pub use download::Progress;
 
 #[cfg(target_os = "macos")]
+pub use mac::early_zone::reserve_malloc_zone;
+#[cfg(target_os = "macos")]
 pub use mac::host::{bundle_identifier, initialize_called, retry, start, status, Launch, Status};
 /// A web panel's page: a patch's site or the Convex dashboard (mac/panel.rs),
 /// and the native menu for controls over one.

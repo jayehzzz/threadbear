@@ -701,10 +701,10 @@ runner entry point among them), `box-save.test.ts` and
   token file), each 0600; a runner that restarts on the same
   machine uses them rather than the spent token.
 - **The folder**: the repo cloned into `~/work` on its base branch, and the
-  `create` makes the thread under its own id in the subfolder, with a
-  worktree as any new thread in that repo gets (the clone trusted as the
-  runner's own checkout); or, with a save, the save restored on the clone
-  and the same session resumed.
+  `create` makes the thread under its own id in the subfolder. With a
+  save, the box restores it on the clone and resumes the same session.
+  Since 22 Dec 2026 the box waits for trust before loading the repo's
+  patches, including worktree setup, in either case.
 - **Limits** (decision 1): no self-update, CLI updates, keep-awake,
   `followOrigin`, reinstaller, Sentry, schedules, librarian or spare-week
   threads; no presence, logins, projects, pools or machine figures sent;

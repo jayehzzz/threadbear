@@ -46,6 +46,7 @@ import { providerName } from '../providers.ts';
 import { cutSafely, safeEnd } from '../safe-cut.ts';
 import { DEFAULT_LAB_REVIEWERS, type LabReviewer } from '../lab-reviewers.ts';
 import { heldMode } from './outside.ts';
+import { keptFrom } from './pools.ts';
 import { ceilingMode } from './ceiling.ts';
 
 export const LAB_REVIEW_ROUNDS = 3;
@@ -191,6 +192,7 @@ export const labReviewPart = {
     const { thread } = this.create({
       text: reviewBrief({ rec, ...b, independent: login.independent, lean: paidPerToken(login) }),
       cwd: rec.cwd,
+      ...keptFrom(this, rec),
       accountId: login.account.id,
       // The reviewer's own, else the provider's default model at high.
       // create checks both against the login (checkSettings), and drops
@@ -524,7 +526,7 @@ export function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[
   // kept folder, but it's still that pool's work (Grok's review, 15 Nov
   // 2026: a Convex thread in a worktree was reviewed off the Convex pool).
   const ownPool = rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined;
-  const kept = poolForFolder(pools, rec.cwd) ?? ownPool;
+  const kept = runner.keptPool(rec) ?? poolForFolder(pools, rec.cwd) ?? ownPool;
   // Logins kept for certain folders never review anything else.
   const keptIds = new Set(pools.filter((p) => p.folders?.length).flatMap((p) => p.accountIds));
   const others = kept ? [kept] : pools.filter((p) => !p.folders?.length);
@@ -548,7 +550,7 @@ export function reviewPicker(runner: Runner, rec: ThreadRecord, exclude: string[
 // (council.ts's fresh-eyes call, which would go to another pool's login).
 export function keptForPool(runner: Runner, rec: ThreadRecord): boolean {
   const pools = runner.pools();
-  return Boolean(poolForFolder(pools, rec.cwd) ?? (rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined));
+  return Boolean(runner.keptPool(rec) ?? poolForFolder(pools, rec.cwd) ?? (rec.poolId ? pools.find((p) => p.id === rec.poolId && p.folders?.length) : undefined));
 }
 
 // A reviewer billed for every token it reads (OpenCode: Mike's Zen balance,

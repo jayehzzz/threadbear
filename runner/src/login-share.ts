@@ -627,6 +627,36 @@ export class LoginSharer {
     return this.deps.blocked();
   }
 
+  /** On for a runner that isn't up yet (cloud-runner.ts): kept now, sent once it is. */
+  want(runnerId: string): void {
+    if (this.stopped) throw new Error('This runner is handing over to a new one; try again in a moment.');
+    this.saved.runners[runnerId] = { on: true, state: 'waiting' };
+    this.save(true);
+  }
+
+  /** That runner is being deleted, its disk with it. */
+  forget(runnerId: string): void {
+    // Stopped: the new runner has the file now, and an id that has gone does nothing in it.
+    if (this.stopped || !this.saved.runners[runnerId]) return;
+    delete this.saved.runners[runnerId];
+    this.save();
+  }
+
+  isOn(runnerId: string): boolean {
+    return this.saved.runners[runnerId]?.on === true;
+  }
+
+  /** One runner's switch, its logins sent first if they never landed or have changed since: it may have been asleep. */
+  async landed(runnerId: string): Promise<ShareRow> {
+    const s = this.saved.runners[runnerId];
+    return s?.on && (s.state !== 'ok' || s.digest !== this.wanted()) && !this.deps.blocked() ? this.send(runnerId) : this.row(runnerId);
+  }
+
+  /** The emails that would go. */
+  emails(): string[] {
+    return shareable(this.deps.accounts(), this.deps.pools()).map((a) => a.email!);
+  }
+
   /** runners.sharedLogins: every runner with its switch on, or still being turned off. */
   list(): ShareRow[] {
     if (this.deps.blocked()) return [];
@@ -788,8 +818,9 @@ export class LoginSharer {
       digest = on ? digestOf(logins) : '';
       s.tried = digest;
       const key = logins.length ? await this.deps.sealKey(runnerId) : undefined;
-      // Handed over meanwhile: the new runner sends from here on.
-      if (this.stopped) return this.row(runnerId, false);
+      // Handed over meanwhile: the new runner sends from here on. Or switched
+      // off, or that runner deleted: they don't go (Codex's review, 23 Dec 2026).
+      if (this.stopped || (on && !this.isOn(runnerId))) return this.row(runnerId, false);
       const sealed = key ? sealLogins(runnerId, key, logins) : [];
       // That runner's word, checked: only emails this sent go on its list
       // (Gemini's review: a runner key could otherwise name any login).

@@ -16,12 +16,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from './fakes.ts';
 import { call, load, memoryBackend } from './convex-memory.ts';
+import { OPUS } from '../../src/models/index.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { ConvexSync } from '../../src/sync.ts';
 import { Relay } from '../../src/relay.ts';
 import { nullLogger } from '../../src/log.ts';
 import { isPlaceNote } from '../../src/place-notes.ts';
-import type { Ask, ImageRef, LabReviewLedger, LooseEnd } from '../../src/protocol.ts';
+import type { Ask, ImageRef, LabReviewLedger, LooseEnd, MailReply } from '../../src/protocol.ts';
 import type { Post, Upload } from '../../src/sync.ts';
 
 const OWNER = 'owner-key';
@@ -36,7 +37,6 @@ export type View = {
   asks: Ask[];
   next: string[];
   // Why each follow-up is suggested, the line under its row.
-  nextNotes?: string[];
   nextPick?: string;
   nextSuggested?: number;
   // The done card's loose ends, as their words.
@@ -59,6 +59,12 @@ export type View = {
   // A running council's stage bar (ThreadSummary.council): its stage and
   // each model's line, as every app draws them.
   council?: { stage: string; models: string[]; canFinish: boolean };
+  // Each reply that woke it (`reply` on a message or a note), and whose the
+  // last was while its wait can be put back (ThreadSummary.keepWaiting).
+  replies: MailReply[];
+  keepWaiting?: { id: string; from: string; app?: string };
+  // Whom it's hibernating for (ThreadSummary.wakeWhen).
+  person?: string;
 };
 
 const councilOf = (c: { stage: string; models: { status: string }[]; canFinish?: boolean } | undefined) => (c ? { stage: c.stage, models: c.models.map((m) => m.status), canFinish: c.canFinish === true } : undefined);
@@ -69,7 +75,8 @@ export type Play = {
   /** The agent writes text. */
   say(text: string): void;
   output(item: AdapterOutput): void;
-  watchEmail(): void;
+  /** The agent proposes a standing rule (propose_rule), which the runner
+   * puts on the card the turn ends with as an Add or Skip ask (rule-cards.ts). */
   // A rule proposed for the global rules; with `replaces`, in place of those lines.
   proposeRule(line: string, replaces?: string[]): void;
   finishWithText(): void;
@@ -87,8 +94,8 @@ export type Play = {
   approvePlan(): void;
   /** The agent puts a Plan first plan to Alex (plan.proposed). */
   proposePlan(text: string): void;
-  /** Turns on the done card's loose ends, with a check-in booked for this thread. */
-  looseEnds(checkIn: { title: string; at: string }): void;
+  /** Turns on the done card's loose ends, with a check-in booked for this thread (watching this work of its own). */
+  looseEnds(checkIn: { title: string; at: string; waitingFor?: string }): void;
   /** The done card's check also finds this (an open PR it pushed, which needs git and GitHub to find for real). */
   openPr(end: LooseEnd): void;
   /** A review by another lab has given this ledger's findings to the
@@ -117,6 +124,10 @@ export type Play = {
   carryOn(index: number, text: string): Promise<void>;
   /** The email watcher passes the idle thread an email (runner/mail.ts passMail), which holds it back until Alex writes (runner/outside.ts). */
   emailPassed(email: string): void;
+  /** The idle thread hibernates until `person` has done something, and this reply wakes it (runner/mail.ts wakeForMail). */
+  replyWoke(person: string, reply: Omit<MailReply, 'id'>): void;
+  /** Alex presses "Not it, keep waiting" (threads.keepWaiting). */
+  keepWaiting(): void;
   /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, Settings.quietInbox). */
   quietlyArchived(why: string): void;
   /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
@@ -173,7 +184,7 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
 
   const id = thread.id;
   const at = new Date(h.clock.now()).toISOString();
-  const remote = () => ({ runners: [{ id: RUNNER, name: 'mac-mini', online: true, lastSeenAt: at }], threads: [{ runnerId: RUNNER, threadId: id, title: 't', cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: true, preview: '', createdAt: at, lastActivityAt: at }] });
+  const remote = () => ({ runners: [{ id: RUNNER, name: 'mac-mini', online: true, lastSeenAt: at }], threads: [{ runnerId: RUNNER, threadId: id, title: 't', cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: true, preview: '', createdAt: at, lastActivityAt: at, ...(h.runner.get(id).snoozedUntil ? { snoozedUntil: h.runner.get(id).snoozedUntil } : {}) }] });
   const relay = new Relay({
     source: () => ({ key: OWNER, post: post as never, apiVersion: 999, download }),
     remote,
@@ -189,7 +200,7 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
     const t = h.runner.get(id);
     const events = h.runner.events(id, {}).events as Record<string, any>[];
     const end = events.filter((e) => e.type === 'turn.completed').at(-1);
-    return { unread: t.lastSeq > t.lastSeenSeq, needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), nextNotes: end?.nextNotes, nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: (t.looseEnds?.ends ?? []).map((e) => e.text), review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: t.waitState, council: councilOf(t.council) };
+    return { unread: t.lastSeq > t.lastSeenSeq, needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: (t.looseEnds?.ends ?? []).filter((e) => !(e.work && t.waitState === 'job' && t.waitingForWork)).map((e) => e.text), review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: t.waitState, council: councilOf(t.council), replies: repliesOf(events), keepWaiting: t.keepWaiting, person: t.wakeWhen?.person };
   };
   let relayEvents: Record<string, any>[] = [];
   const viaRelay = async (): Promise<View> => {
@@ -201,16 +212,16 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
     const end = events.filter((e) => e.type === 'turn.completed').at(-1);
     // The loose ends as the app gets them: on the thread's row in the
     // sidebar's list, for the done card's own seq.
-    const listed = relay.overlay(remote()).threads.find((t) => t.threadId === id) as { looseEnds?: { seq: number; ends: { text: string }[] }; council?: never } | undefined;
+    const listed = relay.overlay(remote()).threads.find((t) => t.threadId === id) as { looseEnds?: { seq: number; ends: { text: string }[] }; council?: never; keepWaiting?: View['keepWaiting']; wakeWhen?: { person?: string } } | undefined;
     const ends = listed?.looseEnds && end && listed.looseEnds.seq === end.seq ? listed.looseEnds.ends.map((e) => e.text) : [];
     // The state as another Mac's sidebar has it: the thread's index row.
     const indexed = ((await b.ctx.db.query('threadIndex').collect()) as unknown as { threadId: string; waitState?: string; unread?: boolean }[]).find((r) => r.threadId === id);
-    return { unread: indexed?.unread ?? false, needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], nextNotes: end?.nextNotes, nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: indexed?.waitState, council: councilOf(listed?.council) };
+    return { unread: indexed?.unread ?? false, needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: indexed?.waitState, council: councilOf(listed?.council), replies: repliesOf(events), keepWaiting: listed?.keepWaiting, person: listed?.wakeWhen?.person };
   };
   const viaPhone = async (): Promise<View> => {
     const r = (await call(b.ctx, mods.phone.thread!, { token: TOKEN, threadId: id })) as { thread: Record<string, any>; messages: { role: 'user' | 'assistant'; text: string; origin?: string }[] };
     const page = await call(b.ctx, mods.phone.messages!, { token: TOKEN, threadId: id, notes: true }) as { messages: { role: string; text: string; plan?: boolean; planDecision?: string }[] };
-    return { unread: r.thread.unread, needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], nextNotes: r.thread.nextNotes, nextPick: r.thread.nextPick, nextSuggested: r.thread.nextSuggested, looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error', waitState: r.thread.waitState, council: councilOf(r.thread.council) };
+    return { unread: r.thread.unread, needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], nextPick: r.thread.nextPick, nextSuggested: r.thread.nextSuggested, looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error', waitState: r.thread.waitState, council: councilOf(r.thread.council), replies: repliesOf(page.messages), keepWaiting: r.thread.keepWaiting, person: r.thread.wakeWhen?.person };
   };
   const views = { here: here(), relay: await viaRelay(), phone: await viaPhone() };
   await sync.stop();
@@ -253,13 +264,6 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
     let n = 0;
     let lastPlan = '';
     await play({
-      watchEmail: () => {
-        fs.writeFileSync(path.join(h.home, 'runner.json'), JSON.stringify({ experiments: { eventWatches: true }, mailWatch: { command: 'unused' } }));
-        h.runner.stageEventWatch(thread.id, {
-          title: 'Review comments', person: 'Alex', until: '1d',
-          sources: [{ kind: 'email', from: 'alex@example.org', mailThreadId: 'review', label: 'Review' }],
-        });
-      },
       read: () => { h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq); },
       proposeRule: (line, replaces) => {
         const id = `${String(rules.size + 1).padStart(12, '0')}-global__RULES.md.append`;
@@ -345,6 +349,21 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         if (!h.runner.passMail(thread.id, email, {})) throw new Error('emailPassed: the runner would not pass it');
         h.adapter.last.init();
       },
+      replyWoke: (person, reply) => {
+        const said = `until ${person.replace(' to send', ' sends')}`;
+        const until = new Date(h.clock.now() + 2 * 86_400_000).toISOString();
+        // As its agent's snooze leaves it (Runner.hibernateWhen), with no model to read the words here.
+        const { rec } = h.runner.threads.get(thread.id)!;
+        rec.wakeCeiling = { said, ceiling: rec.permissionMode };
+        h.runner.update({ threadId: thread.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'wordsAsked', said, by: 'agent' }, { kind: 'wordsAnswered', said, until, topic: person, person, by: 'agent' }] });
+        if (!h.runner.wakeForMail(thread.id, `---- ${reply.app ?? 'Email'} ----\nFrom: ${reply.from}\n\n${reply.text ?? ''}`, reply.app, reply)) throw new Error('replyWoke: the runner would not wake it');
+        h.adapter.last.init();
+      },
+      keepWaiting: () => {
+        h.runner.keepWaiting(thread.id, h.runner.get(thread.id).keepWaiting!.id);
+        // Its CLI says the turn it was in has stopped.
+        h.adapter.last.result('interrupted');
+      },
       send: (text, images = []) => {
         h.runner.send(thread.id, text, images, {});
         h.adapter.last.init();
@@ -358,7 +377,7 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         const st = h.runner.threads.get(thread.id)!;
         const seq = h.runner.looseEndsCard(st);
         if (seq === undefined) throw new Error('quietlyArchived: the thread has no done card');
-        h.runner.quietArchive(st, seq, [{ by: 'claude-opus-5-5', skip: true, why, strong: true }]);
+        h.runner.quietArchive(st, seq, [{ by: OPUS, skip: true, why, strong: true }]);
       },
       shouldHaveShown: () => {
         h.runner.update({ threadId: thread.id, archived: false, verdict: 'shouldHaveShown' });
@@ -403,7 +422,7 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
       looseEnds: (checkIn) => {
         const mine = thread.id;
         const others = h.runner.schedulesFor;
-        h.runner.schedulesFor = (t) => (t === mine ? [{ id: `s-${mine}`, title: checkIn.title, text: '', whenText: '', paused: false, createdAt: '', updatedAt: '', runs: 0, threadId: t, nextRunAt: checkIn.at }] : (others?.(t) ?? []));
+        h.runner.schedulesFor = (t) => (t === mine ? [{ id: `s-${mine}`, title: checkIn.title, text: '', whenText: '', paused: false, createdAt: '', updatedAt: '', runs: 0, threadId: t, nextRunAt: checkIn.at, ...(checkIn.waitingFor ? { waitingFor: checkIn.waitingFor } : {}) }] : (others?.(t) ?? []));
       },
       openPr: (end) => {
         const mine = thread.id;
@@ -447,12 +466,14 @@ function plansOf(events: Record<string, any>[]): string[] {
 // follow-up started in a new thread, and a move to or from Hibernating or
 // the archive), as their words.
 function loginNotes(events: Record<string, any>[]): string[] {
-  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || e.outside === true || typeof e.startedThreadId === 'string' || isPlaceNote(String(e.text)))).map((e) => String(e.text));
+  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || e.outside === true || typeof e.startedThreadId === 'string' || e.reply !== undefined || isPlaceNote(String(e.text)))).map((e) => String(e.text));
 }
 
 function lastFailed(events: Record<string, any>[]): boolean {
   return events.filter((e) => e.type === 'turn.completed').at(-1)?.outcome === 'failed';
 }
+
+const repliesOf = (events: object[]) => (events as { reply?: MailReply }[]).flatMap((e) => (e.reply ? [e.reply] : []));
 
 // The done card's follow-ups: the last turn's end.
 function lastNext(events: Record<string, any>[]): string[] {

@@ -60,13 +60,15 @@ export type CodexCopiesOptions = {
   // Tests only: installs from somewhere other than the pinned archives, and
   // trusts what it installed by a plain manifest. Production never sets it.
   installArtifacts?: (folder: string, version: string) => Promise<void>;
+  // A personal cloud runner's: what was read is kept across its sleeps (codex-integrity.ts).
+  rememberChecks?: boolean;
   arch?: string; // tests
 };
 
 export class CodexCopies {
   readonly dir: string;
   private o: CodexCopiesOptions;
-  private integrity = new CodexIntegrity();
+  private integrity: CodexIntegrity;
   private verified = new Map<string, Record<string, string>>();
 
   private get platform(): string {
@@ -76,6 +78,7 @@ export class CodexCopies {
   constructor(o: CodexCopiesOptions) {
     this.o = o;
     this.dir = o.dir;
+    this.integrity = new CodexIntegrity(o.rememberChecks ? { remember: path.join(o.dir, 'checked.json') } : {});
   }
 
   // The `current` link, or on Windows (where a symlink needs admin or

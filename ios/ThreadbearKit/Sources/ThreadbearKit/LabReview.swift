@@ -130,7 +130,7 @@ public enum LabReviewText {
         case let .message(m): m.turn == cardTurn ? m.seq : nil
         case let .tools(items): items.filter { $0.turn == cardTurn }.map(\.seq).max()
         case let .worked(w): w.items.compactMap { maxTurnSeq($0, cardTurn: cardTurn) }.max()
-        case .gap, .note: nil
+        case .gap, .note, .reply: nil
         }
     }
 

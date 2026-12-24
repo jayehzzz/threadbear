@@ -5,7 +5,8 @@ import { v } from 'convex/values';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { internalAction, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from './_generated/server';
-import { readGrant, readIntervals, requestsCompute, startIfNeeded } from './cloudControl';
+import { cloudPlace, readIntervals, requestsCompute, startIfNeeded } from './cloudControl';
+import { openGrant } from './cloudHost';
 import { senderGone } from './commandSender';
 import { command, machines } from './machines';
 import { canWake, cleanUntaken } from './sync';
@@ -16,21 +17,6 @@ type Work = { commandId: Id<'commands'>; keyId: string; machineId: string };
 const delays = [3_000, 5_000, 7_000, 9_000, 12_000, 15_000, 15_000, 14_000];
 const failed = 'The cloud runner could not be reached. Check its connection and try again.';
 
-// Only for the owner's setup CLI. Never return the grant, even to the CLI.
-export const enrollment = internalQuery({
-  args: { runnerId: v.string() },
-  returns: v.object({ url: v.string(), keyId: v.union(v.string(), v.null()), configured: v.boolean(), current: v.union(v.null(), v.object({ runnerId: v.string(), keyId: v.string(), machineId: v.string(), volumeId: v.string(), app: v.string(), expiresAt: v.number(), revision: v.optional(v.string()) })) }),
-  handler: async (ctx, { runnerId }) => {
-    const grant = readGrant();
-    const runner = await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique();
-    const key = runner && !runner.box && !runner.byOwner ? await ctx.db.query('runnerKeys').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).order('desc').first() : null;
-    return {
-      url: process.env.CONVEX_CLOUD_URL ?? '', keyId: key && key.revokedAt === undefined ? key._id : null, configured: !!process.env.CLOUD_RUNNER_FLY,
-      current: grant ? { runnerId: grant.runnerId, keyId: grant.keyId, machineId: grant.machineId, volumeId: grant.volumeId, app: grant.app, expiresAt: grant.expiresAt, ...(grant.revision ? { revision: grant.revision } : {}) } : null,
-    };
-  },
-});
-
 async function problem(ctx: QueryCtx, c: Doc<'commands'>, job: Work) {
   const gone = await senderGone(ctx, c);
   if (gone) return { type: 'SENDER_GONE', note: gone } as const;
@@ -38,7 +24,7 @@ async function problem(ctx: QueryCtx, c: Doc<'commands'>, job: Work) {
     const thread = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', c.threadId!)).unique();
     if (thread?.runnerId !== c.runnerId) return { type: 'THREAD_ELSEWHERE', note: thread ? 'That thread is on another runner now.' : 'That thread has gone.' } as const;
   }
-  const g = readGrant();
+  const g = await cloudPlace(ctx);
   if (!g || g.runnerId !== c.runnerId || g.machineId !== job.machineId || g.keyId !== job.keyId || !await canWake(ctx, g)) {
     return { type: 'WAKE_FAILED', note: failed } as const;
   }
@@ -62,7 +48,7 @@ export const dispatch = machines.internalMutation({
   handler: async (ctx, { attempt, refusedUntil, ...job }) => {
     const c = await ctx.db.get('commands', job.commandId);
     if (!c || c.state !== 'pending' || !requestsCompute(c.kind, c.args)) return null;
-    if (refusedUntil !== undefined && readGrant()?.expiresAt !== refusedUntil) return null; // replaced while in flight
+    if (refusedUntil !== undefined && (await cloudPlace(ctx))?.expiresAt !== refusedUntil) return null; // replaced while in flight
     const why = await problem(ctx, c, job);
     const delay = delays[attempt];
     if (why || refusedUntil !== undefined || delay === undefined || Date.now() - c.createdAt > 90_000) {
@@ -93,7 +79,7 @@ export const wake = internalAction({
   args: work,
   returns: v.null(),
   handler: async (ctx, job) => {
-    const grant = readGrant();
+    const grant = await openGrant(ctx);
     if (!grant || grant.machineId !== job.machineId || grant.keyId !== job.keyId) return null;
     const needed = async (): Promise<boolean> => ctx.runQuery(internal.cloudRunner.pending, job);
     if (await needed() && await startIfNeeded(grant, needed) === 'refused') {
@@ -107,10 +93,8 @@ export const sample = internalAction({
   args: identity,
   returns: v.null(),
   handler: async (ctx, job) => {
-    const g = readGrant();
+    const g = await openGrant(ctx);
     if (!g || g.machineId !== job.machineId || g.keyId !== job.keyId || g.expiresAt <= Date.now()) return null;
-    const owner = await ctx.runQuery(internal.cloudRunner.enrollment, { runnerId: g.runnerId });
-    if (owner.keyId !== g.keyId) return null;
     const intervals = await readIntervals(g);
     if (intervals.length) await ctx.runMutation(internal.cloudRunner.record, { ...job, intervals });
     return null;
@@ -121,7 +105,7 @@ export const record = internalMutation({
   args: { ...identity, intervals: v.array(v.object({ from: v.number(), until: v.number(), running: v.boolean() })) },
   returns: v.null(),
   handler: async (ctx, { machineId, keyId, intervals }) => {
-    const g = readGrant();
+    const g = await cloudPlace(ctx);
     if (!g || g.machineId !== machineId || g.keyId !== keyId || !await canWake(ctx, g)) return null;
     for (const interval of intervals) {
       const known = await ctx.db.query('cloudIntervals').withIndex('by_machine_until', q => q.eq('machineId', machineId).eq('until', interval.until)).first();

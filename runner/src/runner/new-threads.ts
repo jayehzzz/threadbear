@@ -7,16 +7,16 @@ import type { RunnerPart } from './part.ts';
 import { SAMPLE_THREADS, WELCOME_PATCH } from '../samples.ts';
 import type { Account, EffortLevel, ImageRef, MessageOrigin, PermissionMode, Provider, ThreadStartedBy, ThreadSummary } from '../protocol.ts';
 import { CARRY_ON_GONE, CARRY_ON_MOVING, ErrorCode, LIMITS, PERSISTENT_EFFORT, RpcError } from '../protocol.ts';
-import type { ThreadRecord } from '../store.ts';
+import type { CloudStart, ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
 import { ceilingMode, higherMode, LOWERED_SINCE, raises } from '../access.ts';
 import { poolLoginNote } from '../place-notes.ts';
-import { standInFor } from '../pools.ts';
+import { poolAccounts, standInFor } from '../pools.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { ThreadState } from '../runner.ts';
+import type { SendOptions, ThreadState } from '../runner.ts';
 import { checkImages, checkVideos, oneLine, titleFrom, userMessage } from './messages.ts';
 import type { PhoneVideoInput } from '../media.ts';
 import { effortTitle, explicitModelKind, modelRow, modelTitle, ModelListsPending, nativeModelProvider } from './models.ts';
@@ -25,6 +25,13 @@ import { providerInfo, providerName } from '../providers.ts';
 import { cutSafely } from '../safe-cut.ts';
 import type { Spare } from './warm-start.ts';
 import { heldMode } from './outside.ts';
+import { keptElsewhere, keptFrom } from './pools.ts';
+
+// A message from the main Mac's queue for a thread on this cloud runner
+// (cloud-starts.ts there): its id, whatever held it back there, and for the
+// first, a line to say under it.
+export type FromMac = { messageId: string; notOwner?: true; outside?: string; ceiling?: PermissionMode; origin?: 'runner' | 'schedule'; note?: string };
+const asSent = ({ note: _, ...m }: FromMac): SendOptions => m;
 
 // What a box's thread says when it was made again (boxThreadLost).
 export const BOX_THREAD_LOST_NOTE = "This thread's earlier messages are gone: its last cloud machine stopped before it saved them. It carries on here in a fresh copy of the repo.";
@@ -48,11 +55,9 @@ function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStarte
 
 // The new thread's first message: the row, then one plain line back to
 // where it came from, for an agent that wants the context.
-function carryOnText(row: string, source: { id: string; title: string }, why: string | undefined): string {
-  const said = why?.trim();
+function carryOnText(row: string, source: { id: string; title: string }): string {
   const title = source.title.trim() || 'a thread';
-  const because = said ? ` Why: ${said}${/[.!?]$/.test(said) ? '' : '.'}` : '';
-  return `${row}\n\n(Carried on from "${title}", thread ${source.id.slice(0, 8)}.${because} Use read_thread on it for the context.)`;
+  return `${row}\n\n(Carried on from "${title}", thread ${source.id.slice(0, 8)}. Use read_thread on it for the context.)`;
 }
 
 // Where a carried-on thread starts: the source's main checkout, at the same
@@ -90,14 +95,14 @@ async function startFollowUpOnce(r: Runner, params: { threadId: string; index: n
     if (r.threads.has(before.threadId)) return { thread: r.get(before.threadId) };
   }
   const build = (): Parameters<Runner['create']>[0] => {
-    const needs = card();
+    card();
     const { rec } = src;
     const projectIds = (rec.projects ?? []).map((m) => m.id).filter((id) => r.projects?.record(id));
     // A thread outside content holds back wrote this row: the new one
     // starts held back too, until Mike writes there (runner/outside.ts).
     const outside = rec.outside?.source;
     return {
-      text: carryOnText(text, { id: rec.id, title: rec.title }, needs.nextNotes?.[index]),
+      text: carryOnText(text, { id: rec.id, title: rec.title }),
       cwd: carryOnCwd(rec),
       ...(rec.poolId ? { poolId: rec.poolId, provider: rec.provider } : { accountId: rec.accountId }),
       ...(rec.model ? { model: rec.model } : {}),
@@ -106,6 +111,7 @@ async function startFollowUpOnce(r: Runner, params: { threadId: string; index: n
       creatorMode: heldMode(rec),
       ...(projectIds.length ? { projectIds } : {}),
       ...(outside ? { outside } : {}),
+      ...keptFrom(r, rec),
       ...(params.origin ? { origin: params.origin } : {}),
     };
   };
@@ -139,6 +145,28 @@ export const newThreadsPart = {
     const run = startFollowUpOnce(this, params).finally(() => this.followUpsGoing.delete(key));
     this.followUpsGoing.set(key, run);
     return run;
+  },
+
+  // A message the main Mac started this thread with, or was sent meanwhile
+  // (cloud-arrivals.ts), and whether one has been had: recorded as had, or
+  // cut off just before that, with its words in.
+  sendFromMac(this: Runner, threadId: string, text: string, images: ImageRef[], m: FromMac): void {
+    const st = this.mustGet(threadId);
+    this.checkAccepting();
+    this.sendTo(st, text, images, asSent(m));
+    this.keepFromMac(st, m.messageId);
+  },
+
+  hadFromMac(this: Runner, threadId: string, messageId: string): boolean {
+    const { rec, rt } = this.mustGet(threadId);
+    if (rec.fromMac?.includes(messageId) || rt.turn?.turnId === messageId || rec.queue.some((q) => q.turnId === messageId)) return true;
+    const log = this.store.log(threadId);
+    return log.read(log.firstSeq, log.lastSeq).some((e) => e.turnId === messageId && e.type === 'user.message');
+  },
+
+  keepFromMac(this: Runner, st: ThreadState, messageId: string): void {
+    st.rec.fromMac = [...(st.rec.fromMac ?? []), messageId];
+    this.store.save(st.rec);
   },
 
   create(this: Runner, params: {
@@ -175,8 +203,13 @@ export const newThreadsPart = {
     // Projects it starts in (New Thread on a project's page), joined
     // before its first turn, so that turn already has the project's brief.
     projectIds?: string[];
-    // Box mode's one thread, made under the id the backend gave it (boxThread).
+    // Box mode's one thread, made under the id the backend gave it
+    // (boxThread), or one the main Mac started on this cloud runner, which
+    // chose it (`fromMac`, sync.ts create).
     id?: string;
+    fromMac?: FromMac;
+    // It waits here to start on Cloud (cloud-starts.ts).
+    cloudStart?: CloudStart;
     // Starts starred, in the Starred section (a schedule's starThreads).
     starred?: boolean;
     // The CLI the app had started ahead of it (threads.warm,
@@ -190,6 +223,9 @@ export const newThreadsPart = {
     // held back until Mike writes there (runner/outside.ts). A thread that
     // a held-back one starts is held back too.
     outside?: string;
+    // The pool the thread it comes from is kept on (Pool.keepThreads): a
+    // follow-up, a review or a council's seat is too, wherever it runs.
+    keptPoolId?: string;
   }, { probed }: { probed?: ReadonlySet<string> } = {}): { thread: ThreadSummary; turnId: string } {
     if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
@@ -205,6 +241,11 @@ export const newThreadsPart = {
     const warmId = params.id === undefined && !projectIds.length ? params.warmId : undefined;
     const { st, notes, loginNote, spare } = this.makeThread(params, warmId, probed);
     if (params.starred) st.rec.starredAt = this.isoNow();
+    // Before its message is sent, which then waits in the queue.
+    if (params.cloudStart) {
+      st.rec.cloudStart = params.cloudStart;
+      this.holdTurns(st.rec.id, 'cloud');
+    }
     if (spare) this.cli(st, { kind: 'claim', spare });
     if (projectIds.length) this.projects!.changeMembership(st.rec.id, { add: projectIds, by: 'mike' });
     const by = params.startedBy;
@@ -221,10 +262,13 @@ export const newThreadsPart = {
       // Only where its runner said a thread asked (sync.ts, create).
       ...(params.fromThread && params.startedBy ? { notOwner: true as const } : {}),
       ...(outside ? { outside } : {}),
+      ...(params.fromMac ? asSent(params.fromMac) : {}),
       ...(params.videos?.length ? { videos: params.videos } : {}),
     });
     // Under the first turn, so they read as part of starting it.
-    for (const text of notes) this.emit(st, { type: 'system.note', text }, st.rt.turn?.turnId ?? turnId);
+    if (params.cloudStart) this.onCloudStart?.();
+    if (params.fromMac) this.keepFromMac(st, params.fromMac.messageId);
+    for (const text of params.fromMac?.note ? [...notes, params.fromMac.note] : notes) this.emit(st, { type: 'system.note', text }, st.rt.turn?.turnId ?? turnId);
     // Kept on show by its shape, as moveLogin's is (is_login_note).
     if (loginNote) this.emit(st, { type: 'system.note', text: loginNote, login: true }, st.rt.turn?.turnId ?? turnId);
     if (!st.rec.titleSet && params.text?.trim()) void this.titleFromModel(st, params.text);
@@ -355,6 +399,7 @@ export const newThreadsPart = {
     fromThread?: true;
     detached?: boolean;
     id?: string;
+    fromMac?: FromMac;
     keepPick?: boolean;
   }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
     // A request waiting for model catalogs can try again with the warm CLI.
@@ -408,16 +453,18 @@ export const newThreadsPart = {
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
     creatorMode?: PermissionMode;
+    keptPoolId?: string;
     fromThread?: true;
     detached?: boolean;
     id?: string;
+    fromMac?: FromMac;
   }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
     // one, once, under its own id. Anything else asks the main Mac
     // (create_thread from a box files a request, as from any runner key).
     if (this.boxThread !== undefined) {
       if (params.id !== this.boxThread || this.threads.has(this.boxThread)) throw new RpcError(ErrorCode.badParams, "This runner is a box for one thread, so it can't start another here.");
-    } else if (params.id !== undefined) throw new RpcError(ErrorCode.badParams, 'Only a box names the id of a new thread.');
+    } else if (params.id !== undefined && (!params.fromMac || this.threads.has(params.id))) throw new RpcError(ErrorCode.badParams, 'Only a box names the id of a new thread.');
     // New threads belong on the new release.
     if (this.draining) throw new RpcError(ErrorCode.busy, 'This runner is handing over to a new one; start the thread there.');
     // A blank folder means the default, not the runner's own folder.
@@ -425,10 +472,19 @@ export const newThreadsPart = {
     // An accountId pins the thread to that login. Otherwise a pool picks
     // the login (docs/protocol/settings.md, "Pools"), except on a dev runner whose
     // keepAccount pins new threads to its own account.
+    // A folder that keeps its threads on a pool overrides both: another
+    // login or pool named (a schedule's, the phone's last pick) gives way.
+    const kept = this.keptPool({ cwd, keptPoolId: params.keptPoolId });
+    if (kept && !poolAccounts(kept, this.usableAccounts()).length) {
+      throw new RpcError(ErrorCode.badParams, keptElsewhere(kept));
+    }
+    const offPool = kept && (params.accountId !== undefined ? !kept.accountIds.includes(params.accountId) : params.poolId !== undefined && params.poolId !== kept.id);
+    if (kept && (offPool || params.accountId === undefined)) params = { ...params, accountId: undefined, poolId: kept.id };
     let poolId: string | undefined;
     let accountId = params.accountId;
     let model = params.model;
     let usesFallback = false;
+    let movedOffGoogle = false;
     const strictModel = params.origin === 'schedule' && params.modelFallback === false;
     const scheduleFallback = Boolean(params.origin === 'schedule' && params.poolId && params.model && params.modelFallback === true && !accountId);
     const allowFallback = Boolean(model && !accountId && !strictModel);
@@ -437,6 +493,10 @@ export const newThreadsPart = {
       if (picked) {
         ({ poolId, accountId } = picked);
         usesFallback = picked.useDefaultModel === true;
+        if (picked.model) {
+          model = picked.model;
+          movedOffGoogle = true;
+        }
       }
     }
     // A schedule pinned to a signed-out login runs this time on a pool
@@ -444,7 +504,7 @@ export const newThreadsPart = {
     let loginNote: string | undefined;
     if (params.origin === 'schedule' && accountId !== undefined && params.poolId === undefined) {
       const accounts = this.usableAccounts();
-      const stand = standInFor(this.pools(), accounts, accountId, cwd);
+      const stand = standInFor(kept ? [kept] : this.pools(), accounts, accountId, cwd);
       if (stand) {
         const title = (id: string) => accounts.find((a) => a.id === id)?.title ?? id;
         const ended = accounts.find((a) => a.id === accountId)?.planEnded;
@@ -473,6 +533,7 @@ export const newThreadsPart = {
       cwd,
       accountId,
       ...(poolId ? { poolId } : {}),
+      ...(kept ? { keptPoolId: kept.id } : {}),
       ...(poolId && scheduleFallback ? { modelFallback: true as const } : poolId && strictModel && params.model ? { modelFallback: false as const } : {}),
       ...startCeiling(params, permissionMode),
       provider: account.provider,
@@ -493,6 +554,8 @@ export const newThreadsPart = {
     };
     const selectedModel = usesFallback ? model : model || this.defaultModelFor(account.provider);
     const checked = this.checkSettings(account, selectedModel, params.effort ?? this.defaultEffortFor(account.provider));
+    if (offPool) checked.notes.unshift(`This folder's threads are kept on ${kept.title}, so this one runs there.`);
+    if (movedOffGoogle) checked.notes.unshift(`Your Google login can't run Claude right now, so this thread runs on ${account.title}.`);
     if (usesFallback && fallbackModel !== null) {
       const uses = checked.model ?? account.defaultModel;
       const where = params.origin === 'schedule' ? "the schedule's pool" : 'the pool';

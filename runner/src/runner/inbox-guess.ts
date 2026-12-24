@@ -61,7 +61,9 @@ export type Guess = { by: string; skip: boolean; why: string; strong?: true };
 // happens is a show (the Walkies 1.0.2 release, below, pendingStepWhy).
 // 6 (3 Dec 2026): a turn started by something else after a reply to him he
 // has already seen gets that reply too, as already seen (earlierAnswer).
-const GUESS_PROMPT = 6;
+// 7 (23 Dec 2026): a card whose every ask was settled elsewhere is judged
+// too, with what it asked and how that was settled (clearedCard).
+const GUESS_PROMPT = 7;
 const GUESS_SYSTEM = `You help the user of Threadbear, an app that runs AI coding agents in threads, keep their inbox short. A thread's agent has just finished a turn and says it needs nothing more from the user. Decide whether the user needs to read its reply, or whether the thread could have gone straight to the archive unread.
 
 The user runs many threads at once and archives most finished ones after a glance: about nine in ten, they later say they didn't need to see. Each one they open costs them a few seconds of reloading what it was about. So "skip" is the usual answer. Answer "show" only when the reply holds something they'd be sorry to have missed.
@@ -468,7 +470,7 @@ const clip = (text: string, most: number): string => (text.length <= most ? text
 // it, the reply it finished with, and any suggested follow-ups on its done card.
 // `earlier`: the latest reply to his latest message from an earlier turn,
 // which he has seen (one he hasn't keeps the thread by rule).
-function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex'), earlier?: string): string {
+function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex'), earlier?: string, settled?: string): string {
   const { rec } = st;
   const { mike, other } = latestMessages(runner, st);
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
@@ -480,10 +482,19 @@ function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: reado
     earlier ? piece("The agent's earlier reply to that message, which the user has already seen:", clip(earlier, ASKED_CHARS)) : '',
     other ? piece(`A newer message, not from the user (from ${other.from}):`, clip(other.text, ASKED_CHARS)) : '',
     piece(earlier ? "The agent's reply in this later turn:" : "The agent's reply:", clip(reply, REPLY_CHARS)),
+    settled ? piece('The reply ended by asking the user this, and what they said in another thread has settled it since (the lines after it say how). No turn has run in this thread since, so its agent has done nothing with the answer: if the job this thread is for still has to be done here, answer "show":', clip(settled, ASKED_CHARS)) : '',
     next.length ? piece('Suggested follow-ups the agent offered on the done card:', clip(next.map((n) => `- ${n}`).join('\n'), ASKED_CHARS)) : '',
   ]
     .filter(Boolean)
     .join('\n\n');
+}
+
+// What a cleared card had asked, and the runner's lines since: where each
+// was settled (settleAsksElsewhere), and any other news.
+function settledAsks(runner: Runner, st: ThreadState, seq: number): string {
+  const log = runner.store.log(st.rec.id);
+  const how = log.read(seq + 1, log.lastSeq).flatMap((e) => (e.type === 'system.note' ? [e.text] : []));
+  return [...(st.rec.needs?.asks ?? []).map((a) => `- ${a.action}`), ...how].join('\n');
 }
 
 // Who put a thread away, on a `revive` line (noteRevive). "quiet" is the
@@ -521,6 +532,83 @@ function byLine(note: string): PutAwayBy | undefined {
 }
 
 export const inboxGuessPart = {
+  // The card a guess is for: a done card (looseEndsCard), or one that asked
+  // Mike something and has had every ask settled elsewhere since (clearedCard).
+  guessCard(this: Runner, st: ThreadState): number | undefined {
+    return this.looseEndsCard(st) ?? this.clearedCard(st);
+  },
+
+  // A card that needed him until what he said in another thread dealt with
+  // every ask on it (settleAsksElsewhere). No turn follows, so nothing else
+  // would look at it again: on 23 Dec 2026 "Fix Box image" sat in his inbox
+  // with nothing on it, its one question answered in the daily canary's
+  // thread. It stands only from guessSettledCard until anything happens in
+  // the thread or he opens or changes it (threadTouched), and only while the thread is at rest: a
+  // card like this isn't `finished`, which would have said so (Codex's and
+  // Neon's reviews, 23 Dec 2026). One that lapses stays in the inbox.
+  clearedCard(this: Runner, st: ThreadState): number | undefined {
+    const { rec, rt } = st;
+    const { card, cleared } = this.getCardState(rec);
+    const at = rt.settledCard;
+    if (!cleared || !card || at?.seq !== card.seq || at.lastSeq !== rec.lastSeq) return undefined;
+    if (rec.status !== 'idle' || rec.turnId || rec.forceUnread || this.bucket(rec) !== 'inbox' || this.messageOnItsWay(st)) return undefined;
+    // Work still going, or whose result its CLI may be about to read.
+    if (rt.approvals.size || rt.tasks.length || rt.finished.length || rt.wakeTimer || rec.subagents?.some((a) => a.status === 'running')) return undefined;
+    if (rt.hooksRunning || rt.runningActions?.size || rt.landApprovalPending) return undefined;
+    // Something of its own still to come, or a plan waiting for his go-ahead.
+    if (rec.openPlan || rec.stoppedWork || rec.heldReports?.length || rec.heldMail?.length || rec.keepWait || rec.labReviewOwed || this.hasPendingReview(rec)) return undefined;
+    // An archive would end another thread's wait on this one early.
+    for (const t of this.threads.values()) if (!t.rt.deleted && !t.rec.archivedAt && t.rec.waitingOn?.some((w) => w.threadId === rec.id && !w.done)) return undefined;
+    return card.seq;
+  },
+
+  // He opened the thread or changed something about it: a settled card being
+  // judged is his to put away, as he's there.
+  threadTouched(this: Runner, threadId: string): void {
+    const st = this.threads.get(threadId);
+    if (st) delete st.rt.settledCard;
+  },
+
+  // The last ask on a card was just settled in another thread: judged now,
+  // from what the log says. A runner handing over meanwhile loses it, and the
+  // thread stays: guessing at every cleared card a runner takes on would put
+  // away ones Mike had kept. Not a card with a rule's ask on it, whose
+  // follow-ups it took off (withRuleAsks), nor one held for a job, which may
+  // have moved on past the turn that made it (afterJobs), nor with a hook's
+  // or button's output since, which the model isn't shown. Never throws.
+  guessSettledCard(this: Runner, st: ThreadState): void {
+    const { rec, rt } = st;
+    try {
+      const { card, cleared } = this.getCardState(rec);
+      if (!cleared || !card || card.afterJobs || rec.ruleAsks?.seq === card.seq) return;
+      const log = this.store.log(rec.id);
+      if (log.read(card.seq + 1, log.lastSeq).some((e) => e.type === 'action.run')) return;
+      rt.settledCard = { seq: card.seq, lastSeq: rec.lastSeq };
+      const said = this.clearedCard(st) === undefined ? undefined : this.cardReply(st, card.seq);
+      if (said) void this.guessInbox(st, said.reply, said.next);
+    } catch (e) {
+      this.log.warn('a settled card could not be judged', { threadId: rec.id, error: String(e) });
+    }
+  },
+
+  // What a card's turn said last, and its follow-ups, from the log.
+  cardReply(this: Runner, st: ThreadState, seq: number): { reply: string; next: string[] } | undefined {
+    const log = this.store.log(st.rec.id);
+    const done = log.read(seq, seq)[0];
+    if (done?.type !== 'turn.completed') return undefined;
+    let reply: string | undefined;
+    for (let to = seq - 1; to >= 1 && reply === undefined; to -= 200) {
+      const page = log.read(Math.max(1, to - 199), to);
+      for (let i = page.length - 1; i >= 0 && reply === undefined; i--) {
+        const e = page[i];
+        // Its own words, not a Codex sub-agent's (`<child>/<id>`) or a blank block.
+        if (e.type === 'assistant.text' && e.turnId === done.turnId && !e.itemId?.includes('/') && e.text.trim()) reply = e.text;
+        else if (e.type === 'turn.started' && e.turnId === done.turnId) reply = '';
+      }
+    }
+    return { reply: reply ?? '', next: done.next ?? [] };
+  },
+
   // After a turn that finished for good with nothing for Mike (beside
   // settleQuietly). `reply`: what the agent said; `next`: suggested follow-ups
   // on the done card. Never throws.
@@ -534,12 +622,15 @@ export const inboxGuessPart = {
       // (quiet-inbox.ts). One that stays in the inbox for its follow-ups is
       // judged by the model alongside Mike's own threads.
       const helper = this.helperNobodyTouched(st);
-      const seq = this.looseEndsCard(st);
+      const seq = this.guessCard(st);
       if (seq === undefined) return;
+      // A helper's question settled elsewhere: settleQuietly passed it by
+      // when it asked, so the model judges it here.
+      const cleared = this.clearedCard(st) === seq;
       const ends: LooseEnd[] = await (rt.looseEndsGather ?? this.gatherLooseEnds(st));
       // Git took a moment: a new turn or him putting it away since means
       // there's no done card to guess about, so no model is asked.
-      if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
+      if (rt.deleted || this.stopping || this.guessCard(st) !== seq) return;
       let guesses: Guess[];
       // Anything still open or booked, a turn that pinned a preview or
       // showed/generated visuals for Mike, or a follow-up that finishes the
@@ -555,17 +646,20 @@ export const inboxGuessPart = {
       // waits for him (docs/protocol/task-workspace.md, "Closing on the done card").
       const taskWhy = this.taskWaitWhy?.(rec.id);
       // The log is read back to his message only when no rule above settled it.
-      const earlier = ends.length || visualWhy || pendingWhy || taskWhy || (helper && !next.length) ? undefined : earlierAnswer(this, st, seq);
+      const earlier = ends.length || visualWhy || pendingWhy || taskWhy || (helper && !next.length && !cleared) ? undefined : earlierAnswer(this, st, seq);
       const unseenWhy = unseenAnswerWhy(st, earlier);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
       else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
       else if (pendingWhy) guesses = [{ by: 'rule', skip: false, why: pendingWhy }];
       else if (taskWhy) guesses = [{ by: 'rule', skip: false, why: taskWhy }];
       else if (unseenWhy) guesses = [{ by: 'rule', skip: false, why: unseenWhy }];
-      else if (helper && !next.length) return;
-      else guesses = await this.askInboxGuess(st, reply, next, earlier && !earlier.putAway && earlier.reply ? earlier.reply : undefined);
+      else if (helper && !next.length && !cleared) return;
+      else guesses = await this.askInboxGuess(st, reply, next, earlier && !earlier.putAway && earlier.reply ? earlier.reply : undefined, cleared ? settledAsks(this, st, seq) : undefined);
       // A new turn, or him putting it away, while the model thought: skip it.
-      if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;
+      if (!guesses.length || rt.deleted || this.guessCard(st) !== seq) return;
+      // A settled card has no `finished` for later work to drop, so what's
+      // open or booked is looked at again now the model has thought.
+      if (cleared && guesses.some((g) => g.skip) && ((await this.gatherLooseEnds(st)).length || rt.deleted || this.stopping || this.clearedCard(st) !== seq)) return;
       rec.inboxGuess = { seq, guesses };
       this.markDirty(st);
       this.writeInboxGuess({ kind: 'guess', threadId: rec.id, seq, prompt: GUESS_PROMPT, guesses });
@@ -596,19 +690,8 @@ export const inboxGuessPart = {
       if (seq === undefined || rec.inboxGuess?.seq === seq) return;
       if (within !== undefined && this.clock.now() - Date.parse(rec.finished.at) > within) return;
       if (!quietInboxOn(this.cfg.home)) return;
-      const log = this.store.log(rec.id);
-      const done = log.read(seq, seq)[0];
-      if (done?.type !== 'turn.completed') return;
-      let reply: string | undefined;
-      for (let to = seq - 1; to >= 1 && reply === undefined; to -= 200) {
-        const page = log.read(Math.max(1, to - 199), to);
-        for (let i = page.length - 1; i >= 0 && reply === undefined; i--) {
-          const e = page[i];
-          if (e.type === 'assistant.text' && e.turnId === done.turnId) reply = e.text;
-          else if (e.type === 'turn.started' && e.turnId === done.turnId) reply = '';
-        }
-      }
-      void this.guessInbox(st, reply || rec.finished.reply || '', done.next ?? []);
+      const said = this.cardReply(st, seq);
+      if (said) void this.guessInbox(st, said.reply || rec.finished.reply || '', said.next);
     } catch (e) {
       this.log.warn('inbox guess catch-up failed', { threadId: rec.id, error: String(e) });
     }
@@ -617,10 +700,10 @@ export const inboxGuessPart = {
   // Asks the strong model (Opus, or Codex when Claude logins are out of room)
   // whether the user needed to read the reply. One that can't answer (no pool,
   // a private folder, no room) just has no guess.
-  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = [], earlier?: string): Promise<Guess[]> {
+  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = [], earlier?: string, settled?: string): Promise<Guess[]> {
     const models = this.models;
     if (!models) return [];
-    const prompt = guessPrompt(this, st, reply, next, undefined, earlier);
+    const prompt = guessPrompt(this, st, reply, next, undefined, earlier, settled);
     const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong: true });
     if (!res.ok) {
       this.log.info('inbox guess could not run', { threadId: st.rec.id, strong: true, reason: res.reason });
@@ -652,17 +735,21 @@ export const inboxGuessPart = {
     // models/index.ts). Other agents don't count.
     const strong = guesses.find((g) => g.strong && decides(g.by));
     if (!strong?.skip || guesses.some((g) => g.by === 'rule')) return;
-    if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || rec.lastSeenSeq >= seq || isReminder(rec)) return;
+    if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || isReminder(rec)) return;
+    // A done card he has seen is his to put away. One he saw while it still
+    // asked him something stayed for the question, which has gone.
+    const cleared = this.clearedCard(st) === seq;
+    if (!cleared && rec.lastSeenSeq >= seq) return;
     // A design review or panel request waiting on his answer is his to see.
     if (rec.reviews?.some((r) => r.status === 'pending') || rec.panelRequest) return;
     // The models took a moment: anything since decides instead, as in
     // settleQuietly. An edit under way has dropped `finished` and is
     // rewinding to before this card.
-    if (rt.deleted || this.stopping || rt.turn || rt.editing || !rec.finished || rec.queue.length || this.looseEndsCard(st) !== seq || this.bucket(rec) !== 'inbox') return;
+    if (rt.deleted || this.stopping || rt.turn || rt.editing || (!rec.finished && !cleared) || rec.queue.length || this.guessCard(st) !== seq || this.bucket(rec) !== 'inbox') return;
     // A thread it started that's gone back to work since git looked.
     if (this.childEnds(st).length) return;
     const why = strong.why.replace(/\s+/g, ' ').trim();
-    this.emit(st, { type: 'system.note', text: quietArchivedNote({ why, model: strong.by.startsWith('codex') ? 'Codex' : 'Opus', now: this.clock.now(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }) });
+    this.emit(st, { type: 'system.note', text: quietArchivedNote({ why, settled: cleared, model: strong.by.startsWith('codex') ? 'Codex' : 'Opus', now: this.clock.now(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }) });
     this.update({ threadId: rec.id, archived: true, archivedBy: 'threadbear', noted: true });
     // After the archive, which clears any older mark (parkRecord).
     rec.quietlyArchived = { at: this.isoNow(), why, seq };

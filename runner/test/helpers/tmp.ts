@@ -4,6 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 const made: string[] = [];
+
+// The plugin store's kept copies are read-only folders, which rmSync tries
+// for a second each before it leaves them behind.
+function unlockSnapshots(dir: string): void {
+  const open = (at: string) => {
+    fs.chmodSync(at, 0o700);
+    for (const e of fs.readdirSync(at, { withFileTypes: true })) if (e.isDirectory()) open(path.join(at, e.name));
+  };
+  for (const at of [dir, path.join(dir, 'data')].map((d) => path.join(d, 'agent-plugins-snapshots'))) if (fs.existsSync(at)) open(at);
+}
 // One something still holds on Windows (a process a test left to be
 // killed, still in it) stays in the temp folder: failing the whole file at
 // exit for it fails tests that passed (patch-isolation, 19 Nov).
@@ -21,6 +31,7 @@ process.on('exit', () => {
     for (const dir of [d, answers]) {
       if (!dir) continue;
       try {
+        unlockSnapshots(dir);
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {
         // left for the system's temp cleanup

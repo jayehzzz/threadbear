@@ -17,6 +17,28 @@ enum Look {
     /// The folder tile for a thread in no project: quieter still.
     static let folderTile = Color.primary.opacity(0.04)
 
+    /// A pill's fill in a line of words.
+    static let chip = Color.primary.opacity(0.09)
+
+    /// The tab of a pull request's pill, in the Mac's colours (style.rs pr_tab).
+    static func pullRequest(_ state: PRFact.State?) -> Color {
+        switch state {
+        case .open: openPR
+        case .merged: mergedPR
+        case .closed: closedPR
+        case .draft, nil: draftPR
+        }
+    }
+
+    private static let openPR = dynamic(dark: rgb(0x238C43), light: rgb(0x1A7F37))
+    private static let mergedPR = dynamic(dark: rgb(0x8957E5), light: rgb(0x8250DF))
+    private static let closedPR = dynamic(dark: rgb(0xDA3633), light: rgb(0xCF222E))
+    private static let draftPR = dynamic(dark: rgb(0x6E7681), light: rgb(0x6E7781))
+
+    private static func rgb(_ hex: Int) -> UIColor {
+        UIColor(red: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+
     private static func dynamic(dark: UIColor, light: UIColor) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? dark : light })
     }

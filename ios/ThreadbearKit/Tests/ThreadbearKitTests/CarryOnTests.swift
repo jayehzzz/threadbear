@@ -103,8 +103,7 @@ struct CarryOnTests {
             break
         }
         let text = try #require(first)
-        #expect(text.hasPrefix("Remove the flag helpers too\n\n(Carried on from \"Tidy up old feature flags\", thread a4."))
-        #expect(text.contains("Why: Nothing calls them now, but they're still exported."))
+        #expect(text == "Remove the flag helpers too\n\n(Carried on from \"Tidy up old feature flags\", thread a4. Use read_thread on it for the context.)")
         // The source keeps its card, with a note under it.
         var source: [PhoneMessage] = []
         for try await page in backend.messages("a4", limit: 50, notes: true) {

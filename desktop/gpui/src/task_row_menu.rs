@@ -9,37 +9,38 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use serde_json::json;
 use std::collections::HashSet;
-use threadbear_core::project_tasks::{lists_in, Owner, Priority, ProjectTask, State, WorkKind};
+use threadbear_core::project_tasks::{
+    lists_in, status_of_list, Owner, Priority, ProjectTask, Status, StatusGroup, WorkKind,
+};
 
-pub(crate) const LIST_PRESETS: [&str; 4] = ["Backlog", "Milestone 1", "Milestone 2", "Ideas"];
+pub(crate) const LIST_PRESETS: [&str; 3] = ["Milestone 1", "Milestone 2", "Ideas"];
 
 fn act(action: TaskMenuAction) -> MenuAction {
     MenuAction::ProjectTask(action)
 }
 
-/// The Status picker: every state, the task's own ticked.
+/// The Status picker: every status under its group, the task's own ticked
+/// (as it's set, whatever a running thread makes it show).
 pub(crate) fn status_rows(task: &ProjectTask) -> Vec<MenuRow> {
-    [
-        (State::Todo, "To do", "circle"),
-        (State::Doing, "In progress", "task.progress"),
-        (State::Waiting, "Waiting", "circle.dashed"),
-        (State::Done, "Done", "checkmark.circle.fill"),
-        (State::Dropped, "Dropped", "minus.circle"),
-    ]
-    .into_iter()
-    .map(|(state, label, symbol)| {
-        MenuRow::item(
-            label,
-            symbol,
-            act(TaskMenuAction::SetState {
-                project_id: task.project_id.clone(),
-                task_id: task.id.clone(),
-                state,
-            }),
-        )
-        .checked(task.state == state)
-    })
-    .collect()
+    let now = task.standing(|_| None).status;
+    StatusGroup::ALL
+        .iter()
+        .flat_map(|group| {
+            let rows = group.statuses().iter().map(|&status| {
+                MenuRow::item(
+                    status.heading(),
+                    status.symbol(),
+                    act(TaskMenuAction::SetStatus {
+                        project_id: task.project_id.clone(),
+                        task_id: task.id.clone(),
+                        status,
+                    }),
+                )
+                .checked(now == status)
+            });
+            std::iter::once(MenuRow::heading(group.heading())).chain(rows)
+        })
+        .collect()
 }
 
 /// The Priority picker, with None once one is set.
@@ -112,13 +113,10 @@ pub(crate) fn owner_rows(task: &ProjectTask) -> Vec<MenuRow> {
 
 impl Threadbear {
     /// The List picker: the project's lists and the presets, New list…, and
-    /// Clear list once one is set.
+    /// Clear list once one is set. Backlog and Up next are statuses.
     pub(crate) fn task_list_rows(&self, task: &ProjectTask) -> Vec<MenuRow> {
         let mut choices = lists_in(self.tasks_for(&task.project_id));
-        for preset in LIST_PRESETS
-            .into_iter()
-            .chain(self.task_workspace_on().then_some("Up next"))
-        {
+        for preset in LIST_PRESETS {
             if !choices.iter().any(|c| c.eq_ignore_ascii_case(preset)) {
                 choices.push(preset.to_owned());
             }
@@ -146,7 +144,7 @@ impl Threadbear {
                 task_id: task.id.clone(),
             }),
         ));
-        if task.list.is_some() {
+        if task.own_list().is_some() {
             rows.push(MenuRow::item("Clear list", "xmark", set(None)));
         }
         rows
@@ -178,9 +176,10 @@ impl Threadbear {
             .collect()
     }
 
-    /// Everything a task's row offers on a right-click: open it, start a
-    /// thread, tick it, each field the drawer has, copy, and Delete… (for
-    /// good, after asking; Status › Dropped and the row's × only drop).
+    /// Everything a task’s row offers on a right-click: open it, start it in
+    /// the background, draft a thread, tick it, each field the drawer has,
+    /// copy, and Delete… (for good, after asking; Status › Dropped and the
+    /// row's × only drop).
     pub(crate) fn task_row_menu(&self, task: &ProjectTask) -> Vec<MenuRow> {
         let ids = || (task.project_id.clone(), task.id.clone());
         let closed = task.state.closed();
@@ -193,6 +192,22 @@ impl Threadbear {
                 task_id: tid,
             }),
         )];
+        if !closed {
+            let (pid, tid) = ids();
+            let start = MenuRow::item(
+                "Start work on it",
+                "play",
+                act(TaskMenuAction::Start {
+                    project_id: pid,
+                    task_id: tid,
+                }),
+            );
+            rows.push(if self.can_start_task(task) {
+                start
+            } else {
+                start.disabled()
+            });
+        }
         let (pid, tid) = ids();
         let thread = MenuRow::item(
             if self.task_workspace_on() {
@@ -225,14 +240,22 @@ impl Threadbear {
             } else {
                 "checkmark.circle.fill"
             },
-            act(TaskMenuAction::SetState {
+            act(TaskMenuAction::SetStatus {
                 project_id: pid,
                 task_id: tid,
-                state: if closed { State::Todo } else { State::Done },
+                status: if closed {
+                    // Where it was filed, as its tick does (`reopen_task`).
+                    task.list
+                        .as_deref()
+                        .and_then(status_of_list)
+                        .unwrap_or(Status::Todo)
+                } else {
+                    Status::Done
+                },
             }),
         ));
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::submenu("Status", "circle", status_rows(task)));
+        rows.push(MenuRow::submenu("Status", "task.todo", status_rows(task)));
         rows.push(MenuRow::submenu("Priority", "flag", priority_rows(task)));
         rows.push(MenuRow::submenu("List", "tag", self.task_list_rows(task)));
         let projects = self.task_membership_rows(task);

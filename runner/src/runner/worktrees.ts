@@ -14,6 +14,7 @@ import { isMainVouched } from '../main-vouch.ts';
 import { landRefusal } from '../follow-origin.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { CLICKS_ONLY_NOTE } from '../platform.ts';
+import { dotDirOf, folderHolding, isWorktreeJson, WORKTREE_JSON_ID } from '../worktree-json.ts';
 import { sweepBorrows } from '../borrows.ts';
 import { openThreadFolders, runnerHomes } from '../lived-in.ts';
 import { claimsOf, readSlots, writeSlot, type SlotEvent, type SlotMove } from '../slot.ts';
@@ -27,6 +28,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ThreadState } from '../runner.ts';
+import { movedNotice } from './mail.ts';
 
 export const worktreesPart = {
   // ------------------------------------------------------------ worktrees
@@ -169,7 +171,7 @@ export const worktreesPart = {
   // say) is only the old look, and the worktree still has to be recorded,
   // so it's logged, not thrown.
   madeFresh(this: Runner, made: Extract<MadeWorktree, { ok: true }>): void {
-    const primaryDir = path.dirname(path.dirname(made.patchFile));
+    const primaryDir = dotDirOf(made.patchFile);
     const vouched = isMainVouched(this.cfg.home, made.worktree.mainCheckout, made.worktree.base);
     const targets = made.asGitDirs?.length ? made.asGitDirs : [{ dir: primaryDir, ...(made.asGit ? { asGit: made.asGit } : {}) }];
     for (const { dir, asGit } of targets) {
@@ -212,7 +214,7 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (setup.run) {
       const by = automaticTrust(setup.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(setup.run, path.dirname(path.dirname(path.dirname(by.file))))) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(setup.run, folderHolding(by.file))) {
         this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch.setup}): its patch or a script it runs changed since it was checked.` }, turnId);
         return;
       }
@@ -256,24 +258,25 @@ export const worktreesPart = {
   // Mike trusted (Daybreak, 5 Nov). Threadbear's own worktrees count as its
   // checkout, so stay trusted. `patch` is absent when it has no `worktree`.
   async worktreeCopy(this: Runner, copy: string, id: string, what: 'setup' | 'teardown'): Promise<{ patch?: WorktreePatch } | { skip: string }> {
+    const its = isWorktreeJson(copy) ? 'its copy of .threadbear/worktree.json' : `its copy of the ${id} patch`;
     let verdict;
     try {
       verdict = await this.patchTrust.check(copy, fs.statSync(copy).mtimeMs);
     } catch (e) {
-      return { skip: `couldn't read its copy of the ${id} patch (${String((e as Error).message ?? e)}).` };
+      return { skip: `couldn't read ${its} (${String((e as Error).message ?? e)}).` };
     }
     if (!verdict.trusted) {
-      if (verdict.reason === 'unchecked') return { skip: `its copy of the ${id} patch can't be checked: ${verdict.problem}` };
-      return { skip: `its copy of the ${id} patch isn't a version you've trusted. Trust it in Patches, then run the ${what} yourself if you want it.` };
+      if (verdict.reason === 'unchecked') return { skip: `${its} can't be checked: ${verdict.problem}` };
+      return { skip: `${its} isn't a version you've trusted. Trust it in Patches, then run the ${what} yourself if you want it.` };
     }
     let again;
     try {
       again = await readWorktreePatch(copy, this.patchCache, undefined, this.patchTrust);
     } catch (e) {
-      return { skip: `couldn't load its copy of the ${id} patch (${String((e as Error).message ?? e)}).` };
+      return { skip: `couldn't load ${its} (${String((e as Error).message ?? e)}).` };
     }
     // Refused as it loaded: a setup that isn't one hashed script, say.
-    if (again && 'error' in again) return { skip: `its copy of the ${id} patch didn't load. ${again.error}` };
+    if (again && 'error' in again) return { skip: `${its} didn't load. ${again.error}` };
     return again ? { patch: again } : {};
   },
 
@@ -290,7 +293,7 @@ export const worktreesPart = {
     const files = w.patchFile ? [path.join(w.path, w.patchFile)] : worktreePatchFiles(from, this.panelsRoot).filter((f) => isInside(f, w.path));
     for (const file of files) {
       if (!fs.existsSync(file)) continue;
-      const id = path.basename(file, path.extname(file));
+      const id = isWorktreeJson(file) ? WORKTREE_JSON_ID : path.basename(file, path.extname(file));
       const copy = await this.worktreeCopy(file, id, 'teardown');
       if ('skip' in copy) {
         // An untrusted copy can't be loaded to see if it has a teardown, so
@@ -346,7 +349,7 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (found.run) {
       const by = automaticTrust(found.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(found.run, path.dirname(path.dirname(path.dirname(by.file))))) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(found.run, folderHolding(by.file))) {
         say(deleted ? `its worktree's teardown (${found.command}) didn't run: its patch or a script it runs changed since it was checked.` : `Didn't run the worktree's teardown (${found.command}): its patch or a script it runs changed since it was checked.`);
         return;
       }
@@ -619,7 +622,7 @@ export const worktreesPart = {
     this.tellActivity({ kind: 'moved', threadId: rec.id, from, to });
     if (!fresh) {
       this.emit(st, { type: 'system.note', text: words.main(to) }, turnId);
-      rec.agentNotice = `[Threadbear] ${words.told} You're now in the main checkout, ${to}, which other threads share: stage your own files by name.`;
+      rec.agentNotice = movedNotice(rec.agentNotice, `[Threadbear] ${words.told} You're now in the main checkout, ${to}, which other threads share: stage your own files by name.`);
       return rec.agentNotice;
     }
     const nw = fresh.made.worktree;
@@ -629,12 +632,16 @@ export const worktreesPart = {
     // no point setting it up. As prepareWorktreeNow does.
     // Saved with the move, before setup, so a runner that stops during
     // setup still tells the agent with its next message (deliver).
-    rec.agentNotice = `[Threadbear] ${words.told} You're now in a fresh worktree of your own at ${nw.path}, on the branch ${nw.branch}, made from main as it is now. Commit there and run tb land when it's done, as before.`;
+    rec.agentNotice = movedNotice(rec.agentNotice, `[Threadbear] ${words.told} You're now in a fresh worktree of your own at ${nw.path}, on the branch ${nw.branch}, made from main as it is now. Commit there and run tb land when it's done, as before.`);
     this.markDirty(st);
     if (!rec.archivedAt) await this.setUpWorktree(st, fresh.made, fresh.patch, turnId);
     // Moved to another folder during setup: the notice no longer says where
     // it is.
-    if (rec.cwd !== to) delete rec.agentNotice;
+    if (rec.cwd !== to) {
+      const notIt = movedNotice(rec.agentNotice);
+      if (notIt) rec.agentNotice = notIt;
+      else delete rec.agentNotice;
+    }
     return rec.agentNotice;
   },
 

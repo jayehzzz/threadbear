@@ -532,6 +532,8 @@ and update `CEF_VERSION` and `ARCHIVES` in `desktop/core/src/web_runtime.rs`.
 Move `PIN` in `runner/src/updates/web-runtime.ts` too (a test checks they
 agree). Regenerate `desktop/web/src/mac/loader.rs` with
 `node desktop/web/scripts/gen-loader.mjs <new-sys-crate>/src/bindings/aarch64_apple_darwin.rs`.
+Check that Chromium's `early_zone_registration_utils_apple.h` still has the
+zone name in `desktop/web/native/early_zone.c`.
 On Tinker Desk run the core tests and build the automation app, then run
 `features/web-panels.feature` and the sealed-page and Mermaid specs with
 `TB_WEB_RUNTIME_ARCHIVE` naming that archive. Use
@@ -567,6 +569,12 @@ app update after that takes it into the bundle (`wants_runtime_in_bundle`).
   itself, from the bindings' own declarations, with a check the compiler
   makes that each one matches (`desktop/web/scripts/gen-loader.mjs`). The
   app builds as before, with no extra tools.
+- **Chromium's allocator: its place is kept from launch (22 Dec).** Loading the
+  framework makes Chromium's allocator the process's, and for a moment the
+  system's isn't in malloc's list: a free on AppKit's event thread just then
+  stopped the app. The first thing `main` does is put in a zone that passes
+  everything to the system's, as Chrome's own `main` does, which Chromium
+  swaps for its own with no gap (`desktop/web/native/early_zone.c`).
 - **Chromium's sandbox: on once the runtime is in the app's bundle (1 Dec).**
   Downloading CEF on first use keeps the app small, but on a Mac the
   sandbox lets a helper read only inside the bundle macOS started the app

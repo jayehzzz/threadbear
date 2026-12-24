@@ -10,6 +10,8 @@ checks the copy is the same bytes.
 - `stories/`: the cross-platform UI state catalog (`catalog.json`) used by
   `scripts/stories/` to capture and compare screenshots across platforms
   (stories/README.md).
+- `mock-kit/`: parts for mockups that look like the desktop app, read from its
+  source as they're built (mock-kit/README.md).
 - `art/`: pictures in the apps: the Home page's Scheduled and Librarian
   pictures (desktop/gpui/src/home_page.rs).
 - `rich/`: Pele, the diagram library for `rich` blocks, and its licence.

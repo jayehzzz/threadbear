@@ -1254,7 +1254,9 @@ public struct ModelPickerContext: Sendable, Hashable {
 
     /// Builds the `ThreadSettingsChange` for tapping a model row, matching desktop `composer_chips.rs`.
     public func changeForPickingModel(row: PickerModelRow, column: String, provider targetProvider: String) -> ThreadSettingsChange? {
-        let modelField: SettingsField = row.isDefault ? .clear : .set(row.id)
+        // Named even when it's the default row: on a thread that's the model
+        // last in use, and clearing would run the login's own default instead.
+        let modelField: SettingsField = .set(row.id)
         if usesPools {
             if column == ModelPicker.unpooledColumn {
                 if isPinnedToUnpooled && targetProvider == provider {
@@ -1279,7 +1281,7 @@ public struct ModelPickerContext: Sendable, Hashable {
             return ThreadSettingsChange(model: modelField)
         }
         guard let targetAccount = accounts.first(where: { $0.providerId == targetProvider }) else { return nil }
-        return ThreadSettingsChange(accountId: targetAccount.id, model: modelField)
+        return ThreadSettingsChange(accountId: targetAccount.id, model: .set(row.id))
     }
 
     /// Builds the `ThreadSettingsChange` for tapping an effort segment.

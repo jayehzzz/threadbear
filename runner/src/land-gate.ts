@@ -158,12 +158,17 @@ export type Gh = (args: string[], cwd: string) => Promise<{ ok: boolean; stdout:
 
 const GH_TIMEOUT_MS = 20_000;
 
-export const gh: Gh = (args, cwd) =>
+/** gh with a time limit of its own, for a call that uploads. */
+export const ghWithin =
+  (timeout: number): Gh =>
+  (args, cwd) =>
   new Promise((resolve) => {
-    execFile('gh', args, { cwd, timeout: GH_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (err, stdout, stderr) => {
+    execFile('gh', args, { cwd, timeout, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024, env: { ...process.env, GH_PROMPT_DISABLED: '1' } }, (err, stdout, stderr) => {
       resolve({ ok: !err, stdout: String(stdout), stderr: String(stderr || (err as Error | null)?.message || '') });
     });
   });
+
+export const gh: Gh = ghWithin(GH_TIMEOUT_MS);
 
 export type Run = { databaseId: number; status: string; conclusion: string; headSha: string; url: string; createdAt: string; updatedAt?: string; displayTitle?: string };
 type Job = { databaseId?: number; name: string; conclusion: string; startedAt?: string; completedAt?: string; steps?: { name: string; conclusion: string }[] };

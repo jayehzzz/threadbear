@@ -74,7 +74,7 @@ import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
   endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
-  ANSWER_DESCRIPTION_REQUIRED, NEXT_WHY_REQUIRED, APPROVAL_CHOICES_REQUIRED, askWhenFromTool, isMissingApprovalChoices,
+  ANSWER_DESCRIPTION_REQUIRED, APPROVAL_CHOICES_REQUIRED, askWhenFromTool, isMissingApprovalChoices,
 } from './needs.ts';
 
 export const REPLY_FIELDS = [
@@ -325,18 +325,9 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
 }
 
 function hasUndescribedOptions(input?: Record<string, unknown>): boolean {
-  return (Array.isArray(input?.asks) && input.asks.some((ask) =>
+  return Array.isArray(input?.asks) && input.asks.some((ask) =>
     Array.isArray(ask?.options) && ask.options.some((option: unknown) =>
-      !option || typeof option !== 'object' || !('does' in option) || typeof option.does !== 'string' || !option.does.trim()))) ||
-    hasRowWithoutWhy(input);
-}
-
-// A follow-up row given as an object with no why: refused like an answer
-// with no does, so it never stands as the card either (a bare string is a
-// session on the older schema, and is taken).
-function hasRowWithoutWhy(input?: Record<string, unknown>): boolean {
-  return Array.isArray(input?.next) && input.next.some((row: unknown) =>
-    row !== null && typeof row === 'object' && (typeof (row as { why?: unknown }).why !== 'string' || !(row as { why: string }).why.trim()));
+      !option || typeof option !== 'object' || !('does' in option) || typeof option.does !== 'string' || !option.does.trim()));
 }
 
 function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, { kind: 'result' }>): ReplyMove {
@@ -348,7 +339,7 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   if (!e.ok && endTurnRefusedUnreadNextPrompt(r) && !took) return ok({ kind: 'yielding', call: { ...s.call, input: s.call.before }, said: s.said });
   // A first refusal can otherwise become the fallback card. Check the raw
   // options too, since some providers give only a generic validation error.
-  if (!e.ok && (e.text.includes(APPROVAL_CHOICES_REQUIRED) || e.text.includes(ANSWER_DESCRIPTION_REQUIRED) || e.text.includes(NEXT_WHY_REQUIRED) || hasUndescribedOptions(s.call.input))) {
+  if (!e.ok && (e.text.includes(APPROVAL_CHOICES_REQUIRED) || e.text.includes(ANSWER_DESCRIPTION_REQUIRED) || hasUndescribedOptions(s.call.input))) {
     return ok({ ...s, call: { ...s.call, input: s.call.before } });
   }
   // A refused repeat changes nothing: its archive once took effect under a

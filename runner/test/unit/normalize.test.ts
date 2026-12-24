@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeNormalizer, wroteFromResult, type NormalizerContext } from '../../src/adapters/claude/normalize.ts';
+import { DocBuilder } from '../../src/archive-docs.ts';
 import { fileContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { saveBase64Image } from '../../src/media.ts';
@@ -533,6 +534,20 @@ test('output the CLI saved to a file is copied into the thread and pointed at', 
   let r = events(outs)[0];
   assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, true, '/blobs/tu1.txt']);
   assert.equal(c.copied.tu1, '/acct/projects/x/tool-results/b1.txt');
+  // It couldn't be copied: the preview is said to be only that.
+  n.handle({ type: 'assistant', message: { id: 'm3', content: [{ type: 'tool_use', id: 'tu3', name: 'Bash', input: { command: 'seq 1 60000' } }] }, parent_tool_use_id: null });
+  c.copyBlob = () => null;
+  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu3', content: preview }] }, tool_use_result: { stdout: '1\n2\n', persistedOutputPath: '/acct/projects/x/tool-results/b1.txt' }, parent_tool_use_id: null });
+  r = events(outs)[0];
+  assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, true, undefined]);
+  // Long itself: no file has all of it, so none is pointed at, and the index says it was cut short.
+  n.handle({ type: 'assistant', message: { id: 'm4', content: [{ type: 'tool_use', id: 'tu4', name: 'Bash', input: { command: 'seq 1 60000' } }] }, parent_tool_use_id: null });
+  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu4', content: 'x'.repeat(100_000) }] }, tool_use_result: { stdout: '1', persistedOutputPath: '/acct/projects/x/tool-results/b1.txt' }, parent_tool_use_id: null });
+  r = events(outs)[0];
+  assert.deepEqual([r.text.length, r.truncated, typeof r.blobPath], [64 * 1024, true, 'undefined']);
+  const docs = new DocBuilder();
+  const seen = [{ type: 'tool.call', itemId: r.itemId, name: 'Bash', input: { command: 'seq 1 60000' } }, r].flatMap((e, k) => docs.see({ ...e, seq: k + 1, ts: '2026-12-22T01:00:00.000Z' } as never));
+  assert.deepEqual(seen.map((d) => [d.kind, d.short, d.blob]), [['call', undefined, undefined], ['result', true, undefined]]);
   // Without the structured field, a path in the text is only what the tool
   // printed (an agent can print one naming the runner's secrets, R15): the
   // preview stays as the result and nothing is copied.

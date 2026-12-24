@@ -1,0 +1,21 @@
+{
+  "icon": "arrow.triangle.branch",
+  "color": "green",
+  "about": "When a few agents are working on the same repo, it's easy to lose track of what's finished. This lists every worktree beside your thread and marks the ones that still have work to land, so nothing gets left behind.",
+  "use": [
+    { "icon": "sidebar.right", "text": "Open Worktrees on the right of a thread" },
+    { "icon": "pencil", "text": "Marked ones have changes nobody has committed" },
+    { "icon": "arrow.triangle.merge", "text": "Ticked ones have nothing left to land" }
+  ],
+  "sample": {
+    "worktrees": {
+      "summary": "2 with work not on main",
+      "items": [
+        { "title": "fix-login", "detail": "3 ahead of main · 2 uncommitted", "icon": "folder", "tone": "attention" },
+        { "title": "dark-mode", "detail": "1 ahead of main", "icon": "folder" },
+        { "title": "share-button", "detail": "nothing ahead of main", "icon": "folder", "tone": "done" },
+        { "title": "new-icons", "detail": "nothing ahead of main", "icon": "folder", "tone": "done" }
+      ]
+    }
+  }
+}

@@ -452,8 +452,7 @@ async function logins(rest: string[], f: Flags, call: (kind: 'query' | 'mutation
 }
 
 // `tb runner memory`: which runners with a key of their own get this Mac's
-// memory (its rules and memory notes: CLAUDE.md and Claude's memory folders,
-// and the memory vault's), as the switch on each card in Settings > Runners sets it
+// memory (its rules and memory notes: CLAUDE.md and the memory vault's files), as the switch on each card in Settings > Runners sets it
 // (memory-access.ts; convex/sync.ts setRunnerMemoryAccess). The backend takes
 // only this Mac's word, and gives a runner the files only once it's `on`.
 // `off` also has that runner remove the copy it has, so it's how one never

@@ -19,13 +19,12 @@ struct InboxActionBar: View {
     static let height: CGFloat = 62
 
     var body: some View {
-        let tasked = model.runners.filter { $0.taskWorkspace == true }
-        let hasTasks = !tasked.isEmpty
+        let shown = model.tasksRunner
+        let hasTasks = shown != nil
         // On the runner the Tasks page opens on (Tasks/TasksPage.swift): the
         // main Mac, else the first. A pill per saved view holding a badge
         // colour (API 164), else from a runner before, open tasks overdue,
         // due today or urgent (API 148).
-        let shown = tasked.first { $0.main == true } ?? tasked.first
         let pills = shown?.taskBadges.map(PhoneTaskBadgeCount.pills)
         let pressing = shown?.taskBadge?.count ?? 0
         let late = shown?.taskBadge?.tone == "red"

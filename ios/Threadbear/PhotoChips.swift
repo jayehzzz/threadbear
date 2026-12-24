@@ -109,6 +109,34 @@ enum PhotoChip {
         return image.withRenderingMode(.alwaysOriginal)
     }
 
+    /// A pull request's, as its pill in a reply (PRPill.swift): the tab says it's one.
+    private static func prImage(_ name: PRName, state: PRFact.State?, metrics: Metrics, traits: UITraitCollection) -> UIImage {
+        let words = NSMutableAttributedString(string: name.label, attributes: [.font: metrics.labelFont, .foregroundColor: UIColor.label.resolvedColor(with: traits)])
+        if let title = name.words {
+            words.append(NSAttributedString(string: "  " + title, attributes: [.font: metrics.labelFont, .foregroundColor: UIColor.secondaryLabel.resolvedColor(with: traits)]))
+        }
+        let room = words.size()
+        let tab = metrics.height
+        let size = CGSize(width: (tab + metrics.gap + room.width + metrics.trailing).rounded(.up), height: metrics.height)
+        let image = UIGraphicsImageRenderer(size: size, format: UIGraphicsImageRendererFormat(for: traits)).image { context in
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: metrics.radius).addClip()
+            UIColor.label.resolvedColor(with: traits).withAlphaComponent(0.09).setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+            UIColor(Look.pullRequest(state)).resolvedColor(with: traits).setFill()
+            context.fill(CGRect(x: 0, y: 0, width: tab, height: size.height))
+            PRMark.draw(in: CGRect(x: 0, y: 0, width: tab, height: size.height), height: size.height * 0.54) { mark, style in
+                UIColor.white.setStroke()
+                let path = UIBezierPath(cgPath: mark.cgPath)
+                path.lineWidth = style.lineWidth
+                path.lineCapStyle = style.lineCap
+                path.lineJoinStyle = style.lineJoin
+                path.stroke()
+            }
+            words.draw(at: CGPoint(x: tab + metrics.gap, y: ((size.height - room.height) / 2).rounded()))
+        }
+        return image.withRenderingMode(.alwaysOriginal)
+    }
+
     static func cardImage(title: String, thread: Bool = false, metrics: Metrics, traits: UITraitCollection) -> UIImage {
         cardImage(title: title, symbolName: thread ? "bubble.left" : "square.text.square", metrics: metrics, traits: traits)
     }
@@ -121,11 +149,12 @@ enum PhotoChip {
         let range: NSRange
         let title: String
         let symbol: String
+        var pr: PRRef?
     }
 
     private static func findInlineChips(in words: String) -> [InlineChip] {
         let mentions = CardMentions.find(in: words).map {
-            InlineChip(range: $0.range, title: $0.title, symbol: $0.isThread ? "bubble.left" : "square.text.square")
+            InlineChip(range: $0.range, title: $0.title, symbol: $0.isThread ? "bubble.left" : "square.text.square", pr: $0.pr)
         }
         var all = mentions
         let ns = words as NSString
@@ -143,7 +172,8 @@ enum PhotoChip {
 
     /// A message's words with its `[Picture N]`, `[Video N]`, Notion cards and
     /// backticked local video file paths drawn as chips.
-    static func text(_ message: String, font: UIFont, traits: UITraitCollection) -> Text {
+    /// `prs`: what's known of the pull requests in it, by their addresses.
+    static func text(_ message: String, font: UIFont, traits: UITraitCollection, prs: [String: PRFact] = [:]) -> Text {
         let pieces = InlinePictures.pieces(message)
         let hasMedia = pieces.contains {
             switch $0 {
@@ -162,7 +192,9 @@ enum PhotoChip {
                 var last = 0
                 for item in findInlineChips(in: words) {
                     let before = ns.substring(with: NSRange(location: last, length: item.range.location - last))
-                    let chip = Text(Image(uiImage: cardImage(title: item.title, symbolName: item.symbol, metrics: metrics, traits: traits)))
+                    let image = item.pr.map { prImage(PRName(chip: item.title, pr: $0), state: prs[$0.url]?.state, metrics: metrics, traits: traits) }
+                        ?? cardImage(title: item.title, symbolName: item.symbol, metrics: metrics, traits: traits)
+                    let chip = Text(Image(uiImage: image))
                         .baselineOffset(metrics.baselineOffset)
                     out = Text("\(out)\(Text(verbatim: before))\(chip)")
                     last = NSMaxRange(item.range)

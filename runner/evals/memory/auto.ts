@@ -147,6 +147,11 @@ export type Outcome = {
   harnessNew: boolean;
 };
 
+/** Forgets open drops of cases since renamed or removed: they never run again, so would be "still failing" for good. */
+export function forgetGone(state: State, exists: (key: string) => boolean): void {
+  for (const key of Object.keys(state.open)) if (!exists(key)) delete state.open[key];
+}
+
 /** Folds a finished run into the state: history, drops told, drops recovered. */
 export function settle(state: State, rows: Row[], reruns: Map<string, Row[]>, harness: Harness[], now: number): Outcome {
   const out: Outcome = { drops: [], flaky: [], recovered: [], stillOpen: [], harness, harnessNew: harness.length > 0 && !state.harnessOpen };

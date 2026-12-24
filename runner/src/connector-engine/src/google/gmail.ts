@@ -323,7 +323,7 @@ function cidReferences(html: string): Set<string> {
  */
 function attachmentsFrom(
   args: Record<string, unknown>,
-  options: { uploadsDir?: string; now?: number } = {},
+  ctx: ToolContext,
 ): Attachment[] | undefined {
   const value = args.attachments;
   const html = typeof args.htmlBody === "string" ? args.htmlBody : undefined;
@@ -356,8 +356,9 @@ function attachmentsFrom(
     let uploadedName: string | undefined;
     let uploadedType: string | undefined;
     if (uploadId !== undefined) {
-      const upload =
-        options.uploadsDir && isUploadId(uploadId) ? readUpload(options.uploadsDir, uploadId, options.now ?? Date.now()) : undefined;
+      const upload = ctx.uploadsDir && isUploadId(uploadId)
+        ? readUpload(ctx.uploadsDir, uploadId, Date.now(), ctx.agentId)
+        : undefined;
       if (!upload) throw new ArgError(`${where}.uploadId ${JSON.stringify(uploadId.slice(0, 40))} isn't an upload that's still here. Uploads last a day.`);
       bytes = upload.bytes;
       uploadedName = upload.meta.filename;
@@ -478,7 +479,7 @@ async function composed(
   if (!to) throw new ArgError("to needs at least one email address.");
   const body = reqString(args, "body");
   const htmlBody = optString(args, "htmlBody");
-  const attachments = attachmentsFrom(args, { uploadsDir: ctx.uploadsDir });
+  const attachments = attachmentsFrom(args, ctx);
   let subject = optString(args, "subject") ?? keep.subject;
   const replyTo = optString(args, "replyToMessageId");
   let { threadId, inReplyTo, references } = keep;

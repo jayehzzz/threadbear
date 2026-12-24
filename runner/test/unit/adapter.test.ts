@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { noteServerTakes } from '../../src/tool-args.ts';
 import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, RULE_TARGETS_REASON, RULE_UNKNOWN_REASON, LINKED_WHILE_WAITING, ruleCwdEntry, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
@@ -690,6 +691,29 @@ test('end_turn is a terminal MCP tool for the CLI, so its result ends the turn w
   assert.equal(terminalMcpTools(undefined), 'mcp__threadbear__end_turn');
   assert.equal(terminalMcpTools(' mcp__other__finish , '), 'mcp__other__finish,mcp__threadbear__end_turn');
   assert.equal(terminalMcpTools('mcp__threadbear__end_turn'), 'mcp__threadbear__end_turn');
+  state.close!();
+});
+
+// Codex's review, 22 Dec 2026: the card was answered, then the server refused the call.
+test('a threadbear call its server will refuse for a misnamed argument puts up no approval card', async () => {
+  const server = { type: 'sdk', name: 'threadbear' };
+  noteServerTakes(server, new Map([['delete_thread', ['threadId', 'id']]]));
+  const { state, approvals } = start([], { permissionMode: 'ask' }, { mcpServersFor: () => ({ threadbear: server }), alwaysAsk: new Set(['mcp__threadbear__delete_thread']) });
+  const call = (input: Record<string, unknown>) => state.options.canUseTool('mcp__threadbear__delete_thread', input, { signal: new AbortController().signal, toolUseID: 'toolu_d', agentID: 'a' });
+  const refused = await call({ threadId: 'abc', reason: 'cleanup' });
+  assert.equal(refused.behavior, 'deny');
+  assert.match(refused.message, /^Nothing was done: delete_thread has no argument called "reason"/);
+  assert.equal(approvals.length, 0);
+  await call({ threadId: 'abc' });
+  assert.equal(approvals.length, 1);
+  // Nor is it listed on the card of a call before it in the same reply.
+  await state.frame!({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: [
+    { type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: '/tmp/x.txt', content: 'hi' } },
+    { type: 'tool_use', id: 'd1', name: 'mcp__threadbear__delete_thread', input: { threadId: 'abc', reason: 'cleanup' } },
+    { type: 'tool_use', id: 'd2', name: 'mcp__threadbear__delete_thread', input: { threadId: 'abc' } },
+  ] } });
+  await state.options.canUseTool('Write', { file_path: '/tmp/x.txt', content: 'hi' }, { signal: new AbortController().signal, toolUseID: 'w1' });
+  assert.deepEqual(approvals[1].queued?.map((c) => c.itemId), ['d2']);
   state.close!();
 });
 

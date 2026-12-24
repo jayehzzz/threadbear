@@ -24,7 +24,6 @@ export async function phoneReviewScenario(tabbed = false) {
   h.adapter.last.init();
   const file = path.join(h.home, 'preview.png');
   fs.writeFileSync(file, makePng(120, 80));
-  if (tabbed) fs.writeFileSync(path.join(h.home,'runner.json'),JSON.stringify({experiments:{multiReview:true}}));
   const review = h.runner.createReview(thread.id, { title: 'Layout', ...(tabbed ? {} : {recommended:'A'}), options: [
     ...(tabbed ? [{id:'B',title:'Dark',path:file,question:'Theme',suggested:true}] : []),
     { id: 'A', ...(tabbed ? {question:'Layout',suggested:true} : {}), title: 'First', path: file, shots: [{ path: file, title: 'Detail' }] },

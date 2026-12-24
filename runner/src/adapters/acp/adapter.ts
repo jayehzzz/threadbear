@@ -383,7 +383,7 @@ export class AcpAdapter implements AgentAdapter {
 
   start(opts: StartSessionOptions, sink: SessionSink): AgentSession {
     const binary = this.binary();
-    const refused = this.deps.agent.refuses?.({ cwd: opts.cwd, mode: opts.permissionMode, binary });
+    const refused = this.deps.agent.refuses?.({ cwd: opts.cwd, mode: opts.permissionMode, binary, env: this.deps.env ?? process.env });
     if (refused) throw new Error(refused);
     const s = new AcpSession(opts, sink, this.deps, binary, this.env(opts.account, binary, opts.env));
     s.start();
@@ -575,9 +575,10 @@ export class AcpAdapter implements AgentAdapter {
     const { deps } = this;
     const bin = this.binary();
     const cwd = jobFolder();
+    const clearMarks = deps.agent.jobMarks?.(cwd, deps.env ?? process.env);
     let p: AcpProcess;
     try {
-      p = new AcpProcess({ binary: bin, args: deps.agent.args({ dataDir: deps.dataDir, binary: bin, ...(o.noTools ? { noTools: true } : {}) }), env: this.env(account, bin), cwd, registry: deps.registry, log: deps.log, label, timings: deps.timings });
+      p = new AcpProcess({ binary: bin, args: deps.agent.args({ dataDir: deps.dataDir, binary: bin, jobFolder: true, ...(o.noTools ? { noTools: true } : {}) }), env: this.env(account, bin), cwd, registry: deps.registry, log: deps.log, label, timings: deps.timings });
     } catch (e) {
       removeQuietly(cwd);
       throw e;
@@ -614,6 +615,7 @@ export class AcpAdapter implements AgentAdapter {
       clearTimeout(deadline);
       await p.close().catch(() => undefined);
       o.signal?.removeEventListener('abort', onAbort);
+      clearMarks?.();
       removeQuietly(cwd);
     }
   }
@@ -855,6 +857,8 @@ export class AcpSession implements AgentSession {
   private trusted = false;
   // The program this session runs, for a refusal that depends on its version.
   private binary: string;
+  // The runner's environment, for where the agent keeps its settings.
+  private runnerEnv: NodeJS.ProcessEnv;
   // What an asking mode would have been refused for when the process
   // started. It holds for the process's life: an OpenCode 1 that started in
   // Full beside a folder's plugins has imported them, whatever's on disk by
@@ -921,10 +925,11 @@ export class AcpSession implements AgentSession {
       ownResult: (tool, input, ok) => this.takeOwnResult(tool, input, ok),
       now: this.now,
     });
-    this.trusted = deps.agent.trusts?.(opts.cwd) ?? false;
+    this.runnerEnv = deps.env ?? process.env;
+    this.trusted = deps.agent.trusts?.(opts.cwd, { mode: opts.permissionMode, env: this.runnerEnv }) ?? false;
     this.binary = binary;
-    this.startRefusal = deps.agent.refuses?.({ cwd: opts.cwd, mode: 'ask', trusted: this.trusted, binary });
-    const args = deps.agent.args({ dataDir: deps.dataDir, trusted: this.trusted, binary });
+    this.startRefusal = deps.agent.refuses?.({ cwd: opts.cwd, mode: 'ask', trusted: this.trusted, binary, env: this.runnerEnv });
+    const args = deps.agent.args({ dataDir: deps.dataDir, trusted: this.trusted, binary, full: opts.permissionMode === 'full' });
     this.guard = deps.agent.guardName?.(args);
     this.proc = new AcpProcess({ binary, args, env, cwd: opts.cwd, registry: deps.registry, log: deps.log, label: opts.threadId, timings: deps.timings, forms: true, lowered: true, lowerAfterInit: deps.agent.lowerAfterInit === true });
     this.proc.onNotification = (method, params) => this.notification(method, params);
@@ -3563,7 +3568,7 @@ export class AcpSession implements AgentSession {
     this.mode = mode;
     // A mode this folder can't run in (Grok's trusted folders): the process
     // goes, and the next message starts one, which says why it can't.
-    const refused = this.deps.agent.refuses?.({ cwd: this.opts.cwd, mode, trusted: this.trusted, binary: this.binary }) ?? (mode !== 'full' ? this.startRefusal : undefined);
+    const refused = this.deps.agent.refuses?.({ cwd: this.opts.cwd, mode, trusted: this.trusted, binary: this.binary, env: this.runnerEnv }) ?? (mode !== 'full' ? this.startRefusal : undefined);
     if (refused && this.state !== 'closed' && this.state !== 'closing') {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: refused } });
       this.kill();

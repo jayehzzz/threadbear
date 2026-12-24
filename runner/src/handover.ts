@@ -248,7 +248,12 @@ export type PeersDeps = {
   log: Logger;
   // Where handed-over threads go, and how the peers' notifications reach
   // this runner's clients (and its schedules and restarter).
-  runner: Pick<Runner, 'adopt' | 'publish' | 'waitedOnDeleted'>;
+  // `adopt` answers false when it takes nothing in for now (this runner is
+  // handing over itself): the thread is still on its way.
+  runner: Pick<Runner, 'publish' | 'waitedOnDeleted'> & Partial<Pick<Runner, 'has'>> & { adopt(...a: Parameters<Runner['adopt']>): ReturnType<Runner['adopt']> | false };
+  // A draining runner's connection closed with threads still on it: what it
+  // didn't get to say (an ask_secret answered) is to be looked for on disk.
+  onLost?: () => void;
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
   registryKey?: string;
@@ -276,7 +281,37 @@ export type PeersDeps = {
   killWaitMs?: number;
   sigkillWaitMs?: number;
   retryWaitMs?: number;
+  takeInWaitsMs?: readonly number[];
 };
+
+type Step = [what: string, run: () => unknown];
+
+/**
+ * A thread taken in with all that goes with it (main.ts's `adopt`). Only
+ * failing to load it throws: once it's here, what fails after (its carry-on,
+ * a step of `after`) is logged and the rest goes on.
+ */
+export function takeOver(threadId: string, o: { runner: Pick<Runner, 'has' | 'get'>; log: Logger; before: Step; adopt: () => ThreadSummary | undefined; after: Step[] }): ThreadSummary | undefined {
+  const failed = (what: string, e: unknown) => o.log.error('a step of taking in a thread failed', { threadId, what, error: String((e as Error)?.message ?? e) });
+  const step = ([what, run]: Step) => {
+    try {
+      run();
+    } catch (e) {
+      failed(what, e);
+    }
+  };
+  step(o.before);
+  let t: ThreadSummary | undefined;
+  try {
+    t = o.adopt();
+  } catch (e) {
+    if (!o.runner.has(threadId)) throw e;
+    failed('carry on', e);
+    t = o.runner.get(threadId);
+  }
+  o.after.forEach(step);
+  return t;
+}
 
 // The primary's side: one connection per draining runner.
 // What drain.openCards answered for one thread. A release from the morning
@@ -304,15 +339,25 @@ type Failure = { msg: string; extra: Record<string, unknown> };
 // between attempts.
 const ATTEMPT_MS = 10_000;
 const RETRY_MS = 200;
+// How long after each failed try a thread that couldn't be taken in is tried
+// again: one error that passes (too many files open, say) doesn't cost it till a restart.
+const TAKE_IN_WAITS_MS = [2_000, 10_000, 60_000, 120_000];
 
 export class Peers {
   private deps: PeersDeps;
   private peers = new Map<number, Peer>();
   private registryTimer?: NodeJS.Timeout;
   // Threads of a draining runner that went, between it going and them being
-  // taken in here (lost): not on any runner for those few seconds.
+  // taken in here (lost), or handed over and not taken in yet: not on any
+  // runner for those few seconds, or till a restart if they can't be.
   private arriving = new Set<string>();
+  // Those of them that won't be tried again (takeInOne).
+  private givenUp = new Set<string>();
   private retryTimers = new Set<ReturnType<typeof setTimeout>>();
+  // Threads to be tried again, each from its `due`, by one timer (tryDue).
+  private waiting: { id: string; failed: string; opts?: { crashed: true }; tries: number; due: number }[] = [];
+  private nextTry?: ReturnType<typeof setTimeout>;
+  private trying = false;
   private closing = false;
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
   // and the threads they're for.
@@ -500,8 +545,10 @@ export class Peers {
         this.deps.log.info('a thread came across from the draining runner', { threadId, pid: peer.info.pid });
         // Loads it from disk; its thread.updated goes out from here.
         if (this.deferring) this.cameAcross.set(threadId, peer);
+        this.arriving.add(threadId);
         this.adoptWhenStarted(() => {
-          if (!peer.abandoned) this.deps.runner.adopt(threadId);
+          if (peer.abandoned) this.arriving.delete(threadId);
+          else this.takeInOne(threadId, 'could not take in a thread a draining runner handed over');
         });
         this.deps.onChange?.();
         return;
@@ -547,6 +594,7 @@ export class Peers {
     // so, or the mirror would take their rows (and messages) for stale.
     for (const id of left) this.arriving.add(id);
     this.peers.delete(peer.info.pid);
+    if (left.length) this.deps.onLost?.();
     this.deps.onChange?.();
     if (left.length === 0) {
       this.deps.log.info('a draining runner finished', { pid: peer.info.pid });
@@ -639,17 +687,69 @@ export class Peers {
     if (finished) this.deps.log.info('a draining runner finished before its last word was read; taking its threads from disk', { pid: peer.info.pid, threads: left });
     else this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
     await this.cleanUp(peer.info.pid);
-    // One that can't be taken in stays arriving, so its row isn't taken for stale.
     this.adoptWhenStarted(() => {
-      for (const id of left) {
-        try {
-          this.deps.runner.adopt(id, { crashed: true });
-          this.arriving.delete(id);
-        } catch (e) {
-          this.deps.log.error('could not take in a thread a draining runner left', { threadId: id, error: String((e as Error)?.message ?? e) });
-        }
-      }
+      for (const id of left) this.takeInOne(id, 'could not take in a thread a draining runner left', { crashed: true });
     });
+  }
+
+  // Threads of this runner's own whose records couldn't be read as it
+  // started: on this list till they can be, and recovered as start does.
+  keepArriving(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.arriving.add(id);
+      this.takeInLater(id, "could not take in a thread whose record couldn't be read at start", { crashed: true }, 0);
+    }
+  }
+
+  // One that can't be taken in stays arriving, so its row isn't taken for
+  // stale, nor its text out of the index, and is tried again a few times,
+  // then left till a restart. (One whose folder is gone doesn't throw.)
+  private takeInOne(id: string, failed: string, opts?: { crashed: true }, tries = 0): void {
+    try {
+      if (this.deps.runner.adopt(id, opts) !== false) this.arriving.delete(id);
+    } catch (e) {
+      const extra = { threadId: id, error: String((e as Error)?.message ?? e) };
+      if (this.deps.runner.has?.(id)) {
+        // Here all the same: only something after it failed.
+        this.arriving.delete(id);
+        this.deps.log.error('took in a thread, but not everything after it worked', extra);
+      } else if (this.takeInLater(id, failed, opts, tries)) this.deps.log.warn(`${failed}; trying again`, extra);
+      else {
+        this.givenUp.add(id);
+        this.deps.log.error(failed, extra);
+      }
+    }
+  }
+
+  private takeInLater(id: string, failed: string, opts: { crashed: true } | undefined, tries: number): boolean {
+    const wait = (this.deps.takeInWaitsMs ?? TAKE_IN_WAITS_MS)[tries];
+    if (wait === undefined || this.closing) return false;
+    this.waiting.push({ id, failed, opts, tries: tries + 1, due: Date.now() + wait });
+    this.armTries();
+    return true;
+  }
+
+  private armTries(): void {
+    clearTimeout(this.nextTry);
+    // (One going through them now arms the next when it's done.)
+    if (this.closing || this.trying || !this.waiting.length) return;
+    this.nextTry = setTimeout(() => void this.tryDue(), Math.max(0, Math.min(...this.waiting.map((w) => w.due)) - Date.now()));
+    this.nextTry.unref?.();
+  }
+
+  // Those due, one at a time with a turn for everything else between them:
+  // a disk that can't be read has them all fail, and come due, together.
+  private async tryDue(): Promise<void> {
+    this.trying = true;
+    for (;;) {
+      const i = this.waiting.findIndex((w) => w.due <= Date.now());
+      if (i < 0) break;
+      const [w] = this.waiting.splice(i, 1);
+      this.takeInOne(w!.id, w!.failed, w!.opts, w!.tries);
+      await new Promise((r) => setImmediate(r));
+    }
+    this.trying = false;
+    this.armTries();
   }
 
   private async cleanUp(pid: number): Promise<void> {
@@ -821,6 +921,24 @@ export class Peers {
     return this.arriving.has(threadId);
   }
 
+  // Why a thread on that list can't be reached now, for whoever writes to
+  // it: a moment's wait, or, once it's been given up on, a restart.
+  notHereYet(threadId: string): RpcError | undefined {
+    if (!this.arriving.has(threadId)) return undefined;
+    // Shown as it is: the Mac app gives a refused message back with it.
+    if (this.arrivingSoon(threadId)) return new RpcError(ErrorCode.busy, 'The runner is handing over to a new one and this thread is still on its way; try again in a moment.');
+    return new RpcError(ErrorCode.other, "That thread couldn't be opened after an update, so this didn't reach it. Nothing in it is lost: restarting Threadbear's runner tries again.");
+  }
+
+  arrivingSoon(threadId: string): boolean {
+    return this.arriving.has(threadId) && !this.givenUp.has(threadId);
+  }
+
+  // Those given up on till a restart, for tb status.
+  stuckIds(): string[] {
+    return [...this.givenUp].filter((id) => this.arriving.has(id));
+  }
+
   arrivingIds(): string[] {
     return [...this.arriving];
   }
@@ -878,6 +996,8 @@ export class Peers {
     this.closing = true;
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
+    this.waiting = [];
+    clearTimeout(this.nextTry);
     this.deferring = undefined;
     this.cameAcross.clear();
     for (const p of this.peers.values()) p.client.close();
@@ -1058,10 +1178,6 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.threadMessages(threadId);
   }
 
-  eventWatchesEnabled(): boolean { return this.runner.eventWatchesEnabled(); }
-  hasStagedWatch(threadId: string): boolean { return this.runner.hasStagedWatch(threadId); }
-  stageEventWatch(threadId: string, input: unknown): string { return this.runner.stageEventWatch(threadId, input); }
-
   cardReopened(threadId: string): boolean {
     return this.runner.cardReopened(threadId);
   }
@@ -1080,6 +1196,10 @@ export class ThreadRouter implements ThreadControl {
 
   ownWorkRunning(threadId: string): boolean {
     return this.runner.ownWorkRunning(threadId);
+  }
+
+  repliesWake(threadId: string): boolean {
+    return this.runner.repliesWake(threadId);
   }
 
   shellJobs(threadId: string): string[] {
@@ -1238,8 +1358,15 @@ export class ThreadRouter implements ThreadControl {
 // directly, and one a draining runner still has over there, as the app's
 // RPCs go (rpc.ts's forward). Without this a command for a thread
 // finishing its turn on the old runner failed with "Thread not found".
-export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'call'>): CommandHost {
+export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'call'> & Partial<Pick<Peers, 'notHereYet'>>): CommandHost {
+  // On no runner for now: said so, never "Thread not found" (sync.ts leaves
+  // one that's only a moment away for later, so this is mostly the rest).
+  const reachable = (threadId: string) => {
+    const e = runner.has(threadId) ? undefined : remote?.notHereYet?.(threadId);
+    if (e) throw e;
+  };
   const at = <T>(threadId: string, method: string, params: Record<string, unknown>, here: () => T): T | Promise<unknown> => {
+    reachable(threadId);
     if (runner.has(threadId) || !remote?.owns(threadId)) return here();
     // Just handed over (-32030): this runner has it by now.
     return remote.call(threadId, method, { threadId, ...params }).catch((e) => {
@@ -1249,6 +1376,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
   };
   return {
     send: (id, text, images, o) => {
+      reachable(id);
       if (runner.has(id) || !remote?.owns(id)) return runner.send(id, text, images, o);
       // Draining peer on this same Mac: copy any phone videos into the shared
       // thread media folder and inline their paths before forwarding threads.send,
@@ -1273,11 +1401,13 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     // user's (the sandbox experiment's flag), so an agent's says so.
     update: (p) => at(p.threadId, 'threads.update', { ...p, ...(p.byAgent ? { unconfine: false } : {}) }, () => runner.update(p)),
     hibernateWhen: (p) => at(p.threadId, 'threads.hibernateWhen', { ...p }, () => runner.hibernateWhen(p)),
+    keepWaiting: (id, wake) => at(id, 'threads.keepWaiting', { id: wake }, () => runner.keepWaiting(id, wake)),
     // Up to whatever it has: markSeen keeps it within the thread's events.
     markSeen: (id) => at(id, 'threads.markSeen', { seq: Number.MAX_SAFE_INTEGER }, () => runner.markSeen(id, runner.get(id).lastSeq)),
     create: (p) => runner.createAfterModelProbe(p),
     // A draining runner makes no threads: wait for the thread to move (round-two review).
     startFollowUp: async (p) => {
+      reachable(p.threadId);
       if (!runner.has(p.threadId) && remote?.owns(p.threadId)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
       return runner.startFollowUp(p);
     },

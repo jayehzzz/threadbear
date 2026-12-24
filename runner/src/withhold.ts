@@ -6,7 +6,16 @@
 //
 // Full sync asks this before sending a tool (full-sync.ts), and a tapped picture too.
 
-export type WithholdReason = 'environment' | 'secret command' | 'secret file' | 'too long to check' | 'output of an earlier command';
+// The reasons that say nothing about secrets, so an answer can give them (archive-index.ts, WITHHELD).
+export const TOO_LONG = 'too long to check';
+export const EARLIER = 'output of an earlier command';
+
+/** Whether a string in a call's input was cut as it was written, or may have been (tools.ts, truncateInput, which cuts sooner than 16 KB to leave a secret whole). */
+export function wasCut(s: string): boolean {
+  return s.length > 16_384 || s.endsWith('\n[truncated]');
+}
+
+export type WithholdReason = 'environment' | 'secret command' | 'secret file' | typeof TOO_LONG | typeof EARLIER;
 
 // A word that names a file holding secrets. Matched against each word of a
 // command and each path a tool was given.
@@ -114,15 +123,15 @@ export function withholdReason(call: { kind?: string; name?: string; title?: str
   if (command !== undefined) {
     // What's past that wasn't looked at, or was already cut before it got here
     // (tools.ts truncateInput), so nothing can say it's safe.
-    if (given!.length > 16_384 || given!.endsWith('\n[truncated]')) return 'too long to check';
-    if (JOB_OUTPUT_FILE.test(command)) return 'output of an earlier command';
+    if (wasCut(given!)) return TOO_LONG;
+    if (JOB_OUTPUT_FILE.test(command)) return EARLIER;
     if (ENV_COMMAND.test(command)) return 'environment';
     if (SECRET_COMMAND.test(command)) return 'secret command';
     if (commandWords(command).some(secretPath)) return 'secret file';
   }
   for (const k of ['file_path', 'path', 'notebook_path', 'filename', 'file', 'target_file']) {
     const v = input[k];
-    if (typeof v === 'string' && (secretPath(v) || JOB_OUTPUT_FILE.test(v))) return secretPath(v) ? 'secret file' : 'output of an earlier command';
+    if (typeof v === 'string' && (secretPath(v) || JOB_OUTPUT_FILE.test(v))) return secretPath(v) ? 'secret file' : EARLIER;
   }
   // Lists of paths: Codex's patches, and tools that take several files.
   for (const k of ['paths', 'file_paths', 'files', 'filenames']) {

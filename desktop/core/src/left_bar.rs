@@ -20,19 +20,24 @@ pub enum Button {
     Librarian,
     Recipes,
     LivePages,
+    /// The quilt (quilt.rs), while its experiment is on.
+    Quilt,
+    Plugins,
     Updates,
     Usage,
 }
 
 impl Button {
     /// In the bar's order, top to foot.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Tasks,
         Self::Scheduled,
         Self::Projects,
         Self::Librarian,
         Self::Recipes,
         Self::LivePages,
+        Self::Quilt,
+        Self::Plugins,
         Self::Updates,
         Self::Usage,
     ];
@@ -46,6 +51,8 @@ impl Button {
             Self::Librarian => "librarian",
             Self::Recipes => "recipes",
             Self::LivePages => "livePages",
+            Self::Quilt => "quilt",
+            Self::Plugins => "plugins",
             Self::Updates => "updates",
             Self::Usage => "usage",
         }
@@ -59,6 +66,8 @@ impl Button {
             Self::Librarian => "Librarian",
             Self::Recipes => "Recipes",
             Self::LivePages => crate::live_pages::TITLE,
+            Self::Quilt => crate::quilt::TITLE,
+            Self::Plugins => crate::plugins_page::TITLE,
             Self::Updates => "Updates",
             Self::Usage => "Usage",
         }
@@ -73,6 +82,9 @@ impl Button {
             Self::Librarian => "books.vertical",
             Self::Recipes => "book",
             Self::LivePages => "macwindow",
+            Self::Quilt => "square.grid.2x2",
+            // As Settings' section of the same name.
+            Self::Plugins => "shippingbox",
             Self::Updates => "arrow.down.circle",
             Self::Usage => "gauge.with.dots.needle.33percent",
         }
@@ -83,6 +95,15 @@ impl Button {
     /// either there or not.
     pub fn can_need_you(self) -> bool {
         !matches!(self, Self::Scheduled | Self::Projects | Self::LivePages)
+    }
+
+    /// Its rule until Mike picks one. The quilt is only there for a new
+    /// square, which he picked over always (22 Dec 2026).
+    pub fn default_show(self) -> Show {
+        match self {
+            Self::Quilt => Show::NeedsYou,
+            _ => Show::Always,
+        }
     }
 }
 
@@ -129,7 +150,7 @@ impl Show {
     }
 }
 
-/// Each button's rule, by key. A button missing is Always.
+/// Each button's rule, by key. A button missing has its default.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Rules(BTreeMap<String, String>);
@@ -142,7 +163,7 @@ impl Rules {
             .0
             .get(button.key())
             .and_then(|k| Show::from_key(k))
-            .unwrap_or_default();
+            .unwrap_or(button.default_show());
         if show == Show::NeedsYou && !button.can_need_you() {
             Show::Always
         } else {
@@ -154,19 +175,19 @@ impl Rules {
         if show == Show::NeedsYou && !button.can_need_you() {
             return;
         }
-        match show {
-            Show::Always => self.0.remove(button.key()),
-            _ => self
-                .0
-                .insert(button.key().to_owned(), show.key().to_owned()),
-        };
+        if show == button.default_show() {
+            self.0.remove(button.key());
+        } else {
+            self.0
+                .insert(button.key().to_owned(), show.key().to_owned());
+        }
     }
 
-    /// How many buttons aren't Always, for the bar's tip.
+    /// How many buttons aren't as they come, for the bar's tip.
     pub fn tucked(&self) -> usize {
         Button::ALL
             .into_iter()
-            .filter(|b| self.get(*b) != Show::Always)
+            .filter(|b| self.get(*b) != b.default_show())
             .count()
     }
 }
@@ -189,9 +210,22 @@ mod tests {
     fn a_button_with_no_rule_always_shows() {
         let rules = Rules::default();
         for button in Button::ALL {
-            assert_eq!(rules.get(button), Show::Always);
+            assert_eq!(rules.get(button), button.default_show());
         }
+        assert_eq!(rules.get(Button::Tasks), Show::Always);
         assert_eq!(rules.tucked(), 0);
+    }
+
+    #[test]
+    fn the_quilt_is_there_for_a_new_square_unless_kept() {
+        let mut rules = Rules::default();
+        assert_eq!(rules.get(Button::Quilt), Show::NeedsYou);
+        // Always is a choice there, so it's kept.
+        rules.set(Button::Quilt, Show::Always);
+        assert_eq!(rules.get(Button::Quilt), Show::Always);
+        assert_ne!(rules, Rules::default());
+        rules.set(Button::Quilt, Show::NeedsYou);
+        assert_eq!(rules, Rules::default());
     }
 
     #[test]
@@ -226,6 +260,13 @@ mod tests {
         // Nor read as it from a hand-edited file.
         let rules: Rules = serde_json::from_str(r#"{"projects":"needsYou"}"#).unwrap();
         assert_eq!(rules.get(Button::Projects), Show::Always);
+    }
+
+    #[test]
+    fn plugins_can_need_you() {
+        let mut rules = Rules::default();
+        rules.set(Button::Plugins, Show::NeedsYou);
+        assert_eq!(rules.get(Button::Plugins), Show::NeedsYou);
     }
 
     #[test]

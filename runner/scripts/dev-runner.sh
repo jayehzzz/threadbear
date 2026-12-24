@@ -160,6 +160,8 @@ if [ ! -e "$DATA_HOME/runner.json" ]; then
   fs.writeFileSync(process.argv[1], JSON.stringify({
     defaults: { cwd: process.argv[2], accountId: process.argv[3], keepAccount: true, model: "claude-haiku-5-5", models: { codex: "gpt-6-luna" }, efforts: { codex: "low" } },
     cliUpdates: { claude: "off", codex: "off" },
+    // Nor a thread of its own on a real login whose week is going unused (23 Dec 2026).
+    spareWeek: false,
     ...(process.argv[4] && !beside ? { codexPath: process.argv[4] } : {}),
   }, null, 2) + "\n")' \
     "$DATA_HOME/runner.json" "$WORK" "$DEV_LOGIN" "$DEV_CODEX"

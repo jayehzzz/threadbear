@@ -26,10 +26,15 @@ import zlib from 'node:zlib';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { openSqlite } from './sqlite.ts';
 import type { PersistedEvent } from './protocol.ts';
-import { DocBuilder, exactMatch, fold, inputText, rankedMatch, RECENCY_BOOST, recencyFactor, snippet, type RawDoc } from './archive-docs.ts';
+import { DocBuilder, exactMatch, inputText, rankedMatch, RECENCY_BOOST, recencyFactor, snippet, type RawDoc } from './archive-docs.ts';
+import { ftsTokens } from './archive-segment.ts';
 import { SCRUB_RULES_VERSION, scrubEveryString } from './redaction.ts';
 import { firstOwnSeq, MAX_BLOCK_TEXT, type ArchiveBlock } from './archive-format.ts';
-import { plan, UNDATED_END, type Period } from './archive-periods.ts';
+import { dayStart, layout, periodOf, UNDATED_END, type Period } from './archive-periods.ts';
+import { NAMES, type LeftOut } from './archive-progress.ts';
+import type { DirtOf, PeriodState, Last } from './archive-schedule.ts';
+import { prove, type Firsts, type Proof } from './archive-proof.ts';
+import { EARLIER, TOO_LONG } from './withhold.ts';
 import { applySpans, clipSpans, mergeSpans, sameSpans, unionSpans, type Span } from './secret-values.ts';
 
 // Bumped when what a document holds changes: the index is built again.
@@ -93,12 +98,25 @@ const AROUND = 4096;
 // stretch or look, and back it's new: nothing waits on a value gone later
 // (a key rotated, a .env rewritten every minute).
 const HOLD_MS = 3 * 60_000;
+// Why a snapshot left a thread out (left_out's `why`): read only in part, held,
+// or something cut from it couldn't be taken out of its rows.
+// An older runner knows only parts and `OLD_HELD`, which it ends as soon as
+// it lists the thread as not held: so both others are written with it, and
+// one of its own, alone, is a held one's.
+const LEFT_PART = 1;
+const OLD_HELD = 2;
+const LEFT_CUT = 4;
+const LEFT_HELD = 8;
+const isHeld = `(why & ${LEFT_HELD} != 0 OR why & ${OLD_HELD | LEFT_CUT} = ${OLD_HELD})`;
+const LEFT_BY = { part: `why & ${LEFT_PART} != 0`, held: isHeld, cut: `why & ${LEFT_CUT} != 0` };
 // The most threads a thread's number may reach: its rows' ids (n * THREAD
 // + ...) stay exact in a JavaScript number.
 const MAX_N = 2 ** 21 - 1;
 // What a known value is masked as (secret-values.ts): a stage 1 piece, with
 // no `vm`, that has none had no known value masked in it.
 const MASKED = '[REDACTED]';
+// seg_tries: the row that stands for every period.
+const EVERY = -1;
 
 export type Cut = { from: number; to: number };
 // A piece of an event a rebuild kept (keptTextTable).
@@ -113,14 +131,60 @@ export type Confirm = { id: string; through: number; high?: number; rev?: number
 // masks with, what it must not run across (`mark`), and each period's
 // threads from the first seq this runner sent of them (`from`, past a
 // move-in note) up to what Convex holds of them (`through`, also no further
-// than this index built), with Convex's holes.
+// than this index built, and below a `redo`), with Convex's holes.
+// `builtRev`: the newest `rev` Convex gave any of this runner's threads
+// (confirmed) as the snapshot was taken: at least that of every stretch it
+// takes, below that of anything sent after (archive-build.ts, guard 6).
+// `dseq`: the last touch's as the snapshot was taken (guard 7: a build put
+// clears only its periods' days touched at or before it, buildDone).
+// `left`: the threads it left out, or some of, and noted.
+// `last`: with a period that has no end, the time of the last row there was, from its start on.
 type BuildThread = { n: number; id: string; from: number; through: number; holes: Hole[]; num?: number };
-export type BuildSnapshot = { buildGen: number; newestKnown: number; mark: string; buildSeq: number; periods: (Period & { threads: BuildThread[] })[] };
+export type BuildSnapshot = { left: string[]; buildGen: number; newestKnown: number; mark: string; buildSeq: number; builtRev: number; dseq: number; at: number; last?: number; periods: (Period & { threads: BuildThread[] })[] };
 
-/** The UTC day a row's time is dirt for (dirt table): -1 for undated, before 2024. */
-function dirtDay(ts: number): number {
-  return ts < UNDATED_END ? -1 : Math.floor(ts / 86_400_000);
+/** The UTC hour a row's time is dirt for (dirt_hour table): -1 for undated, before 2024. */
+function dirtHour(ts: number): number {
+  return ts < UNDATED_END ? -1 : Math.floor(ts / 3_600_000);
 }
+// A period's dirt hours, [from, to).
+function dirtRange(p: Period): [number, number] {
+  return [p.t0 === 0 ? -1 : dirtHour(p.t0), p.t1 === null ? Number.MAX_SAFE_INTEGER : p.t1 === UNDATED_END ? 0 : dirtHour(p.t1)];
+}
+// The day an hour of dirt is in, and a day's hours, [from, to): undated text is a day of its own, -1.
+const dayOf = (hour: number) => Math.floor(hour / 24);
+const hoursOf = (day: number): [number, number] => (day < 0 ? [-1, 0] : [day * 24, day * 24 + 24]);
+// What touches a day: a thread's number given (what its segments lack is in
+// Convex already), more text, or something a segment may hold taken out or masked.
+const TOUCHES = ['num', 'grew', 'drop'] as const;
+type Touch = (typeof TOUCHES)[number];
+// A dirty hour whose segment only has too much (gap_hour).
+const NONE_LACKED = Number.MAX_SAFE_INTEGER;
+// A dirty hour whose segment may lack anything.
+const ANY_LACKED = -Number.MAX_SAFE_INTEGER;
+// A thread none of whose events had any text (`low_ts`).
+const NO_ROWS = Number.MAX_SAFE_INTEGER;
+// Why an event isn't indexed whole: `blob`, the file with all of a cut tool
+// result is gone, so only its start is; `cut`, more of it than fits;
+// `line`, a line of the events file longer than MAX_LINE; `tool`, a call
+// dropped with too many others still open (DocBuilder), or its result;
+// `stray`, a result or change whose call isn't known here; `bad`, a line
+// that isn't an event; `short`, cut as it was written, its rest kept
+// nowhere. In this order in what's stored.
+const LOST = ['blob', 'cut', 'line', 'tool', 'short', 'stray', 'bad'] as const;
+type Lost = (typeof LOST)[number];
+const BAD = LOST.indexOf('bad');
+// And why one is left out whole, by its row (`withheld:` and the reason):
+// what an earlier command printed; a command too long to check; the check
+// for secrets failed on it. Any other reason says something about secrets,
+// so it's only `secret`.
+const WITHHELD: Record<string, 'earlier' | 'long' | 'check'> = { [EARLIER]: 'earlier', [TOO_LONG]: 'long', 'the secret check failed': 'check' };
+// As the partial index on them has it, word for word (`withheld`).
+const IS_WITHHELD = "kind >= 'withheld:' AND kind < 'withheld;'";
+// A period's rows, [from, to) by `ts` (a time before 1970 counts as undated).
+const rowsFrom = (p: Period) => (p.t0 === 0 ? -Number.MAX_SAFE_INTEGER : p.t0);
+const rowsTo = (p: Period) => p.t1 ?? Number.MAX_SAFE_INTEGER;
+// When live segments were built, by their ids (ArchiveIndex.builtAt).
+export type BuiltAt = Readonly<Record<string, number>>;
 export type Hit = { seq: number; ts: number; kind: string; tool?: string; snippet: string; cursor?: string };
 type ThreadHits = { threadId: string; hits: Hit[]; cursor?: string };
 export type SearchOptions = {
@@ -136,6 +200,9 @@ export type SearchOptions = {
   // Only these threads, or none of these.
   only?: string[];
   exclude?: string[];
+  // Every thread it's meant to look in, with its cuts (none: its record
+  // can't be read): those not indexed as they are on disk are said (`behind`).
+  all?: Known[];
   now?: number;
   // When it stops looking and answers with what it has (ms since 1970).
   deadline?: number;
@@ -143,8 +210,17 @@ export type SearchOptions = {
 // `next`: where the page after this starts. Each thread (ranked) or hit
 // (exact) has its own `cursor` too, for an answer that shows only some.
 // `pagedOut`: there's more, past as deep as paging goes. `cut`: a deadline
-// or a ceiling stopped it before it had looked at every match.
-export type SearchAnswer = { threads: ThreadHits[]; next?: string; words: string[]; leftOut?: string[]; cut?: boolean; pagedOut?: boolean };
+// or a ceiling stopped it before it had looked at every match. Not searched
+// for (ranked): `leftOut`, too common; `letters`, single ones; `over`, how
+// many words past the most it takes. `lost`: events not indexed whole in
+// the threads and dates asked for, and `open`, tool calls still going,
+// which go in once they end. `behind`: threads of `all` not indexed as they
+// are on disk, `recent` those by only the last few seconds; `unlooked`: there wasn't time to look at every one.
+// `blank`: no word or number in what was asked for. `none`: words that no
+// event looked in has (ranked, the first page, when others were found).
+export type LostIn = { threadId: string; why: Lost | 'earlier' | 'long' | 'check' | 'secret' | 'open'; n: number };
+export type SearchAnswer = { threads: ThreadHits[]; next?: string; words: string[]; leftOut?: string[]; letters?: string[]; over?: number; cut?: boolean; pagedOut?: boolean; lost?: LostIn[]; behind?: string[]; recent?: string[]; unlooked?: true; blank?: true; none?: string[] };
+export type Known = { id: string; cuts?: Cut[] };
 type RangeEvent = { seq: number; ts: number; kind: string; tool?: string; text: string; from?: number };
 export type RangeAnswer = { events: RangeEvent[]; next?: number; nextOffset?: number };
 export type CatchUp = { done: boolean; events: number };
@@ -264,6 +340,7 @@ export class ArchiveIndex {
     // The wall clock periods are laid out by (archive-periods.ts).
     this.clock = o.clock ?? Date.now;
     this.holdMs = o.holdMs ?? HOLD_MS;
+    this.sliced = o.sliced === true;
     // The hold's clock: one that never goes back (a wall clock set back
     // would hold uploads for as long).
     this.now = o.now ?? (() => performance.now());
@@ -284,7 +361,10 @@ export class ArchiveIndex {
     }
     fs.mkdirSync(path.dirname(o.dbFile), { recursive: true });
     this.db = openSqlite(o.dbFile);
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;');
+    // The wait first: asking for WAL can find the file locked for a moment
+    // (the other worker's or another runner's connection), and fails at once
+    // without it.
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
     this.db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
     const have = this.metaValue('format');
     // Thread numbers near their end: built again, numbered from 1.
@@ -337,13 +417,22 @@ export class ArchiveIndex {
     this.opened(want);
   }
 
+  private readonly sliced: boolean;
   // The format a rebuild under way builds, until its old rows are carried
   // and gone and the index is open (openMore).
   private rebuilding?: string;
 
-  /** Whether the index is open yet: false while a rebuild is still carrying its old rows (openMore). */
+  /**
+   * What's withheld isn't in its partial index yet, in an index that has
+   * rows (one built before there was one, `sliced`): making it reads them
+   * all in one statement, so it's a call of its own (openMore), with a long
+   * limit (archive-worker.ts, excludeSome).
+   */
+  unlisted = false;
+
+  /** Whether the index is open yet: false while a rebuild is still carrying its old rows, or `unlisted` (openMore). */
   get open(): boolean {
-    return this.rebuilding === undefined;
+    return this.rebuilding === undefined && !this.unlisted;
   }
 
   /**
@@ -354,12 +443,18 @@ export class ArchiveIndex {
    */
   openMore(maxMs: number): boolean {
     const want = this.rebuilding;
-    if (want === undefined) return true;
+    if (want === undefined) {
+      if (this.unlisted) this.listWithheld();
+      return true;
+    }
     // The old tables dropped in a call of their own (a few seconds a GB),
     // never after a slice of the carry in the same one.
     const carried = this.metaValue('carryAt') === 'done';
     if (!this.carryText(maxMs) || (!carried && maxMs !== Infinity)) return false;
+    this.carryLost();
     this.db.exec('DROP TABLE IF EXISTS docs_v; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS rows; DROP TABLE IF EXISTS threads;');
+    // Notes of threads left out (left_out) go with the rows they were of: read again, they're touched as they go in.
+    if (this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE name = 'left_out'").get()) this.db.exec('DELETE FROM left_out');
     // Dropping a contentless_unindexed FTS5 table leaves its docs_content
     // behind (SQLite 3.54), which then stops it being made again, and
     // defensive mode won't drop a shadow table: let it, for this.
@@ -380,6 +475,11 @@ export class ArchiveIndex {
 
   private metaValue(key: string): string | undefined {
     return (this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined)?.value;
+  }
+
+  private listWithheld(): void {
+    this.db.exec(`CREATE INDEX IF NOT EXISTS withheld ON rows(kind, ts) WHERE ${IS_WITHHELD}`);
+    this.unlisted = false;
   }
 
   // The rest of opening, the index's tables there (built again or not).
@@ -405,6 +505,19 @@ export class ArchiveIndex {
     // `past`: the `sent` for which what Convex may hold past `settled` was
     // already set to be dropped (scanStep), so it's set once, not each look.
     if (!cols.includes('past')) this.db.exec('ALTER TABLE threads ADD COLUMN past INTEGER NOT NULL DEFAULT -1');
+    // `whole`: its `seq` when its file was last read to its end, kept while
+    // it's part read again (catchUp); NULL: never since its row was made.
+    // An older runner reads on without it, but moves `offset`: `whole`
+    // counts only while that's still where it was written (`whole_at`).
+    if (!cols.includes('whole')) this.db.exec('ALTER TABLE threads ADD COLUMN whole INTEGER; ALTER TABLE threads ADD COLUMN whole_at INTEGER');
+    // For what a search may miss (archive-proof.ts). `open_ts`, `open_to`:
+    // the earliest and latest time of anything of a tool still open. `low_ts`: no row of it is from
+    // before then (NO_ROWS: it has had none). An older runner reads on
+    // without them: not known (NULL) once `offset` isn't where they were
+    // written (`low_at`).
+    if (!cols.includes('open_ts')) this.db.exec('ALTER TABLE threads ADD COLUMN open_ts INTEGER; ALTER TABLE threads ADD COLUMN open_to INTEGER; ALTER TABLE threads ADD COLUMN low_ts INTEGER; ALTER TABLE threads ADD COLUMN low_at INTEGER');
+    this.db.exec('UPDATE threads SET open_ts = NULL, open_to = NULL, low_ts = NULL, low_at = offset WHERE low_at IS NOT offset');
+    this.db.exec('UPDATE threads SET whole = CASE WHEN size >= 0 THEN seq END, whole_at = offset WHERE whole_at IS NOT offset');
     this.keptTable();
     this.keptTextTable();
     this.carrying = this.anyKept();
@@ -476,17 +589,59 @@ export class ArchiveIndex {
     this.db.exec('CREATE TABLE IF NOT EXISTS confirmed(id TEXT PRIMARY KEY, through INTEGER NOT NULL, high INTEGER, rev INTEGER NOT NULL DEFAULT 0, holes TEXT)');
     // Each thread's number in Convex (archive:nums), which a segment keys it by.
     this.db.exec('CREATE TABLE IF NOT EXISTS nums(id TEXT PRIMARY KEY, num INTEGER NOT NULL)');
-    // Dirt by UTC day (dirtDay; -1 for undated), with the `dseq` of the
-    // day's last touch, never by period: a period's layout changes at each
+    // Dirt by UTC hour (dirtHour; -1 for undated), with the `dseq` of the
+    // hour's last touch, never by period: a period's layout changes at each
     // midnight and month end (archive-periods.ts), so a period of plan(now)
-    // is dirty when any of its days is (dirtyPeriods). Piece B clears a
-    // period's days when it puts its segment, those not touched since the
-    // build's snapshot (their `dseq`). (A3's first `periods` table, by
+    // is dirty when any of its hours is (dirtyPeriods). Piece B clears a
+    // period's hours when it puts its segment, those not touched since the
+    // build's snapshot (their `dseq`). `dirt`, by day, is what a runner from
+    // before S9 goes by: kept in step (dayDirt), so going back to one loses
+    // nothing, and what one did to it is taken in at the next open. (A3's first `periods` table, by
     // period, never left a dev build: dropped.)
     this.db.exec('DROP TABLE IF EXISTS periods');
     this.db.exec('CREATE TABLE IF NOT EXISTS dirt(day INTEGER PRIMARY KEY, dseq INTEGER NOT NULL)');
+    // S7, for the schedule (archive-schedule.ts). `kind`: 'drop' (something
+    // a segment may hold was removed or masked) or 'grew' (only more text);
+    // NULL (a row from before S7) is a drop. A drop stays one however the
+    // day is touched after, until a build that began after it is put.
+    // `dropped`: the `dseq` of the last drop. Times (ms since 1970):
+    // `since` its first touch, `at` its last, `drop_at` its first drop;
+    // NULL is long ago.
+    const dirtCols = (this.db.prepare('PRAGMA table_info(dirt)').all() as { name: string }[]).map((c) => c.name);
+    for (const [name, type] of [['kind', 'TEXT'], ['dropped', 'INTEGER'], ['since', 'INTEGER'], ['at', 'INTEGER'], ['drop_at', 'INTEGER']] as const) if (!dirtCols.includes(name)) this.db.exec(`ALTER TABLE dirt ADD COLUMN ${name} ${type}`);
+    this.db.exec('CREATE TABLE IF NOT EXISTS dirt_hour(hour INTEGER PRIMARY KEY, dseq INTEGER NOT NULL, kind TEXT, dropped INTEGER, since INTEGER, at INTEGER, drop_at INTEGER)');
+    // The earliest text each dirty hour's segment may lack, for as long as
+    // `dseq` is the hour's in dirt_hour (an older runner moves only that):
+    // apart from it, as an older runner writes dirt_hour's columns by place.
+    this.db.exec('CREATE TABLE IF NOT EXISTS gap_hour(hour INTEGER PRIMARY KEY, lo INTEGER NOT NULL, dseq INTEGER NOT NULL)');
+    this.takeDays();
+    // Each period's last try (archive-schedule.ts, Last; a `t0` of EVERY: the
+    // last failure that was no period's own). With the dirt, all the schedule
+    // knows of what's done, so a restart builds nothing again.
+    this.db.exec('CREATE TABLE IF NOT EXISTS seg_tries(t0 INTEGER PRIMARY KEY, t1 INTEGER, at INTEGER NOT NULL, fails INTEGER NOT NULL, dseq INTEGER NOT NULL, needs INTEGER, put INTEGER, early INTEGER, lost INTEGER, was TEXT)');
+    // Events not indexed whole (LOST), each at its row's id plus its kind.
+    // Those of threads read before it was there aren't noted: only a read
+    // from a thread's start would tell, and that sends all of it to Convex again.
+    this.db.exec('CREATE TABLE IF NOT EXISTS lost(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL)');
+    this.dropOrphans();
+    // What's withheld, to be counted without a read of every row: made once
+    // (seconds, for a big index), then kept by whatever runner writes.
+    this.unlisted = this.sliced && this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = 'withheld'").get() === undefined && this.db.prepare('SELECT 1 AS x FROM rows LIMIT 1').get() !== undefined;
+    if (!this.unlisted) this.listWithheld();
+    // Spans whose segment was too big for one put: laid out smaller from then on (archive-periods.ts, layout).
+    this.db.exec('CREATE TABLE IF NOT EXISTS seg_big(t0 INTEGER NOT NULL, t1 INTEGER NOT NULL, PRIMARY KEY(t0, t1))');
+    // When it was found so (a try, for the wait between joins: lastTried).
+    if (!(this.db.prepare('PRAGMA table_info(seg_big)').all() as { name: string }[]).some((c) => c.name === 'at')) this.db.exec('ALTER TABLE seg_big ADD COLUMN at INTEGER');
     // Two counters that only go up: a touch's (`dseq`) and a build's (`buildSeq`).
     this.db.exec("INSERT OR IGNORE INTO meta(key, value) VALUES('dseq', '0'); INSERT OR IGNORE INTO meta(key, value) VALUES('buildSeq', '0')");
+    // Threads a snapshot left out whole that it would otherwise have built
+    // (buildSnapshot), by the period it built (`t0`, `t1`) and why (`why`,
+    // LEFT_PART | LEFT_HELD | LEFT_CUT): once that reason ends (its read reaches the
+    // end, catchUp; its folder is read or its cuts are applied, leftOutOver), its days in that period are
+    // touched, as a build put may have cleared them without it. Kept until
+    // then, so one that stays left out (a folder that never answers)
+    // touches nothing, and no period is built again for it every time.
+    this.db.exec('CREATE TABLE IF NOT EXISTS left_out(id TEXT NOT NULL, t0 INTEGER NOT NULL, t1 INTEGER, why INTEGER NOT NULL, PRIMARY KEY(id, t0))');
     // `maybe`: the archive may still hold some of it (it was indexed, so may
     // have gone up): dropped from Convex once, then 0 (archive-upload.ts).
     this.db.exec('CREATE TABLE IF NOT EXISTS excluded(id TEXT PRIMARY KEY, maybe INTEGER NOT NULL DEFAULT 1)');
@@ -539,6 +694,8 @@ export class ArchiveIndex {
 
   // The lowest seq a catch-up changed after it was in (UploadState.redo).
   private redoFrom = Infinity;
+  // The earliest time of a row put in in it (`low_ts`).
+  private lowest = NO_ROWS;
   // Rows in the index, kept as they change (for what share a word is in).
   private counted = 0;
   private count(n: number): void {
@@ -588,6 +745,30 @@ export class ArchiveIndex {
   private keptTextTable(): void {
     this.db.exec('CREATE TABLE IF NOT EXISTS kept_text(id TEXT NOT NULL, seq INTEGER NOT NULL, piece INTEGER NOT NULL, count INTEGER NOT NULL, kind TEXT NOT NULL, tool TEXT, ts INTEGER NOT NULL, vm INTEGER, note INTEGER NOT NULL DEFAULT 0, bad INTEGER NOT NULL DEFAULT 0, text BLOB, PRIMARY KEY(id, seq, piece))');
     this.db.exec('CREATE TABLE IF NOT EXISTS kept_file(id TEXT PRIMARY KEY, off INTEGER NOT NULL, mark TEXT NOT NULL)');
+    // What wasn't whole of those events (`lost`; `kind`: its place in LOST), as their kept text can't say.
+    this.db.exec('CREATE TABLE IF NOT EXISTS kept_lost(id TEXT NOT NULL, seq INTEGER NOT NULL, kind INTEGER NOT NULL, PRIMARY KEY(id, seq, kind))');
+  }
+
+  // Before a rebuild's old tables go: the notes of the events whose text it kept.
+  private carryLost(): void {
+    const has = (name: string) => this.db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
+    if (!has('lost')) return;
+    // `ts`: not of another thread, its number given out again by an older runner's rebuild.
+    if (has('threads')) this.db.exec(`INSERT OR IGNORE INTO kept_lost SELECT t.id, (l.id % ${THREAD}) / ${PIECES}, l.id % ${PIECES} FROM lost l JOIN threads t ON t.n = l.id / ${THREAD} WHERE EXISTS (SELECT 1 FROM kept_text k WHERE k.id = t.id AND k.seq = (l.id % ${THREAD}) / ${PIECES} AND k.ts = l.ts)`);
+    this.db.exec('DROP TABLE lost');
+  }
+
+  // Notes in `lost` of events an older runner took out, as it doesn't know
+  // of them: their thread or row gone, or, for the kinds that never had
+  // one, a cut over them (never `bad`, as in dropRows).
+  private dropOrphans(): void {
+    const noRow = (['line', 'tool', 'stray'] as const).map((why) => LOST.indexOf(why)).join();
+    const seq = `(lost.id % ${THREAD}) / ${PIECES}`;
+    this.db.exec(`DELETE FROM lost WHERE NOT EXISTS (SELECT 1 FROM threads t WHERE t.n = lost.id / ${THREAD})
+      OR CASE WHEN id % ${PIECES} = ${BAD} THEN 0
+        WHEN id % ${PIECES} IN (${noRow})
+        THEN EXISTS (SELECT 1 FROM threads t, json_each(CASE t.cuts WHEN '' THEN '[]' ELSE t.cuts END) c WHERE t.n = lost.id / ${THREAD} AND ${seq} BETWEEN json_extract(c.value, '$.from') AND json_extract(c.value, '$.to'))
+        ELSE NOT EXISTS (SELECT 1 FROM rows r WHERE r.id BETWEEN lost.id - lost.id % ${PIECES} AND lost.id - lost.id % ${PIECES} + ${PIECES - 1} AND r.ts = lost.ts) END`);
   }
 
   // Whether any are kept, text or a file's mark (they're only made at an
@@ -777,6 +958,7 @@ export class ArchiveIndex {
     if (!this.carrying) return;
     this.write('DELETE FROM kept_text WHERE id = ?', id);
     this.write('DELETE FROM kept_file WHERE id = ?', id);
+    this.write('DELETE FROM kept_lost WHERE id = ?', id);
   }
 
   /**
@@ -797,8 +979,9 @@ export class ArchiveIndex {
   // ---- the secret values the archive's upload masks with (noteValues)
 
   private clock: () => number;
-  // The days touched in the transaction under way (dirtDay), marked dirty at its end.
-  private touched = new Set<number>();
+  // The hours touched in the transaction under way (dirtHour), marked dirty
+  // at its end, and by what (the most of them: Touch).
+  private touched = new Map<number, { how: Touch; lo: number }>();
   // Raised by everything that takes text away from what a build may hold:
   // a row deleted (dropRows: a withhold, a rewind, a cut, a file read
   // again, a thread dropped or made private), a row put again (insert), a
@@ -945,6 +1128,7 @@ export class ArchiveIndex {
       // In the index (or known to the upload), so maybe uploaded: made sure gone from Convex once.
       const maybe = r || kept ? 1 : 0;
       if (r) this.dropThread(r);
+      this.write('DELETE FROM left_out WHERE id = ?', id);
       this.write('DELETE FROM kept WHERE id = ?', id);
       this.dropKept(id);
       this.write('DELETE FROM refusals WHERE id = ?', id);
@@ -988,34 +1172,22 @@ export class ArchiveIndex {
     }
     if (this.isExcluded(id)) return false;
     const r = this.row(id);
-    if (!r) return st.size > 0;
-    return st.size !== r.size || String(st.ino) !== r.ino || st.mtimeMs !== r.mtime || r.cuts !== JSON.stringify(cuts);
+    return otherwise(st, r, cuts);
   }
 
-  /**
-   * Whether a build's end may take a thread's rows as they are
-   * (archive-worker.ts buildEnd): read whole, its file as it was read
-   * (its size, inode and mtime as needs() compares them: a last line half
-   * written, read past as far as it can be, is as read), with `cuts` (the
-   * runner's now, as it keys them: JSON of cutsOf), and owing Convex
-   * nothing (no `redo` or `again`, as buildSnapshot asks: a look can set a
-   * redo mid-build). Reads no file but its stat, and writes nothing.
-   */
-  cleanForEnd(id: string, cuts: string): boolean {
-    const r = this.read('SELECT cuts, ino, size, mtime, redo, again FROM threads WHERE id = ?').get(id) as { cuts: string; ino: string | null; size: number; mtime: number; redo: number | null; again: number } | undefined;
-    if (!r || !wholeFile(r.size) || r.redo !== null || r.again || (r.cuts || '[]') !== cuts) return false;
-    return this.asRead(id, r);
+  /** Whether it has been read to its end since the index was made (one with more to read since has, part way through it too). */
+  readWhole(id: string): boolean {
+    return this.read('SELECT 1 AS x FROM threads WHERE id = ? AND (size >= 0 OR whole IS NOT NULL)').get(id) !== undefined;
   }
 
-  // Its file as it was read: there, and the size, inode and mtime recorded.
-  private asRead(id: string, r: { ino: string | null; size: number; mtime: number }): boolean {
-    let st: fs.Stats;
-    try {
-      st = fs.statSync(this.file(id));
-    } catch {
-      return false;
-    }
-    return st.size === r.size && String(st.ino) === r.ino && st.mtimeMs === r.mtime;
+  /** Whether Convex holds any of its text, by what it last said. */
+  inConvex(id: string): boolean {
+    return this.read('SELECT 1 AS x FROM confirmed WHERE id = ? AND through >= 0').get(id) !== undefined;
+  }
+
+  /** Whether every mark Convex has of this runner's was ever read into this index: until then it can't say what Convex holds. */
+  marksRead(): boolean {
+    return this.read("SELECT 1 AS x FROM meta WHERE key = 'marks'").get() !== undefined;
   }
 
   /** Takes a thread out: deleted, moved away or no longer this runner's. */
@@ -1024,6 +1196,8 @@ export class ArchiveIndex {
     this.states.delete(id);
     if (!r) {
       this.dropKept(id);
+      // A note of it left (its row gone some other way): nothing to touch any more.
+      this.write('DELETE FROM left_out WHERE id = ?', id);
       return;
     }
     this.db.exec('BEGIN');
@@ -1043,7 +1217,9 @@ export class ArchiveIndex {
   // Inside the caller's transaction: its rows, its row in threads, the count.
   private dropThread(r: ThreadRow): void {
     this.dropRows(r.n * THREAD, r.n * THREAD + THREAD - 1);
+    this.write('DELETE FROM lost WHERE id BETWEEN ? AND ?', r.n * THREAD, r.n * THREAD + THREAD - 1);
     this.write('DELETE FROM threads WHERE n = ?', r.n);
+    this.write('DELETE FROM left_out WHERE id = ?', r.id);
     this.saveCount();
   }
 
@@ -1065,11 +1241,66 @@ export class ArchiveIndex {
     }
     const ids = this.read('SELECT id, ts FROM rows WHERE id BETWEEN ? AND ?').all(lo, hi) as { id: number; ts: number }[];
     const through = ids.length ? this.throughOf(Math.floor(lo / THREAD)) : -1;
-    for (const r of ids) if (seqOf(r.id) <= through) this.touchTs(r.ts);
+    for (const r of ids) if (seqOf(r.id) <= through) this.touchTs(r.ts, 'drop', true);
     for (const r of ids) this.write('DELETE FROM docs WHERE rowid = ?', r.id);
     this.write('DELETE FROM rows WHERE id BETWEEN ? AND ?', lo, hi);
+    // A line that couldn't be read stays, till its thread goes: where it was isn't known, so it may be after them.
+    this.write(`DELETE FROM lost WHERE id BETWEEN ? AND ? AND id % ${PIECES} != ${BAD}`, lo, hi);
     if (ids.length) this.removals++;
     this.count(-ids.length);
+  }
+
+  /**
+   * Cuts it didn't have yet, taken out of the rows it has: at once, whatever
+   * its file can say (it's waiting to be read, part read, failed or held),
+   * so no row under a cut the worker was sent is ever built from
+   * (archive-worker.ts applyWaiting). One taken back waits for its file.
+   */
+  applyCuts(id: string, cuts: Cut[]): void {
+    const r = this.row(id);
+    if (!r) return;
+    const was = r.cuts ? (JSON.parse(r.cuts) as Cut[]) : [];
+    const lacks = (list: Cut[], c: Cut) => !list.some((x) => x.from === c.from && x.to === c.to);
+    const added = cuts.filter((c) => lacks(was, c));
+    if (!added.length) return;
+    const back = was.filter((c) => lacks(cuts, c));
+    // From 0 at the least: a seq below it is nothing Convex holds, and dropText refuses one.
+    const from = Math.min(...added.map((c) => seqFrom(c.from)));
+    this.db.exec('BEGIN');
+    try {
+      for (const c of added) this.dropSeqs(r.n * THREAD, c.from, c.to);
+      this.write('UPDATE threads SET cuts = ?, redo = min(coalesce(redo, ?), ?) WHERE n = ?', JSON.stringify([...cuts, ...back]), from, from, r.n);
+      this.saveCount();
+      this.flushTouch();
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.counted = 0;
+      this.touched.clear();
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /**
+   * Cuts it didn't have yet that couldn't be applied (applyCuts, whose
+   * failure undid their mark too): the hours of what they take out that
+   * Convex holds, marked as dropped in a write of their own, so what holds
+   * it is built again without the thread.
+   */
+  cutsWait(id: string, cuts: Cut[]): void {
+    const r = this.row(id);
+    if (!r) return;
+    const was = r.cuts ? (JSON.parse(r.cuts) as Cut[]) : [];
+    this.db.exec('BEGIN');
+    try {
+      for (const c of cuts) if (!was.some((x) => x.from === c.from && x.to === c.to)) this.touchSeqs(r.n, seqFrom(c.from), Math.min(c.to, this.throughOf(r.n)), 'drop');
+      this.flushTouch();
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.touched.clear();
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   /**
@@ -1081,35 +1312,23 @@ export class ArchiveIndex {
     const started = Date.now();
     const over = () => Date.now() - started >= maxMs;
     if (this.isExcluded(id)) return { done: true, events: 0 };
+    this.applyCuts(id, cuts);
     let fd: number;
     try {
       fd = fs.openSync(this.file(id), 'r');
+      // A folder opens too, and would be taken for a file cut short (its size
+      // is 0 on Windows, where no read fails either): it can't be read.
+      if (!fs.fstatSync(fd).isFile()) {
+        fs.closeSync(fd);
+        throw Object.assign(new Error('EISDIR: not a file'), { code: 'EISDIR' });
+      }
     } catch (e) {
       // Part read (its rows not all in, so not looked at or sent): it must
       // be read to the end, so the failure is said and it's tried again.
       // So must one with a cut taken back since it was read: done would
       // leave its rows out, as if it still held.
       const r = this.row(id);
-      const was = r?.cuts ? (JSON.parse(r.cuts) as Cut[]) : [];
-      const added = cuts.filter((c) => !was.some((w) => w.from === c.from && w.to === c.to));
-      // Read whole, and cuts only added since: they're taken out of the rows
-      // it has, as they would be with the file there.
-      if (r && r.size >= 0 && added.length && was.every((w) => cuts.some((c) => w.from === c.from && w.to === c.to))) {
-        const from = Math.min(...added.map((c) => seqFrom(c.from)));
-        this.db.exec('BEGIN');
-        try {
-          for (const c of added) this.dropSeqs(r.n * THREAD, c.from, c.to);
-          this.write('UPDATE threads SET cuts = ?, redo = min(coalesce(redo, ?), ?) WHERE n = ?', JSON.stringify(cuts), from, from, r.n);
-          this.saveCount();
-          this.flushTouch();
-          this.db.exec('COMMIT');
-        } catch (e2) {
-          this.counted = 0;
-          this.touched.clear();
-          this.db.exec('ROLLBACK');
-          throw e2;
-        }
-      } else if (r && (r.size < 0 || (r.cuts || '[]') !== JSON.stringify(cuts))) throw e;
+      if (r && (r.size < 0 || (r.cuts || '[]') !== JSON.stringify(cuts))) throw e;
       // Only a file that's gone is done with (stat fails too, so needs() is
       // false). One there but unreadable (EACCES, EPERM) or a passing EMFILE
       // throws, its added cuts applied first: tried again after a wait.
@@ -1141,7 +1360,7 @@ export class ArchiveIndex {
         // Owing no pass (`spn`): every row of it goes in from now, scrubbed
         // with the values known as it does, and spans are kept from there.
         const sent = u?.sent ?? -1;
-        this.write('INSERT INTO threads(n, id, redo, again, sent, cov, spn) VALUES (?, ?, ?, ?, ?, ?, ?)', this.nextN(), id, u?.redo ?? null, u?.again ?? 0, sent, u?.cov ?? 0, Math.max(sent, 0));
+        this.write(`INSERT INTO threads(n, id, low_ts, redo, again, sent, cov, spn) VALUES (?, ?, ${NO_ROWS}, ?, ?, ?, ?, ?)`, this.nextN(), id, u?.redo ?? null, u?.again ?? 0, sent, u?.cov ?? 0, Math.max(sent, 0));
         if (kept) this.write('DELETE FROM kept WHERE id = ?', id);
         r = this.row(id)!;
       }
@@ -1184,7 +1403,7 @@ export class ArchiveIndex {
           }
         }, over);
         state.pos = got.stopped ? got.at : r.offset;
-        state.builder.retract.length = 0;
+        state.builder.retract.length = state.builder.dropped.length = 0;
         if (state.pos < r.offset) return { done: false, events: 0 };
       }
 
@@ -1198,18 +1417,21 @@ export class ArchiveIndex {
       let last: number | undefined;
       let done = false;
       this.redoFrom = Infinity;
+      this.lowest = NO_ROWS;
       this.db.exec('BEGIN');
       try {
         if (cutKey !== r.cuts) {
-          // Other cuts than it had: whatever they reach is redone.
+          // Other cuts than it had (one taken back, or its row is new: any
+          // added to the rows it has are applied already): whatever they reach is redone.
           const was = r.cuts ? (JSON.parse(r.cuts) as Cut[]) : [];
           const changed = [...cuts.filter((c) => !was.some((w) => w.from === c.from && w.to === c.to)), ...was.filter((w) => !cuts.some((c) => w.from === c.from && w.to === c.to))];
           // From 0 at the least: a seq below it is nothing Convex holds, and dropText refuses one.
           for (const c of changed) this.redoFrom = Math.min(this.redoFrom, seqFrom(c.from));
+          // For a row just made: what a rebuild kept of them goes (dropRows).
           for (const c of cuts) this.dropSeqs(base, c.from, c.to);
         }
         const got = readLines(fd, r.offset, size, (e) => {
-          if (typeof e.seq !== 'number' || e.seq < 0) return;
+          if (typeof e.seq !== 'number' || e.seq < 0) return this.noteLost(base, seq, 0, 'bad');
           seq = Math.max(seq, e.seq);
           events++;
           if (e.type === 'thread.rewound') {
@@ -1232,7 +1454,16 @@ export class ArchiveIndex {
           for (const x of state.builder.retract.splice(0)) {
             if (!cutOut(x.seq)) this.put(id, base, { seq: x.seq, ts: x.ts, kind: 'withheld', tool: x.tool, text: '', reason: x.reason });
           }
-        }, over);
+          for (const x of state.builder.dropped.splice(0)) if (!cutOut(x.seq)) this.noteLost(base, x.seq, x.ts, x.why);
+        }, over, (head, why) => {
+          // Its own seq and time, from the start of the line. One that's
+          // broken, or has no seq, may be several, of any time and any seq:
+          // noted at what came before it, whatever is cut.
+          const own = why === 'line' ? /"seq":(\d+)/.exec(head)?.[1] : undefined;
+          if (own === undefined) return this.noteLost(base, seq, 0, 'bad');
+          const ts = Date.parse(/"ts":"([^"]+)"/.exec(head)?.[1] ?? '');
+          if (!cutOut(Number(own))) this.noteLost(base, Number(own), Number.isNaN(ts) ? 0 : ts, why);
+        });
         state.pos = got.at;
         done = !got.stopped;
         // Read to its end: what a rebuild kept of an event that didn't come
@@ -1240,6 +1471,7 @@ export class ArchiveIndex {
         if (done) this.dropKept(id);
         // As far as nothing can change any more: up to the oldest tool still open.
         const settled = Math.min(seq, state.builder.oldestOpen() - 1);
+        const open = state.builder.openTimes();
         // Moved here: the other runner may have uploaded everything before
         // its note, which is looked at for this runner's values (`cov` 0).
         const theirs = state.movedIn - 1;
@@ -1249,13 +1481,17 @@ export class ArchiveIndex {
         // holds that's now before the note are touched, to be built again.
         if (state.movedIn > r.moved_in) {
           this.removals++;
-          this.touchSeqs(r.n, firstOwnSeq(r.moved_in), Math.min(this.through, state.movedIn - 1));
+          this.touchSeqs(r.n, firstOwnSeq(r.moved_in), Math.min(this.through, state.movedIn - 1), 'drop');
         }
         this.write(
-          'UPDATE threads SET cov = CASE WHEN ? > sent THEN 0 ELSE cov END, sent = max(sent, ?), settled = ?, moved_in = max(moved_in, ?), redo = CASE WHEN ? IS NULL THEN redo ELSE min(coalesce(redo, ?), ?) END, seq = ?, offset = ?, cuts = ?, first_ts = coalesce(first_ts, ?), last_ts = coalesce(?, last_ts), ino = ?, mark = ?, size = ?, mtime = ? WHERE n = ?',
+          'UPDATE threads SET cov = CASE WHEN ? > sent THEN 0 ELSE cov END, sent = max(sent, ?), settled = ?, open_ts = ?, open_to = ?, low_ts = min(low_ts, ?), low_at = ?, moved_in = max(moved_in, ?), redo = CASE WHEN ? IS NULL THEN redo ELSE min(coalesce(redo, ?), ?) END, seq = ?, offset = ?, cuts = ?, first_ts = coalesce(first_ts, ?), last_ts = coalesce(?, last_ts), ino = ?, mark = ?, whole = CASE WHEN ? THEN ? WHEN size >= 0 THEN threads.seq ELSE whole END, whole_at = ?, size = ?, mtime = ? WHERE n = ?',
           theirs,
           theirs,
           settled,
+          open?.[0] ?? null,
+          open?.[1] ?? null,
+          this.lowest,
+          got.at,
           state.movedIn,
           Number.isFinite(this.redoFrom) ? this.redoFrom : null,
           Number.isFinite(this.redoFrom) ? this.redoFrom : 0,
@@ -1267,10 +1503,16 @@ export class ArchiveIndex {
           last ?? null,
           String(st.ino),
           markOf(fd, got.at),
+          Number(done),
+          seq,
+          got.at,
           done ? size : -1,
           done ? st.mtimeMs : -1,
           r.n,
         );
+        // Read to its end: whole now, so a build takes it; one a snapshot
+        // left out for being part read has its days there touched.
+        if (done) this.touchLeftOut(id, 'part');
         this.saveCount();
         this.flushTouch();
         this.db.exec('COMMIT');
@@ -1302,8 +1544,13 @@ export class ArchiveIndex {
     if (this.read('SELECT 1 AS x FROM rows WHERE id = ?').get(rowid)) this.removals++;
     this.write('INSERT OR REPLACE INTO docs(rowid, body, ts, kind, tool) VALUES (?, ?, ?, ?, ?)', rowid, words, ts, kind, tool ?? null);
     this.write('INSERT OR REPLACE INTO rows(id, ts, kind, tool, len, z, vm, ze, frozen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', rowid, ts, kind, tool ?? null, body.length, body ? zlib.deflateRawSync(body, { level: 6 }) : null, vm, this.gone.size ? 0 : this.gen, frozen ? 1 : 0);
-    if (seqOf(rowid) <= this.through) this.touchTs(ts);
+    if (seqOf(rowid) <= this.through) this.touchTs(ts, 'grew');
+    this.lowest = Math.min(this.lowest, ts);
     this.count(1);
+  }
+
+  private noteLost(base: number, seq: number, ts: number, kind: Lost): void {
+    this.write('INSERT OR REPLACE INTO lost(id, ts) VALUES (?, ?)', base + Math.max(0, Math.min(MAX_SEQ, seq)) * PIECES + LOST.indexOf(kind), ts);
   }
 
   private put(id: string, base: number, doc: RawDoc): void {
@@ -1330,22 +1577,32 @@ export class ArchiveIndex {
     try {
       if (kept) {
         this.putKept(at, doc, kept);
+        for (const { kind } of this.read('SELECT kind FROM kept_lost WHERE id = ? AND seq = ?').all(id, doc.seq) as { kind: number }[]) this.noteLost(base, doc.seq, doc.ts, LOST[kind]!);
+        this.write('DELETE FROM kept_lost WHERE id = ? AND seq = ?', id, doc.seq);
         return;
       }
+      if (doc.short) this.noteLost(base, doc.seq, doc.ts, 'short');
       this.maskedBy();
       // Scrubbed whole, and only then kept or cut: a call's input field by
       // field first, as full sync does, which knows what a field's name says.
+      const whole = doc.blob ? this.blobPieces(id, doc.blob) : undefined;
+      if (doc.blob && !whole) this.noteLost(base, doc.seq, doc.ts, 'blob');
+      const input = doc.input && inputText(scrubEveryString(doc.input, this.scrub));
+      if (input?.left) this.noteLost(base, doc.seq, doc.ts, 'cut');
       const pieces: Iterable<string | { note: string }> = doc.blob
-        ? (this.blobPieces(id, doc.blob) ?? [this.scrub(doc.text)])
+        ? (whole ?? [this.scrub(doc.text)])
         : doc.input
-          ? [this.scrub(`${doc.text}\n${inputText(scrubEveryString(doc.input, this.scrub))}`)]
+          ? [this.scrub(`${doc.text}\n${input!.text}`)]
           : [this.scrub(doc.text)];
       let i = 0;
       // Each piece is scrubbed as it's given out, so what was masked since it last asked is that piece's.
       for (const p of pieces) {
         const vm = this.maskedBy();
         if (typeof p === 'string') this.insert(at + i++, p, doc.ts, doc.kind, doc.tool, p, vm);
-        else this.insert(at + i++, p.note, doc.ts, doc.kind, doc.tool, '');
+        else {
+          this.noteLost(base, doc.seq, doc.ts, 'cut');
+          this.insert(at + i++, p.note, doc.ts, doc.kind, doc.tool, '');
+        }
       }
     } catch {
       // The check itself failed: nothing of it goes in.
@@ -1392,6 +1649,7 @@ export class ArchiveIndex {
     this.maskedBy();
     out.forEach((p, i) => {
       if (p.note) {
+        this.noteLost(at - (at % THREAD), doc.seq, doc.ts, 'cut');
         this.insert(at + i, p.text, doc.ts, doc.kind, doc.tool, '', 0, true);
         return;
       }
@@ -1584,18 +1842,115 @@ export class ArchiveIndex {
     }
   }
 
+  // How many events have a word, by the index's list of words, which has it
+  // as FTS5 folds it (one it splits, as Hindi's: at most this many).
   private docsWith(word: string): number {
-    return (this.read('SELECT doc FROM docs_v WHERE term = ?').get(fold(word)) as { doc?: number } | undefined)?.doc ?? 0;
+    const counts = ftsTokens(word).map((w) => (this.read('SELECT doc FROM docs_v WHERE term = ?').get(w) as { doc?: number } | undefined)?.doc ?? 0);
+    return counts.length ? Math.min(...counts) : 0;
   }
 
   search(o: SearchOptions): SearchAnswer {
-    const { value, late } = this.timed(o.deadline, () => (o.mode === 'exact' ? this.exact(o) : this.ranked(o)));
-    return late && !value.cut ? { ...value, cut: true } : value;
+    // As one moment has it: what's read in as it searches would be neither found nor said.
+    this.db.exec('BEGIN');
+    try {
+      const look = o.all ? this.behindOf(o) : {};
+      const { value, late } = this.timed(o.deadline, () => (o.mode === 'exact' ? this.exact(o) : this.ranked(o)));
+      const lost = this.lostIn(o, look.behind);
+      const none = o.mode === 'exact' || o.cursor || !value.threads.length ? [] : this.inNone(value.words, o);
+      return { ...value, ...(none.length ? { none } : {}), ...(late ? { cut: true } : {}), ...(lost.length ? { lost } : {}), ...look, ...(this.has('withheld') ? {} : { unlooked: true }) };
+    } finally {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+    }
+  }
+
+  // Which of these words no event has, of those it was to look in; not one it had no time to look for.
+  private inNone(words: string[], o: SearchOptions): string[] {
+    const params: (number | string)[] = [];
+    const where = this.filters({ ...o, ...(o.all ? { only: o.all.map((t) => t.id) } : {}) }, params, this.threadNumbers().n);
+    const any = this.db.prepare(`SELECT 1 AS x FROM docs WHERE docs MATCH ?${where} AND tb_live() LIMIT 1`);
+    return words.filter((w) => {
+      if (/^[\x00-\x7f]*$/.test(w) && !this.docsWith(w)) return true;
+      // Nor one FTS5 has no letter of. Out of time between words too, as a date filter leaves tb_live() no rows to stop at.
+      if (!ftsTokens(w).length || Date.now() > (o.deadline ?? Infinity)) return false;
+      const { value, late } = this.timed(o.deadline, () => any.get(rankedMatch(w)!.match, ...params));
+      return !value && !late;
+    });
+  }
+
+  // Whether what isn't whole is noted (`lost`), or listed as left out
+  // (`withheld`): not in an index no runner that does has opened, as while
+  // the next is making them and this one hands over.
+  private has(name: 'lost' | 'withheld'): boolean {
+    return this.read('SELECT 1 AS x FROM sqlite_master WHERE name = ?').get(name) !== undefined;
+  }
+
+  // Events not indexed whole in the threads and dates a search asks for: which of them to say is up to what's shown (formatSearch).
+  private lostIn(o: SearchOptions, behind: string[] = []): LostIn[] {
+    if (!this.has('lost')) return [];
+    const only = o.only && new Set(o.only);
+    const names = this.threadNumbers().id;
+    const asked = (threadId: string | undefined): threadId is string => threadId !== undefined && (!only || only.has(threadId)) && !o.exclude?.includes(threadId);
+    const out = new Map<string, LostIn>();
+    // One with no time (0) may be of any.
+    const counts = (kind: string, from: string) =>
+      this.read(`SELECT id / ${THREAD} AS t, ${kind} AS kind, count(*) AS n FROM ${from} (ts = 0 OR (ts >= ? AND ts < ?)) GROUP BY 1, 2`).all(o.since ?? -Number.MAX_SAFE_INTEGER, o.until ?? Number.MAX_SAFE_INTEGER) as { t: number; kind: number | string; n: number }[];
+    for (const { t, kind, n } of [...counts(`id % ${PIECES}`, 'lost WHERE'), ...(this.has('withheld') ? counts('kind', `rows WHERE ${IS_WITHHELD} AND`) : [])]) {
+      const threadId = names.get(t);
+      if (!asked(threadId)) continue;
+      const why = typeof kind === 'number' ? LOST[kind]! : (WITHHELD[kind.slice('withheld:'.length)] ?? 'secret');
+      const was = out.get(`${threadId} ${why}`);
+      if (was) was.n += n;
+      else out.set(`${threadId} ${why}`, { threadId, why, n });
+    }
+    // A call still going, in a thread part read too (one said to be behind
+    // may have its answer unread): what there is of it may be from any time not
+    // known (an older runner's), or from its first event to its last.
+    for (const t of this.read('SELECT id, size, open_ts, open_to FROM threads WHERE settled < seq').all() as { id: string; size: number; open_ts: number | null; open_to: number | null }[]) {
+      if (asked(t.id) && (t.size >= 0 || !behind.includes(t.id)) && (t.open_ts ?? 0) < (o.until ?? Infinity) && (t.open_to ?? Infinity) >= (o.since ?? 0)) out.set(`${t.id} open`, { threadId: t.id, why: 'open', n: 1 });
+    }
+    return [...out.values()];
+  }
+
+  // Of the threads it was to look in, those with something on disk the
+  // index hasn't read, whyever that is (their folder's secrets unread, not
+  // sent here yet, failed, another runner's to read), unless it's all from
+  // other dates than asked for. For a quarter of its time at the most, so a
+  // slow disk leaves some for the search.
+  private behindOf(o: SearchOptions): { behind?: string[]; recent?: string[]; unlooked?: true } {
+    const until = o.deadline === undefined ? Infinity : Date.now() + (o.deadline - Date.now()) / 4;
+    const rows = new Map((this.read('SELECT id, size, ino, mtime, cuts, offset, mark FROM threads').all() as (ReadAs & { id: string })[]).map((r) => [r.id, r]));
+    const out = new Set([...this.excludedIds(), ...(o.exclude ?? [])]);
+    const [behind, recent]: string[][] = [[], []];
+    const now = this.clock();
+    let unlooked = false;
+    for (const { id, cuts } of o.all!) {
+      if (out.has(id)) continue;
+      if (Date.now() > until) {
+        unlooked = true;
+        break;
+      }
+      const new_ = unreadOf(this.file(id), rows.get(id), cuts);
+      if (!new_ || (new_ !== 'any' && (new_.low >= (o.until ?? Infinity) || new_.high < (o.since ?? 0)))) continue;
+      (new_ !== 'any' && Math.abs(now - new_.first) < RECENT_MS ? recent! : behind!).push(id);
+    }
+    return { ...(behind!.length ? { behind } : {}), ...(recent!.length ? { recent } : {}), ...(unlooked ? { unlooked } : {}) };
+  }
+
+  /** Threads whose record was written, or put there, since then (what a runner handing over no longer hears of). */
+  recordsSince(since: number): string[] {
+    return fs.readdirSync(this.threadsDir).filter((id) => {
+      try {
+        const st = fs.statSync(path.join(this.threadsDir, id, 'thread.json'));
+        return Math.max(st.mtimeMs, st.ctimeMs) >= since;
+      } catch {
+        return false;
+      }
+    });
   }
 
   private ranked(o: SearchOptions): SearchAnswer {
     let q = rankedMatch(o.query);
-    if (!q) return { threads: [], words: [] };
+    if (!q) return { threads: [], words: [], blank: true };
     const late = () => o.deadline !== undefined && Date.now() > o.deadline;
     // Common words go when there are rarer ones to rank by.
     let leftOut: string[] = [];
@@ -1608,10 +1963,11 @@ export class ArchiveIndex {
         q = rankedMatch(o.query, common)!;
       }
     }
+    const unasked = { ...(leftOut.length ? { leftOut } : {}), ...(q.letters.length ? { letters: q.letters } : {}), ...(q.over ? { over: q.over } : {}) };
     const limit = o.limit ?? 10;
     const skip = Math.max(0, Number.parseInt(o.cursor ?? '0', 10) || 0);
     // As deep as paging goes.
-    if (skip >= MAX_SKIP) return { threads: [], words: q.words, pagedOut: true, ...(leftOut.length ? { leftOut } : {}) };
+    if (skip >= MAX_SKIP) return { threads: [], words: q.words, pagedOut: true, ...unasked };
     const end = Math.min(skip + limit, MAX_SKIP);
     const per = o.hitsPerThread ?? 3;
     const now = o.now ?? Date.now();
@@ -1677,7 +2033,7 @@ export class ArchiveIndex {
         words: q.words,
         ...(order.length > end && end < MAX_SKIP ? { next: String(end) } : {}),
         ...(order.length > end && end >= MAX_SKIP ? { pagedOut: true } : {}),
-        ...(leftOut.length ? { leftOut } : {}),
+        ...unasked,
         ...(cut ? { cut } : {}),
       };
     }
@@ -1685,7 +2041,7 @@ export class ArchiveIndex {
 
   private exact(o: SearchOptions): SearchAnswer {
     const q = exactMatch(o.query);
-    if (!q) return { threads: [], words: [] };
+    if (!q) return { threads: [], words: [], blank: true };
     const limit = o.limit ?? 20;
     const numbers = this.threadNumbers();
     const params: (number | string)[] = [q.match];
@@ -1860,7 +2216,7 @@ export class ArchiveIndex {
       // Nothing owed any more: a build takes it again (buildSnapshot), so a
       // period built while it was left out is touched, to be built again.
       const t = cleared ? (this.read('SELECT t.n, t.sent, t.moved_in, t.redo, t.again, c.through FROM threads t JOIN confirmed c ON c.id = t.id WHERE t.id = ?').get(id) as { n: number; sent: number; moved_in: number; redo: number | null; again: number; through: number } | undefined) : undefined;
-      if (t && t.redo === null && !t.again) this.touchSeqs(t.n, firstOwnSeq(t.moved_in), Math.min(t.through, t.sent));
+      if (t && t.redo === null && !t.again) this.touchSeqs(t.n, firstOwnSeq(t.moved_in), Math.min(t.through, t.sent), 'grew');
       this.flushTouch();
       this.db.exec('COMMIT');
     } catch (e) {
@@ -1881,8 +2237,19 @@ export class ArchiveIndex {
     // `doubt`: Convex's mark wasn't what the upload thought (a stale answer),
     // so what it holds may not be this index's build, wherever `sent` is.
     const sql = (table: string) => `UPDATE ${table} SET cov = CASE WHEN ? > sent OR ? THEN 0 ELSE cov END, sent = max(sent, ?) WHERE id = ?`;
-    if (this.row(id)) {
-      this.write(sql('threads'), through, doubt ? 1 : 0, through, id);
+    const r = this.row(id);
+    if (r) {
+      this.db.exec('BEGIN');
+      try {
+        this.touchSent(r.n, through);
+        this.write(sql('threads'), through, doubt ? 1 : 0, through, id);
+        this.flushTouch();
+        this.db.exec('COMMIT');
+      } catch (e) {
+        this.touched.clear();
+        this.db.exec('ROLLBACK');
+        throw e;
+      }
       return;
     }
     if (this.isExcluded(id)) return;
@@ -1897,9 +2264,54 @@ export class ArchiveIndex {
     return (this.read('SELECT c.through FROM threads t JOIN confirmed c ON c.id = t.id WHERE t.n = ?').get(n) as { through: number } | undefined)?.through ?? -1;
   }
 
-  // The day a row's time is in, to be marked dirty as the transaction ends (flushTouch).
-  private touchTs(ts: number): void {
-    this.touched.add(dirtDay(ts));
+  // Inside the caller's transaction, before `sent` rises to `to`: a build
+  // takes no more of a thread than `sent`, so what Convex was known to hold
+  // past it (its row here dropped and read again, say) was left out of any
+  // build since, its dirt cleared: those days are touched. Text going up
+  // the first time is past Convex's mark, so it touches nothing.
+  private touchSent(n: number, to: number): void {
+    const t = this.read('SELECT sent, moved_in FROM threads WHERE n = ?').get(n) as { sent: number; moved_in: number };
+    this.touchSeqs(n, Math.max(t.sent + 1, firstOwnSeq(t.moved_in)), Math.min(to, this.throughOf(n)), 'grew');
+  }
+
+  // Days an older runner left (or cleared, or touched again: no hour of
+  // theirs has their `dseq`) as their hours, each of them as dirty as its day.
+  private takeDays(): void {
+    this.db.exec(`BEGIN;
+      DELETE FROM dirt_hour WHERE CASE WHEN hour < 0 THEN -1 ELSE hour / 24 END NOT IN (SELECT d.day FROM dirt d WHERE d.dseq = (SELECT max(h.dseq) FROM dirt_hour h WHERE h.hour BETWEEN d.day * 24 AND d.day * 24 + 23));
+      DELETE FROM gap_hour WHERE hour NOT IN (SELECT hour FROM dirt_hour);
+      WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 23)
+        INSERT INTO dirt_hour SELECT CASE WHEN day < 0 THEN -1 ELSE day * 24 + i END, dseq, kind, dropped, since, at, drop_at FROM dirt, n
+        WHERE (day >= 0 OR i = 0) AND NOT EXISTS (SELECT 1 FROM dirt_hour h WHERE h.hour BETWEEN day * 24 AND day * 24 + 23);
+      COMMIT`);
+  }
+
+  // These days' rows in `dirt`, as their hours have it now.
+  private dayDirt(days: Iterable<number>): void {
+    for (const day of new Set(days)) {
+      this.write('DELETE FROM dirt WHERE day = ?', day);
+      this.write(
+        `INSERT INTO dirt(day, dseq, kind, dropped, since, at, drop_at) SELECT ?, max(dseq), CASE WHEN count(CASE WHEN kind IS NOT 'grew' THEN 1 END) THEN 'drop' ELSE 'grew' END,
+          max(CASE WHEN kind IS NOT 'grew' THEN coalesce(dropped, dseq) END), min(coalesce(since, 0)), max(coalesce(at, 0)), min(CASE WHEN kind IS NOT 'grew' THEN coalesce(drop_at, 0) END)
+          FROM dirt_hour WHERE hour >= ? AND hour < ? HAVING count(*) > 0`,
+        day,
+        ...hoursOf(day),
+      );
+    }
+  }
+
+  // The hour a row's time is in, to be marked dirty as the transaction ends
+  // (flushTouch), as the most any row of it was touched by.
+  // `gone`: its row is out, so no segment lacks it.
+  private touchTs(ts: number, how: Touch, gone = false): void {
+    const hour = dirtHour(ts);
+    const was = this.touched.get(hour);
+    const lo = gone ? NONE_LACKED : ts;
+    if (!was) this.touched.set(hour, { how, lo });
+    else {
+      if (TOUCHES.indexOf(how) > TOUCHES.indexOf(was.how)) was.how = how;
+      was.lo = Math.min(was.lo, lo);
+    }
   }
 
   /**
@@ -1907,20 +2319,41 @@ export class ArchiveIndex {
    * the thread numbered `n` is dirty, as the transaction its cause is in
    * ends (inv 3: a segment may hold them, or should).
    */
-  private touchSeqs(n: number, from: number, to: number, skip: readonly Period[] = []): void {
+  private touchSeqs(n: number, from: number, to: number, how: Touch, skip: readonly Period[] = []): void {
     const lo = Math.max(0, from);
     const hi = Math.min(MAX_SEQ, to);
     if (hi < lo) return;
     const skipped = (ts: number) => skip.some((p) => (p.t0 === 0 || ts >= p.t0) && (p.t1 === null || ts < p.t1));
-    for (const r of this.read('SELECT ts FROM rows WHERE id BETWEEN ? AND ?').iterate(n * THREAD + lo * PIECES, n * THREAD + hi * PIECES + PIECES - 1) as Iterable<{ ts: number }>) if (!skipped(r.ts)) this.touchTs(r.ts);
+    for (const r of this.read('SELECT ts FROM rows WHERE id BETWEEN ? AND ?').iterate(n * THREAD + lo * PIECES, n * THREAD + hi * PIECES + PIECES - 1) as Iterable<{ ts: number }>) if (!skipped(r.ts)) this.touchTs(r.ts, how);
   }
 
-  // Inside the cause's transaction, before it commits: one new `dseq` for every day it touched.
+  // Inside the cause's transaction, before it commits: one new `dseq` for every hour it touched.
   private flushTouch(): void {
     if (!this.touched.size) return;
     const dseq = Number((this.read("SELECT value FROM meta WHERE key = 'dseq'").get() as { value: string }).value) + 1;
+    const now = this.clock();
     this.write("UPDATE meta SET value = ? WHERE key = 'dseq'", String(dseq));
-    for (const day of this.touched) this.write('INSERT INTO dirt(day, dseq) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET dseq = excluded.dseq', day, dseq);
+    for (const [hour, { how, lo }] of this.touched) {
+      const g = this.gapOf(hour);
+      this.write('INSERT OR REPLACE INTO gap_hour(hour, lo, dseq) VALUES (?, ?, ?)', hour, !g ? lo : g.at === g.dseq ? Math.min(g.lo!, lo) : ANY_LACKED, dseq);
+      const drop = how === 'drop';
+      this.write(
+        `INSERT INTO dirt_hour(hour, dseq, kind, dropped, since, at, drop_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hour) DO UPDATE SET
+          drop_at = CASE WHEN excluded.kind = 'drop' AND kind = 'grew' THEN excluded.drop_at ELSE drop_at END,
+          dropped = CASE WHEN excluded.kind = 'drop' THEN excluded.dropped WHEN kind IS NULL THEN coalesce(dropped, dseq) ELSE dropped END,
+          kind = CASE WHEN excluded.kind = 'grew' AND kind = 'grew' THEN 'grew' ELSE 'drop' END,
+          dseq = excluded.dseq, at = excluded.at`,
+        hour,
+        dseq,
+        drop ? 'drop' : 'grew',
+        drop ? dseq : null,
+        now,
+        // Only a number: nothing arrived, so what's waiting for quiet in that hour, or its day, waits no longer for it.
+        how === 'num' ? ((this.read('SELECT coalesce(at, 0) AS at FROM (SELECT at, 0 AS n FROM dirt_hour WHERE hour = ? UNION ALL SELECT at, 1 FROM dirt WHERE day = ?) ORDER BY n').get(hour, dayOf(hour)) as { at: number } | undefined)?.at ?? now) : now,
+        drop ? now : null,
+      );
+    }
+    this.dayDirt([...this.touched.keys()].map(dayOf));
     this.touched.clear();
   }
 
@@ -1935,7 +2368,11 @@ export class ArchiveIndex {
    *   know of): everything up to `through`;
    * - `holes` changed: the seqs whose hole state changed;
    * - `complete` (a whole marks read, not cut off): a thread with a mark
-   *   here that Convex no longer has goes to -1, touching all it held.
+   *   here that Convex no longer has goes to -1, touching all it held. And
+   *   a `rev` lower than the one known is Convex's own count gone back (a
+   *   backup restored, another deployment): taken as it is, all of the
+   *   thread touched, or every segment would say a revision Convex hasn't
+   *   reached and be refused. In any other answer it's only an older one.
    */
   confirm(marks: Confirm[], o: { stretch?: { id: string; from: number; to: number }; complete?: boolean } = {}): void {
     this.db.exec('BEGIN');
@@ -1954,29 +2391,38 @@ export class ArchiveIndex {
         else if (given.through < 0 && old) m = { id: given.id, through: -1, holes: [] };
         else continue;
         const was = old?.through ?? -1;
-        const rev = m.rev ?? old?.rev ?? 0;
+        const known = old?.rev ?? 0;
+        const back = Boolean(o.complete) && m.rev !== undefined && m.rev < known;
+        const rev = back ? m.rev! : Math.max(m.rev ?? 0, known);
         // Holes the answer doesn't speak of stay as they were.
         const holes = m.holes ?? oldHoles;
         const changed = holesChanged(oldHoles, holes);
-        if (m.through < was || changed.length) this.removals++;
+        if (m.through < was || back || changed.length) this.removals++;
         const t = n(m.id);
         if (t !== undefined) {
-          if (was !== m.through) this.touchSeqs(t, Math.min(was, m.through) + 1, Math.max(was, m.through));
-          if (o.stretch?.id === m.id) this.touchSeqs(t, o.stretch.from, o.stretch.to);
-          else if (rev > (old?.rev ?? 0)) this.touchSeqs(t, 0, Math.max(was, m.through));
-          for (const c of changed) this.touchSeqs(t, c.from, c.to);
+          // Anything at or below what it held is a drop (a segment may hold
+          // it as it was); only what's past that is just more text.
+          const touch = (from: number, to: number) => {
+            this.touchSeqs(t, from, Math.min(to, was), 'drop');
+            this.touchSeqs(t, Math.max(from, was + 1), to, 'grew');
+          };
+          if (was !== m.through) touch(Math.min(was, m.through) + 1, Math.max(was, m.through));
+          if (o.stretch?.id === m.id) touch(o.stretch.from, o.stretch.to);
+          else if (rev !== known) touch(0, Math.max(was, m.through));
+          for (const c of changed) touch(c.from, c.to);
         }
-        this.write('INSERT OR REPLACE INTO confirmed(id, through, high, rev, holes) VALUES (?, ?, ?, ?, ?)', m.id, m.through, m.high ?? old?.high ?? null, Math.max(rev, old?.rev ?? 0), holes.length ? JSON.stringify(holes) : null);
+        this.write('INSERT OR REPLACE INTO confirmed(id, through, high, rev, holes) VALUES (?, ?, ?, ?, ?)', m.id, m.through, m.high ?? old?.high ?? null, rev, holes.length ? JSON.stringify(holes) : null);
         if (m.num !== undefined) this.gotNum(m.id, m.num);
       }
       if (o.complete) {
+        if (!this.marksRead()) this.write("INSERT INTO meta(key, value) VALUES('marks', '1')");
         const seen = new Set(marks.map((m) => m.id));
-        for (const c of this.read('SELECT id, through FROM confirmed WHERE through >= 0').all() as { id: string; through: number }[]) {
+        for (const c of this.read('SELECT id, through FROM confirmed WHERE through >= 0 OR rev > 0').all() as { id: string; through: number }[]) {
           if (seen.has(c.id)) continue;
           this.removals++;
           const t = n(c.id);
-          if (t !== undefined) this.touchSeqs(t, 0, c.through);
-          this.write('UPDATE confirmed SET through = -1, holes = NULL WHERE id = ?', c.id);
+          if (t !== undefined) this.touchSeqs(t, 0, c.through, 'drop');
+          this.write('UPDATE confirmed SET through = -1, holes = NULL, rev = 0 WHERE id = ?', c.id);
         }
       }
       this.flushTouch();
@@ -2006,42 +2452,73 @@ export class ArchiveIndex {
 
   /**
    * A build's steps 1 and 2: once nothing is held for (holdLeft) and gone
-   * values are forgotten, one read of `dseq`, the values' epoch and, for
-   * each period, its threads with what Convex holds of each and its num;
-   * then `buildSeq` goes up. `{ wait }`: held for that long yet.
+   * values are forgotten, one read of `dseq`, the values' epoch, the newest
+   * `rev` (builtRev) and, for each period, its threads with what Convex
+   * holds of each and its num; then `buildSeq` goes up. `held`: the main
+   * thread's held threads (their folder's secrets unread), left out.
+   * `uncut`: those with a cut that couldn't be applied, left out too.
+   * `{ wait }`: held for that long yet.
    */
-  buildSnapshot(periods: Period[], leaveOut: ReadonlySet<string> = new Set()): BuildSnapshot | { wait: number } {
-    const held = this.holdLeft();
-    if (held !== undefined) return { wait: held };
+  buildSnapshot(periods: Period[], held: ReadonlySet<string> = new Set(), uncut: ReadonlySet<string> = new Set()): BuildSnapshot | { wait: number } {
+    const hold = this.holdLeft();
+    if (hold !== undefined) return { wait: hold };
     this.forgetGone();
+    const at = this.clock();
     this.db.exec('BEGIN');
     try {
       const meta = (key: string) => Number((this.read('SELECT value FROM meta WHERE key = ?').get(key) as { value: string }).value);
       const buildSeq = meta('buildSeq') + 1;
       this.write("UPDATE meta SET value = ? WHERE key = 'buildSeq'", String(buildSeq));
-      const snap: BuildSnapshot = { buildGen: this.gen, newestKnown: this.newestKnown, mark: this.buildMark(), buildSeq, periods: [] };
+      const builtRev = (this.read('SELECT coalesce(max(rev), 0) AS r FROM confirmed').get() as { r: number }).r;
+      // Guard 7: every touch so far is at or below it, every later one above.
+      const dseq = meta('dseq');
+      const snap: BuildSnapshot = { buildGen: this.gen, newestKnown: this.newestKnown, mark: this.buildMark(), buildSeq, builtRev, dseq, at, left: [], periods: [] };
+      const open = periods.find((p) => p.t1 === null);
+      const { last } = open ? (this.read('SELECT max(ts) AS last FROM rows WHERE ts >= ?').get(open.t0) as { last: number | null }) : { last: null };
+      if (last !== null) snap.last = last;
       for (const p of periods) {
-        const ns = (this.read('SELECT DISTINCT id >> 32 AS n FROM rows WHERE ts >= ? AND ts < ?').all(p.t0 === 0 ? -Number.MAX_SAFE_INTEGER : p.t0, p.t1 ?? Number.MAX_SAFE_INTEGER) as { n: number }[]).map((r) => r.n);
+        const ns = (this.read('SELECT DISTINCT id >> 32 AS n FROM rows WHERE ts >= ? AND ts < ?').all(rowsFrom(p), rowsTo(p)) as { n: number }[]).map((r) => r.n);
         const threads: BuildThread[] = [];
         for (const n of ns) {
-          const t = this.read('SELECT t.id, t.sent, t.moved_in, t.size, t.ino, t.mtime, t.redo, t.again, c.through, c.holes, m.num FROM threads t LEFT JOIN confirmed c ON c.id = t.id LEFT JOIN nums m ON m.id = t.id WHERE t.n = ?').get(n) as { id: string; sent: number; moved_in: number; size: number; ino: string | null; mtime: number; redo: number | null; again: number; through: number | null; holes: string | null; num: number | null } | undefined;
-          // Nothing Convex holds of it (or more than this index ever built): nothing to index.
-          const through = Math.min(t?.through ?? -1, t?.sent ?? -1);
-          if (!t || through < 0) continue;
-          // Part read: its move-in note may be further on, and so may a
-          // rewind, cut or withhold of rows already in. Left out, as the
-          // upload leaves it. And one with something owed to Convex (a
-          // `redo` or `again` the upload hasn't dropped yet): what Convex
-          // holds of it isn't what the index holds now (rule (b)).
-          if (!wholeFile(t.size) || t.redo !== null || t.again) continue;
-          // Something still to read for it, in the worker or the main
-          // thread (the rule's (d), archive-build.ts): left out, as above.
-          if (leaveOut.has(t.id)) continue;
-          // Its file not as read (more written, replaced, gone): the end's
-          // check would leave it out and cost the period a try, so it's
-          // left out now. Only the file: the end checks the cuts.
-          if (!this.asRead(t.id, t)) continue;
-          threads.push({ n, id: t.id, from: firstOwnSeq(t.moved_in), through, holes: t.holes ? (JSON.parse(t.holes) as Hole[]) : [], ...(t.num !== null ? { num: t.num } : {}) });
+          const t = this.read('SELECT t.id, t.sent, t.moved_in, t.size, t.whole, t.redo, t.again, c.through, c.holes, m.num FROM threads t LEFT JOIN confirmed c ON c.id = t.id LEFT JOIN nums m ON m.id = t.id WHERE t.n = ?').get(n) as { id: string; sent: number; moved_in: number; size: number; whole: number | null; redo: number | null; again: number; through: number | null; holes: string | null; num: number | null } | undefined;
+          if (!t) continue;
+          // Guard 1: what Convex holds of it (its mark, and no more than
+          // this index sent), below a `redo` (rows from there may have
+          // changed since they went up; those below haven't). None: nothing
+          // to index.
+          const through = Math.min(t.through ?? -1, t.sent, t.redo === null ? Infinity : t.redo - 1);
+          // Nothing of its own (none held, or only what's before its move-in note).
+          const from = firstOwnSeq(t.moved_in);
+          if (through < from) continue;
+          // Its file rewritten (`again`: what Convex holds is not what the
+          // index holds): left out whole, its days touched as that's dealt
+          // with (clearRedo).
+          if (t.again) continue;
+          // Held (guard 4: its folder's values unread, so its rows may hold
+          // one unmasked): left out whole. Not read to its end (its move-in
+          // note may be further on, so its rows from `from` may be another
+          // runner's): only as far as it was when it last had been (`whole`),
+          // as a build just before more of it came would have it, so nothing
+          // a live segment has of it goes missing; never read to its end, left
+          // out whole. What's left out is noted, so its days in this period
+          // are touched as that ends (left_out).
+          const upTo = held.has(t.id) || uncut.has(t.id) ? -1 : wholeFile(t.size) ? through : Math.min(through, t.whole ?? -1);
+          const why = (wholeFile(t.size) ? 0 : LEFT_PART) | (held.has(t.id) ? LEFT_HELD | OLD_HELD : 0) | (uncut.has(t.id) ? LEFT_CUT | OLD_HELD : 0);
+          // Noted only with a row this build would have taken (its own, up
+          // to the bound, in the period): one with none there has nothing
+          // to touch later. A look at its rows in that range, rarely made.
+          if (why && this.read('SELECT 1 AS x FROM rows WHERE id BETWEEN ? AND ? AND ts >= ? AND ts < ? LIMIT 1').get(n * THREAD + Math.max(0, from, upTo + 1) * PIECES, n * THREAD + Math.min(MAX_SEQ, through) * PIECES + PIECES - 1, rowsFrom(p), rowsTo(p))) {
+            this.write(
+              'INSERT INTO left_out(id, t0, t1, why) VALUES (?, ?, ?, ?) ON CONFLICT(id, t0) DO UPDATE SET why = why | excluded.why, t1 = CASE WHEN t1 IS NULL OR excluded.t1 IS NULL THEN NULL ELSE max(t1, excluded.t1) END',
+              t.id,
+              p.t0,
+              p.t1,
+              why,
+            );
+            snap.left.push(t.id);
+          }
+          if (upTo < from) continue;
+          threads.push({ n, id: t.id, from, through: upTo, holes: t.holes ? (JSON.parse(t.holes) as Hole[]) : [], ...(t.num !== null ? { num: t.num } : {}) });
         }
         snap.periods.push({ ...p, threads });
       }
@@ -2059,7 +2536,10 @@ export class ArchiveIndex {
    * a thread by its number), so the days of what this runner holds of it
    * in Convex are touched, to be built again with it: all but those in
    * the period(s) of the build running (`building`: the threads it is
-   * given numbers for, and its periods), which indexes it with this one.
+   * given numbers for, and its periods), which indexes it with this one,
+   * if they are dirty (so that, thrown away, the build leaves them to the
+   * next, which has it too). Every thread of a snapshot is built with the
+   * number it gets here: nothing leaves one out after buildStart.
    * A thread Convex gives no number (it numbers every thread with a mark
    * of this runner's: one being cleared, or whose mark isn't ours) stays
    * out of its build and its period goes clean; if one ever comes, it
@@ -2087,21 +2567,240 @@ export class ArchiveIndex {
     const had = (this.read('SELECT num FROM nums WHERE id = ?').get(id) as { num: number } | undefined)?.num;
     if (had === num) return;
     this.write('INSERT OR REPLACE INTO nums(id, num) VALUES (?, ?)', id, num);
-    this.touchHeld(id, had === undefined && building?.ids.has(id) ? building.periods : []);
+    // Spared only where the period is dirty now: a build thrown away (S5
+    // clears no dirt; S6's buildDone only a build that's put) leaves it so,
+    // and its next build has the thread. A clean one (a build asked for at
+    // a time, `tb archive build --at`) is touched, as nothing else would
+    // build it again if this one is thrown away.
+    // One that had another: the segments with it are wrong, not only short of it.
+    this.touchHeld(id, had === undefined ? 'num' : 'drop', had === undefined && building?.ids.has(id) ? building.periods.filter((p) => this.isDirty(p)) : []);
+  }
+
+  // Whether any hour of a period is dirty.
+  private isDirty(p: Period): boolean {
+    return this.read('SELECT 1 AS x FROM dirt_hour WHERE hour >= ? AND hour < ? LIMIT 1').get(...dirtRange(p)) !== undefined;
+  }
+
+  /** The last try at whatever began where `p` does (undefined: the last failure that was no period's own), and where that ended. */
+  tryAt(p: Period | undefined): { t1: number | null; last: Last } | undefined {
+    const r = this.read('SELECT t1, at, fails, dseq, needs, put, early, lost, was FROM seg_tries WHERE t0 = ?').get(p?.t0 ?? EVERY) as { t1: number | null; at: number; fails: number; dseq: number; needs: number | null; put: number | null; early: number | null; lost: number | null; was: string | null } | undefined;
+    return r && { t1: r.t1, last: { at: r.at, fails: r.fails, dseq: r.dseq, ...(r.needs !== null ? { needs: r.needs } : {}), ...(r.put !== null ? { put: r.put } : {}), ...(r.early !== null ? { early: r.early } : {}), ...(r.lost !== null ? { lost: r.lost } : {}), ...(r.was !== null ? { was: JSON.parse(r.was) as Last } : {}) } };
+  }
+
+  /** The last try at a period, or at what it was before (holdsAll); undefined: the last failure that was no period's own. */
+  lastOf(p: Period | undefined): Last | undefined {
+    const r = this.tryAt(p);
+    return r && (!p || this.holdsAll({ t0: p.t0, t1: r.t1 }, p)) ? r.last : undefined;
+  }
+
+  /** A period tried is laid out no more (cut smaller): its try goes, and what it stood in the place of (tryAt, before it) is back, the first piece's. */
+  untry(p: Period, was: ReturnType<ArchiveIndex['tryAt']>): void {
+    this.write('DELETE FROM seg_tries WHERE t0 = ?', p.t0);
+    if (was) this.setLast({ t0: p.t0, t1: was.t1 }, was.last);
+  }
+
+  /** When a period before today was last tried, one no longer laid out too (too big for a segment); a time ahead of the clock doesn't count. */
+  lastTried(now = this.clock()): number {
+    const today = dayStart(now);
+    return (this.read('SELECT max(at) AS at FROM (SELECT at FROM seg_tries WHERE t0 != ? AND t0 < ? AND t1 IS NOT NULL AND at <= ? UNION ALL SELECT at FROM seg_big WHERE t0 < ? AND at <= ?)').get(EVERY, today, now, today, now) as { at: number | null }).at ?? 0;
+  }
+
+  setLast(p: Period | undefined, l: Last): void {
+    this.write('INSERT OR REPLACE INTO seg_tries(t0, t1, at, fails, dseq, needs, put, early, lost, was) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', p?.t0 ?? EVERY, p?.t1 ?? null, l.at, l.fails, l.dseq, l.needs ?? null, l.put ?? null, l.early ?? null, l.lost ?? null, l.was ? JSON.stringify(l.was) : null);
+  }
+
+  private anyRow(from: number, to: number): boolean {
+    return this.read('SELECT 1 AS x FROM rows WHERE ts >= ? AND ts < ? LIMIT 1').get(from, to) !== undefined;
+  }
+
+  // Whether what was put as `s` is all of `p`: the same span, or one from
+  // the same start with no text between its end and `p`'s (the open week
+  // block grows a day each midnight, and a week's days may all be quiet).
+  private holdsAll(s: Period, p: Period): boolean {
+    if (s.t0 !== p.t0) return false;
+    return s.t1 === p.t1 || (s.t1 !== null && p.t1 !== null && s.t1 < p.t1 && !this.anyRow(s.t1, p.t1));
+  }
+
+  // Whether these live segments, starting in `p`, end in it too and hold all of its text between them.
+  private inParts(starts: readonly Period[], p: Period): boolean {
+    if (!starts.length || p.t1 === null) return false;
+    let at = rowsFrom(p);
+    for (const s of [...starts].sort((a, b) => a.t0 - b.t0)) {
+      if (s.t1 === null || s.t1 > p.t1 || (s.t0 > at && this.anyRow(at, s.t0))) return false;
+      at = Math.max(at, s.t1);
+    }
+    return at >= p.t1 || !this.anyRow(at, p.t1);
   }
 
   // The days of what this runner holds in Convex of a thread (as clearRedo
   // has it: from its own first seq to Convex's mark or what it sent), but
   // those in `skip`.
-  private touchHeld(id: string, skip: readonly Period[]): void {
+  private touchHeld(id: string, how: Touch, skip: readonly Period[]): void {
     const t = this.read('SELECT t.n, t.sent, t.moved_in, c.through FROM threads t JOIN confirmed c ON c.id = t.id WHERE t.id = ?').get(id) as { n: number; sent: number; moved_in: number; through: number } | undefined;
-    if (t) this.touchSeqs(t.n, firstOwnSeq(t.moved_in), Math.min(t.through, t.sent), skip);
+    if (t) this.touchSeqs(t.n, firstOwnSeq(t.moved_in), Math.min(t.through, t.sent), how, skip);
+  }
+
+  /**
+   * Threads the main thread holds no longer (`held`: their folder's values
+   * read, it sends them to be caught up), or whose cuts are applied (`cut`).
+   * Each a snapshot left out for that has its days in that period touched
+   * (left_out). One transaction, none when none was.
+   */
+  leftOutOver(over: 'held' | 'cut', ids: Iterable<string>): void {
+    const was = new Set((this.read(`SELECT DISTINCT id FROM left_out WHERE ${LEFT_BY[over]}`).all() as { id: string }[]).map((r) => r.id));
+    const now = [...ids].filter((id) => was.has(id));
+    if (!now.length) return;
+    this.db.exec('BEGIN');
+    try {
+      for (const id of now) this.touchLeftOut(id, over);
+      this.flushTouch();
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.touched.clear();
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  // Inside the caller's transaction: `why` ended for a thread. Each period
+  // a snapshot left it out of for that reason has its days of what it
+  // holds in Convex there touched (as touchHeld has it), and the reason
+  // goes (the row, with the last).
+  private touchLeftOut(id: string, over: keyof typeof LEFT_BY): void {
+    const rows = this.read(`SELECT t0, t1, why FROM left_out WHERE id = ? AND ${LEFT_BY[over]}`).all(id) as { t0: number; t1: number | null; why: number }[];
+    if (!rows.length) return;
+    const t = this.read('SELECT t.n, t.sent, t.moved_in, c.through FROM threads t JOIN confirmed c ON c.id = t.id WHERE t.id = ?').get(id) as { n: number; sent: number; moved_in: number; through: number } | undefined;
+    for (const r of rows) {
+      if (t) {
+        const lo = Math.max(0, firstOwnSeq(t.moved_in));
+        const hi = Math.min(MAX_SEQ, t.through, t.sent);
+        if (hi >= lo) for (const x of this.read('SELECT ts FROM rows WHERE id BETWEEN ? AND ? AND ts >= ? AND ts < ?').iterate(t.n * THREAD + lo * PIECES, t.n * THREAD + hi * PIECES + PIECES - 1, r.t0 === 0 ? -Number.MAX_SAFE_INTEGER : r.t0, r.t1 ?? Number.MAX_SAFE_INTEGER) as Iterable<{ ts: number }>) this.touchTs(x.ts, 'grew');
+      }
+      let why = r.why & ~{ part: LEFT_PART, held: LEFT_HELD, cut: LEFT_CUT }[over];
+      // The older runner's goes with the last of those written with it.
+      if (over !== 'part' && !(why & (LEFT_HELD | LEFT_CUT))) why &= ~OLD_HELD;
+      if (why) this.write('UPDATE left_out SET why = ? WHERE id = ? AND t0 = ?', why, id, r.t0);
+      else this.write('DELETE FROM left_out WHERE id = ? AND t0 = ?', id, r.t0);
+    }
+  }
+
+  /**
+   * What's taken out counts for every live segment whose time it's in: one
+   * reaching past the end of the period it starts in (an hour since closed,
+   * a day since cut into parts) has the drops past there noted in the hour
+   * it starts in, too, as only a put of that period retires it. So a drop
+   * hurries that put as its own period's, and stands till it's done,
+   * though its own went clean before.
+   */
+  dropsReach(live: readonly (Period & { id?: string })[]): void {
+    this.db.exec('BEGIN');
+    try {
+      this.reachBack(live);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  // A dirty hour's touch, and what its segment lacks as of the touch `at`: another's, or none, and that isn't known.
+  private gapOf(hour: number): { dseq: number; lo: number | null; at: number | null } | undefined {
+    return this.read('SELECT d.dseq, g.lo, g.dseq AS at FROM dirt_hour d LEFT JOIN gap_hour g ON g.hour = d.hour WHERE d.hour = ?').get(hour) as { dseq: number; lo: number | null; at: number | null } | undefined;
+  }
+
+  // Inside the caller's transaction. Nothing's written that is noted already.
+  private reachBack(live: readonly (Period & { id?: string })[]): void {
+    const periods = this.periods();
+    const [built, ahead] = [this.builtAt(), this.metaMap('heldTo')];
+    for (const s of live) {
+      const { t1 } = periodOf(periods, s.t0);
+      if (t1 === null || (s.t1 !== null && s.t1 <= t1)) continue;
+      // One with no end holds nothing from after it was built: what's taken
+      // out of an hour begun since is no reason to replace it.
+      const at = s.id === undefined ? undefined : built[s.id];
+      const upTo = s.t1 === null && at !== undefined ? dirtHour(Math.max(at, ahead[s.id!] ?? 0)) + 1 : dirtRange(s)[1];
+      const hour = dirtHour(s.t0);
+      const g = this.gapOf(hour);
+      const wrote = this.write(
+        `INSERT INTO dirt_hour(hour, dseq, kind, dropped, since, at, drop_at)
+          SELECT ?, max(coalesce(dropped, dseq)), 'drop', max(coalesce(dropped, dseq)), min(coalesce(drop_at, 0)), max(coalesce(at, 0)), min(coalesce(drop_at, 0)) FROM dirt_hour WHERE kind IS NOT 'grew' AND hour >= ? AND hour < ? HAVING count(*) > 0
+          ON CONFLICT(hour) DO UPDATE SET
+          drop_at = CASE WHEN kind = 'grew' THEN excluded.drop_at ELSE min(coalesce(drop_at, 0), excluded.drop_at) END,
+          dropped = excluded.dropped, kind = 'drop', dseq = max(dseq, excluded.dseq), at = max(coalesce(at, 0), excluded.at)
+          WHERE kind = 'grew' OR coalesce(dropped, dseq) < excluded.dropped`,
+        hour,
+        dirtRange({ t0: t1, t1: null })[0],
+        upTo,
+      ).changes;
+      // Only what's taken out: nothing more is lacking than was, if that's known.
+      if (wrote) {
+        this.write('INSERT OR REPLACE INTO gap_hour(hour, lo, dseq) SELECT hour, ?, dseq FROM dirt_hour WHERE hour = ?', !g ? NONE_LACKED : g.at === g.dseq ? g.lo! : ANY_LACKED, hour);
+        this.dayDirt([dayOf(hour)]);
+      }
+    }
+  }
+
+  /**
+   * Guard 7: a build whose segments Convex took (S6's put), or that had
+   * nothing to put: its periods' hours clean, only those touched at or
+   * before its snapshot (`dseq`), so a touch since (text added under it, a
+   * number given, a thread left out read whole) keeps its hour dirty for
+   * the next; one kept whose last drop the build had seen is only grown
+   * now. Only ever for a build put: one thrown away, failed, too big or
+   * stale leaves its dirt. `by`: the build and its snapshot's
+   * time, kept by its segment (builtAt) for as long as that's live. `live`: what
+   * Convex holds since that put (dropsReach), `more` when that isn't all of it. `none`: there was nothing to
+   * put or take out (an hour just begun), so Convex wasn't asked. `early`:
+   * the period whose put went before its pace was up, for a drop: only one
+   * that worked counts (Last), so one that failed is tried again as soon as
+   * any failure is. Returns how many hours went clean.
+   */
+  buildDone(periods: readonly (Period & { bytes?: number })[], dseq: number, by?: { buildSeq: number; at: number; last?: number }, { live = [], more, none, early: ahead }: { live?: readonly (Period & { id: string; buildSeq?: number })[]; more?: true; none?: true; early?: true } = {}): number {
+    this.db.exec('BEGIN');
+    try {
+      let n = 0;
+      const now = this.clock();
+      this.reachBack(live);
+      if (by && live.length) {
+        const was = this.builtAt();
+        const at = (s: (typeof live)[number]) => (s.buildSeq === by.buildSeq && periods.some((p) => p.t0 === s.t0) ? by.at : was[s.id]);
+        // Text stamped ahead of its build: the last of what an open-ended one may hold (reachBack).
+        const ahead = { ...this.metaMap('heldTo') };
+        for (const s of live) {
+          if (s.t1 !== null || s.buildSeq !== by.buildSeq) continue;
+          // As its snapshot had it: a row taken out since is in it all the same.
+          if (by.last !== undefined && by.last > by.at) ahead[s.id] = by.last;
+        }
+        // One not listed may still be live when there are more than are (`more`).
+        this.write("INSERT OR REPLACE INTO meta(key, value) VALUES('heldTo', ?)", JSON.stringify(Object.fromEntries(Object.entries(ahead).filter(([id]) => more || live.some((s) => s.id === id)))));
+        this.write("INSERT OR REPLACE INTO meta(key, value) VALUES('builtAt', ?)", JSON.stringify({ ...(more ? was : {}), ...Object.fromEntries(live.flatMap((s) => ((t) => (t === undefined ? [] : [[s.id, t]]))(at(s)))) }));
+      }
+      for (const p of periods) {
+        const early = ahead ? now : this.lastOf(p)?.early;
+        // What it retired, or stood in the place of; and every period's wait, as Convex answered.
+        this.write('DELETE FROM seg_tries WHERE (t0 >= ? AND t0 < ?) OR t0 = ?', p.t0, rowsTo(p), none ? p.t0 : EVERY);
+        this.setLast(p, { at: now, fails: 0, dseq, needs: p.bytes ?? 0, put: now, ...(early !== undefined ? { early } : {}) });
+        const [from, to] = dirtRange(p);
+        const hours = this.read('SELECT hour FROM dirt_hour WHERE hour >= ? AND hour < ?').all(from, to) as { hour: number }[];
+        n += Number(this.write('DELETE FROM dirt_hour WHERE hour >= ? AND hour < ? AND dseq <= ?', from, to, dseq).changes);
+        this.write('DELETE FROM gap_hour WHERE hour >= ? AND hour < ? AND hour NOT IN (SELECT hour FROM dirt_hour)', from, to);
+        this.write("UPDATE dirt_hour SET kind = 'grew', dropped = NULL, drop_at = NULL WHERE hour >= ? AND hour < ? AND kind = 'drop' AND dropped <= ?", from, to, dseq);
+        // What it didn't take came after it (or as it was built): waiting since this put, whatever period it's in by midnight.
+        this.write("UPDATE dirt_hour SET since = max(coalesce(since, 0), ?), drop_at = CASE WHEN kind IS NOT 'grew' THEN max(coalesce(drop_at, 0), ?) END WHERE hour >= ? AND hour < ?", now, now, from, to);
+        this.dayDirt(hours.map((h) => dayOf(h.hour)));
+      }
+      this.db.exec('COMMIT');
+      return n;
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
   }
 
   /** Up to `limit` of a thread's rows in a period after `after`, in order: which, not their text (rowText). */
   periodRows(n: number, p: Period, after: number, limit: number): { id: number; ts: number; text: number; ze: number }[] {
     const lo = Math.max(after + 1, n * THREAD);
-    return this.read('SELECT id, ts, z IS NOT NULL AS text, ze FROM rows WHERE id BETWEEN ? AND ? AND ts >= ? AND ts < ? ORDER BY id LIMIT ?').all(lo, n * THREAD + THREAD - 1, p.t0 === 0 ? -Number.MAX_SAFE_INTEGER : p.t0, p.t1 ?? Number.MAX_SAFE_INTEGER, limit) as { id: number; ts: number; text: number; ze: number }[];
+    return this.read('SELECT id, ts, z IS NOT NULL AS text, ze FROM rows WHERE id BETWEEN ? AND ? AND ts >= ? AND ts < ? ORDER BY id LIMIT ?').all(lo, n * THREAD + THREAD - 1, rowsFrom(p), rowsTo(p), limit) as { id: number; ts: number; text: number; ze: number }[];
   }
 
   /**
@@ -2139,14 +2838,106 @@ export class ArchiveIndex {
     return r && { through: r.through, ...(r.high !== null ? { high: r.high } : {}), rev: r.rev, holes: r.holes ? (JSON.parse(r.holes) as Hole[]) : [] };
   }
 
+  /** The periods laid out now: plan(now), one too big for a segment cut smaller. */
+  periods(now = this.clock()): Period[] {
+    return layout(now, this.read('SELECT t0, t1 FROM seg_big').all() as { t0: number; t1: number }[]);
+  }
+
   /**
-   * The periods of plan(now) with a dirty day. (Piece B adds those with no
-   * live segment that matches them: a layout that changed at a midnight or
-   * a month end, with nothing touched since.)
+   * A period's segment came out too big for one put: laid out smaller from
+   * now on. False: it can't be. The tail isn't noted: it has more than its
+   * hour, so what's too big of it now needn't be once that's closed.
    */
+  noteBig(p: Period): boolean {
+    if (p.t1 === null) return false;
+    this.write('INSERT OR IGNORE INTO seg_big(t0, t1, at) VALUES (?, ?, ?)', p.t0, p.t1, this.clock());
+    return !this.periods().some((q) => q.t0 === p.t0 && q.t1 === p.t1);
+  }
+
+  /** The periods laid out now with a dirty hour. */
   dirtyPeriods(now = this.clock()): Period[] {
-    const any = this.read('SELECT 1 AS x FROM dirt WHERE day >= ? AND day < ? LIMIT 1');
-    return plan(now).filter((p) => any.get(p.t0 === 0 ? -1 : dirtDay(p.t0), p.t1 === null ? Number.MAX_SAFE_INTEGER : p.t1 === UNDATED_END ? 0 : dirtDay(p.t1)));
+    return this.periods(now).filter((p) => this.isDirty(p));
+  }
+
+  /**
+   * What the schedule goes by (archive-schedule.ts), of each period laid
+   * out now, given what Convex holds `live` (undefined: not asked yet, so
+   * none is said to be covered or not): all from what's stored here, so a
+   * restart changes none of it. `all`: the last failure that was none's own.
+   */
+  periodStates(live: readonly Period[]): { periods: PeriodState[]; all: Last | undefined } {
+    const periods = this.periods().map((p): PeriodState => {
+      const [from, to] = dirtRange(p);
+      const last = this.lastOf(p);
+      const d = this.read(
+        "SELECT max(dseq) AS dseq, min(coalesce(since, 0)) AS since, max(coalesce(at, 0)) AS at, min(CASE WHEN kind IS NOT 'grew' THEN coalesce(drop_at, 0) END) AS dropAt, max(CASE WHEN kind IS NOT 'grew' THEN coalesce(dropped, dseq) END) AS dropped FROM dirt_hour WHERE hour >= ? AND hour < ?",
+      ).get(from, to) as { dseq: number | null; since: number; at: number; dropAt: number | null; dropped: number | null };
+      // Never since before its last put: what that didn't take came after it (or as it was built).
+      const since = (t: number) => Math.max(t, last?.put ?? 0);
+      const dirt: DirtOf | undefined = d.dseq === null ? undefined : { since: since(d.since), at: d.at, ...(d.dropped !== null ? { drop: { since: since(d.dropAt ?? 0), seq: d.dropped } } : {}) };
+      const starts = live.filter((s) => s.t0 >= p.t0 && s.t0 < rowsTo(p));
+      const matched = starts.length === 1 && this.holdsAll(starts[0]!, p);
+      // Covered: its own segment and no other, or none and nothing to put.
+      const covered = matched || (!starts.length && (last?.needs === 0 || !this.anyRow(rowsFrom(p), rowsTo(p))));
+      const held = live.some((s) => s.t0 < rowsTo(p) && (s.t1 === null || s.t1 > p.t0));
+      return {
+        t0: p.t0,
+        t1: p.t1,
+        covered,
+        ...(!covered && this.inParts(starts, p) ? { inParts: true as const } : {}),
+        held,
+        ...(!held && dirt && !this.anyRow(rowsFrom(p), rowsTo(p)) ? { empty: true as const } : {}),
+        ...(dirt ? { dirt } : {}),
+        ...(last ? { last } : {}),
+      };
+    });
+    return { periods, all: this.lastOf(undefined) };
+  }
+
+  /** When each segment put from here was built, by its snapshot, of those live since the last put. */
+  builtAt(): BuiltAt {
+    return this.metaMap('builtAt');
+  }
+
+  private metaMap(key: string): BuiltAt {
+    const r = this.read('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined;
+    return r ? (JSON.parse(r.value) as BuiltAt) : {};
+  }
+
+  /** Threads Convex holds text of that a segment built now lacks, by why, or that one before did and nothing has built since; `unread`: those the worker couldn't read; `uncut`: those with a cut it couldn't apply. */
+  leftOut(unread: string[] = [], uncut: string[] = []): LeftOut {
+    const ids = (sql: string) => (this.read(sql).all() as { id: string }[]).map((r) => r.id);
+    // The first few only: a private one of them isn't named (ArchiveSearch.names).
+    const out = (all: string[]) => ({ n: all.length, ids: all.slice(0, 4 * NAMES) });
+    const by = (why: keyof typeof LEFT_BY) => ids(`SELECT DISTINCT id FROM left_out WHERE ${LEFT_BY[why]} ORDER BY id`);
+    // What it holds of its own, from its move-in note (firstOwnSeq).
+    const has = (and: string) => `SELECT t.id FROM threads t JOIN confirmed c ON c.id = t.id LEFT JOIN nums m ON m.id = t.id WHERE min(c.through, t.sent) >= max(0, t.moved_in) AND ${and} ORDER BY t.last_ts DESC`;
+    // Being sent again: all of it, or from `redo`, which a build stops before.
+    const again = ids(has('(t.again != 0 OR t.redo <= min(c.through, t.sent)) AND t.id NOT IN (SELECT id FROM refusals WHERE fordrop)'));
+    // Refused, with text to send or take out: a new thread's first few minutes, before Convex knows it, aside.
+    // By what Convex said it holds, not `sent`: that's raised before a send, and stays when Convex no longer has the text.
+    const refused = ids('SELECT t.id FROM threads t JOIN refusals f ON f.id = t.id LEFT JOIN confirmed c ON c.id = t.id WHERE f.fordrop OR (t.settled >= max(0, t.moved_in) AND t.settled > coalesce(c.through, -1) AND (f.tries > 1 OR t.sent >= 0)) ORDER BY t.last_ts DESC');
+    const part = by('part').filter((id) => !unread.includes(id));
+    return { held: by('held'), cut: out([...new Set([...uncut, ...by('cut')])]), part: out(part), again: out(again), refused: out(refused), unread: out(unread), noNum: ids(has('m.num IS NULL')).length };
+  }
+
+  // The earliest times proof() last worked out (archive-proof.ts).
+  private firsts: Firsts = new Map();
+
+  /**
+   * What a search of the archive in Convex may miss of `mine`, the runner's
+   * threads, given what Convex holds `live` (archive-proof.ts). Undefined
+   * when that takes too long for one call: the next goes on from there.
+   */
+  proof(mine: readonly Known[], live: readonly (Period & { id: string })[], maxMs = Infinity, statMs = Infinity): Proof | undefined {
+    const db = { withheld: IS_WITHHELD, read: (sql: string) => this.read(sql), file: (id: string) => this.file(id), rowid: (n: number, seq: number) => n * THREAD + seq * PIECES, mark: markOf, firsts: this.firsts, maxMs, statMs };
+    const out = new Set(this.excludedIds());
+    return prove(db, mine.filter((t) => !out.has(t.id)), this.periodStates(live).periods, live, this.builtAt(), this.clock());
+  }
+
+  /** The last touch's number so far: every drop to come has a later one. */
+  lastTouch(): number {
+    return Number((this.read("SELECT value FROM meta WHERE key = 'dseq'").get() as { value: string }).value);
   }
 
   /**
@@ -2312,6 +3103,8 @@ export class ArchiveIndex {
     // leaves nothing between, while for `cov` it's text this index can't
     // vouch Convex doesn't already hold.
     const done = (c: ChunkBlocks): ChunkBlocks => {
+      this.touchSent(r.n, c.toSeq);
+      this.flushTouch();
       this.write('UPDATE threads SET cov = CASE WHEN ? > sent + 1 THEN 0 WHEN sent < 0 THEN ? ELSE cov END, spn = CASE WHEN spn >= max(sent, 0) AND ? <= max(sent, 0) + 1 THEN max(spn, ?) ELSE spn END, sent = max(sent, ?) WHERE n = ?', from, this.gen, from, c.toSeq, c.toSeq, r.n);
       this.db.exec('COMMIT');
       return c;
@@ -2354,6 +3147,7 @@ export class ArchiveIndex {
       }
       return done({ fromSeq: from, toSeq: to, blocks, chars, full: false, ...(cut.length ? { cut } : {}) });
     } catch (e) {
+      this.touched.clear();
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw e;
     }
@@ -2525,6 +3319,54 @@ function movedInNote(e: PersistedEvent): boolean {
   return e.type === 'system.note' && typeof e.text === 'string' && e.text.startsWith('Moved from ');
 }
 
+// Whether a thread's file, or its cuts, are other than when it was last read to its end.
+type ReadAs = { size: number; ino: string | null; mtime: number; cuts: string; offset: number; mark: string | null };
+function otherwise(st: fs.Stats, r: ReadAs | undefined, cuts: Cut[]): boolean {
+  // A folder where it should be has a size of 0 on Windows: to be tried, so that it fails and is said.
+  if (!r) return st.size > 0 || !st.isFile();
+  return st.size !== r.size || String(st.ino) !== r.ino || st.mtimeMs !== r.mtime || r.cuts !== JSON.stringify(cuts);
+}
+
+// How much is read of what's new in a file, for its times.
+const NEW_BYTES = 256 * 1024;
+// What's new for less long than this isn't said of a thread: search_threads' description says it once.
+const RECENT_MS = 10_000;
+
+// What a thread's file has that its rows don't: undefined, nothing; `any`,
+// something that may be from any time, or how long it's been there isn't
+// known; else its earliest and latest time and its first event's.
+// `low` and `high` are unbounded when it isn't all looked at.
+function unreadOf(file: string, r: ReadAs | undefined, cuts: Cut[] | undefined): undefined | 'any' | { first: number; low: number; high: number } {
+  let fd: number | undefined;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return 'any';
+    // One it was read with that's been taken back. (One added takes text out, so nothing's missing for it.)
+    if (r?.cuts && cuts && (JSON.parse(r.cuts) as Cut[]).some((w) => !cuts.some((c) => c.from <= w.from && c.to >= w.to))) return 'any';
+    const at = r?.offset ?? 0;
+    if (r && r.size === st.size && String(st.ino) === r.ino && st.mtimeMs === r.mtime && at === st.size) return undefined;
+    if (!st.size && !at) return undefined;
+    fd = fs.openSync(file, 'r');
+    // Another file, or written over: any of it.
+    if (at > 0 && (st.size <= at || String(st.ino) !== r!.ino || markOf(fd, at) !== r!.mark)) return 'any';
+    const buf = Buffer.alloc(Math.min(NEW_BYTES, st.size - at));
+    const text = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, at));
+    const lines = text.split('\n');
+    // The last isn't a whole line, or is after the last one's end.
+    lines.pop();
+    const times = lines.map((l) => Date.parse(/"ts":"([^"]+)"/.exec(l)?.[1] ?? ''));
+    if (!times.length || Number.isNaN(times[0]!)) return 'any';
+    // One with no time that can be read makes both NaN, which rules nothing out.
+    const all = text.endsWith('\n') && buf.length === st.size - at;
+    return { first: times[0]!, low: all ? Math.min(...times) : -Infinity, high: all ? Math.max(...times) : Infinity };
+  } catch (e) {
+    // Gone: there's no more of it to read.
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'any';
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 // What says an events file is still the one read up to `at`: its start and
 // the bytes just before `at`.
 function markOf(fd: number, at: number): string {
@@ -2678,9 +3520,9 @@ class MinHeap<T> {
  * event and its line's offset to `each`, until `stop` says so (checked
  * between lines). Where it got to, never into a line not yet whole, and
  * whether it stopped with whole lines still to read. A line longer than
- * MAX_LINE is passed over.
+ * MAX_LINE is passed over, and `passed` given its start.
  */
-function readLines(fd: number, from: number, to: number, each: (e: PersistedEvent, at: number) => void, stop: () => boolean = () => false): { at: number; stopped: boolean } {
+function readLines(fd: number, from: number, to: number, each: (e: PersistedEvent, at: number) => void, stop: () => boolean = () => false, passed?: (head: string, why: 'line' | 'bad') => void): { at: number; stopped: boolean } {
   let at = from;
   let buf = Buffer.allocUnsafe(READ_CHUNK);
   while (at < to) {
@@ -2694,6 +3536,7 @@ function readLines(fd: number, from: number, to: number, each: (e: PersistedEven
       if (buf.length >= MAX_LINE) {
         const end = nextLineEnd(fd, at + n, to);
         if (end < 0) break;
+        passed?.(buf.toString('utf8', 0, 1024), 'line');
         at = end + 1;
         continue;
       }
@@ -2711,7 +3554,8 @@ function readLines(fd: number, from: number, to: number, each: (e: PersistedEven
         } catch {
           e = undefined;
         }
-        if (e) each(e, lineAt);
+        if (e && typeof e === 'object') each(e, lineAt);
+        else passed?.(line.slice(0, 1024), 'bad');
       }
       if (at + start < to && stop()) return { at: at + start, stopped: true };
       const next = buf.subarray(start, n).indexOf(0x0a);

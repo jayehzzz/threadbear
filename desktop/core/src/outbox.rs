@@ -355,7 +355,8 @@ pub enum Event<D> {
     /// answer showed nowhere until then: the card said Picked and the
     /// thread nothing for 40 s.
     /// `turn_id`: the runner's id for it, what it lands on; a second word
-    /// of the same one (a retried answer) adds nothing.
+    /// of the same one (a retried answer) adds nothing. Empty for a thread
+    /// held for Cloud, whose turn isn't known yet: it lands on its words.
     Queued {
         thread: String,
         turn_id: String,
@@ -487,11 +488,9 @@ impl<D: Clone> Outbox<D> {
                 images,
                 after_seq,
             } => {
-                if self
-                    .messages
-                    .iter()
-                    .any(|m| m.turn_id.as_deref() == Some(turn_id.as_str()))
-                {
+                // Without one it lands on its words, as a typed one does.
+                let turn_id = Some(turn_id).filter(|id| !id.is_empty());
+                if turn_id.is_some() && self.messages.iter().any(|m| m.turn_id == turn_id) {
                     return fx;
                 }
                 self.next_id += 1;
@@ -504,7 +503,7 @@ impl<D: Clone> Outbox<D> {
                     after_seq,
                     draft: None,
                     gate: Gate::new(false),
-                    turn_id: Some(turn_id),
+                    turn_id,
                     sent_at: None,
                     state: State::Queued,
                 });

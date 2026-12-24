@@ -3,7 +3,7 @@
 // option at a time, its pictures, pages, clips and sounds one under the other
 // with the agent's notes under each; along the bottom, in line with the
 // message box, a small picture of every option to flick between and tick.
-// A review whose options have questions (the multiReview experiment) has the
+// A review whose options have two questions or more has the
 // answer tray there instead: a row for each question, a note and its own
 // Send, and its picks never go on the message box.
 //
@@ -1467,7 +1467,8 @@ impl ReviewPane {
                 .min_w(px(TRAY_LABEL_MIN_WIDTH))
                 .child(
                     div()
-                        .truncate()
+                        .line_clamp(2)
+                        .text_ellipsis()
                         .text_size(px(size::WORK))
                         .line_height(px(style::natural_line(size::WORK)))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1496,6 +1497,8 @@ impl ReviewPane {
                 .flex_1()
                 .min_w(px(shown * thumb.0 + (shown - 1.).max(0.) * TRAY_THUMB_GAP))
                 .gap(px(TRAY_THUMB_GAP))
+                // The pictures stay level when only some titles take two lines.
+                .items_start()
                 .overflow_x_scroll();
             for index in indices {
                 thumbs = thumbs
@@ -1658,14 +1661,25 @@ impl ReviewPane {
         let caption = h_flex()
             .w_full()
             .gap(px(3.))
-            .items_center()
+            .items_start()
             .text_size(px(11.5))
             .line_height(px(15.))
             .text_color(if on { p.fg } else { p.secondary })
-            // Its title, not its id: ids are the agent's own.
-            .child(div().min_w_0().truncate().child(option.title.clone()))
+            // Its title, not its id: ids are the agent's own. Two lines, as
+            // one cut most titles short (Mike, 22 Dec).
+            .child(
+                div()
+                    .min_w_0()
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(option.title.clone()),
+            )
             .when(starred, |s| {
-                s.child(icon("star.fill", 9., style::recommended_star(cx)))
+                s.child(div().flex_none().pt(px(3.)).child(icon(
+                    "star.fill",
+                    9.,
+                    style::recommended_star(cx),
+                )))
             });
         let mut thumb = v_flex()
             .id(("review-pane-option", index))

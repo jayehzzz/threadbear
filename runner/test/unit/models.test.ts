@@ -103,6 +103,10 @@ test('models: private folders and everything under them are never sent', async (
   // A sibling that merely starts with the same letters isn't under it.
   assert.ok((await s.models.generate({ feature: 'titles', cwd: '/work/client-other', prompt: 'x' })).ok);
   assert.equal(isPrivate('~/dev/x', ['~/dev']), true);
+  // A repo's worktrees sit beside it, and hold the same work.
+  assert.equal(isPrivate('/dev/client-threads/slot-3', ['/dev/client']), true);
+  assert.equal(isPrivate('/dev/client-threads/slot-3/src', ['/dev/client/']), true);
+  assert.equal(isPrivate('/dev/client-site', ['/dev/client']), false);
 });
 
 test('models: extract reads fields, null for ones not given, and an unreadable answer fails', async () => {
@@ -133,7 +137,7 @@ test('models: classify answers one of the labels or fails', async () => {
 test('models: strong generates go to Opus', async () => {
   const s = setup();
   await s.models.generate({ feature: 'wake', prompt: 'x', strong: true });
-  assert.equal(s.cli[0].model, 'claude-opus-5-5');
+  assert.equal(s.cli[0].model, 'opus', 'the newest Opus, not a pinned version');
   assert.equal(s.ledger()[0].job, 'decide');
 });
 

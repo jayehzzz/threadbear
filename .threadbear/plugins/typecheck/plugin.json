@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "typecheck",
+  "version": "1.0.1",
+  "description": "Checks the runner's types after an agent changes it",
+  "extensions": {
+    "app.mikecann.threadbear": { "api": 1, "title": "Runner typecheck", "ui": "app.mikecann.threadbear/ui.json", "page": "app.mikecann.threadbear/page.json" }
+  }
+}

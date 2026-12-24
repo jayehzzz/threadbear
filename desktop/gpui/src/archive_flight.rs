@@ -279,11 +279,13 @@ impl Threadbear {
             // heading scrolled away isn't marked at all.
             Destination::Hibernate => {
                 let now = crate::now_ms();
-                let there = self
-                    .flight
-                    .flying
-                    .values()
-                    .any(|d| *d == Destination::Hibernate)
+                // Hidden, it has no heading to land on or to turn up.
+                let there = !self.section_shows("hibernating")
+                    || self
+                        .flight
+                        .flying
+                        .values()
+                        .any(|d| *d == Destination::Hibernate)
                     || self
                         .shown_sections(cx, now)
                         .iter()

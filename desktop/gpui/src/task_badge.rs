@@ -17,7 +17,7 @@ impl Threadbear {
         let tasks = self.tasks.by_project.values().flatten();
         views::count_badges(
             self.list_task_views(),
-            tasks.map(|t| (t, self.task_status(t))),
+            tasks.map(|t| (t, self.task_standing(t))),
             &Clock::local(crate::now_ms()),
         )
     }

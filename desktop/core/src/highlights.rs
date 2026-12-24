@@ -1195,7 +1195,7 @@ pub fn thread_status<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Str
     match t.status.as_str() {
         "running" | "starting" => format!(
             "Working {}",
-            sidebar::working_label(t.activity_ms(), now_ms)
+            sidebar::working_label(t.working_since_ms(now_ms), now_ms)
         ),
         "waiting" => "Needs you".into(),
         "error" => "Failed".into(),
@@ -1618,6 +1618,15 @@ pub struct ChangedCommit {
 }
 
 impl PatchInfo {
+    /// A repo's `.threadbear/worktree.json`: how each new thread's own copy of
+    /// the code is set up, which is trusted as a patch is.
+    pub fn is_setup(&self) -> bool {
+        // By either slash: a Windows runner's path, read on a Mac.
+        self.file
+            .as_deref()
+            .is_some_and(|f| f.replace('\\', "/").ends_with("/.threadbear/worktree.json"))
+    }
+
     /// A Trust button needs complete, understood disclosures and an actual
     /// target. Unknown sources remain readable without offering to run code.
     pub fn can_trust(&self) -> bool {
@@ -1832,6 +1841,12 @@ pub mod patches {
             } else {
                 "Hooks, commands and environment settings skipped until you trust them"
             }
+        } else if patch.is_setup() {
+            if changed {
+                "Changed since you trusted this repo's setup"
+            } else {
+                "Not used until you trust this repo's setup"
+            }
         } else if changed {
             "Changed since you trusted this repo's patches"
         } else {
@@ -1917,14 +1932,10 @@ pub mod patches {
             .folder
             .clone()
             .or_else(|| {
-                let file = std::path::Path::new(patch.file.as_deref()?);
-                Some(
-                    file.parent()?
-                        .parent()?
-                        .parent()?
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                let file = patch.file.as_deref()?.replace('\\', "/");
+                let up = if patch.is_setup() { 2 } else { 3 };
+                let folder = std::path::Path::new(&file).ancestors().nth(up)?;
+                Some(folder.to_string_lossy().into_owned())
             })
             .map(|f| plain(&crate::inbox::folder_name(&f)))
             .unwrap_or_default();
@@ -1936,6 +1947,9 @@ pub mod patches {
         if changes.recheck == Some(true) {
             return Some(format!("The {id} patch{place} is waiting. Its folder's trust is from before Threadbear changed how it checks patches on 6 Nov, so it can't say whether this patch was trusted before or what changed. A patch is code that runs on your Mac. Open Patches to read and trust it"));
         }
+        if let (Some(note), true) = (changes.note.as_deref(), patch.is_setup()) {
+            return Some(format!("How new threads are set up{place} is waiting: {}. It can run a script on your Mac. Open Patches to read it and trust the repo again", plain(note)));
+        }
         if let Some(note) = changes.note.as_deref() {
             return Some(format!("The {id} patch{place} is waiting: {}. A patch is code that runs on your Mac. Open Patches to read it and trust the repo again", plain(note)));
         }
@@ -1943,13 +1957,18 @@ pub mod patches {
         if files.is_empty() {
             return None;
         }
+        let what = if patch.is_setup() {
+            format!("Something that sets up new threads{place}")
+        } else {
+            format!("A file the {id} patch{place} runs")
+        };
         let names: Vec<String> = files.iter().take(3).map(|f| plain(&f.path)).collect();
         let more = if files.len() > 3 {
             format!(" and {} more", files.len() - 3)
         } else {
             String::new()
         };
-        Some(format!("A file the {id} patch{place} runs changed since you trusted it: {}{more}. It runs as you, so it waits for you. Open Patches to see what changed and trust it", names.join(", ")))
+        Some(format!("{what} changed since you trusted it: {}{more}. It runs as you, so it waits for you. Open Patches to see what changed and trust it", names.join(", ")))
     }
 
     /// Repo text as one plain line: control, line-breaking and
@@ -2147,6 +2166,30 @@ mod tests {
         .unwrap();
         assert!(words::change_lines(&recheck)[0]
             .contains("can't say whether this patch was trusted before"));
+        // A repo's setup script, one folder nearer the repo than a patch.
+        let setup: PatchInfo = serde_json::from_value(serde_json::json!({
+            "id": "worktree-setup", "source": "project", "untrusted": "changed", "hash": "h",
+            "file": "/Users/m/dev/cannvas/.threadbear/worktree.json", "changes": { "files": [{ "path": "setup.sh", "was": "changed" }] }
+        }))
+        .unwrap();
+        assert!(setup.is_setup() && !patch.is_setup());
+        let on_windows: PatchInfo = serde_json::from_value(serde_json::json!({
+            "id": "worktree-setup", "source": "project", "untrusted": "changed", "hash": "h",
+            "file": "C:\\dev\\cannvas\\.threadbear\\worktree.json", "changes": { "note": "Changed while a thread could have written it" }
+        }))
+        .unwrap();
+        assert_eq!(
+            words::changed_tip(&on_windows).unwrap(),
+            "How new threads are set up in cannvas is waiting: Changed while a thread could have written it. It can run a script on your Mac. Open Patches to read it and trust the repo again"
+        );
+        assert_eq!(
+            words::waiting_text(&on_windows),
+            "Changed since you trusted this repo's setup"
+        );
+        assert_eq!(
+            words::changed_tip(&setup).unwrap(),
+            "Something that sets up new threads in cannvas changed since you trusted it: setup.sh. It runs as you, so it waits for you. Open Patches to see what changed and trust it"
+        );
         // Malformed inside: none of it, never part.
         let partial: PatchInfo = serde_json::from_value(serde_json::json!({
             "id": "p", "source": "project", "untrusted": "changed", "hash": "h", "file": "/x/.threadbear/patches/p.ts",

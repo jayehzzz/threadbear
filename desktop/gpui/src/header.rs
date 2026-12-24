@@ -1740,8 +1740,8 @@ impl Threadbear {
     /// where it could go instead.
     pub(crate) fn limit_advice(&self, thread: &ThreadSummary, cx: &App) -> Option<LimitAdvice> {
         use threadbear_core::new_thread::{
-            continue_title, has_room, pool_logins, reset_target, reset_tip, switch_targets,
-            usage_of,
+            continue_title, has_room, kept_pool, pool_logins, reset_target, reset_tip,
+            switch_targets, usage_of,
         };
         // Another runner's thread is judged by that runner's own logins and
         // offered them, never this Mac's: a login id like "claude-main" is
@@ -1754,8 +1754,16 @@ impl Threadbear {
             None => &self.logins,
         };
         let accounts = &logins.accounts;
+        // One its folder keeps on a pool is only offered that pool's logins.
+        let kept = kept_pool(
+            &logins.pools,
+            thread.kept_pool_id.as_deref(),
+            &thread.cwd,
+            &crate::files::home_dir(),
+        );
         let targets: Vec<(String, String)> = switch_targets(accounts, &thread.account_id)
             .into_iter()
+            .filter(|a| kept.is_none_or(|p| p.account_ids.contains(&a.id)))
             .map(|a| (a.id.clone(), continue_title(a, accounts)))
             .collect();
         let local = thread.runner_id.is_none();
@@ -1786,8 +1794,12 @@ impl Threadbear {
         if logins.uses_pools() {
             if let Some(pool) = thread.pool_id.as_deref().and_then(|id| logins.pool(id)) {
                 if let Some(until) = thread.waiting_for_room_until_ms() {
+                    let mut text = format!("Every login in {} is out of room.", pool.title);
+                    if kept.is_some_and(|k| k.id == pool.id) {
+                        text.push_str(&format!(" This thread stays on {}.", pool.title));
+                    }
                     return Some(LimitAdvice {
-                        text: format!("Every login in {} is out of room.", pool.title),
+                        text,
                         targets,
                         stopped: local,
                         carry_on: true,
@@ -2608,9 +2620,11 @@ impl Threadbear {
             NOT_CONNECTED => "Couldn't reach the runner.".to_owned(),
             CLOSED => "Lost the connection to the runner.".to_owned(),
             TIMED_OUT => "The runner didn't answer in time.".to_owned(),
+            _ if error.is_unconfirmed_by_convex() => "Convex didn't answer in time.".to_owned(),
             _ => return self.show_error(error.message.clone(), cx),
         };
-        self.show_error(send_failed_text(&what, title, error.code == TIMED_OUT), cx);
+        let unanswered = error.code == TIMED_OUT || error.is_unconfirmed_by_convex();
+        self.show_error(send_failed_text(&what, title, unanswered), cx);
     }
 
     fn dismiss_error(&mut self, cx: &mut Context<Self>) {
@@ -2706,6 +2720,15 @@ impl Threadbear {
 
     // The notes floating over the panel.
 
+    /// Whether anything is over the main panel (a toast, the shortcuts).
+    pub(crate) fn has_main_overlay(&self) -> bool {
+        self.archived_note.is_some()
+            || self.inbox_end_note.is_some()
+            || self.import_note.is_some()
+            || self.milestone.note.is_some()
+            || crate::key_hints::showing()
+    }
+
     pub(crate) fn render_toasts(
         &mut self,
         window: &mut Window,
@@ -2738,6 +2761,11 @@ impl Threadbear {
         if let Some(tier) = self.milestone.note {
             return overlay
                 .child(self.render_milestone_toast(tier, cx))
+                .into_any_element();
+        }
+        if let Some((square, view)) = self.quilt.note.clone() {
+            return overlay
+                .child(self.render_quilt_note(square, view, cx))
                 .into_any_element();
         }
         div().into_any_element()
@@ -2991,7 +3019,8 @@ impl Threadbear {
         )
     }
 
-    /// Next Inbox Thread with nowhere to go (`InboxEndToast`): a click takes
+    /// Next Inbox Thread, or Next Thread That Needs You, with nowhere to go
+    /// (`InboxEndToast`): a click takes
     /// it down.
     fn render_inbox_end_toast(
         &mut self,
@@ -2999,11 +3028,7 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (secondary, green) = (style::secondary_text(cx), style::tick_green(cx));
-        let (title, detail) = if note.empty {
-            ("Inbox clear", "Nothing's waiting on you")
-        } else {
-            ("That's the end of the inbox", "You're all caught up")
-        };
+        let (title, detail) = note.why.words();
         self.toast_capsule("inbox-end-toast", cx)
             .gap(px(7.))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_inbox_end(cx)))
@@ -3196,7 +3221,7 @@ fn write_script(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The error bar's words for a send that didn't go (`show_send_failed`).
-/// `unanswered`: the runner never answered, and the message wasn't in the
+/// `unanswered`: the runner (or Convex, for another's) never answered, and the message wasn't in the
 /// thread when the app looked, but a stalled runner may still take it, so
 /// it doesn't say it wasn't sent.
 fn send_failed_text(what: &str, title: &str, unanswered: bool) -> String {

@@ -628,6 +628,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         };
         assert!(!pools_intro_due(&[pool(2)], false), "not before the tour");
         assert!(

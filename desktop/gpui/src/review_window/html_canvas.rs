@@ -1354,6 +1354,15 @@ fn pane_payload(
                             pic_entry["height"] = json!(h);
                         }
                     }
+                    // The size a page says it is (review-media.ts, pageSize),
+                    // held to its limits: another runner's word comes here too.
+                    if let Some((w, h)) = shot.page().and(shot.media.as_ref()).and_then(|m| {
+                        let ok = |n: &_| (160..=4096).contains(n);
+                        Some((m.width.filter(ok)?, m.height.filter(ok)?))
+                    }) {
+                        pic_entry["pageWidth"] = json!(w);
+                        pic_entry["pageHeight"] = json!(h);
+                    }
                     if let Some(card) = card_urls.get(&(oi, si)) {
                         match held(&card.digest) {
                             Some(why) => pic_entry["stopped"] = json!(why.as_str()),
@@ -1618,6 +1627,30 @@ mod tests {
         let page = shelf.take_from("<img src=\"data:image/png;base64,iVBORw0KGgo=\">");
         assert_eq!(page, "<img src=\"tb-card://abc/__threadbear_picture/0\">");
         assert_eq!(super::CARD_PICTURES, "__threadbear_picture/");
+    }
+
+    // A page that says its size is laid out at it, so a mockup of a window
+    // isn't cut to a square; one that doesn't sends none.
+    #[test]
+    fn a_page_is_sent_with_the_size_it_says() {
+        use super::pane_payload;
+        use threadbear_core::reducer::DesignReview;
+        let still = |name: &str| json!({ "path": format!("/tmp/{name}.png"), "mediaType": "image/png", "width": 1600, "height": 1000 });
+        let review = DesignReview::decode(&json!({
+            "id": "r1", "title": "Pages", "status": "pending", "revision": 1,
+            "createdAt": "2026-12-22T00:00:00Z", "updatedAt": "2026-12-22T00:00:00Z",
+            "draft": { "notes": {} },
+            "options": [{ "id": "A", "title": "A", "image": still("sized"), "shots": [
+                { "image": still("sized"), "media": { "path": "/tmp/sized.html", "mediaType": "text/html", "width": 1280, "height": 800 } },
+                { "image": still("bare"), "media": { "path": "/tmp/bare.html", "mediaType": "text/html" } },
+            ] }]
+        }))
+        .expect("a review");
+        let payload = pane_payload("s", &std::collections::HashMap::new(), &review);
+        let pictures = payload["pictures"].as_array().unwrap();
+        assert_eq!(pictures[0]["pageWidth"], 1280);
+        assert_eq!(pictures[0]["pageHeight"], 800);
+        assert!(pictures[1].get("pageWidth").is_none());
     }
 
     // Remediation test 1, the pane's half (card_watch.rs has the

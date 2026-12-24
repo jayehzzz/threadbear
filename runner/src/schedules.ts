@@ -173,6 +173,8 @@ export type CreateScheduleParams = {
   check?: string;
   // How long it may take, in seconds; absent, a minute.
   checkTimeoutSecs?: number;
+  // Schedule.waitingFor: the thread's own work it watches. Only with threadId.
+  waitingFor?: string;
   paused?: boolean;
   createdBy?: string;
   // The saved mode `createdBy` had when the call was allowed (the RPC
@@ -223,6 +225,8 @@ export type UpdateScheduleParams = {
   checkCard?: CheckCard;
   // null: back to a minute.
   checkTimeoutSecs?: number | null;
+  // null or "" takes it off: the thread hibernates between runs again.
+  waitingFor?: string | null;
   // Who's changing it, as a ceiling (CreateScheduleParams.ceiling): a new
   // text or title, or resuming it, takes the lower of this and the one it
   // had, or none for Mike's (full). Left out, the ceiling stays as it was.
@@ -1407,6 +1411,7 @@ export class Scheduler {
     if (p.modelFallback !== undefined) rec.modelFallback = p.modelFallback;
     if (p.check?.trim()) rec.check = checkedCheck(p.check);
     if (p.checkTimeoutSecs !== undefined) rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
+    if (p.waitingFor?.trim()) rec.waitingFor = checkedWork(p.waitingFor, rec.threadId);
     if (p.createdBy) rec.createdBy = p.createdBy;
     if (this.mode === 'backend') rec.runnerId = runnerId;
     // The thread that asked still has the access the call was allowed
@@ -1540,6 +1545,10 @@ export class Scheduler {
       // Kept with the check taken off, so putting one back keeps its time.
       if (p.checkTimeoutSecs === null) delete rec.checkTimeoutSecs;
       else rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
+    }
+    if (p.waitingFor !== undefined) {
+      if (p.waitingFor?.trim()) rec.waitingFor = checkedWork(p.waitingFor, rec.threadId);
+      else delete rec.waitingFor;
     }
     if (!rec.threadId) {
       if (p.cwd !== undefined) rec.cwd = away ? p.cwd.trim() || undefined : this.checkedFolder(p.cwd);
@@ -2795,6 +2804,13 @@ function checkedTimeout(secs: number): number {
   return secs;
 }
 
+// Drawn after "Waiting for" on a row and a card: one short line.
+const MAX_WORK_CHARS = 60;
+function checkedWork(what: string, threadId: string | undefined): string {
+  if (!threadId) throw bad('waitingFor is for a schedule that messages a thread waiting on its own work.');
+  return cutSafely(what.replace(/\s+/g, ' ').trim().replace(/^waiting for /i, '').replace(/[.…]+$/, ''), MAX_WORK_CHARS, '…');
+}
+
 function checkedCheck(command: string): string {
   const c = command.trim();
   if (c.length > MAX_CHECK_CHARS) throw bad(`check must be at most ${MAX_CHECK_CHARS} characters`);
@@ -2833,6 +2849,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
         check: str(p, 'check'),
         ...checkCardOf(p),
         checkTimeoutSecs: num(p, 'checkTimeoutSecs'),
+        waitingFor: str(p, 'waitingFor'),
         paused: bool(p, 'paused'),
         createdBy: str(p, 'createdBy'),
         ...outsideParam(p),
@@ -2866,6 +2883,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       if (p.ifCheck !== undefined) upd.ifCheck = reqStr(p, 'ifCheck');
       if (p.expectedAuthority !== undefined) upd.expectedAuthority = reqStr(p, 'expectedAuthority');
       if (p.checkTimeoutSecs !== undefined) upd.checkTimeoutSecs = p.checkTimeoutSecs === null ? null : num(p, 'checkTimeoutSecs');
+      if (p.waitingFor !== undefined) upd.waitingFor = p.waitingFor === null ? null : str(p, 'waitingFor');
       // The changing thread, as the RPC gate stamps it; left out, Mike.
       if (p.by !== undefined) upd.by = reqStr(p, 'by');
       Object.assign(upd, outsideParam(p));

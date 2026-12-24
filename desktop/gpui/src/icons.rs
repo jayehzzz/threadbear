@@ -7,6 +7,8 @@
 // instead (see `try_symbol`).
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// `star.fill` has no Lucide twin (Lucide's stars are outlines), so it's drawn
 /// here: the star's shape, filled with the current text colour.
@@ -49,9 +51,19 @@ const CIRCLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" v
 const DIAMOND_X_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M8.9 8.9l6.2 6.2M15.1 8.9l-6.2 6.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/></mask><path d="M12 .8L23.2 12 12 23.2.8 12z" fill="black" stroke="black" stroke-width="1.2" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
 const TRIANGLE_ALERT_FILLED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><mask id="m"><rect width="24" height="24" fill="white"/><path d="M12 9.2v5.2" stroke="black" stroke-width="2.5" stroke-linecap="round"/><circle cx="12" cy="18" r="1.45" fill="black"/></mask><path d="M12 2.2L23 21.4H1z" fill="black" stroke="black" stroke-width="1.6" stroke-linejoin="round" mask="url(#m)"/></svg>"#;
 
-/// A task's status mark matching Linear's crisp circles: a partial progress
-/// ring for active work.
-const TASK_PROGRESS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" stroke-opacity="0.32"/><path d="M12 3a9 9 0 0 1 9 9"/></svg>"#;
+/// A task's status marks: three quarters of a ring in progress (still, as in
+/// a menu; the lists' turns, spinner.rs), a ring with two bars waiting, a dot
+/// in its ring up next, a dotted ring in the backlog, and a filled disc with
+/// its mark cut out closed.
+const TASK_PROGRESS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round"><path d="M7 1.4A5.6 5.6 0 1 1 1.4 7"/></svg>"#;
+const TASK_WAITING: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="black"><circle cx="7" cy="7" r="5.6" stroke-width="1.7"/><path d="M5.6 5v4M8.4 5v4" stroke-width="1.4" stroke-linecap="round"/></svg>"#;
+const TASK_TODO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="black"><circle cx="7" cy="7" r="5.6" stroke-width="1.7"/></svg>"#;
+const TASK_UP_NEXT: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.6" fill="none" stroke="black" stroke-width="1.7"/><circle cx="7" cy="7" r="2.1" fill="black"/></svg>"#;
+/// Needs you's hand, in lines: filled, its fingers run together this small.
+const TASK_NEEDS_YOU: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 12V6a1.6 1.6 0 013.2 0v5M10.2 10V4.4a1.6 1.6 0 013.2 0V10M13.4 10.5V5.6a1.6 1.6 0 013.2 0V12M16.6 11V8.5a1.6 1.6 0 013.2 0V14c0 4.5-2.8 7.5-7 7.5-3.5 0-5-1.5-6.5-4L4 13.5c-.8-1.5 1.3-2.7 2.3-1.4L7 13"/></svg>"#;
+const TASK_BACKLOG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" fill="none" stroke="black"><circle cx="7" cy="7" r="5.6" stroke-width="1.7" stroke-dasharray="1.6 1.92"/></svg>"#;
+const TASK_DONE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><mask id="m"><rect width="14" height="14" fill="white"/><path d="M4.3 7.2l1.9 1.9 3.6-4" fill="none" stroke="black" stroke-width="1.5"/></mask><circle cx="7" cy="7" r="6.4" fill="black" mask="url(#m)"/></svg>"#;
+const TASK_DROPPED: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><mask id="m"><rect width="14" height="14" fill="white"/><path d="M4.5 7h5" stroke="black" stroke-width="1.5"/></mask><circle cx="7" cy="7" r="6.4" fill="black" mask="url(#m)"/></svg>"#;
 
 /// The done card's tick (`checkmark` at 14 pt): about 12 by 12 at 16.
 pub fn tall_checkmark() -> Icon {
@@ -113,7 +125,71 @@ pub fn symbol(name: &str) -> Icon {
     try_symbol(name).unwrap_or_else(|| Icon::new(IconName::CircleQuestionMark))
 }
 
-/// The bundled icon for an SF Symbol name, if there is one yet.
+/// A task's status as its mark (`Status::symbol`), and Needs you's.
+fn task_mark(name: &str) -> Option<Icon> {
+    let svg = match name {
+        "task.progress" => TASK_PROGRESS,
+        "task.waiting" => TASK_WAITING,
+        "task.todo" => TASK_TODO,
+        "task.upnext" => TASK_UP_NEXT,
+        "task.backlog" => TASK_BACKLOG,
+        "task.done" => TASK_DONE,
+        "task.dropped" => TASK_DROPPED,
+        "task.needsyou" => TASK_NEEDS_YOU,
+        _ => return None,
+    };
+    Some(Icon::default().data(svg))
+}
+
+/// What a bundled icon's own name is written after, where a symbol's name
+/// goes: "lucide:coffee".
+const BUNDLED_PREFIX: &str = "lucide:";
+
+/// The kit's own marks among the bundled icons: its window buttons and the
+/// like, which aren't Lucide's or aren't drawn as its icons are.
+const NOT_LUCIDE: [&str; 7] = [
+    "dash",
+    "github",
+    "resize-corner",
+    "window-close",
+    "window-maximize",
+    "window-minimize",
+    "window-restore",
+];
+
+/// Every Lucide icon in the app, by its name as a symbol ("lucide:coffee").
+static BUNDLED: LazyLock<BTreeMap<String, IconName>> = LazyLock::new(|| {
+    IconName::ALL
+        .iter()
+        .filter_map(|icon| {
+            let path = icon.path();
+            let name = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
+            (!NOT_LUCIDE.contains(&name)).then(|| (format!("{BUNDLED_PREFIX}{name}"), *icon))
+        })
+        .collect()
+});
+
+/// Every Lucide icon's name, for a picker to list or search.
+pub fn list_bundled() -> impl Iterator<Item = &'static str> {
+    BUNDLED
+        .keys()
+        .filter_map(|symbol| symbol.strip_prefix(BUNDLED_PREFIX))
+}
+
+/// The symbol (as `symbol` and a menu's rows take it) for a Lucide icon's
+/// name, if the app has it.
+pub fn find_bundled(name: &str) -> Option<&'static str> {
+    BUNDLED
+        .get_key_value(&format!("{BUNDLED_PREFIX}{name}"))
+        .map(|(symbol, _)| symbol.as_str())
+}
+
+fn draw_bundled(symbol: &str) -> Option<Icon> {
+    BUNDLED.get(symbol).map(|icon| Icon::new(*icon))
+}
+
+/// The bundled icon for an SF Symbol name, if there is one yet, or for a
+/// Lucide one after "lucide:".
 pub fn try_symbol(name: &str) -> Option<Icon> {
     let lucide = match name {
         "star" => IconName::Star,
@@ -157,12 +233,12 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "pawprint" => IconName::PawPrint,
         "books.vertical" => IconName::Library,
         "bell" => IconName::Bell,
-        "wrench.and.screwdriver" => IconName::Wrench,
+        "wrench.and.screwdriver" | "wrench.and.screwdriver.fill" => IconName::Wrench,
         "hammer" => IconName::Hammer,
         "number" => IconName::Hash,
         "pencil" => IconName::Pencil,
         "rectangle.split.2x1" => IconName::Columns2,
-        "square.stack" => IconName::Layers,
+        "square.stack" | "square.stack.3d.up" => IconName::Layers,
         "rectangle.3.group" => IconName::Group,
         // The project menu's Merge into, and a task
         // card's thread chip (projects.rs, project_page.rs).
@@ -192,7 +268,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "photo" => IconName::Image,
         "sparkle" => IconName::Sparkle,
         "chevron.left.forwardslash.chevron.right" => IconName::CodeXml,
-        "house" => IconName::House,
+        "house" | "house.fill" => IconName::House,
         "paintbrush" => IconName::Paintbrush,
         "film" => IconName::Film,
         "book" => IconName::Book,
@@ -213,7 +289,6 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "cup.and.saucer" => IconName::Coffee,
         // The window shell's (WindowDock, ActivityBar, DetailView).
         "bubble.left.and.bubble.right" => IconName::MessagesSquare,
-        "square.stack.3d.up" => IconName::Layers,
         "gearshape" => IconName::Settings,
         "gauge.with.dots.needle.33percent" | "gauge.with.dots.needle.100percent" => IconName::Gauge,
         "arrow.down.circle" => IconName::CircleArrowDown,
@@ -256,9 +331,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         // The trust chip over the composer, and the origin badges' marks.
         "lock.shield" | "lock.shield.fill" => IconName::ShieldLock,
         "shippingbox" | "shippingbox.fill" => IconName::Box,
-        "house.fill" => IconName::House,
         "folder.fill" => IconName::Folder,
-        "wrench.and.screwdriver.fill" => IconName::Wrench,
         "person.crop.circle.badge.exclamationmark" => IconName::UserRoundX,
         "checkmark.circle.fill" => IconName::CircleCheck,
         // Finish setting up's item still to do.
@@ -281,6 +354,10 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.triangle.pull" => IconName::GitPullRequest,
         "smallcircle.filled.circle" => IconName::GitCommitHorizontal,
         "link" => IconName::Link,
+        // The PR panel's reply box and its comments (pr_view/).
+        "bold" => IconName::Bold,
+        "italic" => IconName::Italic,
+        "face.smiling" => IconName::FaceSlightlySmilingPlus,
         "circle.dashed" => IconName::CircleDashed,
         "pause.circle" => IconName::CirclePause,
         "person.2" => IconName::Users,
@@ -328,14 +405,71 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.up.circle.fill" => IconName::CircleArrowUp,
         // A list panel row's switch when its patch names no icon.
         "power" => IconName::Power,
-        // A task in progress (project_task_drawer.rs).
-        "task.progress" => return Some(Icon::default().data(TASK_PROGRESS)),
+        _ if name.starts_with("task.") => return task_mark(name),
+        _ if name.starts_with(BUNDLED_PREFIX) => return draw_bundled(name),
         "arrow.left" => IconName::ArrowLeft,
         // The Live pages page, its panel and its list's filter (live_pages_list.rs).
         "macwindow" => IconName::AppWindow,
         "line.3.horizontal.decrease" => IconName::ListFilter,
         "scope" => IconName::Target,
-        _ => return None,
+        _ => return plugin_symbol(name).map(Icon::new),
     };
     Some(Icon::new(lucide))
+}
+
+/// What only plugins and patches name, for their tiles, panels and rows.
+fn plugin_symbol(name: &str) -> Option<IconName> {
+    Some(match name {
+        "app.badge" => IconName::SquareDot,
+        "banknote" => IconName::Banknote,
+        "chart.bar" => IconName::ChartColumn,
+        "chart.line.uptrend.xyaxis" => IconName::TrendingUp,
+        "chart.xyaxis.line" => IconName::ChartLine,
+        "chart.pie" => IconName::ChartPie,
+        "checkmark.circle" => IconName::CircleCheck,
+        "checkmark.seal" => IconName::BadgeCheck,
+        "cube" => IconName::Box,
+        "dog" => IconName::Dog,
+        "figure.walk" => IconName::Footprints,
+        "headphones" => IconName::Headphones,
+        "house.lodge" => IconName::Warehouse,
+        "internaldrive" => IconName::HardDrive,
+        "iphone.gen3" => IconName::Smartphone,
+        "list.number" => IconName::ListOrdered,
+        "map" => IconName::Map,
+        "memorychip" => IconName::MemoryStick,
+        "person.3" => IconName::UsersRound,
+        "person.badge.key" => IconName::UserKey,
+        "play.rectangle" => IconName::SquarePlay,
+        "plus.circle" => IconName::CirclePlus,
+        "puzzlepiece.extension" => IconName::Puzzle,
+        "rectangle.on.rectangle" => IconName::Copy,
+        "sofa" => IconName::Sofa,
+        "text.book.closed" => IconName::BookText,
+        "tray.and.arrow.down" => IconName::Import,
+        "video" => IconName::Video,
+        "water.waves" => IconName::WavesHorizontal,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_a_view_is_offered_has_a_drawing() {
+        let missing: Vec<&str> = threadbear_core::view_icons::list_named_icons()
+            .filter(|name| find_bundled(name).is_none())
+            .collect();
+        assert!(missing.is_empty(), "not in the bundle: {missing:?}");
+        assert!(list_bundled().all(|name| find_bundled(name).and_then(try_symbol).is_some()));
+    }
+
+    #[test]
+    fn an_unknown_or_kit_name_is_no_icon() {
+        assert_eq!(find_bundled("coffee"), Some("lucide:coffee"));
+        assert_eq!(find_bundled("window-close"), None);
+        assert_eq!(find_bundled("from-a-newer-app"), None);
+    }
 }

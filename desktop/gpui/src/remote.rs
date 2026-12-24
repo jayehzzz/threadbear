@@ -479,6 +479,10 @@ impl Threadbear {
     /// machines and asked to see at a glance where each one is (9 Nov). None
     /// with only this Mac, where every row would just repeat the same name.
     pub(crate) fn runner_label(&self, t: &ThreadSummary) -> Option<String> {
+        // Held here on its way to Cloud, which is where it was sent.
+        if t.cloud_start.is_some() {
+            return Some(threadbear_core::cloud::NAME.to_owned());
+        }
         if let Some(id) = t.runner_id.as_deref() {
             return Some(self.runner_name_of(id));
         }
@@ -509,7 +513,9 @@ impl Threadbear {
 
     /// `runnerIcon(of:)`: the symbol for a thread's runner.
     pub(crate) fn runner_icon_symbol(&self, runner_id: Option<&str>) -> &'static str {
-        if self.remote.box_of(runner_id).is_some() {
+        if self.remote.box_of(runner_id).is_some()
+            || runner_id.is_some_and(threadbear_core::cloud::is_cloud_runner)
+        {
             return crate::icons::VIRTUAL_RUNNER;
         }
         crate::icons::runner_symbol(

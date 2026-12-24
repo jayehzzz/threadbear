@@ -1,0 +1,250 @@
+{
+  "about": "Which links to a pull request are drawn as its pill (number, then its name), and which stay links because their words are part of a sentence: a link's words and address, GitHub's title when it's known, and what the pill says (null: stays a link). Copies: PrName in desktop/core/src/pull_requests.rs, PRName in ios/ThreadbearKit/Sources/ThreadbearKit/PRName.swift, prName in web/src/pr-name.ts.",
+  "platforms": [
+    "desktop",
+    "ios",
+    "web"
+  ],
+  "cases": [
+    {
+      "name": "a number",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "#72"
+      }
+    },
+    {
+      "name": "a number, with GitHub's title",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72",
+        "title": "Faster search"
+      },
+      "expect": {
+        "label": "#72",
+        "words": "Faster search"
+      }
+    },
+    {
+      "name": "a long title is its first few words",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72",
+        "title": "Fewer approvals when a fork brings in a release"
+      },
+      "expect": {
+        "label": "#72",
+        "words": "Fewer approvals when a…"
+      }
+    },
+    {
+      "name": "a title that is one long word is cut",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72",
+        "title": "supercalifragilisticexpialidocious"
+      },
+      "expect": {
+        "label": "#72",
+        "words": "supercalifragilisticex…"
+      }
+    },
+    {
+      "name": "PR and a number",
+      "input": {
+        "words": "PR #72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "#72"
+      }
+    },
+    {
+      "name": "Pull request and a bare number",
+      "input": {
+        "words": "Pull request 72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "#72"
+      }
+    },
+    {
+      "name": "its repo",
+      "input": {
+        "words": "app#72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "app#72"
+      }
+    },
+    {
+      "name": "its owner and repo",
+      "input": {
+        "words": "acme/app#72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "acme/app#72"
+      }
+    },
+    {
+      "name": "its address",
+      "input": {
+        "words": "https://github.com/acme/app/pull/72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "app#72"
+      }
+    },
+    {
+      "name": "its address without https, further into it",
+      "input": {
+        "words": "github.com/acme/app/pull/72/files",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": {
+        "label": "app#72"
+      }
+    },
+    {
+      "name": "a link further into the PR",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72/files#diff-1"
+      },
+      "expect": {
+        "label": "#72"
+      }
+    },
+    {
+      "name": "its own name then its number keeps that name",
+      "input": {
+        "words": "Timer confirmation #72",
+        "url": "https://github.com/acme/app/pull/72",
+        "title": "Ask before a timer starts"
+      },
+      "expect": {
+        "label": "#72",
+        "words": "Timer confirmation"
+      }
+    },
+    {
+      "name": "no words",
+      "input": {
+        "words": "",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "words in a sentence",
+      "input": {
+        "words": "fixed in this PR",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "a sentence that ends in the number",
+      "input": {
+        "words": "the crash fixed in #72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "one word then the number",
+      "input": {
+        "words": "Merged #72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "leads up to the number",
+      "input": {
+        "words": "your open PR #72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "a longer number",
+      "input": {
+        "words": "#720",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "a shorter number",
+      "input": {
+        "words": "#7",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "another PR's number",
+      "input": {
+        "words": "PR 7",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "another repo",
+      "input": {
+        "words": "other#72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "another PR's address",
+      "input": {
+        "words": "https://github.com/acme/app/pull/73",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "a name too long for a pill",
+      "input": {
+        "words": "A name so long that it would take up most of a line #72",
+        "url": "https://github.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "an issue",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/issues/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "another site",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com.example.com/acme/app/pull/72"
+      },
+      "expect": null
+    },
+    {
+      "name": "a number that runs into letters",
+      "input": {
+        "words": "#72",
+        "url": "https://github.com/acme/app/pull/72abc"
+      },
+      "expect": null
+    }
+  ]
+}

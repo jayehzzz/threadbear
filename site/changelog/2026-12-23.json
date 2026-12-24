@@ -1,0 +1,176 @@
+{
+  "release": "2026-12-23",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Reply to a pull request from its panel",
+      "text": "Use the comment box at the bottom of the panel. Quote someone, add pictures and preview it first. You get five seconds to undo after you press Comment.",
+      "media": {
+        "type": "clip",
+        "src": "reply.mp4",
+        "alt": "Quoting a comment opens the reply box. The reply is typed, posted and appears in the pull request’s Activity.",
+        "poster": "reply.webp",
+        "width": 690,
+        "height": 940
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Get a draft reply",
+      "text": "Choose Draft reply and an agent writes a comment for you to edit. It never posts it, and it leaves a [gap] where it needs something only you know.",
+      "media": {
+        "type": "clip",
+        "src": "draft.mp4",
+        "alt": "Rough words in the reply box become a full draft with one gap to fill in.",
+        "poster": "draft.webp",
+        "width": 690,
+        "height": 740
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "See who a thread is waiting for",
+      "text": "A thread waiting on someone’s reply now ends with a card saying who and what for. When their email or message wakes it, you see what they wrote. If it’s the wrong one, choose Not it, keep waiting. You need the Email watcher on for this.",
+      "media": {
+        "type": "clip",
+        "src": "waiting.mp4",
+        "alt": "A card says the thread is waiting for Priya to send the test files. Her Slack message then takes its place.",
+        "poster": "waiting.webp",
+        "width": 1060,
+        "height": 700
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Drag a pull request into your message",
+      "text": "Pull requests in a reply now show their number, title and state. Drag one into the message box to talk about it.",
+      "media": {
+        "type": "clip",
+        "src": "pill.mp4",
+        "alt": "A pull request from the agent’s reply is dragged into the message box.",
+        "poster": "pill.webp",
+        "width": 1060,
+        "height": 1250
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Find a pull request with #",
+      "text": "Type # and part of a pull request’s number or title. Type PR # to see only pull requests.",
+      "media": {
+        "type": "clip",
+        "src": "hash.mp4",
+        "alt": "Typing PR # in the message box lists three pull requests, then one is picked.",
+        "poster": "hash.webp",
+        "width": 1060,
+        "height": 600
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Type : to find an emoji",
+      "text": "Start typing its name, like :hea, and press Return to pick one. If you know the whole name, :tada: turns into 🎉 by itself.",
+      "media": {
+        "type": "clip",
+        "src": "emoji.mp4",
+        "alt": "Typing a colon and part of a name lists matching emoji above the message box.",
+        "poster": "emoji.webp",
+        "width": 734,
+        "height": 790
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Answer a few questions in one review",
+      "text": "When an agent wants you to compare designs, it can ask several questions together. Pick an answer for each in the tray at the bottom, then send them all at once.",
+      "media": {
+        "type": "clip",
+        "src": "review.mp4",
+        "alt": "A layout and a button colour are picked in the review’s answer tray, ready to send.",
+        "poster": "review.webp",
+        "width": 1030,
+        "height": 1560
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "See what a thread is still working on",
+      "text": "If a thread is waiting for something it started, like an upload, it stays under Running and says what it’s waiting for. It used to say Done.",
+      "media": {
+        "type": "clip",
+        "src": "work.mp4",
+        "alt": "A thread joins Running and says it’s waiting for the test run.",
+        "poster": "work.webp",
+        "width": 850,
+        "height": 950
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Pictures open from where they are",
+      "text": "Click a picture and it grows out of the reply, then shrinks back when you close it. Right-click the open picture to copy it.",
+      "media": {
+        "type": "clip",
+        "src": "picture.mp4",
+        "alt": "A screenshot grows from the reply to fill the window, then goes back to its place.",
+        "poster": "picture.webp",
+        "width": 1240,
+        "height": 820
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Keep a folder’s threads on one pool",
+      "text": "In Settings > Pools, turn on Keep their threads on this pool. Those threads wait when the pool runs out, and can’t be moved to another login.",
+      "credit": "UomoMacchina",
+      "media": {
+        "type": "clip",
+        "src": "pool.mp4",
+        "alt": "The switch under the Work pool’s folders turns on.",
+        "poster": "pool.webp",
+        "width": 640,
+        "height": 160
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "When you start a thread about something you’ve worked on in the last month, the agent can point you to the earlier thread.",
+    "When Claude runs out on a Google login, the pool tries your other logins with Claude left before it switches to Gemini.",
+    "On iPhone, Android and the web, you can see the message that woke a thread, and open the new thread a follow-up started.",
+    {
+      "text": "On iPhone, tap a message to put the keyboard away.",
+      "credit": "Yukihiro Shinoda"
+    },
+    {
+      "text": "If you build your own copy on an Intel Mac, the checks now skip the iPhone app.",
+      "credit": "David Clark"
+    }
+  ],
+  "fixed": [
+    {
+      "text": "Cursor threads work again in folders Cursor hasn’t seen before if you use Full access. In other modes, Threadbear tells you how to trust the folder.",
+      "credit": "Crispaul Obana"
+    },
+    "Long follow-ups on the Done card are no longer cut short, including when you send them.",
+    "The time on a working thread’s row no longer starts again when another message comes in.",
+    "Switching back to the model a thread was using no longer picks the login’s default instead.",
+    "Threads no longer go missing until a restart if they were still working when Threadbear updated.",
+    "Threads in plain folders can move between Windows machines.",
+    "Wide web page mockups are no longer cut off in a review.",
+    "If you answer a review by typing a message, the review now closes.",
+    "Threads in a private folder’s worktrees are now kept from the librarian and the Email watcher too.",
+    "People opening the sign-in page of a private Live page can no longer use up your Convex allowance.",
+    "On a shared computer, other people with an account can no longer open your connector settings."
+  ]
+}

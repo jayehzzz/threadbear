@@ -24,6 +24,8 @@
 //   --test-reporter=<name or path> --test-reporter-destination=<stdout,
 //       stderr or a file>, in pairs, as many as wanted
 //   --test-timeout=<ms>  --test-force-exit  --test-concurrency=<n>
+//   --file-limit=<ms>    a file's process still there after this long is
+//       killed, and the file fails by name (default 20 minutes; not on Windows)
 //   --times=<file>       read for the order, written with this run's times;
 //       <file>.failed keeps the files that failed, which go first next time
 //   --fail-fast=<file>   stop at the first file with a failing test, and
@@ -34,7 +36,7 @@
 // The files are paths from runner/, or globs, as node takes them. It
 // exits 1 when a test failed, as node does. Plain .mjs so node loads it
 // without a loader.
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -52,6 +54,7 @@ let forceExit = false;
 let concurrency = true;
 let times;
 let failFast;
+let fileLimit = 20 * 60_000;
 for (const arg of process.argv.slice(2)) {
   const [flag, value] = arg.startsWith('--') ? [arg.split('=')[0], arg.slice(arg.indexOf('=') + 1)] : ['', arg];
   if (flag === '--test-reporter') reporters.push(value);
@@ -60,6 +63,7 @@ for (const arg of process.argv.slice(2)) {
   else if (flag === '--test-timeout') timeout = Number(value);
   else if (flag === '--test-force-exit' && !arg.includes('=')) forceExit = true;
   else if (flag === '--test-concurrency') concurrency = Number(value);
+  else if (flag === '--file-limit') fileLimit = Number(value);
   else if (flag === '--times') times = value;
   else if (flag === '--fail-fast' && arg.includes('=') && value) failFast = value;
   else if (flag === '') patterns.push(value);
@@ -79,7 +83,7 @@ if (process.execArgv.some((a) => filters.test(a)) || filters.test(process.env.NO
 }
 if (reporters.length === 0 && destinations.length === 0) reporters.push('spec');
 if (reporters.length === 1 && destinations.length === 0) destinations.push('stdout');
-if (reporters.length !== destinations.length || (timeout !== undefined && !(timeout > 0))
+if (reporters.length !== destinations.length || (timeout !== undefined && !(timeout > 0)) || !(fileLimit > 0)
   || (concurrency !== true && !(Number.isInteger(concurrency) && concurrency > 0))) {
   console.error('run-test-files.mjs: each --test-reporter needs a --test-reporter-destination, and the numbers must be numbers');
   process.exit(2);
@@ -206,6 +210,36 @@ async function useAppleGit() {
   }
 }
 if (process.platform === 'darwin') await useAppleGit();
+
+// --test-timeout is for a test, not for the process its file runs in: one
+// that freezes as it exits (Node 24's deadlock, in clean-env.ts) was waited on
+// for good, and held the Hetzner runner's update for ten hours (22 Dec 2026).
+// Killed, the file fails by name, and the update or check runs it again alone.
+// Counted in looks rather than by the clock, so a Mac's sleep doesn't count.
+// SIGKILL, as a frozen process doesn't answer SIGTERM if it handles it.
+function killFrozenFiles() {
+  const LOOKS = 20;
+  const seen = new Map();
+  setInterval(() => {
+    execFile('ps', ['-A', '-o', 'pid=,ppid=,args='], { maxBuffer: 64 * 1024 * 1024 }, (error, out) => {
+      if (error) return;
+      const now = new Set();
+      for (const line of out.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(.*?)\s*$/.exec(line);
+        const file = m && Number(m[2]) === process.pid && files.find((f) => m[3].endsWith(` ${f}`));
+        if (!file) continue;
+        const pid = Number(m[1]);
+        now.add(pid);
+        seen.set(pid, (seen.get(pid) ?? 0) + 1);
+        if (seen.get(pid) <= LOOKS) continue;
+        console.error(`run-test-files.mjs: ${file} was still running after ${Math.round(fileLimit / 1000)} s, so its process was killed`);
+        try { process.kill(pid, 'SIGKILL'); } catch { /* it just ended */ }
+      }
+      for (const pid of seen.keys()) if (!now.has(pid)) seen.delete(pid);
+    });
+  }, fileLimit / LOOKS).unref();
+}
+if (process.platform !== 'win32') killFrozenFiles();
 
 const stream = run({
   files: order.map(([f]) => f),

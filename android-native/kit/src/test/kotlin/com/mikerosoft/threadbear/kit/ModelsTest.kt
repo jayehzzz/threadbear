@@ -70,36 +70,6 @@ class ModelsTest {
         assertTrue(!singlePickOne.nextPickOne)
     }
 
-    @Test fun followUpReasonsLineUpWithTheirRows() {
-        fun read(fields: String) = PhoneThread.read(obj(row.replace(""""next":["Ship it"]""", fields)))
-
-        val both = read(""""next":["A","B","C"],"nextNotes":["Why A","","  "]""")
-        assertEquals("Why A", both.nextNote(0))
-        assertNull(both.nextNote(1))
-        assertNull(both.nextNote(2))
-
-        val absent = read(""""next":["A","B"]""")
-        assertNull(absent.nextNotes)
-        assertNull(absent.nextNote(0))
-
-        val short = read(""""next":["A","B"],"nextNotes":["Why A"]""")
-        assertEquals("Why A", short.nextNote(0))
-        assertNull(short.nextNote(1))
-
-        val long = read(""""next":["A"],"nextNotes":["Why A","Stray"]""")
-        assertEquals("Why A", long.nextNote(0))
-        assertNull(long.nextNote(1))
-
-        // A non-string entry is no reason but keeps the rest in their rows.
-        val mixed = read(""""next":["A","B"],"nextNotes":[3,"Why B"]""")
-        assertNull(mixed.nextNote(0))
-        assertEquals("Why B", mixed.nextNote(1))
-
-        assertNull(read(""""next":["A"],"nextNotes":"Why A"""").nextNote(0))
-        assertNull(read(""""nextNotes":["Orphan"]""").nextNote(0))
-        assertNull(both.nextNote(-1))
-    }
-
     @Test fun approvalsSecretsAndUnknownKinds() {
         val a = assertIs<PendingApproval.Approval>(PendingApproval.read(obj("""{"approvalId":"a","options":["allow","later","deny"]}""")))
         assertEquals(listOf(ApprovalOption.ALLOW, ApprovalOption.DENY), a.options)
@@ -157,6 +127,22 @@ class ModelsTest {
         val r = PhoneRunner.read(obj("""{"runnerId":"r","name":"M5","lastSeenAt":${NOW.toEpochMilli() - 60_000}}"""))
         assertTrue(r.isOnline(NOW))
         assertEquals("M5", WaitingSends.offlineRunner("r", listOf(r), NOW.plusSeconds(200)))
+    }
+
+    /** The Tasks button's pills (docs/protocol/task-workspace.md, "The Tasks badge"). */
+    @Test fun tasksButtonStacksTheMainMacsBadges() {
+        fun runner(id: String, extra: String) = PhoneRunner.read(obj("""{"runnerId":"$id","name":"M5","lastSeenAt":0$extra}"""))
+        assertEquals(null, TasksButton.of(listOf(runner("r", ""))))
+        val other = runner("a", ""","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"}""")
+        val main = runner("b", ""","taskWorkspace":true,"main":true,"taskBadge":{"count":9,"tone":"amber"},"taskBadges":[
+            {"color":"blue","count":5,"view":"Needs you"},{"color":"green","count":3,"view":"New"},{"color":"red","count":120,"view":"Overdue"},
+            {"color":"amber","count":0,"view":"Due Now"},{"color":"red","count":9,"view":"Again"},{"color":"amber"}]""")
+        val button = TasksButton.of(listOf(other, main))!!
+        assertEquals(listOf("red" to "99+", "blue" to "5"), button.pills.map { it.color to it.label })
+        assertEquals("Tasks, 120 in Overdue, 5 in Needs you", button.spoken)
+        // A runner from before the pills shows its one count; none counting shows nothing.
+        assertEquals(TasksButton(listOf(TasksButton.Pill("red", 3)), "Tasks, 3 overdue, due today or urgent"), TasksButton.of(listOf(other)))
+        assertEquals(TasksButton(emptyList(), "Tasks"), TasksButton.of(listOf(runner("c", ""","taskWorkspace":true,"taskBadge":{"count":3,"tone":"red"},"taskBadges":[]"""))))
     }
 
     /** Start it in a new thread: from API 166, and never for a thread on a virtual runner's box. */

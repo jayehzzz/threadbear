@@ -81,6 +81,12 @@ Built 28 Oct 2026 (thread 66935d23).
   to Backlog with optional projects and tags, or select a row for its
   history and comments. These go directly to Convex even if the runner
   is asleep. Saving or commenting leaves threads alone.
+- The open tasks of the saved views ticked for the Inbox on the Mac show over
+  its threads (`web/src/inbox-tasks.ts` has the rules, `inbox-tasks-view.tsx`
+  the rows): a circle ticks one off, a click opens it at `/tasks/<id>`, and they
+  count in the Inbox's number and the rail's. None show while searching or
+  filtering. `npm run web:dev`, then `/inbox-fixture.html`, shows the site on
+  sample threads and tasks with no backend.
 - With the Mac's saved views synced (`userPrefs.taskViews`), the filter
   menu lists All tasks, the views, **＋ New view**, then the projects. A
   picked view gets the Mac's compact top (`web/src/view-top.tsx`): its
@@ -88,12 +94,16 @@ Built 28 Oct 2026 (thread 66935d23).
   menu (Rename, Duplicate, Delete), its counts and the Mac's named Sort,
   Group and Show tools, then its conditions as chips, edited as on the Mac
   (docs/protocol/task-workspace.md, "Saved views (desktop)", editing by hand): the op ▾ for the
-  field's ops (is, is not, contains, is empty...), the values for a menu
+  field's ops (is, is not, contains, is empty..., and for Due date is on,
+  is before, is after, is between..., with a month calendar for the day),
+  the values for a menu
   to tick several (with Or…, And… on an "or" line, for another condition
   beside it as a group), × to take one away, ＋ for a field (a dashed chip
   saved once a value is ticked) or a Group, the first and ▾ / or ▾ between
   chips to switch the line, **Edit** to say what to change, and **Undo**
-  (one level) for the last change. Dashed chips and unfinished groups
+  (one level) for the last change. Status's menu has its three groups,
+  each ticked whole or in part, and Needs you is a chip of its own, Yes or
+  No. Dashed chips and unfinished groups
   live only on the page. Every change goes
   up at once as the whole list through `phone:setUserPrefs`, rolled back
   with a note if it's refused; a list from the Mac replaces what's shown
@@ -107,12 +117,20 @@ Built 28 Oct 2026 (thread 66935d23).
   for at most a minute. Without it, chips, rename, delete, Undo and Pick
   filters by hand still work. Reordering views stays on the Mac, and the
   website writes no list while the Mac hasn't synced one.
+  An open task's **Ask librarian** opens the Mac's small box under its bar
+  (`web/src/task-librarian-view.tsx`; its moves are `task-librarian.ts`,
+  tested with the Mac's cases). It asks that same runner with an `askTask`
+  command (`web/src/task-librarian-ask.ts`; docs/protocol/task-workspace.md,
+  "Asking from the phone and the website").
+- `web/prs-fixture.html` shows pull request pills on sample PRs with no
+  backend: `?dark=1`, and `?shared=1` as a shared page draws them.
 - `web/tasks-fixture.html` shows the Tasks page on sample tasks with no
   backend (`npm run web:dev`, then `/tasks-fixture.html`): `?dark=1`,
   `?views=1` for saved views with a pretend save and a pretend Mac that
   reads a few sentences (the dialog's examples, and "not in the backlog by
   friday" for the amber line), `?reading=offline` or `old` for one that
-  can't, `?savefail=1` for a refused save. What it would have saved is in
+  can't, `?savefail=1` for a refused save, and `?asking=offline` or `old`
+  for a Mac the librarian's box can't ask. What it would have saved is in
   `window.__viewsSaved`. Pictures come from it in headless Chrome
   (`taskpolicy -c utility`), driven through the DOM, never the real pointer.
 - The Mac app's thread `...` menu has **Open on the web**. It takes the site
@@ -147,7 +165,13 @@ to make the card. Updates replace the card and making a page private takes
 it down. Chat apps may keep copies they already fetched.
 
 Hosted artifacts take one UTF-8 HTML file up to 10 MB, stored in Convex file
-storage (`_storage`). Opening a local HTML preview in the desktop app uploads
+storage (`_storage`). Inline uploads up to 512 KiB live in `artifactBodies`.
+The gate and status poll read only the page metadata. A private page reads
+its HTML after the browser has presented a valid ticket. The first deploy
+moves existing inline copies automatically. Page requests return 503 with
+a retry time during that step.
+
+Opening a local HTML preview in the desktop app uploads
 it automatically as **Private** (viewable only when signed in to Threadbear in
 that browser via a one-use HttpOnly ticket cookie) and shows **Open on web**,
 a visibility menu (**Private** / **Anyone with link**), and **Copy link**.
@@ -188,6 +212,13 @@ get a push when away, throttled per page, using an opaque push id so the page sl
 owner runner, deployment admins, and signed-in owner phones/browsers answering
 an access request can change visibility; only the owner runner and deployment
 admins can upload or remove artifacts.
+
+For each page, one source can request 120 page loads or preview cards
+a minute and make another 120 status polls. A tab waiting for approval
+polls 20 times a minute. Visitors without a trusted address share larger
+allowances of 1,200 per page per minute for each. When a limit is reached,
+the server returns 429 with `Retry-After` before reading the
+page contents. Sign-ins and table operations have separate limits.
 
 A page can declare tables of its own (API 121; the guide's "Pages with
 data"), parsed from its `<script id="threadbear-tables">` block by the runner

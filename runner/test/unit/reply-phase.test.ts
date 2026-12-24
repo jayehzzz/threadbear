@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { REPLY_FIELDS, dropsStream, moveReply, replyFields, replyOf, replyTurn, turnNeeds, type ReplyEvent, type ReplyFields } from '../../src/reply-phase.ts';
 import {
-  ALREADY_ENDED, APPROVAL_CHOICES_REQUIRED, NEXT_WHY_REQUIRED, ARCHIVE_ADDED, BULLETS_ONLY, ENDED, NARRATION_ONLY, SNOOZE_ADDED, endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze,
+  ALREADY_ENDED, APPROVAL_CHOICES_REQUIRED, ARCHIVE_ADDED, BULLETS_ONLY, ENDED, NARRATION_ONLY, SNOOZE_ADDED, endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze,
   endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, endTurnTaken,
   endTurnWantsReply, needsFromTool, oneReplyAccepted, oneReplyAlreadyWritten, replyWithoutRepeat, splitReplySection, summaryFromTool, summaryMarkdown,
   unreadMessageRefusal, type Needs,
@@ -371,25 +371,6 @@ test('a rejected end_turn missing approval choices or an answer description cann
   viaModule(t, { kind: 'call', itemId: 'ok', input: CALLS.asks, by: { mode: 'full' } });
   viaModule(t, { kind: 'result', itemId: 'ok', ...RESULTS.replyNextYou });
   assert.equal(turnNeeds(t)?.asks?.[0]?.action, 'Deploy it?');
-});
-
-// A follow-up row with no why is refused as an answer with no does is: it
-// never stands as the card, nor its archive (Codex's review, 21 Dec 2026).
-test('a rejected end_turn with a follow-up row missing its why cannot become the fallback card', () => {
-  const t: T = {};
-  for (const row of [{ text: 'Ship it' }, { text: 'Ship it', why: ' ' }, { text: 'Ship it', why: 3 }]) {
-    const input = { needs: 'nothing', next: [row], archive: true };
-    viaModule(t, { kind: 'call', itemId: 'first', input, by: { mode: 'full' } });
-    viaModule(t, { kind: 'call', itemId: 'bad', input, by: { mode: 'full' } });
-    viaModule(t, { kind: 'result', itemId: 'first', ok: false, text: 'Invalid arguments' });
-    viaModule(t, { kind: 'result', itemId: 'bad', ok: false, text: NEXT_WHY_REQUIRED });
-    assert.equal(turnNeeds(t), undefined);
-  }
-  // A bare string row, from a session on the older schema, is a card.
-  const old = { needs: 'nothing', next: ['Ship it'] };
-  viaModule(t, { kind: 'call', itemId: 'old', input: old, by: { mode: 'full' } });
-  viaModule(t, { kind: 'result', itemId: 'old', ...RESULTS.replyNextYou });
-  assert.deepEqual(turnNeeds(t)?.next, ['Ship it']);
 });
 
 test('a second end_turn that adds archive or snooze keeps the card taken', () => {

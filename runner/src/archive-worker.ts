@@ -8,9 +8,9 @@
 // The index worker's queues, in order: a thread read_thread is waiting on,
 // threads with new events (from the live stream), threads whose indexing
 // failed and are due to be tried again, then the look for values the
-// archive's text in Convex wasn't masked with (which gets at least one
-// slice in SCAN_SHARE while threads are live), then the catch-up of
-// everything else, newest first. Each turn indexes one thread for at most SLICE_MS and
+// archive's text in Convex wasn't masked with, then the first read of
+// everything else, newest first (those two get at least one slice in
+// SCAN_SHARE while threads are live). Each turn indexes one thread for at most SLICE_MS and
 // then lets messages in. The catch-up sleeps as long as it worked after each
 // slice, so it takes at most half a core and leaves the machine to what
 // Mike's doing.
@@ -24,11 +24,17 @@ import { KnownValues, SecretCheckError, type Span } from './secret-values.ts';
 import { redactSecrets, SCRUB_RULES_VERSION } from './redaction.ts';
 import { packFiles } from './archive-format.ts';
 import { buildDir, SegmentBuild, type BuildResult, type BuildStep } from './archive-build.ts';
-import { plan, periodOf, stillPlanned } from './archive-periods.ts';
-import type { ArchiveReply, ArchiveRequest } from './archive-search.ts';
+import { periodOf, samePeriod, stillPlanned, type Period } from './archive-periods.ts';
+import { lastPut, nextDue, SHARED, waits, type Last, type PeriodState } from './archive-schedule.ts';
+import { inPeriod, type LiveSegment } from './archive-put.ts';
+import { progressOf } from './archive-progress.ts';
+import type { ArchiveReply, ArchiveRequest, BuildDue, IndexState, Pieces } from './archive-search.ts';
 import { failWords, maskFailWords } from './archive-fail-words.ts';
 
 const SLICE_MS = 50;
+// How long one look at the index may read rows for its proof (archive-proof.ts).
+const PROOF_MS = 200;
+const PROOF_LOOK_MS = 1000;
 // A thread that failed is tried again after this, doubling each time, up to an hour.
 const RETRY_MS = 30_000;
 const RETRY_MAX_MS = 3600_000;
@@ -42,9 +48,13 @@ let known: KnownValues | undefined;
 // Every read takes them from here, whichever queue it's in.
 const cutsById = new Map<string, Cut[]>();
 const live = new Set<string>();
+// Those not read whole yet since the index was made: its first time, or built again.
 let backfill: string[] = [];
+// The first list of threads is in: before it, an empty backfill says nothing.
+let listed = false;
 const failed = new Map<string, { tries: number; due: number; error: string }>();
-const urgent: { id: number; threadId: string; until: number }[] = [];
+// `brief`: for a search, which waits for it only till then, so it's not begun after.
+const urgent: { id: number; threadId: string; until: number; brief: boolean }[] = [];
 let wake: (() => void) | undefined;
 let statusDue = false;
 // The looks through what the archive may hold in Convex for values it
@@ -61,7 +71,7 @@ const looks = new Looks({
   },
   found: scanFor,
 });
-// Of the slices while live threads are being indexed, the look gets at least one in this many.
+// Of the slices while live threads are being indexed, the look, a build, or the backfill, gets at least one in this many.
 const SCAN_SHARE = 4;
 let liveTurns = 0;
 // Each value known now and the epoch it was learned in (ArchiveIndex.noteValues).
@@ -73,14 +83,24 @@ let maskedSince = 0;
 // its slices once the runner has its nums (buildRun, then buildMore, each
 // answered when it's written, when it ended, or after RUN_CALL_MS with
 // `going`, so a call's time limit only ever ends a worker that has
-// stopped getting on), then, `ready`, a wait for its threads' ordinary
-// reading (buildSettle, `settle`) and the last check (buildEnd), once the
-// runner has sent what it heard, its values and swept for private threads.
-// buildCancel, or the index opening again, ends one. `stopped`: how it
-// ended between two calls, for the next. `ids`: the snapshot's threads.
-// `heapPeak`: the most this worker's heap and buffers held over its slices.
+// stopped getting on), then, `ready`, the last check (buildEnd: finish if
+// buildMark is unchanged; archive-build.ts, guard 3). buildCancel, or the
+// index opening again, ends one. `stopped`: how it ended between two calls,
+// for the next. `heapPeak`: the most this worker's heap and buffers held
+// over its slices.
 let snapshot: BuildSnapshot | undefined;
-let building: { build: SegmentBuild; ids: Set<string>; id?: number; since: number; answerMs: number; sliceMs: number; ready?: boolean; settle?: { id: number; until: number; timer: NodeJS.Timeout }; stopped?: BuildStep } | undefined;
+// What Convex was last known to hold live (none: not heard since the index
+// opened, or since something that may have changed it: a put with no answer, a list cut short).
+let lastLive: readonly LiveSegment[] | undefined;
+// The newest drop of something Convex may have, by what it last held (-1: none): only that hurries the wait every period shares.
+const newestDrop = (periods: readonly PeriodState[]): number => Math.max(-1, ...periods.map((p) => (p.dirt?.drop && (p.held || !lastLive) ? p.dirt.drop.seq : -1)));
+// The period last begun (buildNote), and what was kept of one starting with it, to put back if it's cut smaller (buildPieces).
+let before: { p: Period; was: ReturnType<ArchiveIndex['tryAt']> } | undefined;
+// The last build that ended finished (buildEnd), until buildDone or another
+// build: the periods it built and its snapshot's `dseq`, so that only that
+// build, and only once Convex took its segments, clears its dirt (guard 7).
+let finished: { buildSeq: number; dseq: number; at: number; last?: number; periods: (Period & { bytes: number })[] } | undefined;
+let building: { build: SegmentBuild; dseq: number; at: number; last?: number; id?: number; since: number; answerMs: number; sliceMs: number; ready?: boolean; stopped?: BuildStep } | undefined;
 const RUN_CALL_MS = 20_000;
 let heapPeak = 0;
 function noteHeap(): void {
@@ -103,8 +123,8 @@ function masksUpTo(epoch: number): (text: string) => string {
 
 // The pass that keeps the spans of rows from before S1 (ArchiveIndex.spansNext),
 // a slice at a time, last of all: only when there's nothing else to do
-// (no urgent, live or backfill thread, look, or build, till it's ended:
-// its wait for its end included), so it never holds any of them up. Nothing of it is remembered but each thread's `spn`:
+// (no urgent, live or backfill thread, look, or build, till it's ended),
+// so it never holds any of them up. Nothing of it is remembered but each thread's `spn`:
 // stopped half way, a thread begins again next time. With none owing, asked
 // again every `spansAskMs` (a thread read since, or sent by a runner from
 // before S1, may owe it). A thread whose pass fails is passed over for a
@@ -220,21 +240,7 @@ function pending(): number {
 }
 
 function stats() {
-  return { pending: pending(), failed: failed.size, ...index!.stats() };
-}
-
-// Threads a build's snapshot leaves out (the rule's (d), archive-build.ts):
-// the main thread's `unsure` (heard and not yet sent, or held), and the
-// worker's failed, backfill and urgent ones. A live one isn't here, but one
-// whose file is ahead of what was read is left out by the snapshot itself
-// (asRead); one live and read to its file's end is built, and buildSettle
-// waits for whatever of it is still being read before the end.
-function pendingIds(unsure: Iterable<string>): Set<string> {
-  const ids = new Set(unsure);
-  for (const id of failed.keys()) ids.add(id);
-  for (const b of backfill) ids.add(b);
-  for (const u of urgent) ids.add(u.threadId);
-  return ids;
+  return { pending: pending(), failed: failed.size, failing: [...failed.keys()], ...index!.stats() };
 }
 
 function fail(id: string, e: unknown): void {
@@ -268,9 +274,10 @@ const heldCuts = new Set<string>();
 function setCuts(id: string, cuts: Cut[], due: boolean): void {
   const was = cutsById.get(id);
   cutsById.set(id, cuts);
+  const changed = !was || JSON.stringify(was) !== JSON.stringify(cuts);
+  if (changed) unapplied.add(id);
   const f = failed.get(id);
   if (!f) return;
-  const changed = !was || JSON.stringify(was) !== JSON.stringify(cuts);
   if (!due) {
     if (changed) heldCuts.add(id);
     return;
@@ -283,13 +290,58 @@ function cutsOf(id: string): Cut[] {
   return cutsById.get(id) ?? NO_CUTS;
 }
 
+// Threads whose cuts are other than when they were last applied to the rows they have.
+const unapplied = new Set<string>();
+// Those of them whose last try failed, by the cuts whose hours are marked as
+// dropped (cutsWait): once for each, or what's built without them is built again and again.
+const cutFailed = new Map<string, string>();
+// Those the build under way leaves out whole (buildStart); of them, those whose cuts couldn't be applied.
+let leftOut: ReadonlySet<string> = new Set();
+let uncut: readonly string[] = [];
+
+// Every cut sent here is out of the rows before a build takes any, and
+// again before it ends, and at each listing, as no build may be due:
+// whatever its thread waits for. Answers those it couldn't be done for. One
+// is let go of only once a build may take it again, noted as such.
+function applyWaiting(): string[] {
+  const not: string[] = [];
+  const done: string[] = [];
+  for (const id of unapplied) {
+    try {
+      index!.applyCuts(id, cutsOf(id));
+      done.push(id);
+      cutFailed.delete(id);
+    } catch (e) {
+      not.push(id);
+      const cuts = JSON.stringify(cutsOf(id));
+      const marked = cutFailed.get(id);
+      cutFailed.set(id, marked ?? '');
+      try {
+        if (marked !== cuts) index!.cutsWait(id, cutsOf(id));
+        cutFailed.set(id, cuts);
+      } catch {
+        // As the cut itself: marked at the next try.
+      }
+      post({ log: `taking what was cut out of a thread failed (tried again within 10 minutes): ${failWords(e, pathsOf(id))}`, threadId: id });
+    }
+  }
+  // One a build left out as they couldn't be is built again.
+  if (ended('cut', done)) for (const id of done) unapplied.delete(id);
+  return not;
+}
+
 // A read of a thread to its end, with `cuts`: done with only if those are
 // still its newest and nothing's come since (needs); otherwise it stays
 // queued (live, if it's in no queue), so the newer cuts are read too. A
 // read that's done and still needs more means the file changed since it
 // read it (catchUp throws for a file it can't open, unless it's gone).
 function readTo(id: string, cuts: Cut[]): void {
-  if (cutsOf(id) === cuts && !index!.needs(id, cuts)) return indexed(id);
+  if (cutsOf(id) === cuts && !index!.needs(id, cuts)) {
+    // Its cuts are in with it.
+    cutFailed.delete(id);
+    if (unapplied.has(id) && ended('cut', [id])) unapplied.delete(id);
+    return indexed(id);
+  }
   if (!live.has(id) && !failed.has(id) && !backfill.includes(id)) live.add(id);
 }
 
@@ -307,6 +359,8 @@ function indexed(id: string): void {
 // Gone from the index (dropped, excluded, no longer this runner's): nothing of it stays queued.
 function forget(id: string): void {
   cutsById.delete(id);
+  unapplied.delete(id);
+  cutFailed.delete(id);
   heldCuts.delete(id);
   live.delete(id);
   failed.delete(id);
@@ -322,6 +376,8 @@ function open(req: Extract<ArchiveRequest, { kind: 'init' }>): void {
   spansLast = { n: -1, times: 0, rows: 0 };
   spansFailed.clear();
   stopBuild('the index opened again');
+  lastLive = undefined;
+  for (const id of cutsById.keys()) unapplied.add(id);
   index?.close();
   index = undefined;
   // A build's files left by a runner that stopped mid-build: never kept.
@@ -364,10 +420,17 @@ function pathsOf(id: string | undefined): string[] {
 // sends nothing else until the last answer, and the pump waits.
 let excluding: string[] = [];
 let excludeMs = 10_000;
+// Whether the runner's been told that the next initMore may be long (index `unlisted`).
+let longSaid = false;
 function excludeSome(): unknown {
   // A rebuild still carrying its old rows: a slice of it, the only
   // thing this message does (its last, dropping the old tables, too).
   if (!index!.open) {
+    // One long statement: this call only says so, and the next has the time for it.
+    if (index!.unlisted && !longSaid) {
+      longSaid = true;
+      return { more: true, long: true };
+    }
     if (!index!.openMore(excludeMs)) return { more: true };
     opened();
     if (excluding.length) return { more: true };
@@ -391,6 +454,7 @@ function excludeSome(): unknown {
 function answer(req: ArchiveRequest): unknown {
   if (req.kind === 'init') {
     open(req);
+    longSaid = false;
     excluding = role === 'index' ? [...(req.exclude ?? [])] : [];
     excludeMs = req.excludeMs ?? excludeMs;
     spansAskMs = req.spansAskMs ?? spansAskMs;
@@ -408,9 +472,10 @@ function answer(req: ArchiveRequest): unknown {
     case 'threads': {
       // Every thread that's this runner's now, newest first: anything else
       // leaves the index, and each one behind is caught up.
-      // Held ones (their folder's secrets not read yet) stay, but wait.
-      const keep = new Set(req.threads.map((t) => t.id));
+      // Held ones (their folder's secrets not read yet) stay, but wait; one
+      // held only (its record can't be read now) keeps the cuts it had.
       const hold = new Set(req.hold ?? []);
+      const keep = new Set([...req.threads.map((t) => t.id), ...hold]);
       for (const t of req.threads) setCuts(t.id, t.cuts, !hold.has(t.id));
       for (const id of index.ids()) {
         if (keep.has(id)) continue;
@@ -421,8 +486,16 @@ function answer(req: ArchiveRequest): unknown {
       for (const id of [...cutsById.keys(), ...live, ...failed.keys()]) if (!keep.has(id)) forget(id);
       // What a rebuild kept of threads that aren't this runner's now (deleted or moved away while it was stopped): gone.
       index.keepTextOf(keep);
-      backfill = req.threads.filter((t) => !hold.has(t.id) && !failed.has(t.id) && index!.needs(t.id, t.cuts)).map((t) => t.id);
+      const behind = req.threads.filter((t) => !hold.has(t.id) && !failed.has(t.id) && index!.needs(t.id, t.cuts)).map((t) => t.id);
+      backfill = behind.filter((id) => !index!.readWhole(id));
+      for (const id of behind) if (index.readWhole(id)) live.add(id);
+      listed = true;
       statusDue = true;
+      // Readable now: one a snapshot left out for being held is built again.
+      ended('held', req.threads.filter((t) => !hold.has(t.id)).map((t) => t.id));
+      // Nothing else may ever try a cut again, or a note of one that's applied.
+      applyWaiting();
+      ended('cut', index.ids().filter((id) => !unapplied.has(id)));
       return undefined;
     }
     case 'update':
@@ -432,6 +505,8 @@ function answer(req: ArchiveRequest): unknown {
         if (!failed.has(t.id)) live.add(t.id);
       }
       statusDue = true;
+      // Only ever a thread whose folder's values are read (archive-search.ts flushIds).
+      ended('held', req.threads.map((t) => t.id));
       return undefined;
     case 'drop':
     case 'exclude':
@@ -456,6 +531,8 @@ function answer(req: ArchiveRequest): unknown {
       return undefined;
     case 'search':
       return index.search(req.options);
+    case 'changed':
+      return index.recordsSince(req.since);
     case 'range':
       return index.range(req.threadId, req.fromSeq, req.toSeq, req.maxChars, req.charOffset);
     case 'status':
@@ -477,22 +554,105 @@ function answer(req: ArchiveRequest): unknown {
       return undefined;
     case 'buildPlan':
       // Step 1: every dirty period, or the one holding `at`, as laid out now:
-      // only ever periods of plan(now), whatever the layout was when their days were touched.
-      return req.at !== undefined ? [periodOf(plan(Date.now()), req.at)] : index.dirtyPeriods(Date.now());
+      // only ever periods laid out now, whatever the layout was when their days were touched.
+      return req.at !== undefined ? [periodOf(index.periods(), req.at)] : index.dirtyPeriods();
+    case 'buildLayout':
+      return index.periods();
+    case 'buildDue': {
+      // The schedule's next period (archive-schedule.ts), by this worker's
+      // clock and what's stored: none while a build runs, before the values
+      // arrive or while a start's hold lasts (guard 3), or soon after a
+      // failure that was none's own. Nor while threads are still being read
+      // in for the first time: a period built then would lack them, and take
+      // the whole one's place. Not even a drop's: that always ends, as a
+      // thread that can't be read leaves the backfill (`failed`).
+      // Nor before what Convex holds of each was ever read: none would count
+      // as there, so each would be built with nothing in it, and take the full one's place.
+      if (!known || building || snapshot || index.holdLeft() !== undefined || !listed || backfill.length || !index.marksRead()) return {} satisfies BuildDue;
+      const now = Date.now();
+      if (req.look) {
+        const { segments, more } = req.look.live;
+        index.dropsReach(segments);
+        lastLive = more ? undefined : segments;
+      }
+      const { periods, all } = index.periodStates(req.look?.live.segments ?? lastLive ?? []);
+      if (waits(all, now, newestDrop(periods), SHARED)) return {} satisfies BuildDue;
+      if (!req.look) return { look: true } satisfies BuildDue;
+      const due = nextDue(periods, req.look, now, index.lastTried(now));
+      return (due ? { due: { ...due, layout: index.periods() } } : {}) satisfies BuildDue;
+    }
+    case 'indexState': {
+      // For tb status (archive-progress.ts): nothing written. `wait`: as buildDue has it.
+      const now = Date.now();
+      const { periods, all } = index.periodStates(req.look?.live.segments ?? []);
+      const wait = !listed || backfill.length ? { reading: backfill.length, ...(!listed || !index.marksRead() || backfill.some((id) => index!.inConvex(id)) ? { short: true as const } : {}) } : !index.marksRead() ? 'marks' : !known || index.holdLeft() !== undefined ? 'start' : waits(all, now, -1, SHARED) ? 'failed' : undefined;
+      // Convex holding more segments than it lists, or not asked yet what it holds: nothing's known of any thread.
+      const asked = req.mine && req.look && !req.look.live.more && index.marksRead();
+      const proof = asked ? index.proof(req.mine!, req.look!.live.segments, PROOF_MS, PROOF_LOOK_MS) : undefined;
+      return { ...(req.look ? { progress: progressOf(periods, req.look, now, index.builtAt(), req.going) } : {}), ...(wait ? { wait } : {}), leftOut: index.leftOut([...failed.keys()].filter((id) => !cutFailed.has(id)), [...cutFailed.keys()]), ...(proof ? { proof } : asked ? { unproved: true as const } : {}) } satisfies IndexState;
+    }
+    case 'buildNote': {
+      // The schedule's tries. `begun`, before a build: a failure unless it's
+      // put or said not to be its own, so one that ends the runner or this
+      // worker isn't begun again at each start. `excused`: it wasn't, so all
+      // is as it was before. `sized`: its build ended well and came to
+      // `needs`, too much for now: no failure, but a try, so drop after drop
+      // doesn't build it each minute. `refused`: Convex had no room for
+      // `needs` after all: its own failure. `lost`: its put got no answer:
+      // its own (true) only if Convex has taken another since the last time.
+      // `failed`: a failure that stands, whatever its try was noted as since:
+      // a join's, or with no period, none's own.
+      const { period: p, how, needs } = req;
+      const l = index.lastOf(p);
+      const now = Date.now();
+      if (how === 'begun' || how === 'failed' || !l) {
+        const { was: _, ...was } = (how === 'failed' && l?.was) || (l ?? { was: undefined, at: 0, fails: 0, dseq: -1 });
+        // A drop since the last try starts the count again, so it's never left for hours by what failed before it.
+        const drop = p ? index.periodStates([]).periods.find((q) => q.t0 === p.t0)?.dirt?.drop?.seq : newestDrop(index.periodStates(lastLive ?? []).periods);
+        if (how === 'begun' && p) before = { p, was: index.tryAt(p) };
+        index.setLast(p, { ...was, at: now, fails: (drop ?? -1) > was.dseq ? 1 : was.fails + 1, dseq: index.lastTouch(), needs: undefined, ...(how === 'begun' && p ? { was } : {}) });
+        return undefined;
+      }
+      const was: Last = l.was ?? l;
+      const own = how === 'refused' || (how === 'lost' && lastPut(index.periodStates([]).periods) > (was.lost ?? Infinity));
+      // Its own: it stands, and there's nothing to go back to any more.
+      const { was: _, ...stands } = l;
+      index.setLast(p, { ...(own ? stands : was), ...(how === 'lost' ? { lost: now } : {}), ...(how === 'sized' ? { at: l.at, fails: 0, dseq: l.dseq } : {}), ...(needs !== undefined ? { needs } : {}) });
+      return own;
+    }
+    case 'buildPieces': {
+      // A period too big for one segment, laid out smaller from now on: its
+      // pieces, and which of them to build (not one Convex holds as it is,
+      // given what it holds, or with no text; nor one it holds in parts, which
+      // the schedule joins in its own time). None when it can't be cut.
+      const p = { t0: req.t0, t1: req.t1 };
+      if (!index.noteBig(p)) return undefined;
+      if (before && samePeriod(before.p, p)) index.untry(p, before.was);
+      const all = index.periodStates(req.live ?? []).periods.filter((q) => inPeriod(q.t0, p));
+      const bare = (q: Period): Period => ({ t0: q.t0, t1: q.t1 });
+      return { all: all.map(bare), build: all.filter((q) => (!q.covered && !q.inParts) || q.dirt).map(bare) } satisfies Pieces;
+    }
     case 'buildStart': {
       // Step 2 for one period, as the build laid it out (buildPlan): one
-      // no longer in plan(now) is stale, never built as another.
+      // no longer laid out is stale, never built as another.
       if (building || snapshot) throw new Error('a build is already running');
+      finished = undefined;
       // Before the values arrive every row would look clean of them: nothing is built.
       if (!known) throw new Error('no secret values yet');
       const period = { t0: req.t0, t1: req.t1 };
-      if (!stillPlanned(period, Date.now())) return { stale: true };
-      const s = index.buildSnapshot([period], pendingIds(req.unsure));
+      if (!stillPlanned(period, index.periods())) return { stale: true };
+      // No row under a cut it was sent goes in: every one is applied first.
+      // Guard 4: the main thread's held threads left out (archive-build.ts),
+      // and so is one whose cut couldn't be.
+      const not = applyWaiting();
+      leftOut = new Set([...req.held, ...not]);
+      const s = index.buildSnapshot([period], new Set(req.held), new Set(not));
       if ('wait' in s) return s;
+      uncut = not.filter((id) => s.left.includes(id));
       snapshot = s;
       heapPeak = 0;
       noteHeap();
-      return { buildSeq: s.buildSeq, periods: s.periods.length, needNums: [...new Set(s.periods.flatMap((p) => p.threads.filter((t) => t.num === undefined).map((t) => t.id)))] };
+      return { buildSeq: s.buildSeq, periods: s.periods.length, left: s.left, needNums: [...new Set(s.periods.flatMap((p) => p.threads.filter((t) => t.num === undefined).map((t) => t.id)))] };
     }
     case 'buildRun': {
       // Step 4's nums in, then step 5, a slice at a time (pump), answered as it ends.
@@ -502,7 +662,7 @@ function answer(req: ArchiveRequest): unknown {
       // Numbered in its own build: its other periods touched, not this one's.
       // Still none: left out, and its period goes clean (noteNums).
       index.noteNums(req.nums, { building: { ids: new Set(snapshot.periods.flatMap((p) => p.threads.map((t) => t.id))), periods: snapshot.periods.map((p) => ({ t0: p.t0, t1: p.t1 })) } });
-      building = { build: new SegmentBuild(index, snapshot, { dir: buildDir(dbFile!), runnerId: req.runnerId }), ids: new Set(snapshot.periods.flatMap((p) => p.threads.map((t) => t.id))), id: req.id, since: Date.now(), answerMs: req.answerMs ?? RUN_CALL_MS, sliceMs: req.sliceMs ?? SLICE_MS };
+      building = { build: new SegmentBuild(index, snapshot, { dir: buildDir(dbFile!), runnerId: req.runnerId, ...(req.maxSegment !== undefined ? { maxSegment: req.maxSegment } : {}) }), dseq: snapshot.dseq, at: snapshot.at, last: snapshot.last, id: req.id, since: Date.now(), answerMs: req.answerMs ?? RUN_CALL_MS, sliceMs: req.sliceMs ?? SLICE_MS };
       snapshot = undefined;
       return LATER;
     }
@@ -519,43 +679,29 @@ function answer(req: ArchiveRequest): unknown {
       building.since = Date.now();
       return LATER;
     }
-    case 'buildSettle': {
-      // Before the end: answered once none of the snapshot's threads is
-      // being read (live) or asked for (urgent), the pump reading them as
-      // it reads any, or at `settleMs` (settle). Not the backfill: that
-      // can sit behind older threads at half speed; the end leaves it out.
-      if (!building?.ready || building.stopped || building.settle) throw new Error('no build to settle');
-      // Its own timer too: the limit holds while the pump sleeps (a look
-      // that threw waits RETRY_MS) or is busy elsewhere.
-      building.settle = { id: req.id, until: Date.now() + req.settleMs, timer: setTimeout(() => settle(true), req.settleMs) };
-      settle();
-      return LATER;
-    }
     case 'buildEnd': {
-      // The rule's last check (SegmentBuild.finish), the runner's values,
-      // private sweep and `unsure` sent with it, and every thread's cuts as
-      // it keys them, all as it knew them as it posted this. It reads no
-      // file and writes nothing to the index: a snapshot thread is built
-      // only if nothing is pending for it (clean), and any that isn't
-      // aborts the period, named (`leaveOut`) so its next try leaves it
-      // out. Not clean: one the runner doesn't list (made private in its
-      // sweep, moved away before its drop came), unsure, in a queue here,
-      // read with other cuts, or not read to its file's end as it is now,
-      // or owing Convex a redo (cleanForEnd). Its next build has it.
-      if (!building?.ready || building.stopped || building.settle) throw new Error('no build to end');
+      // Guard 3's last check (SegmentBuild.finish): finished if nothing was
+      // taken away and no value changed since the snapshot. A cut sent
+      // meanwhile and still to be read in is taken away first, so it counts.
+      if (!building?.ready || building.stopped) throw new Error('no build to end');
       const b = building;
       building = undefined;
-      const unsure = new Set(req.unsure);
-      const queued = new Set([...live, ...failed.keys(), ...backfill, ...urgent.map((u) => u.threadId)]);
       try {
-        const leaveOut = [...b.ids].filter((id) => req.cuts[id] === undefined || unsure.has(id) || queued.has(id) || !index!.cleanForEnd(id, req.cuts[id]));
-        if (leaveOut.length) {
+        const not = applyWaiting();
+        if (not.some((id) => !leftOut.has(id))) {
           b.build.stop();
-          return { aborted: 'a thread it holds had something pending', leaveOut } satisfies BuildResult;
+          return { aborted: "what was taken out of a thread couldn't be taken out of the index" };
+        }
+        // Applied after all, so nothing keeps it out any more: built again with it.
+        if (uncut.some((id) => !not.includes(id))) {
+          b.build.stop();
+          return { aborted: "a thread was left out until what was taken out of it was out of the index, and it is now" };
         }
         const r = b.build.finish(req.keep);
         noteHeap();
-        return 'periods' in r ? { ...r, heapPeak } : r;
+        if (!('periods' in r)) return r;
+        finished = { buildSeq: r.buildSeq, dseq: b.dseq, at: b.at, ...(b.last !== undefined ? { last: b.last } : {}), periods: r.periods.map((p) => ({ t0: p.t0, t1: p.t1, bytes: p.empty ? 0 : p.bytes })) };
+        return { ...r, heapPeak };
       } catch (e) {
         // The check or the last write threw: its temp files go all the same.
         b.build.stop();
@@ -564,6 +710,21 @@ function answer(req: ArchiveRequest): unknown {
     }
     case 'buildCancel':
       stopBuild('cancelled');
+      return undefined;
+    case 'buildDone': {
+      // Guard 7: Convex took the segments of the build that last ended
+      // finished (S6's put): its periods' days touched at or before its
+      // snapshot go clean. Any other build (thrown away, failed, too big,
+      // stale, cancelled, or one since) has none to clear.
+      if (req.live) lastLive = req.more ? undefined : req.live;
+      const f = finished;
+      if (f?.buildSeq !== req.buildSeq) throw new Error('no finished build to record put');
+      finished = undefined;
+      return { clean: index.buildDone(f.periods, f.dseq, f, req) };
+    }
+    case 'putUnsure':
+      // Convex may have taken it, though it never said so: what it holds isn't known until it's asked.
+      lastLive = undefined;
       return undefined;
     case 'confirm':
       index.confirm(req.marks, { ...(req.stretch ? { stretch: req.stretch } : {}), ...(req.complete ? { complete: true } : {}) });
@@ -586,8 +747,8 @@ function answer(req: ArchiveRequest): unknown {
     }
     case 'catchUp':
       // Answered by the pump, when it's done or out of time.
-      cutsById.set(req.threadId, req.cuts);
-      urgent.push({ id: req.id, threadId: req.threadId, until: Date.now() + req.maxMs });
+      setCuts(req.threadId, req.cuts, true);
+      urgent.push({ id: req.id, threadId: req.threadId, until: req.by ?? Date.now() + (req.maxMs ?? 0), brief: req.by !== undefined });
       return LATER;
   }
 }
@@ -595,14 +756,24 @@ const LATER = Symbol('later');
 let dbFile: string | undefined;
 let threadsDir: string | undefined;
 
+// What kept these threads out of a build is over (ArchiveIndex.leftOutOver):
+// they can be read (`held`), or their cuts are applied (`cut`). One that
+// fails (a full disk) is said, its notes kept, so the next listing touches their days.
+function ended(why: 'held' | 'cut', ids: string[]): boolean {
+  try {
+    index!.leftOutOver(why, ids);
+    return true;
+  } catch (e) {
+    post({ log: `noting threads a build can take again failed (tried again when they are next listed): ${e instanceof Error ? e.message : String(e)}` });
+    return false;
+  }
+}
+
 function stopBuild(why: string): void {
   snapshot = undefined;
+  finished = undefined;
   if (!building) return;
   building.build.stop();
-  if (building.settle) {
-    clearTimeout(building.settle.timer);
-    post({ id: building.settle.id, ok: true, value: { aborted: why } satisfies BuildResult });
-  }
   if (building.id !== undefined) post({ id: building.id, ok: true, value: { aborted: why } satisfies BuildResult });
   building = undefined;
 }
@@ -616,25 +787,8 @@ parentPort?.on('message', (req: ArchiveRequest) => {
     reply = { id: req.id, ok: false, error: e instanceof Error ? e.message : String(e) };
   }
   if (reply) post(reply);
-  settle();
   wake?.();
 });
-
-// A build waiting to end (buildSettle) told so once none of its threads
-// is live or urgent, or at its limit; looked at each time the pump turns
-// or a message comes (a drop, an exclude, a failure takes one out).
-// `atLimit`: its timer, answered whatever the clock says (a timer can fire
-// a moment before Date.now() reaches `until`).
-function settle(atLimit = false): void {
-  const s = building?.settle;
-  if (!s) return;
-  const ids = building!.ids;
-  const busy = [...live, ...urgent.map((u) => u.threadId)].some((id) => ids.has(id));
-  if (busy && !atLimit && Date.now() < s.until) return;
-  clearTimeout(s.timer);
-  building!.settle = undefined;
-  post({ id: s.id, ok: true, value: { settled: !busy } });
-}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 // Asleep till woken or `ms` on, its timer cleared either way: an idle
@@ -645,6 +799,11 @@ async function sleepOrWake(ms: number): Promise<void> {
   clearTimeout(timer);
   wake = undefined;
 }
+// Low priority: as long asleep as it worked since `started`. At most
+// REST_MAX_MS: the clock can jump mid-slice (a Mac asleep overnight), and
+// the backfill, a build and the schedule would all wait that long again.
+const REST_MAX_MS = 5000;
+const rest = (started: number) => sleep(Math.min(REST_MAX_MS, Math.max(5, Date.now() - started)));
 const yieldNow = () => new Promise<void>((r) => setImmediate(r));
 
 async function pump(): Promise<void> {
@@ -660,20 +819,26 @@ async function pump(): Promise<void> {
         // Asked again next time.
       }
     }
-    settle();
     const now = Date.now();
     for (const [id, f] of failed) if (f.due <= now) live.add(id);
+    // A search's whose time is over is answered now, whatever is before it
+    // (read_thread's go first), or its call's limit could end this worker.
+    for (const u of urgent.filter((x) => x.brief && now >= x.until)) {
+      urgent.splice(urgent.indexOf(u), 1);
+      if (cutsById.has(u.threadId)) live.add(u.threadId);
+      post({ id: u.id, ok: true, value: { done: false } });
+    }
     const scanning = ready && known ? looks.due() : false;
-    const busy = urgent.length || live.size || backfill.length || scanning || (building && !building.stopped && !building.ready);
+    const slices = building !== undefined && !building.stopped && !building.ready;
+    const busy = urgent.length || live.size || backfill.length || scanning || slices;
     // Where the pass could go (its next ask counts only there, or the wait
     // below would be for a time long gone, 10 ms at a time).
     const passable = ready && known && !excluding.length && !(building && !building.stopped);
     const passing = passable && !busy ? spansDue() : false;
     if (!ready || !known || excluding.length || (!busy && !passing)) {
       // Woken for a thread due to be tried again, a parked look due to go
-      // on, a build's wait to end (buildSettle) at its limit, or the spans
-      // pass's next ask.
-      const nextDue = Math.min(...[...failed.values()].map((f) => f.due), looks.nextAt() ?? Infinity, building?.settle?.until ?? Infinity, passable ? spansAt : Infinity);
+      // on, or the spans pass's next ask.
+      const nextDue = Math.min(...[...failed.values()].map((f) => f.due), looks.nextAt() ?? Infinity, passable ? spansAt : Infinity);
       await sleepOrWake(Number.isFinite(nextDue) ? Math.max(10, nextDue - Date.now()) : Infinity);
       continue;
     }
@@ -684,8 +849,9 @@ async function pump(): Promise<void> {
       post({ id: building.id, ok: true, value: { going: true } });
       building.id = undefined;
     }
-    const u = urgent[0];
-    if (u) {
+    // A search's as the live ones below: a look that's due (it takes secrets out of Convex) or a build isn't kept waiting for long.
+    const u = urgent.find((x) => !x.brief) ?? urgent[0];
+    if (u && !(u.brief && (scanning || slices) && ++liveTurns >= SCAN_SHARE)) {
       let done = false;
       let error: string | undefined;
       const cuts = cutsOf(u.threadId);
@@ -693,7 +859,7 @@ async function pump(): Promise<void> {
       const gone = !cutsById.has(u.threadId);
       try {
         if (!gone) {
-          done = index!.catchUp(u.threadId, cuts, SLICE_MS * 2).done;
+          done = index!.catchUp(u.threadId, cuts, u.brief ? Math.min(SLICE_MS * 2, u.until - now) : SLICE_MS * 2).done;
           if (done) readTo(u.threadId, cuts);
         }
       } catch (e) {
@@ -701,7 +867,7 @@ async function pump(): Promise<void> {
         fail(u.threadId, e);
       }
       if (gone || done || error || Date.now() >= u.until) {
-        urgent.shift();
+        urgent.splice(urgent.indexOf(u), 1);
         // Out of time, part read: read to the end with the live ones.
         if (!gone && !done && !error) live.add(u.threadId);
         post({ id: u.id, ok: true, value: { done, ...(error ? { error } : {}) } });
@@ -709,8 +875,8 @@ async function pump(): Promise<void> {
       await yieldNow();
       continue;
     }
-    // Live threads first, but a look that's due gets a slice in SCAN_SHARE.
-    if (live.size && !(scanning && ++liveTurns >= SCAN_SHARE)) {
+    // Live threads first, but a look that's due, a build or the backfill gets a slice in SCAN_SHARE.
+    if (live.size && !((scanning || slices || backfill.length) && ++liveTurns >= SCAN_SHARE)) {
       const id = live.values().next().value!;
       const cuts = cutsOf(id);
       live.delete(id);
@@ -723,19 +889,19 @@ async function pump(): Promise<void> {
       await yieldNow();
       continue;
     }
+    liveTurns = 0;
     // Values the archive's text in Convex may not have been masked with,
     // before the backfill: until it's looked, Convex may hold one.
     if (scanning) {
-      liveTurns = 0;
       try {
         if (looks.step(SLICE_MS)) statusDue = true;
       } catch (e) {
         post({ log: `looking for newly learned values failed: ${maskFailWords(e)}` });
         await sleep(RETRY_MS);
       }
-      // With nothing live, low priority: as long asleep as it worked.
-      if (live.size) await yieldNow();
-      else await sleep(Math.max(5, Date.now() - started));
+      // With nothing live or asked for, low priority: as long asleep as it worked.
+      if (live.size || urgent.length) await yieldNow();
+      else await rest(started);
       continue;
     }
     // A build (tb archive build), before the backfill: a slice, then as long asleep as it worked.
@@ -753,8 +919,8 @@ async function pump(): Promise<void> {
         b.id = undefined;
         if (r && !('ready' in r)) building = undefined;
       }
-      if (live.size) await yieldNow();
-      else await sleep(Math.max(5, Date.now() - started));
+      if (live.size || urgent.length) await yieldNow();
+      else await rest(started);
       continue;
     }
     if (backfill.length) {
@@ -766,8 +932,9 @@ async function pump(): Promise<void> {
         fail(next, e);
       }
     } else if (passing) spansSlice();
-    // Low priority: as long asleep as it worked.
-    await sleep(Math.max(5, Date.now() - started));
+    // With nothing live or asked for, low priority: as long asleep as it worked.
+    if (live.size || urgent.length) await yieldNow();
+    else await rest(started);
   }
 }
 

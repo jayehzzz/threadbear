@@ -163,6 +163,22 @@ test('pools: a runner key sees members named by email and its own runner id, nev
   assert.deepEqual(((await call(s.ctx, sync.pools, { key: OWNER })) as any[])[0].members, members);
 });
 
+test('pools: keepThreads stays on when a runner from before 171 saves without it, and goes when turned off or the folders do', async () => {
+  const s = await setup();
+  const pool = { id: 'client', title: 'Client work', members: [{ provider: 'claude', email: MINE }], folders: ['~/clients'] };
+  const save = (p: object) => call(s.ctx, sync.savePools, { key: OWNER, runnerId: LAPTOP, pools: [p] });
+  const kept = async () => ((await call(s.ctx, sync.pools, { key: MINI_KEY })) as { keepThreads?: boolean }[])[0].keepThreads;
+  await save({ ...pool, keepThreads: true });
+  assert.equal(await kept(), true);
+  await save({ ...pool, title: 'Clients' });
+  assert.equal(await kept(), true);
+  await save({ ...pool, keepThreads: false });
+  assert.equal(await kept(), undefined);
+  await save({ ...pool, keepThreads: true });
+  await save({ ...pool, folders: undefined });
+  assert.equal(await kept(), undefined);
+});
+
 test('pools: a member with an email and an id goes to every runner key, without another runner\'s id (API 75)', async () => {
   const s = await setup();
   const members = [{ provider: 'claude', email: MINE, runnerId: LAPTOP, accountId: 'claude-2' }, { provider: 'claude', email: MINE, runnerId: MINI, accountId: 'claude-1' }];
@@ -227,31 +243,34 @@ test('sharedUsage reads usageReadings once filled, and they follow every account
   assert.equal(((await s.ctx.db.query('usageReadings').collect()) as unknown as Reading[]).filter((r) => r.runnerId === 'desk00000001').length, 1);
 });
 
-test('an existing login update reads only that login while a batch of inserts still respects the runner cap', async () => {
+test('refreshing one login costs the same with one or twenty logins on the runner', async () => {
   const s = await setup();
-  const args = { key: MINI_KEY, runnerId: MINI };
-  const login = (i: number) => ({ id: 'a' + i, provider: 'claude', title: 'Name ' + i });
-  await call(s.ctx, sync.setAccounts, { ...args, accounts: Array.from({ length: 19 }, (_, i) => login(i)) });
-  s.resetReads();
-  await call(s.ctx, sync.upsertAccounts, { ...args, accounts: [{ ...login(1), title: 'Updated' }], removed: [] });
-  assert.ok(s.reads() <= 4, 'rows read for one changed login: ' + s.reads());
-  assert.equal(s.rows('accounts').find((a) => a.id === 'a1')?.title, 'Updated');
-  await call(s.ctx, sync.upsertAccounts, { ...args, accounts: [login(19), login(20), { ...login(0), title: 'Still updated' }], removed: [] });
+  const runner = { key: MINI_KEY, runnerId: MINI };
+  const logins = Array.from({ length: 21 }, (_, i) => ({ id: 'login-' + i, title: 'Claude ' + i, provider: 'claude' }));
+  const refresh = async (title: string) => {
+    s.resetReads();
+    await call(s.ctx, sync.upsertAccounts, { ...runner, accounts: [{ ...logins[0], title }], removed: [] });
+    return s.reads();
+  };
+  await call(s.ctx, sync.setAccounts, { ...runner, accounts: logins.slice(0, 1) });
+  const alone = await refresh('First');
+  await call(s.ctx, sync.setAccounts, { ...runner, accounts: logins.slice(0, 18) });
+  await call(s.ctx, sync.upsertAccounts, { ...runner, accounts: [...logins.slice(18), { ...logins[1], title: 'Renamed' }], removed: [] });
   assert.equal(s.rows('accounts').length, 20);
-  assert.equal(s.rows('accounts').some((a) => a.id === 'a20'), false);
-  assert.equal(s.rows('accounts').find((a) => a.id === 'a0')?.title, 'Still updated');
+  assert.equal(s.rows('accounts').some((a) => a.id === 'login-20'), false);
+  assert.equal(s.rows('accounts').find((a) => a.id === 'login-1')?.title, 'Renamed');
+  assert.equal(await refresh('Last'), alone);
+  assert.equal(s.rows('accounts').find((a) => a.id === 'login-0')?.title, 'Last');
 });
 
-test('a steady heartbeat reads each existing runner and migration marker only once', async () => {
+test('a repeat owner heartbeat reads the view counts and completed migrations once each', async () => {
   const s = await setup();
-  const beat = () => call(s.ctx, sync.heartbeat, {
-    key: MINI_KEY,
-    runner: { runnerId: MINI, name: 'Mini', version: 'v', startedAt: iso(Date.now()), draining: false, threadCount: 0 },
-  });
-  await s.ctx.db.insert('backendMarks', { name: 'limits-2026-11-07-done' });
-  await beat();
+  const runner = { runnerId: LAPTOP, name: 'Laptop', version: 'v1', startedAt: iso(Date.now()), draining: false, threadCount: 0 };
+  for (const name of ['limits-2026-11-07-done', 'share-rekey-2026-11-16-done']) await s.ctx.db.insert('backendMarks', { name });
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner });
+  assert.equal(s.rows('viewCounts')[0]?.projectsLinked, true);
   s.resetReads();
-  await beat();
-  // One runner key, runner, view count, project seed, limits and share rekey marks.
-  assert.ok(s.reads() <= 6, 'rows read for a steady heartbeat: ' + s.reads());
+  await call(s.ctx, sync.heartbeat, { key: OWNER, runner });
+  // The runner, view counts, project heads, limits and picture migration.
+  assert.ok(s.reads() <= 5, 'read ' + s.reads() + ' rows');
 });

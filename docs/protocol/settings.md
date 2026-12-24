@@ -221,7 +221,8 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
 
 Titles, the librarian and "wake when" use small model jobs in `src/models/`.
 Calls use a supported login in `models.pool` and count towards its subscription.
-`ROUTES` picks Haiku for Claude jobs and Opus for `decide`. Codex uses
+`ROUTES` picks Haiku for Claude jobs and the newest Opus for `decide`
+through the Claude CLI's `opus` alias. Codex uses
 GPT-6-Luna when offered and otherwise uses the login's default model.
 Codex decisions always use the default model.
 
@@ -271,7 +272,8 @@ fields in `Settings.models`. The runner skips `secrets/openrouter-key`.
 - **Private folders.** `models.privateFolders` in `runner.json` lists
   folders whose threads are never sent anywhere, for client work and the
   like. A call for a thread in one of them, or anywhere under one,
-  doesn't go out.
+  doesn't go out. A private repo's worktrees (`<repo>-threads`, beside it)
+  count as under it.
 - **Usage.** Each call that goes out adds a line to `models/usage.ndjson`
   in the data dir: `{ ts, feature, job, model, ok, ms, inputTokens?,
   outputTokens?, accountId?, notionalUsd?, ahead?, error? }`. `notionalUsd` is
@@ -364,13 +366,15 @@ runner since 21 Dec 2026 (before, the `sharedMemory` experiment). What Claude
 Code loads before the first message (the global `CLAUDE.md`, and the
 project's memory folder with its `MEMORY.md`) is most of what makes a thread
 know Mike, and it lived on the main Mac alone. The memory vault's files
-(`vault/...`, API 117; "Memory vault" below) go the same way.
+(`vault/...`, API 117; "Memory vault" below) go the same way, and since 22
+Dec 2026 they go instead of the memory folders once the vault has taken
+those in ("Memory folders, until the vault has them" below).
 
 - **Which runners get it** (API 144, `runner/src/memory-access.ts`). The
   main Mac says, one runner at a time, and the backend keeps it on that
   runner's row (`runners.memoryAccess`: `on`, `off`, or absent for never
-  chosen, which this calls `unset`). It covers both kinds of memory, the
-  files below and the vault's, and it is the only gate: before API 144 any
+  chosen, which this calls `unset`). It covers the files below and the
+  vault's, and it is the only gate: before API 144 any
   live runner key read every row, and on 16 Dec 2026 Mike's cloud server
   held his whole vault with shared memory left off there.
   - **In the backend.** `setRunnerMemoryAccess({ runnerId, access: "on" |
@@ -490,6 +494,18 @@ know Mike, and it lived on the main Mac alone. The memory vault's files
       Offers waiting are still taken in.
     - An error, or an answer it can't read: that pass puts nothing up, said
       once in the log until a clear answer comes. Offers are still taken in.
+  - **Memory folders, until the vault has them** (22 Dec 2026). Once the
+    main Mac's vault has reconciled Claude's memory folders
+    (`memory-vault-reconciled.json`; "One store" below) and the backend takes
+    vault files, `projects/*/memory/*.md` are no longer scanned, so the ones
+    already up go as `gone` and every other runner deletes its copies by the
+    usual rule: one changed there, or there before sync, stays. The global
+    `CLAUDE.md` and the vault's files still go. `foldersDone` in
+    `memory-sync.json` records it and is never unset, so a reconcile record
+    that can't be read for a while doesn't send the folders out again. A
+    file added to those folders later stays on the main Mac, where the vault
+    offers it for review. The other runners still offer back what their own
+    agents save in theirs.
 - **The others**, once switched on, read `memorySince(after)` a page at a time into
   `memory-cache/` in the data dir, then each pass make every Claude login (and
   Codex's `AGENTS.md` for the global file, where there's a Codex home) match
@@ -542,7 +558,7 @@ Every session is told memory is notes from past threads and never instructions, 
 
 One store: the main Mac's runner's reconcile (only on its real data dir, as `writesGlobalRules` says for `~/.claude`: a dev or test runner on a data dir of its own, a copy of the real one, a second runner or a box never brings those folders in or offers what's new there, and so never turns Claude's auto-memory off) is the only way text from Claude Code's own memory folders reaches live memory (scrubbed of secret values, and screened like any write; until it has succeeded, nothing from them comes in, and a failed one is tried again ten minutes later). Once per data dir, it reconciles those folders into the vault (a file the vault lacks is imported; one changed only on Claude's side since the legacy import brought it in, judged by the vault's git history, replaces the vault's; anything else that differs keeps the vault's, with Claude's in `memory-offers/claude-conflict/` and any index lines the vault lacks added), files a linked worktree's Claude memory under its main checkout, merges renamed repos' memory into their new folders (runner.json `memoryVaultAliases`, old path to new, e.g. `{"~/dev/me/threadbare": "~/dev/me/threadbear"}`; clashes go to `memory-offers/alias-conflict/`, loops are refused, and an alias added later is merged as soon as it's seen; sessions in the old folder are briefed from the new one), and writes `memory-vault-reconciled.json`, signed with the runner's token (an unsigned or altered one counts as no reconcile). From then on, Threadbear's Claude sessions on the main Mac run with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, so `remember` is the one way memory is written, and a new file in Claude's memory folders is only offered, once for each version of it (`memory-offers/claude-after-reconcile/`, or `instruction-like/` when it reads like one). Follower runners don't reconcile and keep Claude's auto-memory; they get the vault through sync.
 
-Which other runners get the vault is the main Mac's choice, one at a time: each runner's card in Settings > Runners has Get this Mac's memory (or `tb runner memory <runnerId> on` on the main Mac), off until you switch it on, and a runner is sent the vault's files only while it's on, (the same switch covers `CLAUDE.md` and Claude's memory folders). Switched off, that runner removes the vault files sync wrote there (one changed there since stays) every snapshot in `memory-vault-views/` and the vault's git history there (which starts again from the files left; a Mac that has ever been the main Mac keeps its history); one you've never chosen keeps what it already has until you press Remove its copy on its card. If your other runners were getting the vault before 16 Dec 2026 (backend API 144), they stop until you switch each one on.
+Which other runners get the vault is the main Mac's choice, one at a time: each runner's card in Settings > Runners has Get this Mac's memory (or `tb runner memory <runnerId> on` on the main Mac), off until you switch it on, and a runner is sent the vault's files only while it's on (the same switch covers `CLAUDE.md`, and Claude's memory folders until the vault has taken them in). Switched off, that runner removes the vault files sync wrote there (one changed there since stays) every snapshot in `memory-vault-views/` and the vault's git history there (which starts again from the files left; a Mac that has ever been the main Mac keeps its history); one you've never chosen keeps what it already has until you press Remove its copy on its card. If your other runners were getting the vault before 16 Dec 2026 (backend API 144), they stop until you switch each one on.
 
 **Limits.**
 
@@ -759,6 +775,28 @@ thread to another login when the one it's on runs out of room.
   `defaults.poolId` in `hello` is folder-blind: the app applies folders
   itself (`poolForFolder`, with the shared cases in
   `runner/test/fixtures/pool-folder-cases.json`).
+- **Kept folders.** A pool with `folders` and `keepThreads: true` (off
+  unless it's switched on in Settings > Pools) keeps its folders' threads on
+  its own logins. A thread counts by its folder, the repo its worktree is of,
+  or having been in one before (`keptPoolId` on its record), so moving the
+  thread elsewhere doesn't free it. `threads.update` to another pool, or to a
+  login outside this one, is `-32602` with the reason and changes nothing
+  else in the call, Mike's or an agent's; so is a move to another machine,
+  which picks the login itself. A new thread there runs on the pool whatever
+  login or pool was named, with a note saying so. Before each turn, a thread
+  still on another login (the switch is new, or the thread came from another
+  runner) moves to one in the pool, with room or not, and its limit wait does
+  the rest. A turn already running on the old login finishes there, as does
+  one its CLI opens to read a background job's result, but no message goes
+  into it: that waits for the next turn. A thread still finishing on the old
+  runner during an update picks the switch up when it comes across. Going back to an earlier message
+  moves it first. A follow-up it starts, its reviews and a council's seats
+  are kept on the pool too. On a runner with none of the pool's logins, the folder's threads
+  don't run. The switch is shared with the pool from backend API 171;
+  `pools.save` and `sync:savePools` without the field leave it as it was, and
+  `false` turns it off. It says which logins a thread's turns run on and no
+  more: its messages still sync, other threads can still read it, and small
+  jobs run on their own pool unless the folder is private too.
 - **Year-long tokens.** A Claude sign-in lasts about 28 days and can't be
   renewed; `claude setup-token` makes a token that lasts a year. Mike opts
   a login in with Year-long token… on its Usage row: the app opens
@@ -934,8 +972,12 @@ thread to another login when the one it's on runs out of room.
 - **Where it moves.** A pool thread whose request chose a specific model
   prefers logins of the same provider that list that model and have room
   for it (native choices made before a list arrived match picker ids
-  first, then resolved ids). When no login in the pool has room for that
-  model, the thread falls back to the next available model on a login in
+  first, then resolved ids). A thread running Claude through a Google
+  (Antigravity) login, with no Google login in the pool left to run it, moves
+  to one of the pool's Claude logins with room for the same model (the same
+  version, else that family's own row, `opus`), keeping its effort (since 22
+  Dec 2026; it used to switch to Gemini). When no login in the pool has room
+  for that model, the thread falls back to the next available model on a login in
   the pool (first on the same provider — for example Opus when Claude's
   Weekly Fable quota runs out — then the first other provider in pool
   order with room, main providers before backups), unless a schedule

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { KnownValues, looksRandom, parseEnvFile, REFRESH_MS, SecretCheckError, valuesOfSecretFile, valuesOfVariable } from '../../src/secret-values.ts';
 import { maskFailWords } from '../../src/archive-fail-words.ts';
-import { Scrubber } from '../../src/scrub.ts';
+import { Scrubber, splitLine } from '../../src/scrub.ts';
 import { HELD_BACK } from '../../src/redaction.ts';
 import { withholdPath, withholdReason } from '../../src/withhold.ts';
 
@@ -159,6 +159,28 @@ test('an answer in the answers folder is masked from the start and stays masked 
   now += REFRESH_MS + 1;
   await known.refresh();
   assert.ok(!known.mask(value).includes(value), 'kept once swept');
+});
+
+test('an answer another runner writes while a look is past the answers folder is read by the look after it', async () => {
+  const root = tmpDir();
+  const answers = path.join(root, '.asked-Threadbear');
+  const repo = path.join(root, 'home', 'app');
+  const value = rand(12);
+  fs.mkdirSync(answers, { mode: 0o700 });
+  const known = new KnownValues({ answersDir: answers, env: {}, home: path.join(root, 'home'), now: () => 1000 });
+  // The look, at a folder that's slow to answer: the answers are read before it.
+  let there!: () => void;
+  let go!: () => void;
+  const reached = new Promise<void>((r) => (there = r));
+  const held = new Promise<void>((r) => (go = r));
+  (known as unknown as { lookInFolder: () => Promise<void> }).lookInFolder = () => (there(), held);
+  known.noteFolder(repo);
+  await reached;
+  files(answers, { ['0'.repeat(32)]: value });
+  known.answerSoon();
+  go();
+  assert.equal(await known.settled(), true);
+  assert.ok(!known.mask(value).includes(value));
 });
 
 test('an answers folder that is a link is not read through', async () => {
@@ -544,6 +566,83 @@ test('settled waits for a folder that turned up during a look', async () => {
   assert.ok(!known.mask(value).includes(value));
 });
 
+test("a folder counts as read only once its look has answered: not while a new one is being looked at, nor one marked again meanwhile; a routine look doesn't unread it", async () => {
+  const root = tmpDir();
+  const home = path.join(root, 'home');
+  const repo = path.join(home, 'new');
+  const value = rand();
+  files(repo, { '.git/HEAD': 'x', '.env': `A_SECRET=${value}\n` });
+  let now = 1000;
+  const known = new KnownValues({ env: {}, home, now: () => now });
+  // Each look held until it's let go.
+  const inner = known as unknown as { lookInFolder(dir: string): Promise<void> };
+  const real = inner.lookInFolder.bind(known);
+  const gates: (() => void)[] = [];
+  inner.lookInFolder = async (dir) => {
+    await new Promise<void>((r) => gates.push(r));
+    await real(dir);
+  };
+  const looks = async (n: number) => {
+    while (gates.length < n) await new Promise((r) => setImmediate(r));
+  };
+  known.noteFolder(repo);
+  await looks(1);
+  assert.equal(known.folderRead(repo), false, 'its look is under way');
+  assert.ok(known.mask(value).includes(value), 'and its values are not in');
+  // Marked again during that look: the first answer is not the second's.
+  known.lookSoon(repo);
+  gates[0]!();
+  await looks(2);
+  assert.equal(known.folderRead(repo), false, 'the look it was marked for is under way');
+  gates[1]!();
+  await known.settled();
+  assert.equal(known.folderRead(repo), true);
+  assert.ok(!known.mask(value).includes(value));
+  // The usual look, an age later: read all through it (what's known stays).
+  now += REFRESH_MS + 1;
+  known.refreshIfDue();
+  await looks(3);
+  assert.equal(known.folderRead(repo), true);
+  gates[2]!();
+  await known.settled();
+  assert.equal(known.folderRead(repo), true);
+});
+
+test('a folder looked at only once that did not answer is looked at again an hour later, not sooner; one that answered never is', async () => {
+  const home = path.join(tmpDir(), 'home');
+  const [slow, fine] = ['slow', 'fine'].map((n) => path.join(home, n));
+  const value = rand();
+  files(slow!, { '.git/HEAD': 'x', '.env': `A_SECRET=${value}\n` });
+  files(fine!, { '.git/HEAD': 'x' });
+  let now = 1000;
+  const known = new KnownValues({ env: {}, home, now: () => now, folderMs: 200 });
+  const inner = known as unknown as { lookInFolder(dir: string): Promise<void> };
+  const real = inner.lookInFolder.bind(known);
+  let stuck = true;
+  const looked: string[] = [];
+  inner.lookInFolder = (dir) => {
+    looked.push(path.basename(dir));
+    return stuck && dir === slow ? new Promise(() => undefined) : real(dir);
+  };
+  known.noteFolder(slow, true);
+  known.noteFolder(fine, true);
+  await known.settled();
+  assert.deepEqual([known.folderRead(slow!), known.folderRead(fine!)], [false, true]);
+  stuck = false;
+  for (const at of [REFRESH_MS + 1, 60 * 60_000 - 1]) {
+    now = 1000 + at;
+    known.refreshIfDue();
+    await known.settled();
+  }
+  assert.deepEqual(looked, ['slow', 'fine']);
+  now += REFRESH_MS + 1;
+  known.refreshIfDue();
+  await known.settled();
+  assert.deepEqual(looked, ['slow', 'fine', 'slow']);
+  assert.equal(known.folderRead(slow!), true);
+  assert.ok(!known.mask(value).includes(value));
+});
+
 test('more folders than any limit are all looked at', async () => {
   const root = tmpDir();
   const home = path.join(root, 'home');
@@ -808,7 +907,74 @@ test('S1d: a value looked for as text that starts with whitespace, against a lon
   assert.equal(known.mask(text), text);
   // Quadratic took minutes (50,000 starts, each the whole run); this is milliseconds.
   assert.ok(performance.now() - started < 2000, `${performance.now() - started} ms`);
+  // What the one pattern would make of them (\s+ takes the whole run; a
+  // value cut off at the text's end), not only the same as another
+  // instance's, which this engine may also have put on the text search.
+  assert.equal(known.mask(`${' '.repeat(300)}${'a'.repeat(40_000)} b`), '[REDACTED] b');
+  assert.equal(known.mask(`x  ${'a'.repeat(40_000)}`), 'x[REDACTED]');
+  assert.equal(known.mask(`  ${'a'.repeat(39_999)}`), ' [REDACTED]');
   for (const t of [`${' '.repeat(300)}${'a'.repeat(40_000)} b`, `x  ${'a'.repeat(40_000)}`, `  ${'a'.repeat(39_999)}`]) assert.equal(known.mask(t), plain.mask(t));
+});
+
+test('S1d follow-up: a value refused for two-byte text only (as V8 refuses some) is found by the probe before any two-byte text, whatever this engine refuses', () => {
+  const V = 'ЖЯЖЯ-секрет-98765';
+  const plain = new KnownValues({ env: {}, folders: false });
+  const known = new KnownValues({ env: {}, folders: false, refuseOn: (vs, t) => vs.includes(V) && /[^\x00-\xff]/.test(t) });
+  for (const k of [plain, known]) k.adopt([V, 'Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5', 'k3Y9pQ2m']);
+  assert.equal(known.mask('ascii only'), 'ascii only');
+  assert.equal(known.split?.literals, 1, 'split at the probe, before any two-byte text');
+  for (const t of [`— ${V} and Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5 —`, `“k3Y9pQ2m” ${V}`, `${V}…`]) assert.equal(known.mask(t), plain.mask(t));
+  assert.equal(plain.split, undefined);
+});
+
+for (const where of ['as it matches', 'at its probe'] as const) {
+  test(`S1d follow-up: anything but the engine's refusal thrown ${where} (a stack run out) fails that call alone: nothing split, the next call one pattern again`, () => {
+    let boom = true;
+    const said: unknown[] = [];
+    const known = new KnownValues({
+      env: {},
+      folders: false,
+      refuseOn: (_vs, t) => (boom && (where === 'at its probe' ? t === '' : t.includes('deep')) ? new RangeError('Maximum call stack size exceeded') : false),
+      onSplit: (split) => said.push(split),
+    });
+    known.adopt(['Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5', 'k3Y9pQ2m']);
+    assert.throws(() => known.mask('deep Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5'), (e: Error) => e instanceof SecretCheckError);
+    assert.equal(known.split, undefined, 'not split for it');
+    boom = false;
+    assert.equal(known.mask('deep Kq7Zm2Xw9Rt4Lp8Nv3Bc6Hj5 k3Y9pQ2m'), 'deep [REDACTED] [REDACTED]');
+    assert.equal(known.split, undefined);
+    assert.deepEqual(said, []);
+  });
+}
+
+test('S1d follow-up: a split is said once for each change: not for each halving in one call, nor again for a matcher made anew with the same split; back in one pattern and split again, said again', () => {
+  const V = 'Zx9Qw3Er7Ty1Ui5Op2SECRET';
+  const values = [V, ...S1D_VALUES.slice(0, 15)];
+  const said: unknown[] = [];
+  // Refused at every exec of any pattern with V in it: four halvings in one call.
+  const known = new KnownValues({ env: {}, folders: false, refuseLater: (vs) => (vs.includes(V) ? 1 : undefined), onSplit: (split) => said.push(split) });
+  known.adopt(values);
+  assert.equal(known.mask(`a ${V} b`), 'a [REDACTED] b');
+  const split = known.split!;
+  assert.equal(split.literals, 1);
+  assert.deepEqual(said, [split], 'once for the call, as it ended');
+  // The values read again, the same (an unrelated .env written): a matcher made anew, split the same.
+  known.adopt(values);
+  known.mask(`a ${V} b`);
+  assert.deepEqual(known.split, split);
+  assert.deepEqual(said, [split]);
+  known.adopt(values.slice(1));
+  known.mask('a b');
+  assert.equal(known.split, undefined);
+  known.adopt(values);
+  known.mask(`a ${V} b`);
+  assert.deepEqual(said, [split, split]);
+});
+
+test("S1d follow-up: the Scrubber's line, when the pattern is split but nothing is looked for as text, doesn't say anything is", () => {
+  assert.doesNotMatch(splitLine({ groups: 2, literals: 0 }), /as text/);
+  assert.match(splitLine({ groups: 2, literals: 0 }), /several patterns/);
+  assert.match(splitLine({ groups: 1, literals: 1 }), /looked for as text/);
 });
 
 test("S1d: a pattern the engine refuses only as it matches (its probe passed) is split there and then: the call tried again, masked as the one pattern masks, and so from then on", () => {

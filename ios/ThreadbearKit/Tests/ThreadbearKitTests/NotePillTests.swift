@@ -46,6 +46,22 @@ import Testing
         #expect(plain.text == "Hi.")
     }
 
+    /// A follow-up's note opens the thread it was started in, not a box
+    /// (API 167); without the id it's the words it was.
+    @Test func aStartedFollowUpsNoteLinksToItsThread() throws {
+        let json = #"{"seq": 5, "role": "note", "text": "Started a new thread from a follow-up: \"Run the upload end-to-end test\".", "at": 1800000000000,"#
+            + #""noteCard": {"kind": "other", "headline": "Started a new thread", "detail": "Run the upload end-to-end test"}, "startedThreadId": "th_new"}"#
+        let message = try JSONDecoder().decode(PhoneMessage.self, from: Data(json.utf8))
+        let pill = NotePill(note: message)
+        #expect(pill.startedThreadId == "th_new")
+        #expect(!pill.opens)
+        #expect(try JSONDecoder().decode(PhoneMessage.self, from: JSONEncoder().encode(message)).startedThreadId == "th_new")
+        var older = message
+        older.startedThreadId = nil
+        #expect(NotePill(note: older).startedThreadId == nil)
+        #expect(NotePill(note: older).opens)
+    }
+
     @Test func aModelNoteIsItsOwnKind() {
         let changed = NotePill(note: note("Model changed by Mike on Mon 21 Dec, 9:17 am.", card: NoteCard(kind: "model", headline: "Model changed", detail: "by Mike")))
         #expect(changed.kind == .model)

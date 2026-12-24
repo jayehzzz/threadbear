@@ -812,6 +812,8 @@
 //    suggests each follow-up, drawn as a muted line under its row ("" for a
 //    row with none). A runner sends it only to a backend of 163 or later; an
 //    older app ignores it and ticking a row still sends only its text.
+//    Retired 23 Dec 2026: Mike had the line taken out, so no runner sends it
+//    now and no app draws it; an older runner's is still taken.
 // 164: the runner's heartbeat can carry `taskBadges` ([{ color: "red" |
 //    "amber" | "blue", count, view }]): a pill for each saved view holding a
 //    badge colour, the open tasks it matches, and the view's name
@@ -839,5 +841,66 @@
 //    rather than starting a plain thread, as the row's text is only in
 //    `carryOn`. The apps show the menu item only from 166
 //    (CARRY_ON_API_VERSION in each app; runner/src/protocol.ts).
-// 167: private snapshots explicitly shared from desktop file previews.
-export const API_VERSION = 167;
+// 167: a note row (role "note") can carry `startedThreadId`, the thread a done
+//    card's follow-up was started in (166), and phone:messages and the relay's
+//    pages return it: the note's pill opens that thread on the phones, the
+//    website and another Mac. A runner sends it only to 167 or later; a note
+//    without it is only words. The shared page has no notes.
+// 168: an owned schedule can carry `waitingFor`, the work its thread started
+//    and is waiting on ("the YouTube upload"), which puts the thread under
+//    Running (docs/protocol/needs-you.md, "Wait state"). A runner sends it
+//    only to 168 or later; without it the thread hibernates as before.
+// 169: the archive's index segments go up (stage 3, piece B):
+//    archive:liveSegments, archive:indexUploadUrl and the archive:putSegment
+//    action (docs/protocol/keys.md), which a runner calls only from 169 and
+//    then only from `tb archive build --upload`. Against an older backend a
+//    runner builds no segment for Convex and says the backend is too old.
+// 170: thread rows and threadIndex rows can carry `turnStartedAt`, when the
+//    turn under way started: what a working row's timer counts from.
+//    lastActivityAt moves with every message sent into the turn, so a row
+//    said 39m of a turn 1h 35m old. A runner sends it only to 170 or later;
+//    an app given a row without it counts from lastActivityAt as before.
+// 171: a shared pool can carry `keepThreads`: its folders' threads run on its
+//    logins only (docs/protocol/settings.md, "Kept folders"). sync:savePools
+//    keeps it as it was when a runner from before leaves it out, and a runner
+//    sends it, true or false, only to 171 or later.
+// 172: the owner's cloud runner on Fly is made, woken and deleted from here
+//    (cloudHost.ts: setUpCloud, cloud, removeCloud, exchange), and the
+//    CLOUD_RUNNER_FLY setting is gone (a trial machine it woke isn't woken
+//    any more: delete it on fly.io). A Mac's runner asks for one only of
+//    172 or later (CLOUD_HOST_API_VERSION).
+// 173: the reply that woke a thread, for another Mac (docs/protocol/
+//    hibernation.md, "The reply that woke it"). A message row from the runner
+//    itself, or a note row, can carry `reply` ({ id, from, app?, subject?,
+//    text?, at?, url? }), which the relay's pages return; the phones' and the
+//    shared page's don't. A thread row can carry `keepWaiting` ({ id, from,
+//    app? }) while its wait can still be put back, and relay:queueCommand's
+//    `update` takes `keepWaiting: <that id>` for that. One asleep until a
+//    person does something carries `wakeWhen` ({ said, topic?, person, agent?,
+//    watched? }), for the waiting card on another Mac. A runner sends the
+//    fields only to 173 or later, and only a row with `keepWaiting` is
+//    offered the command.
+// 174: phone:messages returns `reply` (173) too, so the phones and the
+//    website draw the message that woke a thread as its sender's, as the
+//    Mac does. The shared page still doesn't have it.
+// 175: phone:prStates({ token, threadId, urls }), the title and state of the
+//    pull requests a thread links to, for their pills on the phones and the
+//    website: a `prStates` command for no thread, answered with
+//    [{ url, state, title? }] as phone:command's `result`. It returns null,
+//    queueing nothing, unless the thread's runner is online and its heartbeat
+//    says `prStates: true`, which a runner sends only to 175 or later.
+// 176: a thread started on the owner's cloud runner from the Mac's Runs on
+//    (docs/protocol/cloud-start.md): the `call`s cloud.prepare,
+//    cloud.thread and github.signIn, which wake it as logins.share now does
+//    too, and `cloud` on a relay:queueCommand `create`. A runner offers Cloud only to
+//    176 or later (CLOUD_HOST_API_VERSION).
+// 177: a task's Ask librarian box on the phones and the website
+//    (docs/protocol/task-workspace.md, "Asking from the phone and the
+//    website"): phone:askTask({ token, runnerId, taskId, text, turns? }) and
+//    phone:applyTaskChanges({ token, runnerId, changes, undo? }), both an
+//    `askTask` command for no thread, answered as phone:command's `result`
+//    with tasks.ask's reply, or { undo }. phone:cancel takes one back while
+//    its runner hasn't started it. Only for a runner whose heartbeat says
+//    `askTask: true`, which it sends only to 177 or later.
+// 178 (this fork): private snapshots explicitly shared from desktop file previews.
+export const API_VERSION = 178;

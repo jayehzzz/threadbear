@@ -1352,6 +1352,7 @@ test('THREAD_DOC_SHAPE preserves every populated top-level and nested field, and
     waitingForRoom: { until: '2026-11-30T02:00:00.000Z', accountId: 'claude-3' },
     waitingForNetwork: { since: '2026-11-30T00:00:00.000Z' },
     waitState: 'done',
+    turnStartedAt: '2026-11-30T00:00:00.000Z',
     links: [{ title: 'Docs', url: 'https://example.com', icon: 'book' }],
     view: 'den',
   };

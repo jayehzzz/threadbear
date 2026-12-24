@@ -10,7 +10,7 @@ Feature: The keys, shown while ⌘ is held
   Scenario: Holding ⌘ shows each button's key beside it, and letting go puts them away
     Then no keys show beside the buttons
     When I hold ⌘
-    Then the keys show beside the buttons: "Threads ⌘1 | Scheduled ⌘2 | Projects ⌘3 | Librarian ⌘4 | Recipes ⌘5 | Live pages ⌘6 | Settings ⌘, | Search ⌘K | New thread ⌘N | Back ⌘[ | Forward ⌘] | Message ⌘L | Attach ⇧⌘A | Next inbox ⌥⌘↓ | Terminal ⌘J | Panels ⌥⌘P | Sidebar ⌘/"
+    Then the keys show beside the buttons: "Threads ⌘1 | Scheduled ⌘2 | Projects ⌘3 | Librarian ⌘4 | Recipes ⌘5 | Live pages ⌘6 | Settings ⌘, | Search ⌘K | New thread ⌘N | Back ⌘[ | Forward ⌘] | Message ⌘L | Attach ⇧⌘A | Next inbox ⌥⌘↓ | Needs you ⌥⇧⌘↓ | Terminal ⌘J | Panels ⌥⌘P | Sidebar ⌘/"
     When I let go of ⌘
     Then no keys show beside the buttons
 

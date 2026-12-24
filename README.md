@@ -107,6 +107,10 @@ and [docs/guide.md](docs/guide.md) is the full guide.
 
 ## Installing it
 
+On a Mac, setup installs a runner that starts at login and keeps working
+after you quit the app. On a fork, it can start a Claude or Codex thread
+when an update is available. [Stop it and uninstall Threadbear](docs/uninstall-mac.md).
+
 You'll need:
 
 - A Mac with Apple silicon, on macOS 26 or later (Windows and Linux work too,

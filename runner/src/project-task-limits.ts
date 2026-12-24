@@ -21,6 +21,15 @@ export const TASK_KINDS = ['feature', 'bug', 'chore'] as const;
 // The fields the New task box can leave for the runner's model to fill in
 // (tasks.create's and phone:createTask's autoFields, task-autofill.ts).
 export const TASK_AUTO_FIELDS = ['title', 'list', 'priority', 'projects', 'tags', 'due', 'kind'] as const;
+// What's asked in a task's Ask librarian box (tasks.ask, task-ask.ts), and
+// how many earlier questions and answers in the box go with it.
+export const TASK_ASK_TEXT_MAX = 1000;
+export const TASK_ASK_TURNS_MAX = 6;
+// An answer kept for a follow-up, and what a button's or an Undo's changes
+// may come to as JSON from a phone or the website (phone:applyTaskChanges).
+export const TASK_ASK_SAID_MAX = 2000;
+export const TASK_CHANGES_MAX = 60;
+const TASK_CHANGES_BYTES_MAX = 128 * 1024;
 // A project's or a thread's id, or a person owner's name.
 export const TASK_REF_MAX = 200;
 // createdAt, updatedAt, closedAt and due: ISO times.
@@ -31,6 +40,22 @@ export const TASK_DOC_MAX = 24 * 1024;
 export const TASK_NUMBER_MAX = 1_000_000_000;
 const TASK_ID = /^t_[a-z0-9]{6,20}$/;
 const TASK_LINK_URL = /^https?:\/\/\S+$/i;
+
+/** Why a question for a task's Ask librarian box can't be queued (phone:askTask), in words for the error; undefined when it can. */
+export function findAskTaskProblem(taskId: string, text: string, turns: readonly { asked: string; said: string }[]): string | undefined {
+  if (!TASK_ID.test(taskId)) return 'no such task';
+  if (!text.trim() || text.length > TASK_ASK_TEXT_MAX) return `text must be 1 to ${TASK_ASK_TEXT_MAX} characters`;
+  if (turns.length > TASK_ASK_TURNS_MAX) return `turns must be at most ${TASK_ASK_TURNS_MAX}`;
+  if (turns.some((t) => t.asked.length > TASK_ASK_TEXT_MAX || t.said.length > TASK_ASK_SAID_MAX)) return 'an earlier question or answer is too long';
+  return undefined;
+}
+
+/** The same for a button's or an Undo's changes (phone:applyTaskChanges). The runner reads what's in them. */
+export function findTaskChangesProblem(changes: readonly unknown[]): string | undefined {
+  if (!changes.length || changes.length > TASK_CHANGES_MAX) return `changes must be 1 to ${TASK_CHANGES_MAX} changes`;
+  if (new TextEncoder().encode(JSON.stringify(changes)).length > TASK_CHANGES_BYTES_MAX) return `changes are over ${TASK_CHANGES_BYTES_MAX / 1024} KB`;
+  return undefined;
+}
 
 type Task = {
   id: string;

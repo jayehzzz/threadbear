@@ -21,9 +21,9 @@ import { nullLogger } from '../../src/log.ts';
 import type { LabReviewLedger } from '../../src/protocol.ts';
 import { noteCard } from '../../src/note-card.ts';
 import assert from 'node:assert/strict';
-import { playInto, threeWays, type View } from '../helpers/routes.ts';
+import { playInto, threeWays, type Play, type View } from '../helpers/routes.ts';
 import { call as backendCall, load, memoryBackend } from '../helpers/convex-memory.ts';
-import { OPEN_PR, SCENARIOS } from '../helpers/scenario-list.ts';
+import { LONG_FOLLOW_UP, OPEN_PR, SCENARIOS } from '../helpers/scenario-list.ts';
 import { phoneReviewScenario } from '../helpers/phone-review-scenario.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
@@ -34,7 +34,7 @@ test('phone reads review previews and submits a revision-checked answer through 
 test('phone receives named questions and sends both choices in one review', () => phoneReviewScenario(true));
 
 type Route = 'relay' | 'phone';
-type Field = 'needs' | 'asks' | 'next' | 'nextNotes' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState' | 'council';
+type Field = 'needs' | 'asks' | 'next' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState' | 'council' | 'replies' | 'keepWaiting' | 'person';
 
 // Differences that are meant, each with why. A test below fails once one
 // of these stops being a difference, so the list can't outlive its reason.
@@ -52,10 +52,10 @@ function pick(v: View, field: Field): unknown {
     case 'origins':
       return v.messages.map((m) => m.origin ?? null);
     default:
-      return field === 'needs' || field === 'nextNotes' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' || field === 'council' ? (v[field] ?? null) : v[field];
+      return field === 'needs' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' || field === 'council' || field === 'keepWaiting' || field === 'person' ? (v[field] ?? null) : v[field];
   }
 }
-const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextNotes', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState', 'council'];
+const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState', 'council', 'replies', 'keepWaiting', 'person'];
 const known = (route: Route, field: Field) => KNOWN.find((k) => k.route === route && k.field === field);
 
 for (const s of SCENARIOS) {
@@ -203,6 +203,33 @@ test("a running council's stage bar reaches another Mac, the phones and the webs
   for (const v of Object.values(views)) assert.deepEqual(v.council, { stage: 'measuring', models: ['Codex answered', 'Grok running Evidence 1'], canFinish: true });
 });
 
+// The reply that woke a thread, and "Not it, keep waiting" (API 173): there
+// on this Mac and on another, and gone from every route once it's pressed.
+test('the reply that woke a thread reaches another Mac, the phones and the website, and putting it back to waiting takes the way back away', async () => {
+  const reply = { from: 'Priya', app: 'Slack', text: 'Lunch on Thursday?', url: 'https://example.slack.com/archives/C1/p1' };
+  const woken = (p: Play) => {
+    p.say('Asked Priya for the test files.');
+    p.endTurn({ needs: 'nothing' });
+    p.replyWoke('Priya to send the test files', reply);
+  };
+  const { views, refused } = await threeWays(woken);
+  assert.deepEqual(refused, []);
+  const { id } = views.here.keepWaiting!;
+  for (const v of Object.values(views)) assert.deepEqual([v.keepWaiting, v.person], [{ id, from: 'Priya', app: 'Slack' }, undefined]);
+  assert.deepEqual([views.here.replies, views.relay.replies, views.phone.replies], [[{ id, ...reply }], [{ id, ...reply }], [{ id, ...reply }]]);
+  const back = await threeWays((p) => {
+    woken(p);
+    p.keepWaiting();
+  });
+  assert.deepEqual(back.refused, []);
+  for (const [route, v] of Object.entries(back.views)) {
+    assert.equal(v.keepWaiting, undefined, route);
+    // Whom it waits for, for the waiting card on another Mac too.
+    assert.equal(v.person, 'Priya to send the test files', route);
+    assert.equal(v.notes.at(-1), 'Back to waiting for Priya to send the test files.');
+  }
+});
+
 test('each known difference is still a difference, and says why', async () => {
   const all = await Promise.all(SCENARIOS.map((s) => threeWays(s.play)));
   for (const k of KNOWN) {
@@ -313,13 +340,12 @@ test("an open PR's chip stays on this runner, and every route shows its words", 
   for (const view of Object.values(views)) assert.deepEqual(view.looseEnds, [OPEN_PR.text]);
 });
 
-test("each follow-up's why reaches every route, empty for a row without one", async () => {
-  const scenario = SCENARIOS.find((s) => s.name === 'a done card with follow-ups and why each is suggested')!;
+test('a long follow-up reaches every route whole', async () => {
+  const scenario = SCENARIOS.find((s) => s.name === 'a done card with a long follow-up')!;
   const { views, refused } = await threeWays(scenario.play);
   assert.deepEqual(refused, []);
   for (const view of Object.values(views)) {
-    assert.deepEqual(view.next, ['Ship the iPhone build with the fix', 'Look at the website too']);
-    assert.deepEqual(view.nextNotes, ["Fixed on the Mac; the phone still runs last week's build", '']);
+    assert.deepEqual(view.next, [LONG_FOLLOW_UP]);
   }
 });
 

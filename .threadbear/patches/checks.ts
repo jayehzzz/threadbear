@@ -24,6 +24,16 @@ export default {
     {
       title: "Worktrees",
       icon: "arrow.triangle.branch",
+      // .threadbear/plugins/worktrees is this as a plugin. Plugins are an
+      // experiment, off by default, so this stays for a runner without them.
+      when: async ({ sh }) => {
+        try {
+          await sh(`! grep -Eqs '"plugins": *true' "\${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"`);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       items: async ({ sh }) => {
         const out = await sh(`git worktree list --porcelain | awk -v RS= '!/\\nlocked threadbear spare/ { sub(/^worktree /, ""); sub(/\\n.*/, ""); print }' | while read -r dir; do
           [ -d "$dir" ] || continue

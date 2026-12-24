@@ -185,7 +185,11 @@ done < <(find "$copy" -name node_modules -prune \( -type d -o -type l \) 2>/dev/
 # its inode, time and size: one that's different after cargo was built by it.
 artifacts() {
   local deps prof f
-  while IFS= read -r deps; do
+  # By name, not with find: that reads through every deps folder on its way,
+  # and a Mac's debug one had 550,000 files (each build's .o files stay), a
+  # minute before and after every cargo command with the host's lock held.
+  for deps in "$target"/deps "$target"/*/deps "$target"/*/*/deps; do
+    [ -d "$deps" ] && [ ! -L "$deps" ] || continue
     prof="${deps%/deps}"
     for f in "$prof"/*; do
       [ -f "$f" ] || continue
@@ -196,7 +200,7 @@ artifacts() {
       esac
       printf '%s\n' "$f"
     done
-  done < <(find "$target" -maxdepth 3 -type d -name deps 2>/dev/null)
+  done
 }
 signatures() { artifacts | perl -ne 'chomp; my @s = stat $_ or next; print "$s[1] $s[9] $s[7] $_\n"'; }
 before=""
@@ -267,4 +271,8 @@ while IFS= read -r line; do
     [ "$rc" != 0 ] || rc=1
   }
 done < <([ "$handback" = 0 ] || signatures)
+# What old builds left in the target, a couple of times a day, while this still
+# holds its lock. Not after a failed build, whose own error should be the last
+# thing it prints.
+[ "$handback" = 0 ] || [ "$rc" != 0 ] || perl "$self_dir/tidy-target.pl" "$target" || true
 exit "$rc"

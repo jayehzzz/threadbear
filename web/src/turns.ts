@@ -5,6 +5,7 @@
 // picking the same reply. Tests: node --test web/src/turns.test.ts
 import type { MessageButton } from './reply-buttons';
 import type { NoteCard } from './note-card';
+import { wokenBy, type MailReply } from './woken-by.ts';
 
 export type TurnMessage = {
   seq: number;
@@ -33,6 +34,11 @@ export type TurnMessage = {
   // A note's pill and box, read by the runner (note-card.ts). Older rows
   // and other runners' notes have only the sentence.
   noteCard?: NoteCard;
+  // The thread a note's follow-up was started in (API 167): its pill opens it.
+  startedThreadId?: string;
+  // The email or message that woke the thread, on the runner's own message
+  // or note about it (API 174): drawn as its sender's (woken-by.ts).
+  reply?: MailReply;
   at: string;
 };
 
@@ -51,10 +57,41 @@ export type Item<M extends TurnMessage = TurnMessage> =
   // The divider before a turn the agent woke up for (gapLabel).
   | { kind: 'gap'; gap: TurnGap }
   // A login's note: a quiet line of its own, never folded into the work.
-  | { kind: 'note'; m: M };
+  | { kind: 'note'; m: M }
+  // The email or message that woke the thread, in place of the runner's
+  // message or note that brought it.
+  | { kind: 'reply'; m: M };
 
 export function isNote(m: TurnMessage): boolean {
   return m.role === 'note';
+}
+
+// Whether a row is drawn as the message that woke the thread. Only the
+// runner says who that was, never a message anyone sent.
+function bringsReply(m: TurnMessage): boolean {
+  return (m.role === 'note' || (m.role === 'user' && m.origin === 'runner')) && wokenBy(m.reply) !== undefined;
+}
+
+// How the note a follow-up started in a new thread leaves begins
+// (runner/src/runner/new-threads.ts).
+const STARTED = 'Started a new thread from a follow-up: "';
+
+// Which of a done card's rows were started in a new thread, and which
+// thread each is in, from the notes since the card. The Mac's
+// started_note_row: the runner cuts a long row short with "...", and words
+// that could be either of two rows name neither.
+export function startedRows(next: readonly string[], messages: readonly TurnMessage[], card: number | undefined): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const m of messages) {
+    if (m.role !== 'note' || !m.startedThreadId || card === undefined || m.seq <= card) continue;
+    if (!m.text.startsWith(STARTED) || !m.text.endsWith('".')) continue;
+    const quoted = m.text.slice(STARTED.length, -2);
+    // One ending in "..." may have been cut, or be a row's own words.
+    const could = quoted.endsWith('...') && quoted.length > 3 ? next.flatMap((n, i) => (n.startsWith(quoted.slice(0, -3)) ? [i] : [])) : [next.indexOf(quoted)];
+    const row = could.length === 1 ? could[0]! : -1;
+    if (row >= 0) out.set(row, m.startedThreadId);
+  }
+  return out;
 }
 
 // Which message a Done card belongs to, for what's ticked, asked about or
@@ -99,6 +136,8 @@ function isReviewHibernateNote(m: TurnMessage): boolean {
 function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
   const out: Item<M>[] = [];
   for (const m of messages) {
+    // Drawn as its sender's, where it came in (fold).
+    if (bringsReply(m)) continue;
     const last = out.at(-1);
     if (m.role === 'note') {
       out.push({ kind: 'note', m });
@@ -152,15 +191,37 @@ function foldedReviewNoteSeqs(messages: TurnMessage[], busy: boolean): Set<numbe
 // whose reply stays visible rather than folding into `Worked for …`.
 export function fold<M extends TurnMessage>(messages: M[], busy: boolean, keepTurn?: string): Item<M>[] {
   const foldedNotes = foldedReviewNoteSeqs(messages, busy);
-  const notes = messages.filter((m) => isNote(m) && !foldedNotes.has(m.seq));
+  // The "Woke up" note just before the message that woke it goes, as on the
+  // Mac: the message says it better.
+  const said = new Set(messages.flatMap((m, i) => (isNote(m) && m.text.startsWith('Woke up') && messages[i + 1] && bringsReply(messages[i + 1]!) ? [m.seq] : [])));
+  const notes = messages.filter((m) => bringsReply(m) || (isNote(m) && !foldedNotes.has(m.seq) && !said.has(m.seq)));
   const body = messages.filter((m) => !isNote(m) || foldedNotes.has(m.seq));
   if (!notes.length) return foldTurns(body, busy, keepTurn);
   const out = foldTurns(body, busy, keepTurn);
   for (const m of notes) {
-    const at = out.findIndex((item) => (placedSeq(item) ?? -Infinity) > m.seq);
-    out.splice(at < 0 ? out.length : at, 0, { kind: 'note', m });
+    const after = out.findIndex((item) => (placedSeq(item) ?? -Infinity) > m.seq);
+    const at = after < 0 ? out.length : after;
+    if (bringsReply(m)) {
+      // The message that started the work goes over it, with the notes from
+      // before it, when the work is all from after.
+      let k = at - 1;
+      while (out[k]?.kind === 'note' || out[k]?.kind === 'reply') k -= 1;
+      const above = out[k];
+      if (above?.kind === 'worked' && startsAt(above) > m.seq) {
+        out.splice(k, 1);
+        out.splice(at - 1, 0, { kind: 'reply', m }, above);
+        continue;
+      }
+    }
+    out.splice(at, 0, { kind: bringsReply(m) ? 'reply' : 'note', m });
   }
   return out;
+}
+
+// The first row in a folded turn's work.
+function startsAt(worked: Extract<Item, { kind: 'worked' }>): number {
+  const first = worked.items[0];
+  return (first && placedSeq(first)) ?? -Infinity;
 }
 
 // Where an item sits among the thread's rows, for placing a note. A turn's
@@ -212,11 +273,12 @@ function foldTurns<M extends TurnMessage>(messages: M[], busy: boolean, keepTurn
     const keep = new Set(reply);
     const folded = body.filter((_, j) => !keep.has(j));
     // Nothing to fold (a quick answer, no tools): just the reply.
-    if (folded.some((m) => m.role === 'tool' || m.role === 'assistant' || isReviewMessage(m))) {
+    const work = group(folded);
+    if (work.length && folded.some((m) => m.role === 'tool' || m.role === 'assistant' || isReviewMessage(m))) {
       const end = Date.parse(body[Math.max(...reply, ...foldedReviewEnds)]!.at);
       const ms = starter ? end - Date.parse(starter.at) : undefined;
-      out.push({ kind: 'worked', items: group(folded), ms, key: folded[0]!.seq });
-    } else out.push(...group(folded));
+      out.push({ kind: 'worked', items: work, ms, key: placedSeq(work[0]!) ?? folded[0]!.seq });
+    } else out.push(...work);
     // A wait between two of the replies gets its divider before the reply after it.
     const walls = dividers(body, new Set(reply));
     const placed = new Set<number>();

@@ -4,6 +4,7 @@
 // among words and pictures wrapped in a link, at the height of a line.
 use crate::style::{self, px};
 use gpui_kit::base::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use markdown::mdast::Node;
@@ -95,6 +96,8 @@ fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
     let path = picture.path.clone();
     let name = threadbear_core::highlights::last_component(&path).to_owned();
     let pressed = path.clone();
+    let place = crate::viewer::Place::default();
+    let places = crate::viewer::Places::of(vec![place.clone()], Some(cx.theme().background));
     let accent = style::accent(cx);
     // An overlay keeps the picture at its natural width and doesn't
     // reflow the rest of the reply when the stroke gets thicker.
@@ -118,8 +121,9 @@ fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         let picture = ImageRef::new(&path, "");
+        let places = places.clone();
         window.defer(cx, move |window, cx| {
-            crate::viewer::open_from_tile(&[picture], 0, None, window, cx)
+            crate::viewer::open_from_tile(&[picture], 0, &places, None, window, cx)
         });
     });
     Some(
@@ -138,6 +142,7 @@ fn framed(picture: &Picture, window: &mut Window, cx: &mut App) -> Option<Div> {
                         .rounded(px(8.))
                         .object_fit(ObjectFit::Contain),
                 )
+                .child(place.tracker())
                 .child(frame),
         ),
     )

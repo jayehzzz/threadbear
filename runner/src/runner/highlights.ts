@@ -97,11 +97,22 @@ export const highlightsPart = {
     } catch (e) {
       throw new RpcError(ErrorCode.badParams, (e as Error).message);
     }
+    // Opening one of these runs a command, on files this agent may have just
+    // written: below Full access that's the user's to do.
+    if (this.opensCommand(st, panel.id)) {
+      throw new RpcError(ErrorCode.badParams, `${panel.title} runs a command when it opens, and this thread asks before running commands. Tell the user it's there, and they can open it.`);
+    }
     const request: PanelRequest = { id: crypto.randomUUID(), panel: panel.id, title: panel.title, at: this.isoNow() };
     if (ask.where) request.where = ask.where;
     // A web panel's page, read again as it's shown: the agent has changed it.
     if (ask.reload) request.reload = true;
     return { request, shown: await this.requestPanel(st, request, waitMs) };
+  },
+
+  // Asked again as the request goes to the app, which may not show it for
+  // hours: the thread may have been taken off Full access since.
+  opensCommand(this: Runner, st: ThreadState, panelId: string): boolean {
+    return this.modeOf(st.rec) !== 'full' && Boolean(this.pluginPanels?.has(panelId)) && this.pluginPanels!.runsCommands(this.pluginThread(st), panelId);
   },
 
   // Puts the request on the thread, replacing an older one, and waits for

@@ -12,6 +12,7 @@
 import { createInterface } from "node:readline";
 
 import {
+  AGENT_META_KEY,
   AUTH_META_KEY,
   ArgError,
   GoogleApiError,
@@ -56,11 +57,12 @@ async function callTool(params: Record<string, unknown>) {
   if (!tool) return text(`Unknown tool: ${name}`, true);
   const meta = (params._meta ?? {}) as Record<string, unknown>;
   const token = meta[TOKEN_META_KEY];
+  const agentId = meta[AGENT_META_KEY];
   if (typeof token !== "string" || !token) return text("No Google access token came with this call.", true);
   const raw = params.arguments;
   const args = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   try {
-    const value = await tool.run(args, { token, urls, uploadsDir });
+    const value = await tool.run(args, { token, urls, uploadsDir, agentId: typeof agentId === "string" ? agentId : undefined });
     return text(typeof value === "string" ? value : JSON.stringify(value, null, 2));
   } catch (error) {
     if (error instanceof ArgError) return text(error.message, true);

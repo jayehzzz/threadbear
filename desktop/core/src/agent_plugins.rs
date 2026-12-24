@@ -57,6 +57,9 @@ pub struct PluginEntry {
     pub ignored_extensions: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// It adds things to threads. What those can do is on the Plugins page,
+    /// so that's the only place it can be allowed.
+    pub on_page: bool,
 }
 
 impl PluginEntry {
@@ -160,6 +163,7 @@ impl PluginEntry {
             ignored_extensions: strings("ignoredExtensions"),
             warnings: strings("warnings"),
             errors: strings("errors"),
+            on_page: v.get("access").is_some_and(Value::is_string),
         })
     }
 

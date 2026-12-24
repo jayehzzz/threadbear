@@ -11,6 +11,7 @@ Feature: Settings › Keyboard
     When I open Settings on "keyboard"
     Then Settings lists "New Thread: ⌘N" under Keyboard
     And Settings lists "Next Inbox Thread: ⌥⌘↓" under Keyboard
+    And Settings lists "Next Thread That Needs You: ⌥⇧⌘↓" under Keyboard
     And Settings lists "Hibernate: none" under Keyboard
 
   @settings.keyboard

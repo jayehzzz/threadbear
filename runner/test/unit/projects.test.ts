@@ -1025,8 +1025,8 @@ function projectStepThread(schedules?: Parameters<typeof buildThreadbearTools>[3
     s.out({ kind: 'event', event: { type: 'tool.result', itemId, ok: !r.isError, text, truncated: false, images: [] } });
     return { text, error: Boolean(r.isError) };
   };
-  const nextTurn = (text: string) => {
-    s.result('completed');
+  const nextTurn = (text: string, ended: 'completed' | 'interrupted' = 'completed') => {
+    s.result(ended);
     h.runner.send(thread.id, text);
     s = h.adapter.sessions.filter((x) => x.opts.threadId === thread.id).at(-1)!;
     s.init();
@@ -1044,6 +1044,7 @@ function projectStepThread(schedules?: Parameters<typeof buildThreadbearTools>[3
       return s;
     },
     nextTurn,
+    joinAnother: () => tool('create_project').handler({ title: 'Shop', state: 'Next: take payments.' } as never, {} as never),
   };
 }
 
@@ -1083,6 +1084,52 @@ test('end_turn: no project-step note while a background job or sub-agent of its 
   t.nextTurn('reviewed');
   r = await t.endTurn({ needs: 'nothing' });
   assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+});
+
+// 22 Dec 2026: with nothing left unanswered the note only repeated itself,
+// and agents sent the same card straight back 9 times in 10.
+test('end_turn: the project-step note comes once while nothing is left unanswered, and again when something is', async () => {
+  const t = projectStepThread();
+  await t.start();
+  let r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  // Stopped before it sent the card again: it judged nothing, so it's told anew.
+  t.nextTurn('actually, do this first', 'interrupted');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  t.nextTurn('and the tests?');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.equal(r.error, false, r.text);
+  // This card offers something, and Mike writes about something else.
+  t.nextTurn('what else is there?');
+  r = await t.endTurn({ needs: 'nothing', next: ['Load the rest of the photos'] });
+  assert.equal(r.error, false, r.text);
+  t.nextTurn('change the title first');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.match(r.text, /"Load the rest of the photos"/);
+});
+
+test('end_turn: a project-step note the agent acted on, or about another project, does not silence the next', async () => {
+  const t = projectStepThread();
+  await t.start();
+  let r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  // It asks instead, and Mike answers, so nothing is left open.
+  r = await t.endTurn({ needs: 'you', asks: [{ question: 'Deploy the site now?', options: [{ label: 'Deploy', does: 'Puts it live' }, { label: 'Wait', does: 'Leaves it' }] }] });
+  assert.equal(r.error, false, r.text);
+  t.nextTurn('Deploy the site now? Deploy');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  t.nextTurn('thanks');
+  assert.equal((await t.endTurn({ needs: 'nothing' })).error, false);
+  await t.joinAnother();
+  t.nextTurn('and for the shop?');
+  r = await t.endTurn({ needs: 'nothing' });
+  assert.ok(r.text.startsWith(PROJECT_STEP_NUDGE), r.text);
+  assert.match(r.text, /"Shop"/);
 });
 
 // The primary's side of a handover in these tests: projects with no

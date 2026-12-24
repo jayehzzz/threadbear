@@ -31,6 +31,69 @@ Feature: Section headings in the sidebar
     When I click the "Inbox" heading
     Then the "Inbox" section isn't folded
 
+  # Mike picked a menu with ticks (A of three), 23 Dec 2026. The heading's
+  # menu has it too, as a full list has hardly any background to click.
+  @sidebar.sections
+  Scenario: Hiding a section from its heading, and bringing it back from the background
+    When I right-click the "Inbox" heading
+    And I choose "Hide Inbox" in the menu
+    Then the sidebar has no "Inbox" section
+    And the Threads badge still counts the Inbox
+    When I right-click the sidebar's background
+    And I choose "Inbox" in the menu
+    Then the sidebar has an "Inbox" section
+
+  @sidebar.sections
+  Scenario: Search finds a thread in a hidden section
+    When I right-click the "Inbox" heading
+    And I choose "Hide Inbox" in the menu
+    And I search the threads for "Morning brief"
+    Then the "Inbox" section lists "Morning brief"
+
+  @sidebar.sections
+  Scenario: Show Archived brings a hidden Archived back until it's folded
+    When I right-click the "Inbox" heading
+    And I choose "Archived" in the menu
+    Then the sidebar has no "Archived" section
+    When I show Archived from the Go menu
+    Then the "Archived" section lists "Write the Quick Ask README"
+    When I click the "Archived" heading
+    Then the sidebar has no "Archived" section
+
+  # Mike picked tasks inside the Inbox (C of three), from the views he
+  # chooses, each task once (23 Dec 2026). Pressing shows #4 and #6, and the
+  # row of the thread working on #6 already stands for that one.
+  @projects.tasks @task-workspace @sidebar.sections
+  Scenario: The Inbox lists the tasks of the views I tick, but not one a thread's row stands for
+    Then the Inbox lists no tasks
+    When I right-click the "Inbox" heading
+    And I choose "Tasks in the Inbox > Pressing" in the menu
+    Then the Inbox lists the tasks "Retry with backoff"
+    And the "Inbox" section lists "Compare SQLite and plain files for the runner"
+    And the Inbox heading and the Threads badge count its threads and tasks
+    When I search the threads for "Retry"
+    Then the thread has 0 task controls named "Open task #4 Retry with backoff"
+
+  @projects.tasks @task-workspace @sidebar.sections
+  Scenario: A task in the Inbox opens beside the thread, and its circle marks it done
+    When I right-click the "Inbox" heading
+    And I choose "Tasks in the Inbox > Pressing" in the menu
+    # The row is still fading in as it's pressed, and done before it's let go.
+    And I press the control "Open task #4 Retry with backoff" and let go 400 ms later
+    Then the thread has 1 task control named "Close task details (Esc)"
+    When I press the control "Mark #4 done"
+    Then the Inbox lists no tasks
+
+  @projects.tasks @task-workspace @sidebar.sections
+  Scenario: A view's own menu in Tasks takes its tasks out of the Inbox
+    When I right-click the "Inbox" heading
+    And I choose "Tasks in the Inbox > Pressing" in the menu
+    Then the Inbox lists the tasks "Retry with backoff"
+    When I click "Tasks" in the activity bar
+    And I right-click the view "Pressing" in Tasks and choose "Show in Inbox"
+    And I click "Threads" in the activity bar
+    Then the Inbox lists no tasks
+
   @sidebar.archived.paging
   Scenario: The Archived section draws the most recent few, and more on asking
     Given there are 30 more archived threads
@@ -175,6 +238,18 @@ Feature: Section headings in the sidebar
     When "Add dark mode to the dashboard" waits for the app update
     Then the "Running" section lists "Add dark mode to the dashboard"
     And the row "Add dark mode to the dashboard" says "Waiting for the app update" on the right
+
+  # 22 Dec 2026: a thread checking on its own YouTube upload sat in the Inbox
+  # saying Done, with an Archive button, while it was still uploading.
+  @sidebar.sections @card.done
+  Scenario: A thread watching its own upload stays under Running and doesn't say Done
+    When I open the thread "Tidy the imports in the uploader"
+    Then the done card's button is "Archive this thread"
+    When "Tidy the imports in the uploader" waits for its own work "the YouTube upload"
+    Then the "Running" section lists "Tidy the imports in the uploader"
+    And the row "Tidy the imports in the uploader" says "Waiting for the YouTube upload" on the right
+    And the card in the composer says "Waiting for the YouTube upload"
+    And the done card has no Archive button
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so only the GPUI app has these.
   @sidebar.sections

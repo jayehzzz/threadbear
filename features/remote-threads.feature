@@ -142,6 +142,25 @@ Feature: Other runners' threads
     And I send "Keep the copies in Inbox for now"
     Then the transcript shows my message "Keep the copies in Inbox for now"
 
+  # 22 Dec 2026: the other Mac had the message, but it came back into the box
+  # under "Couldn't reach", ready to be sent twice.
+  @banner.error @remote-threads
+  Scenario: A message that arrived stays sent when Convex loses the confirmation
+    Given Convex loses the confirmation of a message that arrives
+    When I open the thread "Tidy the media drive"
+    And I send "Keep the copies in Inbox for now"
+    Then the transcript shows my message "Keep the copies in Inbox for now"
+    And once Convex gives up, the box is empty and there's no error
+    And the transcript shows my message "Keep the copies in Inbox for now" just once
+
+  @banner.error @remote-threads
+  Scenario: A message that hasn't shown up comes back with a warning that it may still arrive
+    Given Convex loses the confirmation of a message that doesn't show up
+    When I open the thread "Tidy the media drive"
+    And I send "Keep the copies in Inbox for now"
+    Then the error bar says "Convex didn't answer in time. Your message to “Tidy the media drive” hasn't shown up there, so it's back in its box. It may still arrive: look before sending it again."
+    And the composer says "Keep the copies in Inbox for now"
+
   @composer.runner @remote-threads
   Scenario: The new-thread page offers each machine, with the default starred
     When I start a new thread

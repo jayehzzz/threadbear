@@ -21,6 +21,7 @@ use crate::style::px;
 use crate::tips::Tip as _;
 use serde_json::{json, Value};
 use threadbear_client::runner::RpcError;
+use threadbear_core::cloud;
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::RunnerLogins;
 use threadbear_core::new_thread::{
@@ -282,9 +283,20 @@ impl Threadbear {
             .service
             .clone()
             .filter(|_| runner.is_none());
-        if let Some(service) = &service {
-            params["serviceId"] = json!(service);
+        // Cloud, set up or not: a thread here that waits to start there
+        // (cloud_card.rs).
+        match service.as_deref() {
+            Some(cloud::CLOUD) => params["cloud"] = json!(true),
+            Some(service) => params["serviceId"] = json!(service),
+            None => {}
         }
+        // Its first message goes in the queue, not the transcript.
+        let held = (service.as_deref() == Some(cloud::CLOUD)).then(|| {
+            (
+                params["text"].as_str().unwrap_or("").to_owned(),
+                images.clone(),
+            )
+        });
         let project = self
             .new_thread
             .picks
@@ -327,6 +339,14 @@ impl Threadbear {
                 })
             });
             this.update_in(cx, |this, window, cx| {
+                if let (Some((text, images)), Ok(v)) = (held, &res) {
+                    let thread = &v["thread"];
+                    if let (Some(id), true) =
+                        (thread["id"].as_str(), thread["cloudStart"].is_object())
+                    {
+                        crate::thread::held_for_cloud(id, &text, images, cx);
+                    }
+                }
                 this.finish_new_thread(
                     res,
                     stored,
@@ -583,11 +603,24 @@ impl Threadbear {
 
     /// A virtual runner's name, or "the cloud" for one no longer listed.
     pub(crate) fn service_name_of(&self, id: &str) -> String {
+        if id == cloud::CLOUD {
+            return cloud::NAME.to_owned();
+        }
         self.remote
             .services()
             .iter()
             .find(|s| s.id == id)
             .map_or_else(|| "the cloud".to_owned(), |s| s.name.clone())
+    }
+
+    /// The note under the box with Cloud picked: what's left to set up.
+    fn cloud_hint(&self, d: &Draft<'_>) -> Option<String> {
+        (self.new_thread.picks.service.as_deref() == Some(cloud::CLOUD)).then(|| {
+            cloud::hint(
+                &draft_rules::short_folder(&d.cwd()),
+                self.cloud.answer.state(),
+            )
+        })
     }
 
     /// Default ▸ a virtual runner: new threads start there.
@@ -618,29 +651,19 @@ impl Threadbear {
         if self.new_thread.picks.runner_picked {
             return;
         }
-        // A virtual runner's always there while it's listed.
-        if let Some(service) = self
-            .new_thread
-            .prefs
-            .remembered
-            .default_service
-            .clone()
-            .filter(|id| self.remote.services().iter().any(|s| &s.id == id))
+        // A virtual runner's always there while it's listed, and Cloud.
+        let (default, default_service) = self.runs_on_default();
+        if let Some(service) =
+            default_service.filter(|id| self.runs_on_services().iter().any(|s| &s.0 == id))
         {
             return self.choose_new_thread_service(service, false, cx);
         }
-        let ready = self
-            .new_thread
-            .prefs
-            .remembered
-            .default_runner
-            .clone()
-            .filter(|id| {
-                self.remote
-                    .machines()
-                    .iter()
-                    .any(|r| &r.id == id && r.online)
-            });
+        let ready = default.filter(|id| {
+            self.remote
+                .machines()
+                .iter()
+                .any(|r| &r.id == id && r.online)
+        });
         self.choose_new_thread_runner(ready, false, cx);
     }
 
@@ -650,8 +673,7 @@ impl Threadbear {
     pub(crate) fn runner_menu_lines(&self) -> Vec<String> {
         let chosen = self.new_thread.picks.runner.clone();
         let service = self.new_thread.picks.service.clone();
-        let default = self.new_thread.prefs.remembered.default_runner.clone();
-        let default_service = self.new_thread.prefs.remembered.default_service.clone();
+        let (default, default_service) = self.runs_on_default();
         let mut lines = vec![
             format!(
                 "{}This Mac{}",
@@ -668,7 +690,7 @@ impl Threadbear {
             ),
             "---".to_owned(),
         ];
-        for runner in &self.remote.machines() {
+        for runner in &self.runs_on_machines() {
             let mut line = format!(
                 "{}{}",
                 if chosen.as_deref() == Some(runner.id.as_str()) {
@@ -687,13 +709,13 @@ impl Threadbear {
             lines.push(line);
         }
         // The virtual runners: always there, so no offline word.
-        for s in self.remote.services() {
-            let on = |id: &Option<String>| id.as_deref() == Some(s.id.as_str());
+        for (id, name, note) in self.runs_on_services() {
+            let on = |picked: &Option<String>| picked.as_deref() == Some(id.as_str());
             lines.push(format!(
-                "{}{}{}",
+                "{}{name}{}{}",
                 if on(&service) { "[x] " } else { "[ ] " },
-                s.name,
-                if on(&default_service) { " *" } else { "" }
+                if on(&default_service) { " *" } else { "" },
+                note.map(|n| format!(" - {n}")).unwrap_or_default()
             ));
         }
         lines.push("---".to_owned());
@@ -706,7 +728,7 @@ impl Threadbear {
                 "[ ] "
             }
         ));
-        for runner in &self.remote.machines() {
+        for runner in &self.runs_on_machines() {
             lines.push(format!(
                 "    {}{}",
                 if default.as_deref() == Some(runner.id.as_str()) {
@@ -717,15 +739,14 @@ impl Threadbear {
                 runner.name
             ));
         }
-        for s in self.remote.services() {
+        for (id, name, _) in self.runs_on_services() {
             lines.push(format!(
-                "    {}{}",
-                if default_service.as_deref() == Some(s.id.as_str()) {
+                "    {}{name}",
+                if default_service.as_deref() == Some(id.as_str()) {
                     "[x] "
                 } else {
                     "[ ] "
-                },
-                s.name
+                }
             ));
         }
         if let Some(runner) = chosen.as_deref() {
@@ -783,8 +804,7 @@ impl Threadbear {
         use crate::sidebar::{MenuAction, MenuRow};
         let chosen = self.new_thread.picks.runner.clone();
         let service = self.new_thread.picks.service.clone();
-        let default = self.new_thread.prefs.remembered.default_runner.clone();
-        let default_service = self.new_thread.prefs.remembered.default_service.clone();
+        let (default, default_service) = self.runs_on_default();
         let own = self.self_runner_symbol();
         let mut rows = vec![
             MenuRow::runner(
@@ -796,7 +816,7 @@ impl Threadbear {
             ),
             MenuRow::separator(),
         ];
-        for runner in &self.remote.machines() {
+        for runner in &self.runs_on_machines() {
             let name = if runner.online {
                 runner.name.clone()
             } else {
@@ -813,15 +833,22 @@ impl Threadbear {
         }
         // After the machines, one line per virtual runner: its own icon, and
         // no online word, as it's always there (docs/virtual-runners.md).
-        for s in self.remote.services() {
-            let on = |id: &Option<String>| id.as_deref() == Some(s.id.as_str());
-            rows.push(MenuRow::runner(
-                s.name.clone(),
+        // Then Cloud, saying so until it's set up (cloud_card.rs).
+        for (id, name, note) in self.runs_on_services() {
+            let on = |picked: &Option<String>| picked.as_deref() == Some(id.as_str());
+            let mut row = MenuRow::runner(
+                name,
                 crate::icons::VIRTUAL_RUNNER,
                 on(&service),
                 on(&default_service),
-                MenuAction::Service(s.id.clone()),
-            ));
+                MenuAction::Service(id.clone()),
+            );
+            if let Some(note) = note {
+                row = row
+                    .with_shortcut(Some(note.to_owned()))
+                    .with_shortcut_color(style::link_text(cx));
+            }
+            rows.push(row);
         }
         rows.push(MenuRow::separator());
         let mut defaults = vec![MenuRow::runner(
@@ -831,7 +858,7 @@ impl Threadbear {
             false,
             MenuAction::DefaultRunner(None),
         )];
-        for runner in &self.remote.machines() {
+        for runner in &self.runs_on_machines() {
             defaults.push(MenuRow::runner(
                 runner.name.clone(),
                 crate::icons::runner_symbol(runner.icon.as_deref()),
@@ -840,13 +867,13 @@ impl Threadbear {
                 MenuAction::DefaultRunner(Some(runner.id.clone())),
             ));
         }
-        for s in self.remote.services() {
+        for (id, name, _) in self.runs_on_services() {
             defaults.push(MenuRow::runner(
-                s.name.clone(),
+                name,
                 crate::icons::VIRTUAL_RUNNER,
-                default_service.as_deref() == Some(s.id.as_str()),
+                default_service.as_deref() == Some(id.as_str()),
                 false,
-                MenuAction::DefaultService(s.id.clone()),
+                MenuAction::DefaultService(id),
             ));
         }
         rows.push(MenuRow::submenu("Default", "star", defaults));
@@ -989,7 +1016,8 @@ impl Threadbear {
         let now = threadbear_core::sidebar::local_now();
         let (note, note_tip, pool_groups) = self.with_draft(&logins, |d| {
             (
-                d.note(runner_name.as_deref(), logins_known),
+                self.cloud_hint(d)
+                    .unwrap_or_else(|| d.note(runner_name.as_deref(), logins_known)),
                 d.note_tip(runner_name.as_deref()),
                 d.pool_room_groups(&now),
             )
@@ -1710,11 +1738,10 @@ pub(crate) fn runner_menu_command(
     }
     let service = |name: &str, cx: &App| {
         app.read(cx)
-            .remote
-            .services()
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.id.clone())
+            .runs_on_services()
+            .into_iter()
+            .find(|s| s.1 == name)
+            .map(|s| s.0)
     };
     if let Some(name) = cmd["setDefault"].as_str() {
         if let Some(id) = service(name, cx) {
@@ -1779,7 +1806,11 @@ pub(crate) fn page_dump(t: &Threadbear, _cx: &App) -> Value {
         .map(|id| t.runner_name_of(id));
     let now = threadbear_core::sidebar::local_now();
     let (note, rooms) = t.with_draft(&logins, |d| {
-        (d.note(runner_name.as_deref(), known), d.room_cards(&now))
+        let note = t.cloud_hint(d);
+        (
+            note.unwrap_or_else(|| d.note(runner_name.as_deref(), known)),
+            d.room_cards(&now),
+        )
     });
     let project = t
         .new_thread

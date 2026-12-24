@@ -7,7 +7,7 @@ import type { ThreadbearWorld } from '../support/world.ts';
 // `project.tasks` is the open page's Tasks section as drawn: null with the
 // experiment off, else its open count and each group, a folded one with no
 // rows. Highlights' project brief lists them among its `questions`.
-type TaskGroup = { heading: string; count: number; folded: boolean; rows: string[] };
+type TaskGroup = { heading: string; count: number; folded: boolean; rows: string[]; needsYou: string[] };
 type SelectedTask = { id: string; number: number; title: string; list?: string | null; priority?: string | null; kind?: string | null; state: string };
 type Tasks = { open: number; groups: TaskGroup[]; listFilter?: string | null; viewMode?: string; selected?: SelectedTask | null };
 type WatchTowerDump = { mode: string; view: string; running: string[]; needsYou: string[]; waiting: string[] };
@@ -40,8 +40,19 @@ Then('the Tasks group {string} is folded with {int}', async function (this: Thre
   });
 });
 
-Then('there\'s no Tasks group {string}', async function (this: ThreadbearWorld, heading: string) {
-  await this.until(`no "${heading}" in Tasks`, (d) => Boolean(tasks(d) && !group(d, heading)));
+Then('the Tasks group {string} doesn\'t list {string}', async function (this: ThreadbearWorld, heading: string, title: string) {
+  await this.until(`no "${title}" under "${heading}"`, (d) => {
+    const g = group(d, heading);
+    return Boolean(g && !g.rows.includes(title));
+  });
+});
+
+Then('the tasks that need me are {string}', async function (this: ThreadbearWorld, titles: string) {
+  const wanted = titles.split(' | ').sort();
+  await this.until(`only ${titles} marked Needs you`, (d) => {
+    const marked = tasks(d)?.groups.flatMap((g) => g.needsYou).sort();
+    return JSON.stringify(marked) === JSON.stringify(wanted);
+  });
 });
 
 Then('the project page has no Tasks', async function (this: ThreadbearWorld) {

@@ -65,7 +65,7 @@ export type CliUpdatesDeps = {
   // native binary in an install, the schema gate, and the version the
   // runner was tested against (installed when the latest fails the gate on
   // a first start).
-  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string; installArtifacts?: (folder: string, version: string) => Promise<void> };
+  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string; installArtifacts?: (folder: string, version: string) => Promise<void>; rememberChecks?: boolean };
   // A runner.notice warning (a version that keeps failing to start).
   notice?: (level: 'warning' | 'info', message: string) => void;
   exec?: Exec;
@@ -165,6 +165,7 @@ export class CliUpdates {
       env: this.env,
       now: () => d.clock.now(),
       installArtifacts: d.codex.installArtifacts,
+      rememberChecks: d.codex.rememberChecks,
     });
     // Codex's archives read now, while the runner loads its threads, rather
     // than when the first Codex process starts. prepare never fails.

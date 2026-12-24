@@ -71,7 +71,7 @@ function desktopKinds(): string[] {
     ask: decodedKeys(block(block(event, /impl Ask \{/, 'reducer/event.rs'), /pub fn decode\(/, 'reducer/event.rs Ask::decode')),
     // A turn's end: the footer, the needs-you and done cards, and the done
     // card's loose ends (which come on the thread's summary, not the event).
-    turn: [...decodedKeys(block(event, /impl TurnCompletion \{/, 'reducer/event.rs')), ...(/pub struct LooseEnds\b/.test(event) ? ['looseEnds'] : []), ...(/pub struct EventWatch\b/.test(read('inbox.rs')) ? ['eventWatch'] : [])],
+    turn: [...decodedKeys(block(event, /impl TurnCompletion \{/, 'reducer/event.rs')), ...(/pub struct LooseEnds\b/.test(event) ? ['looseEnds'] : [])],
     section: all(read('inbox.rs'), /\("(\w+)", "[A-Z][\w ]*", \w+\)/g),
     status: variants(sidebar, 'RowStatus', 'sidebar.rs'),
     look: all(block(sidebar, /pub struct RowLook \{/, 'sidebar.rs'), /pub (\w+): bool/g),

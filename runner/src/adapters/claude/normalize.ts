@@ -462,7 +462,10 @@ export class ClaudeNormalizer {
     if (!src) return null;
     const blobPath = this.ctx.copyBlob(id, src);
     const r = truncateText(text, id, this.ctx);
-    return blobPath ? { text: r.text, truncated: true, blobPath } : r;
+    // No copy: a preview all the same, and said to be one. Never pointing
+    // at what was saved of a long preview (r.blobPath): a cut result's file
+    // is taken to have all of it, so a search would say nothing is missing.
+    return { text: r.text, truncated: true, ...(blobPath ? { blobPath } : {}) };
   }
 
   private diffFromResult(

@@ -237,7 +237,7 @@ impl ProjectBrief {
                 _ => None,
             })
             .collect();
-        for (task, status) in rows {
+        for (task, standing) in rows {
             let needs_thread = task
                 .thread_ids
                 .iter()
@@ -245,7 +245,7 @@ impl ProjectBrief {
                 .find(|id| thread(id) == Some(ThreadLive::NeedsYou))
                 .cloned();
             // Already surfaced as a live Needs-you thread row: don't show a duplicate.
-            if status == Status::NeedsYou
+            if standing.needs_you
                 && task
                     .thread_ids
                     .iter()
@@ -254,8 +254,8 @@ impl ProjectBrief {
                 continue;
             }
             let live_needs_you = needs_thread.is_some();
-            let (urgency, tag) = match status {
-                Status::NeedsYou => (
+            let (urgency, tag) = match standing.status {
+                _ if standing.needs_you => (
                     BriefUrgency::NeedsYou,
                     if live_needs_you {
                         "You →".to_owned()

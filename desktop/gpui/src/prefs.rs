@@ -27,6 +27,8 @@ pub struct Prefs {
     /// Models starred in the model picker, as `"<provider>:<id>"` keys, in the
     /// order the user starred them.
     pub starred_models: Vec<String>,
+    /// How often each emoji was put in by its name (emoji_palette.rs).
+    pub emoji_picks: threadbear_core::emoji::Picks,
 }
 
 fn path() -> PathBuf {

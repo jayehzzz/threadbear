@@ -22,6 +22,11 @@ pub(crate) struct Milestones {
 }
 
 impl Milestones {
+    /// Whether milestones show by themselves: the installed app on real data.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn new(active: bool) -> Self {
         Self {
             active,
@@ -33,6 +38,7 @@ impl Milestones {
 
 impl Threadbear {
     pub(crate) fn consider_milestone(&mut self, cx: &mut Context<Self>) {
+        self.tell_quilt_count(cx);
         #[cfg(feature = "automation")]
         let scripted = self.milestone.count.is_some();
         #[cfg(not(feature = "automation"))]
@@ -44,6 +50,8 @@ impl Threadbear {
             || !self.remote.heard
             || self.milestone.pending
             || self.milestone.note.is_some()
+            // Whether the quilt celebrates it instead isn't known yet.
+            || !self.quilt.loaded
         {
             return;
         }
@@ -57,6 +65,13 @@ impl Threadbear {
         ) {
             Decision::Nothing => {}
             Decision::Remember(tier) => {
+                self.settings.saved.thread_milestone_shown = Some(tier);
+                self.settings.save();
+            }
+            // The quilt sews a square on for this one (quilt.rs).
+            Decision::Show(tier)
+                if self.quilt_on() && threadbear_core::quilt::has_square_for(tier) =>
+            {
                 self.settings.saved.thread_milestone_shown = Some(tier);
                 self.settings.save();
             }
@@ -93,6 +108,8 @@ impl Threadbear {
                                     || this.archived_note.is_some()
                                     || this.inbox_end_note.is_some()
                                     || this.import_note.is_some()
+                                    || this.quilt.note.is_some()
+                                    || this.quilt.is_open()
                                 {
                                     return true;
                                 }
@@ -130,7 +147,7 @@ impl Threadbear {
         }
     }
 
-    fn milestone_count(&self) -> usize {
+    pub(crate) fn milestone_count(&self) -> usize {
         #[cfg(feature = "automation")]
         if let Some(count) = self.milestone.count {
             return count;
@@ -142,9 +159,9 @@ impl Threadbear {
             .count()
     }
 
-    fn milestone_idle_seconds(&self) -> f64 {
+    pub(crate) fn milestone_idle_seconds(&self) -> f64 {
         #[cfg(feature = "automation")]
-        if self.milestone.count.is_some() {
+        if self.milestone.count.is_some() || self.quilt.is_scripted() {
             return 0.;
         }
         crate::app_update::idle_seconds()

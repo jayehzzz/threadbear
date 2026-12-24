@@ -14,8 +14,8 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Runner, ThreadState, TurnHold } from '../runner.ts';
 import { CARRY_ON_TOKEN } from './carry-on.ts';
-import type { ImageRef } from '../protocol.ts';
-import { normaliseRecord, type ThreadRecord } from '../store.ts';
+import type { ImageRef, ThreadSummary } from '../protocol.ts';
+import { normaliseRecord, type CloudStart, type ThreadRecord } from '../store.ts';
 import type { RunnerPart } from './part.ts';
 import { providerName } from '../providers.ts';
 import { paths } from '../config.ts';
@@ -35,6 +35,9 @@ import { cleanUpWorktree, makeWorktree, MAIN, parseCheckouts, realpath, type Wor
 import { runningSession } from '../cli-session.ts';
 import { writeSlot } from '../slot.ts';
 import { heldMode } from './outside.ts';
+import { keptRefusal } from './pools.ts';
+import { toHeldMail } from './mail.ts';
+import { emailsOf } from '../mail-watch.ts';
 
 // What T placed for a move, so adopting after a restart and throwing it
 // away after a failure both know (<home>/moves/<moveId>/placed.json).
@@ -61,7 +64,7 @@ function swapHome(p: string | undefined, fromHome: string): string | undefined {
   if (!p || !path.isAbsolute(p) || path.resolve(p) !== p || !path.isAbsolute(fromHome)) return undefined;
   let out: string;
   if (p === fromHome) out = home;
-  else if (p.startsWith(fromHome.endsWith('/') ? fromHome : `${fromHome}/`)) out = path.join(home, p.slice(fromHome.length));
+  else if (p.startsWith(fromHome.endsWith(path.sep) ? fromHome : fromHome + path.sep)) out = path.join(home, p.slice(fromHome.length));
   else return undefined;
   return lexicallyInside(out, home) ? out : undefined;
 }
@@ -474,6 +477,16 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
     delete rec.wakeCeiling;
     changed = true;
   }
+  // The message that woke it came to the runner it left, as did any kept
+  // beside it, which go with its next message.
+  const beside = emailsOf([(rec.keepWait as { more?: unknown } | null | undefined)?.more, rec.mailAgain].flatMap((l) => (Array.isArray(l) ? l : [])));
+  if (beside.length) rec.heldMail = [...(Array.isArray(rec.heldMail) ? rec.heldMail : []), ...toHeldMail(beside, new Date().toISOString())];
+  for (const key of ['keepWait', 'mailAgain', 'putBack']) {
+    if (rec[key] !== undefined) {
+      delete rec[key];
+      changed = true;
+    }
+  }
   return changed;
 }
 
@@ -490,8 +503,9 @@ function sanitizeMoved(rec: Record<string, any>, from: string, notes: string[], 
   // Lists and objects the runner walks at every start in the shape it
   // expects, press notes well formed and bounded (store.ts normaliseRecord).
   let changed = normaliseRecord(rec);
-  if ('moving' in rec) {
-    delete rec.moving;
+  for (const k of ['moving', 'cloudStart']) {
+    if (!(k in rec)) continue;
+    delete rec[k];
     changed = true;
   }
   changed = dropMovedPowers(rec) || changed;
@@ -587,7 +601,7 @@ export async function trustTouchedByMove(w: WorktreeRecord, home: string, tips?:
   };
   // What the patches already there reach (a patch file itself changing
   // was caught above).
-  const patches = await untrustedGit(w.path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/.threadbear/patches/*']);
+  const patches = await untrustedGit(w.path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ':(glob)**/.threadbear/patches/*', ':(glob)**/.threadbear/worktree.json']);
   if (!patches.ok) return true;
   for (const rel of patches.stdout.split('\0').filter(Boolean)) {
     const file = path.join(root, ...rel.split('/'));
@@ -861,6 +875,7 @@ export const movesPart = {
     const st = this.threads.get(threadId);
     if (!st) return undefined;
     const { rec } = st;
+    this.checkKeptHere(rec);
     const account = this.accounts.list().find((a) => a.id === rec.accountId);
     const own = Boolean(rec.worktree && !rec.worktree.removedAt);
     const top = await repoTop(rec.cwd);
@@ -909,12 +924,22 @@ export const movesPart = {
     return out;
   },
 
+  // Another machine picks the login itself, so a thread kept on a pool stays.
+  checkKeptHere(this: Runner, rec: ThreadRecord): void {
+    const kept = this.keptPool(rec);
+    if (kept) throw new Error(`${keptRefusal(kept)} So it can't move to another machine.`);
+    // Cloud may have been asked for it (cloud-starts.ts): its words would run in both places.
+    if (rec.cloudStart) throw new Error('This thread is waiting to start on Cloud. Run it here first.');
+  },
+
   // Releases the CLI and gathers what goes: the thread's folder, its
   // Claude transcript, and its worktree's git work.
   async packForMove(this: Runner, threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[] }> {
     const st = this.threads.get(threadId);
     if (!st) throw new Error("The thread isn't here any more.");
     const { rec, rt } = st;
+    // Again, as the switch may have gone on since it was described.
+    this.checkKeptHere(rec);
     const leftBehind: string[] = [];
     const shells = rt.tasks.filter((t) => t.kind !== 'agent').length;
     if (shells) leftBehind.push(`${shells} background ${shells === 1 ? 'job was' : 'jobs were'} stopped, as they can't move.`);
@@ -953,6 +978,8 @@ export const movesPart = {
       const files = top ? await changedFiles(top) : [];
       if (files.length) leftBehind.push(`Uncommitted changes in ${top} stayed on ${this.moveRunnerName(row.from)}, as other threads share that checkout: ${files.join(', ')}.`);
     }
+    // And once more after the waits above: nothing has left yet.
+    this.checkKeptHere(rec);
     return { entries, leftBehind };
   },
 
@@ -1448,6 +1475,25 @@ export const movesPart = {
     if (st.rec.queue.length) this.markDirty(st);
   },
 
+  // Where a thread waiting to start on Cloud has got to (cloud-starts.ts):
+  // on disk before this returns, as what's sent there goes by it.
+  setCloudStart(this: Runner, threadId: string, start: CloudStart): void {
+    const st = this.threads.get(threadId);
+    if (!st?.rec.cloudStart) return;
+    st.rec.cloudStart = start;
+    this.store.save(st.rec);
+    this.markSummaryDirty(st);
+  },
+
+  // It runs here after all.
+  endCloudStart(this: Runner, threadId: string): ThreadSummary {
+    const st = this.mustGet(threadId);
+    delete st.rec.cloudStart;
+    this.markDirty(st);
+    this.releaseTurns(threadId, 'cloud');
+    return this.summary(st);
+  },
+
   // The hold lifted; what waited in the queue goes on.
   releaseTurns(this: Runner, threadId: string, reason: TurnHold): void {
     const st = this.threads.get(threadId);
@@ -1505,8 +1551,7 @@ export const movesPart = {
   // thread's turns are held ('setup', set as it loaded: RunnerDeps
   // boxHolds) until it's done; a setup that fails says so, and the turns go
   // ahead all the same. It's a writer a stopping save waits for
-  // (rt.restoreSetup). The checkout is the box's own clone, trusted as the
-  // runner's own checkout is.
+  // (rt.restoreSetup). Only a patch trusted on this machine can run.
   async setUpRestored(this: Runner, threadId: string): Promise<void> {
     const st = this.threads.get(threadId);
     const run = async () => {
@@ -1514,7 +1559,7 @@ export const movesPart = {
       if (!st || !w || w.removedAt || !w.patchFile) return;
       const patch = await findWorktreePatch(w.mainCheckout, this.panelsRoot, this.patchCache, undefined, this.patchTrust).catch(() => undefined);
       if (!patch) {
-        this.emit(st, { type: 'system.note', text: "Couldn't find the worktree's patch after restoring this thread, so its setup didn't run again. Run it yourself if the thread needs it." });
+        this.emit(st, { type: 'system.note', text: "The worktree's setup didn't run after restore because its patch is missing or unapproved on this machine. Run setup yourself if the thread needs it." });
         return;
       }
       const ok = await this.setUpWorktree(st, { worktree: w, patchFile: path.join(w.path, w.patchFile) }, patch);

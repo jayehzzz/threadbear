@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpDir } from '../helpers/tmp.ts';
 import { applyLive, loadPatchSet, type CommandOutcome } from '../../src/patches.ts';
+import { plainShell } from '../../src/system-tools.ts';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -37,8 +38,12 @@ test("a fork's own patches show nothing of Mike's", async () => {
   const base = await loadPatchSet(copy, home);
   assert.deepEqual(base.patches.filter((p) => p.error).map((p) => `${p.id}: ${p.error}`), []);
   // Commands run in the real checkout, for git, but with the stranger's home.
+  const data = path.join(home, 'data');
   const run = async (command: string): Promise<CommandOutcome> => {
-    const r = spawnSync('/bin/sh', ['-c', command], { cwd: REPO, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 20_000 });
+    // Git Bash on Windows, as the runner uses: there's no /bin/sh there, and a
+    // command that can't start reads as a `when` saying no.
+    const [shell, ...args] = plainShell();
+    const r = spawnSync(shell, [...args, command], { cwd: REPO, env: { ...process.env, HOME: home, THREADBEAR_HOME: data }, encoding: 'utf8', timeout: 20_000 });
     return { ok: r.status === 0, exitCode: r.status ?? undefined, text: `${r.stdout ?? ''}${r.stderr ?? ''}`, truncated: false, durationMs: 0 };
   };
   const set = await applyLive(base, { cwd: copy, threadId: 'fork-view', run });
@@ -57,6 +62,12 @@ test("a fork's own patches show nothing of Mike's", async () => {
     },
     SHOWN,
   );
+
+  // With plugins switched on, Worktrees is a plugin and the patch's own goes.
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(data, 'runner.json'), JSON.stringify({ experiments: { plugins: true } }, null, 2));
+  const on = await applyLive(base, { cwd: copy, threadId: 'fork-view', run });
+  assert.deepEqual(on.panels.map((p) => p.title), []);
 });
 
 // Text the app and runner show people or send to agents runs in every fork,

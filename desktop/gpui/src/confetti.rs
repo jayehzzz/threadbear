@@ -121,9 +121,13 @@ impl Threadbear {
     }
 
     /// After archiving or hibernating a thread that was in the Inbox: if
-    /// that was its last, confetti from the empty inbox's note.
+    /// that was its last, and no task is left in it, confetti from the empty
+    /// inbox's note.
     pub(crate) fn cheer_if_inbox_cleared(&mut self, from_inbox: bool, cx: &mut Context<Self>) {
-        if from_inbox && self.inbox_rows(cx).is_some_and(|rows| rows.is_empty()) {
+        if from_inbox
+            && self.inbox_rows(cx).is_some_and(|rows| rows.is_empty())
+            && self.inbox_tasks(cx).is_empty()
+        {
             self.throw_confetti("inbox-empty", rules::INBOX_BURST, cx);
         }
     }

@@ -14,6 +14,7 @@ import { capture, TASK_CAPTURE_PATH } from './taskCapture';
 import { cappedJson } from './httpJson';
 import { readPreviewText } from './livePagePreview';
 import { READ_SAMPLE } from './artifacts';
+import { steppingFor } from './stepping';
 import { validateRowData } from '../runner/src/artifact-tables';
 import {
   ARTIFACT_AUTH_PATH,
@@ -72,12 +73,10 @@ http.route({
 const PREVIEW_SUFFIX = '/card';
 const OLD_PREVIEW_SUFFIX = '/card.png';
 
-async function servePreview(ctx: ActionCtx, url: URL): Promise<Response> {
+async function servePreview(ctx: ActionCtx, url: URL, slug: string, legacy: boolean): Promise<Response> {
   const missing = () => new Response(null, { status: 404, headers: { 'Cache-Control': 'no-store' } });
-  const legacy = url.pathname.endsWith(OLD_PREVIEW_SUFFIX);
-  const slug = artifactSlug(url.pathname.slice(0, -(legacy ? OLD_PREVIEW_SUFFIX : PREVIEW_SUFFIX).length));
   const revision = url.searchParams.get('v');
-  if (!slug || !revision || !/^\d{1,15}$/.test(revision)) return missing();
+  if (!revision || !/^\d{1,15}$/.test(revision)) return missing();
   const key = { slug, version: Number(revision) };
   const source = await ctx.runQuery(internal.artifacts.readPreview, key);
   if (!source) return missing();
@@ -104,8 +103,22 @@ http.route({
   method: 'GET',
   handler: httpAction(async (ctx, request) => {
     const url = new URL(request.url);
-    if (url.pathname.endsWith(PREVIEW_SUFFIX) || url.pathname.endsWith(OLD_PREVIEW_SUFFIX)) return servePreview(ctx, url);
+    // Until the one-time backfill finishes, the old metadata lookup can
+    // still read HTML. Ask viewers to retry instead.
+    if (steppingFor('artifactBodies') && !await ctx.runQuery(internal.migrations.done, { name: 'artifactBodies' })) {
+      return new Response(null, { status: 503, headers: { 'Retry-After': '30', 'Cache-Control': 'no-store' } });
+    }
+    const suffix = [PREVIEW_SUFFIX, OLD_PREVIEW_SUFFIX].find((s) => url.pathname.endsWith(s));
     const statusSlug = artifactAccessStatusSlug(url.pathname);
+    const slug = statusSlug ?? artifactSlug(suffix ? url.pathname.slice(0, -suffix.length) : url.pathname);
+    if (!slug) return artifactPage(null);
+    const retryAfterMs = await ctx.runMutation(internal.artifacts.admitPageGet, { slug, source: requestSource(request), poll: Boolean(statusSlug) });
+    if (retryAfterMs > 0) {
+      return new Response(null, { status: 429, headers: {
+        'Cache-Control': 'no-store', 'Retry-After': String(Math.ceil(retryAfterMs / 1000)),
+      } });
+    }
+    if (suffix) return servePreview(ctx, url, slug, suffix === OLD_PREVIEW_SUFFIX);
     if (statusSlug) {
       const status = await ctx.runQuery(internal.sync.artifactAccessStatus, { slug: statusSlug });
       if (!status.exists) {
@@ -119,36 +132,23 @@ http.route({
         headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
       });
     }
-    const slug = artifactSlug(url.pathname);
-    if (!slug) return artifactPage(null);
-    const artifact = await ctx.runQuery(internal.sync.hostedArtifact, { slug });
-    if (!artifact) return artifactPage(null);
-
     const ticket = readArtifactTicket(request.headers.get('cookie'));
     const clearHeader = ticket
       ? { 'Set-Cookie': clearArtifactTicketCookie(slug, isSecureRequest(request, url)) }
       : undefined;
-
-    // A private page always needs the owner's ticket. A public page with
-    // tables offers owner access at ?owner=1, which goes through the same gate.
-    const wantsOwner = artifact.visibility === 'private' || (artifact.hasTables === true && url.searchParams.get('owner') === '1');
-    let dataToken: string | undefined;
-    if (wantsOwner) {
-      const checked = ticket
-        ? await ctx.runMutation(internal.sync.consumeArtifactViewWithData, { ticket, slug, mintDataToken: artifact.hasTables === true })
-        : { allowed: false };
-      if (!checked.allowed) {
-        return privateArtifactGate(slug, clearHeader, artifact.visibility === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
-      }
-      dataToken = checked.dataToken;
+    const ownerRequested = url.searchParams.get('owner') === '1';
+    const artifact = await ctx.runMutation(internal.sync.hostedArtifact, { slug, ticket: ticket ?? undefined, owner: ownerRequested });
+    if (!artifact) return artifactPage(null);
+    if ('gate' in artifact) {
+      return privateArtifactGate(slug, clearHeader, artifact.gate === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
     }
-
+    const { dataToken } = artifact;
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
     const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
     const canonical = new URL(ARTIFACT_PATH + slug, origin);
-    const preview = body && artifact.visibility === 'public' && !wantsOwner
+    const preview = body && artifact.visibility === 'public' && !(artifact.hasTables && ownerRequested)
       ? {
           ...await readPreviewText(body, artifact.title),
           url: canonical,

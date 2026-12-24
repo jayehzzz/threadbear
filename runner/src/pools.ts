@@ -72,9 +72,10 @@ function withFolders(pool: Pool, members: Account[], folders: Record<string, str
 
 // The pools in force: runner.json's `pools` when it has any, else the
 // built-in ones. A runner.json entry of the wrong shape is skipped.
-export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, string> }, accounts: Account[], folders: Record<string, string[]> = {}): Pool[] {
+export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, string> }, accounts: Account[], folders: Record<string, string[]> = {}, loginless = false): Pool[] {
   // A saved pool of nothing but an ACP agent this runner doesn't offer (the
-  // experiment off) isn't there.
+  // experiment off) isn't there. `loginless` keeps it, to know the folders
+  // it keeps (keptPoolFor).
   const missing = ACP_PROVIDERS.map((p) => ACP_AGENTS[p].accountId).filter((id) => !accounts.some((a) => a.id === id));
   const saved: Pool[] = [];
   const seen = new Set<string>();
@@ -82,7 +83,7 @@ export function readPools(cfg: { pools?: unknown; accountNotes?: Record<string, 
     for (const raw of cfg.pools) {
       const p = shapeOf(raw);
       if (!p || !p.id || !p.title || !p.accountIds.length || seen.has(p.id)) continue;
-      if (p.accountIds.every((id) => missing.includes(id))) continue;
+      if (!loginless && p.accountIds.every((id) => missing.includes(id))) continue;
       seen.add(p.id);
       saved.push(p);
     }
@@ -110,6 +111,7 @@ function shapeOf(raw: unknown): Pool | undefined {
     const f = (r.folders as string[]).map((x) => x.trim()).filter(Boolean);
     if (f.length) pool.folders = f;
   }
+  if (r.keepThreads === true && pool.folders) pool.keepThreads = true;
   // Only the app draws it, so anything that isn't a name is dropped rather
   // than refusing the pool.
   if (typeof r.icon === 'string' && r.icon.trim()) pool.icon = r.icon.trim();
@@ -549,7 +551,7 @@ export function findPool(pools: Pool[], q: string): Pool | undefined {
 // folders signed in to one account, issue 18) carries both: its runner
 // takes it by id, and the others by email as usual.
 export type PoolMember = { provider: Provider; email?: string; runnerId?: string; accountId?: string; backup?: boolean };
-export type SharedPool = { id: string; title: string; members: PoolMember[]; folders?: string[]; icon?: string };
+export type SharedPool = { id: string; title: string; members: PoolMember[]; folders?: string[]; keepThreads?: boolean; icon?: string };
 
 const emailOf = (a: Account): string | undefined => a.email?.trim().toLowerCase() || undefined;
 
@@ -601,11 +603,13 @@ function localLogin(m: PoolMember, accounts: Account[], runnerId: string): Accou
 
 // The shared list as this runner's pools: each with the logins it has, in
 // member order, and none it has no login for.
-export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: string): Pool[] {
+// `loginless` keeps those too, with no accountIds: a folder kept to a pool
+// (keepThreads) is kept on a runner with none of its logins as well.
+export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: string, loginless = false): Pool[] {
   const out: Pool[] = [];
   for (const p of shared) {
     const ids = [...new Set(p.members.map((m) => localLogin(m, accounts, runnerId)?.id).filter((id): id is string => !!id))];
-    if (!ids.length) continue;
+    if (!ids.length && !loginless) continue;
     const backup: Record<string, boolean> = {};
     for (const id of ids) {
       const matching = p.members.filter((m) => localLogin(m, accounts, runnerId)?.id === id);
@@ -615,7 +619,7 @@ export function fromShared(shared: SharedPool[], accounts: Account[], runnerId: 
         backup[id] = matching.every((m) => m.backup ?? backupByDefault(m.provider));
       }
     }
-    out.push({ id: p.id, title: p.title, accountIds: ids, ...(Object.keys(backup).length ? { backup } : {}), ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.icon ? { icon: p.icon } : {}) });
+    out.push({ id: p.id, title: p.title, accountIds: ids, ...(Object.keys(backup).length ? { backup } : {}), ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.keepThreads ? { keepThreads: true as const } : {}), ...(p.icon ? { icon: p.icon } : {}) });
   }
   return out;
 }
@@ -687,7 +691,7 @@ export function toShared(saved: Pool[], previous: SharedPool[], accounts: Accoun
       }
       members.push(...chosen.slice(next));
     }
-    return { id: p.id, title: p.title, members, ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.icon ? { icon: p.icon } : {}) };
+    return { id: p.id, title: p.title, members, ...(p.folders?.length ? { folders: [...p.folders] } : {}), ...(p.keepThreads && p.folders?.length ? { keepThreads: true } : {}), ...(p.icon ? { icon: p.icon } : {}) };
   });
   for (const p of previous) {
     if (!out.some((x) => x.id === p.id) && !p.members.some(seen)) out.push(p);
@@ -719,6 +723,7 @@ export function readShared(raw: unknown): SharedPool[] {
       const folders = (r.folders as string[]).map((f) => f.trim()).filter(Boolean);
       if (folders.length) pool.folders = folders;
     }
+    if (r.keepThreads === true && pool.folders) pool.keepThreads = true;
     if (typeof r.icon === 'string' && r.icon.trim()) pool.icon = r.icon.trim();
     out.push(pool);
   }

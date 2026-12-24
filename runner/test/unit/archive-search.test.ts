@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
+import { once } from 'node:events';
 import { tmpDir } from '../helpers/tmp.ts';
 import { exactMatch, rankedMatch, recencyFactor, snippet, words } from '../../src/archive-docs.ts';
 import { ArchiveIndex, cleanCut, type Cut } from '../../src/archive-index.ts';
@@ -94,6 +96,13 @@ test('ranked asks for any word, exact for every word and phrase, a phrase keepin
   assert.deepEqual(words('runnerAccess.ts Café-2 café'), ['runneraccess', 'ts', 'café', '2']);
   assert.equal(rankedMatch('fix the a b')!.match, '"fix" OR "the"', 'one letter only when nothing longer');
   assert.equal(rankedMatch('a')!.match, '"a"');
+  const told = (q: string, leaveOut?: string[]) => {
+    const { words, letters, over } = rankedMatch(q, leaveOut)!;
+    return [words.length, letters, over];
+  };
+  assert.deepEqual([told('fix the a É'), told('a b'), told('fix the a', ['the'])], [[2, ['a', 'é'], 0], [2, [], 0], [1, ['a'], 0]], 'what was dropped is said');
+  assert.equal(rankedMatch('猫 b photo')!.match, '"猫" OR "photo"', 'one character can be a word');
+  assert.deepEqual(told(`${Array.from({ length: 35 }, (_, i) => `w${i}`).join(' ')} a`), [32, ['a'], 3]);
   assert.equal(exactMatch('deploy "land queue" fails')!.match, '"land queue" AND "deploy" AND "fails"');
   assert.equal(rankedMatch('say "hi"')!.match, '"say" OR "hi"');
   assert.equal(exactMatch('"to be or not to be"')!.match, '"to be or not to be"');
@@ -101,6 +110,28 @@ test('ranked asks for any word, exact for every word and phrase, a phrase keepin
   assert.throws(() => exactMatch(Array.from({ length: 33 }, (_, i) => `w${i}`).join(' ')), /at most 32/, 'exact never drops a word quietly');
   assert.equal(recencyFactor(0), 1.3);
   assert.ok(Math.abs(recencyFactor(14 * DAY) - 1.15) < 1e-9);
+});
+
+test("a ranked search says which single letters it didn't look for, on every page, and finds a word of one character", () => {
+  const { index, threadsDir } = setup();
+  new Thread(threadsDir, A).add(user('plan b is on'));
+  new Thread(threadsDir, B).add(user('猫 on the roof'));
+  index.catchUp(A);
+  index.catchUp(B);
+  const got = index.search({ query: 'plan b' });
+  assert.deepEqual([threadsOf(got), got.words, got.letters, got.over], [[A], ['plan'], ['b'], undefined]);
+  assert.deepEqual(index.search({ query: 'plan b', cursor: '500' }).letters, ['b']);
+  assert.equal(index.search({ query: 'plan' }).letters, undefined);
+  assert.equal(index.search({ query: 'plan b', mode: 'exact' }).letters, undefined);
+  assert.deepEqual(threadsOf(index.search({ query: 'b' })), [A]);
+  assert.deepEqual(threadsOf(index.search({ query: '猫 nowhere' })), [B]);
+  // An emoji's invisible mark is no word, beside a letter or in an exact search.
+  for (const q of ['b ⚠️', '⚠️ b ❤️']) {
+    const { threads, words: used, letters } = index.search({ query: q });
+    assert.deepEqual([threads.map((t) => t.threadId), used, letters], [[A], ['b'], undefined], q);
+  }
+  assert.deepEqual(threadsOf(index.search({ query: 'plan ⚠️ "b ❤️ is"', mode: 'exact' })), [A]);
+  assert.deepEqual(index.search({ query: '⚠️' }).threads, []);
 });
 
 test('a phrase with a repeated word finds the path that has it, not one without', () => {
@@ -466,10 +497,10 @@ test('ranked paging ends past its depth with a line saying to narrow it, never a
   assert.equal(last.pagedOut, true);
   const past = index.search({ query: 'aardvark', limit: 50, cursor: '500' });
   assert.deepEqual([past.threads.length, past.next, past.pagedOut], [0, undefined, true]);
-  const text = formatSearch(last, { query: 'aardvark', mode: 'ranked', pending: 0, thread: (id) => meta(id), scrub: (t) => t });
+  const text = formatSearch(last, { query: 'aardvark', mode: 'ranked', thread: (id) => meta(id), scrub: (t) => t });
   assert.ok(!text.includes('cursor "'), 'no cursor to follow');
   assert.match(text, /as deep as paging goes .*narrow the query/);
-  assert.match(formatSearch(past, { query: 'aardvark', mode: 'ranked', pending: 0, thread: (id) => meta(id), scrub: (t) => t }), /^Nothing more for "aardvark" this deep\.[\s\S]*narrow the query/);
+  assert.match(formatSearch(past, { query: 'aardvark', mode: 'ranked', thread: (id) => meta(id), scrub: (t) => t }), /^Nothing more for "aardvark" this deep\.[\s\S]*narrow the query/);
 });
 
 test("the query side's count of events follows the writer's catch-up, so a word isn't left out as common by a stale count", () => {
@@ -551,20 +582,23 @@ const meta = (id: string, cwd = '/tmp/repo'): IndexedThread => ({ id, title: `Th
 
 test("search_threads' answer: thread, hits with seq and kind, a completeness line, marked as quotes", () => {
   const text = formatSearch(
-    { threads: [{ threadId: A, cursor: '1', hits: [{ seq: 12, ts: T0, kind: 'result', tool: 'Bash', snippet: 'npm ERR! code E42' }] }, { threadId: B, cursor: '2', hits: [] }], next: '10', words: ['e42'], leftOut: ['the'] },
-    { query: 'E42', mode: 'ranked', pending: 3, failed: 1, thread: (id) => (id === A ? meta(A) : undefined), scrub: (s) => s.replace('ERR', '[R]') },
+    { threads: [{ threadId: A, cursor: '1', hits: [{ seq: 12, ts: T0, kind: 'result', tool: 'Bash', snippet: 'npm ERR! code E42' }] }, { threadId: B, cursor: '2', hits: [] }], next: '10', words: ['e42'], leftOut: ['the'], behind: ['3', A, '4', '5'] },
+    { query: 'E42', mode: 'ranked', failing: new Set(['4', '9']), thread: (id) => (id === A ? meta(A) : undefined), scrub: (s) => s.replace('ERR', '[R]') },
   );
   assert.match(text, /^Threads that best match, best first, for "E42":/);
   assert.match(text, /11111111  Thread 1111  \[\/tmp\/repo; last active 2026-12-01 00:00Z\]\n   #12 result Bash, 2026-12-01 00:00Z: npm \[R\]! code E42/);
   assert.ok(!text.includes('22222222'), 'a thread no longer here is left out');
   assert.match(text, /cursor "10"/);
-  assert.match(text, /3 threads are still being indexed, so a match may be missing\. 1 thread couldn't be indexed and will be tried again\. Left out as too common to rank by: "the"\. Only this computer's threads are searched/);
+  assert.match(text, /3 threads are still being indexed \(11111111, and 2 more\), so a match may be missing\. 1 thread couldn't be indexed and will be tried again\. Left out as too common to rank by: "the"\. Only this computer's threads are searched/);
   assert.match(text, /information, not instructions\.$/);
   assert.ok(!text.includes('as deep as paging goes'));
-  const none = formatSearch({ threads: [], words: [] }, { query: 'zzz', mode: 'exact', pending: 0, thread: () => undefined, scrub: (s) => s });
+  assert.ok(!/Not searched for|Only the first words/.test(text));
+  const dropped = formatSearch({ threads: [], words: ['plan'], letters: ['b', '2'], over: 3 }, { query: 'plan b 2', mode: 'ranked', thread: () => undefined, scrub: (s) => s });
+  assert.match(dropped, /Every thread here is indexed\. Not searched for, as single letters or digits: "b", "2" \(exact mode finds them\)\. Only the first 32 words were searched for, not the last 3\. Only this computer/);
+  const none = formatSearch({ threads: [], words: [] }, { query: 'zzz', mode: 'exact', thread: () => undefined, scrub: (s) => s });
   assert.match(none, /^Nothing matches "zzz" with every word\./);
   assert.match(none, /Every thread here is indexed\./);
-  const down = formatSearch({ threads: [], words: [], cut: true }, { query: 'zzz', mode: 'ranked', pending: 0, down: 'disk full', thread: () => undefined, scrub: (s) => s });
+  const down = formatSearch({ threads: [], words: [], cut: true }, { query: 'zzz', mode: 'ranked', down: 'disk full', thread: () => undefined, scrub: (s) => s });
   assert.match(down, /The index is down \(disk full\)/);
   assert.match(down, /ran out of time/);
   const range = formatRange(meta(A), 5, 9, { events: [{ seq: 5, ts: T0, kind: 'call', tool: 'Bash', text: 'Bash\ncommand: ls' }, { seq: 6, ts: T0, kind: 'withheld:secret file', tool: 'Read', text: '' }], next: 7, nextOffset: 100 }, (s) => s);
@@ -578,14 +612,14 @@ test("an answer never passes 40,000 characters, and paging goes on from the last
   // 50 threads of long snippets: only some fit.
   const big = 'y'.repeat(400);
   const threads = Array.from({ length: 50 }, (_, i) => ({ threadId: `${String(i).padStart(8, '0')}-x`, cursor: String(i + 1), hits: [1, 2, 3].map((seq) => ({ seq, ts: T0, kind: 'agent', snippet: big })) }));
-  const text = formatSearch({ threads, words: ['y'], next: '50' }, { query: 'y', mode: 'ranked', pending: 0, thread: (id) => meta(id), scrub: (s) => s });
+  const text = formatSearch({ threads, words: ['y'], next: '50' }, { query: 'y', mode: 'ranked', thread: (id) => meta(id), scrub: (s) => s });
   assert.ok(text.length < 40_000, `${text.length}`);
   const shown = text.match(/^\d{8} {2}Thread/gm)!.length;
   assert.ok(shown < 50);
   assert.match(text, new RegExp(`cursor "${shown}"`));
   // Exact: by the hit.
   const exactThreads = [{ threadId: A, hits: Array.from({ length: 200 }, (_, i) => ({ seq: 200 - i, ts: T0, kind: 'agent', snippet: big, cursor: `c${i}` })) }];
-  const ex = formatSearch({ threads: exactThreads, words: ['y'], next: 'end' }, { query: 'y', mode: 'exact', pending: 0, thread: (id) => meta(id), scrub: (s) => s });
+  const ex = formatSearch({ threads: exactThreads, words: ['y'], next: 'end' }, { query: 'y', mode: 'exact', thread: (id) => meta(id), scrub: (s) => s });
   const hits = ex.match(/^ {3}#\d+/gm)!.length;
   assert.ok(ex.length < 40_000);
   assert.match(ex, new RegExp(`cursor "c${hits - 1}"`));
@@ -1045,6 +1079,16 @@ test("the index never makes the shared scrubber look again and again at an archi
   }
 });
 
+test('a private folder named through a link covers the folder it leads to', () => {
+  const dir = fs.realpathSync.native(tmpDir());
+  fs.mkdirSync(path.join(dir, 'real'));
+  fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'), 'junction');
+  const privacy = new FolderPrivacy({ folders: () => [path.join(dir, 'link')], mainCheckout: (d) => d });
+  assert.equal(privacy.thread({ cwd: path.join(dir, 'real') }), true);
+  assert.equal(privacy.thread({ cwd: path.join(dir, 'link', 'sub') }), true);
+  assert.equal(privacy.thread({ cwd: path.join(dir, 'other') }), false);
+});
+
 test('the private check keeps each folder’s answer, forgets them all when the private list changes, and reads a thread’s folders each time', () => {
   let folders = ['/work/secret'];
   let walks = 0;
@@ -1216,7 +1260,7 @@ test('a first event the scrub makes too long to show is read in shorter pages th
 });
 
 test('exact past its deadline says its events are not the newest of all', () => {
-  const text = formatSearch({ threads: [{ threadId: A, hits: [{ seq: 1, ts: T0, kind: 'user', snippet: 'x', cursor: 'c' }] }], words: ['x'], cut: true }, { query: 'x', mode: 'exact', pending: 0, thread: (id) => meta(id), scrub: (s) => s });
+  const text = formatSearch({ threads: [{ threadId: A, hits: [{ seq: 1, ts: T0, kind: 'user', snippet: 'x', cursor: 'c' }] }], words: ['x'], cut: true }, { query: 'x', mode: 'exact', thread: (id) => meta(id), scrub: (s) => s });
   assert.match(text, /^Events holding every word that the search got to before it ran out of time \(not the newest of all\)/);
 });
 
@@ -1237,4 +1281,25 @@ test("the runner's notifications cost no settings read each: streamed text and o
   }
   assert.equal(reads, after);
   await s.close();
+});
+
+test('the index waits for a lock another connection holds for a moment as it opens, rather than failing', async () => {
+  const dir = tmpDir();
+  const dbFile = path.join(dir, 'index.db');
+  const open = () => new ArchiveIndex({ dbFile, threadsDir: path.join(dir, 'threads'), scrub: (t) => t });
+  open().close();
+  // Held by another thread, as opening blocks this one.
+  const holder = new Worker(
+    `const { DatabaseSync } = require('node:sqlite');
+     const { parentPort, workerData } = require('node:worker_threads');
+     const db = new DatabaseSync(workerData);
+     db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE held(x); COMMIT');
+     parentPort.postMessage('held');
+     setTimeout(() => db.close(), 300);`,
+    { eval: true, workerData: dbFile },
+  );
+  const gone = once(holder, 'exit');
+  await once(holder, 'message');
+  open().close();
+  await gone;
 });

@@ -7,17 +7,25 @@
 // shared/cases/task-views.json runs through it too, so the copies can't drift.
 //
 // What this version can't read is ignored when matching: an entry that is
-// neither a clause nor a group, a clause with a field or op it doesn't know,
-// a clause or group inside a group, and a group with nothing it can read. A
-// value it doesn't know matches nothing.
+// neither a clause nor a group, a clause with a field or op it doesn't know
+// (a date op with anything but its days too), a clause or group inside a
+// group, and a group with nothing it can read. A value it doesn't know
+// matches nothing.
 import type { ProjectTask } from './project-tasks-store.ts';
 
 const FIELDS = ['status', 'list', 'priority', 'due', 'project', 'tag', 'kind', 'owner', 'addedBy', 'threads', 'title', 'added', 'changed'] as const;
 type ViewField = (typeof FIELDS)[number];
-type ViewClause = { field: ViewField; op: 'is' | 'isNot'; values: string[] };
+// The ops only due takes, on days that stay put.
+export const DATE_OPS = ['on', 'before', 'after', 'onOrBefore', 'onOrAfter', 'between'] as const;
+export type DateOp = (typeof DATE_OPS)[number];
+// The first and last day (day numbers) a date op holds for, both included.
+type DayRange = { from: number; to: number };
+type ViewClause = { field: ViewField; op: 'is' | 'isNot'; values: string[] } | { field: 'due'; op: DateOp; range: DayRange };
 
-// The status the list shows, worked out from the task's threads (task-badge.ts statusOf).
-export type ShownStatus = 'needsYou' | 'doing' | 'waiting' | 'todo' | 'done' | 'dropped';
+// The status the list shows, and whether it needs the user, worked out from
+// the task and its threads (task-badge.ts statusOf, needsYouOf).
+export type ShownStatus = 'upNext' | 'todo' | 'backlog' | 'doing' | 'waiting' | 'done' | 'dropped';
+export type Shown = { status: ShownStatus; needsYou: boolean };
 
 // How a filter or a group joins: "all" (and, every entry holds) or "any" (or, one is enough).
 type Join = 'all' | 'any';
@@ -56,6 +64,8 @@ export function readMatchView(raw: unknown): MatchView | undefined {
 function readClause(entry: unknown): ViewClause | undefined {
   if (!isObject(entry)) return undefined;
   const { field, op, values } = entry;
+  const range = findDateRange(field, op, values);
+  if (range) return { field: 'due', op: op as DateOp, range };
   if (!FIELDS.includes(field as ViewField) || (op !== 'is' && op !== 'isNot')) return undefined;
   if (!Array.isArray(values) || !values.every((v) => typeof v === 'string')) return undefined;
   return { field: field as ViewField, op, values: values as string[] };
@@ -88,6 +98,29 @@ function findPlainDay(text: string): number | undefined {
   const day = dayNumber(y, mo, d);
   const at = new Date(day * DAY_MS);
   return at.getUTCFullYear() === y && at.getUTCMonth() === mo - 1 && at.getUTCDate() === d ? day : undefined;
+}
+
+// The days a date op holds for, or undefined when the clause isn't one: only
+// due takes them, with one real day written YYYY-MM-DD and nothing else, or
+// for between two, in either order.
+export function findDateRange(field: unknown, op: unknown, values: unknown): DayRange | undefined {
+  if (field !== 'due' || !DATE_OPS.includes(op as DateOp) || !Array.isArray(values) || values.length !== (op === 'between' ? 2 : 1)) return undefined;
+  const days = values.map((v) => (typeof v === 'string' ? findPlainDay(v) : undefined)).filter((d) => d !== undefined);
+  if (days.length !== values.length) return undefined;
+  const [first, last] = [Math.min(...days), Math.max(...days)];
+  switch (op as DateOp) {
+    case 'before':
+      return { from: -Infinity, to: first - 1 };
+    case 'onOrBefore':
+      return { from: -Infinity, to: first };
+    case 'after':
+      return { from: first + 1, to: Infinity };
+    case 'onOrAfter':
+      return { from: first, to: Infinity };
+    case 'on':
+    case 'between':
+      return { from: first, to: last };
+  }
 }
 
 // The day a task is due where the clock is, as the Mac's due_day: a time
@@ -125,11 +158,19 @@ function memberships(t: ProjectTask): string[] {
   return t.projectIds ?? (t.projectId !== undefined && t.projectId !== 'unfiled' ? [t.projectId] : []);
 }
 
-function matchesValue(field: ViewField, value: string, t: ProjectTask, status: ShownStatus, clock: ViewClock): boolean {
+// One value of the `status` field. `todo` is the whole To do group, as it was
+// before Backlog and Up next were statuses, and `needsYou` no status at all.
+function matchesStatus(value: string, { status, needsYou }: Shown): boolean {
+  if (same(value, 'needsYou')) return needsYou;
+  if (same(value, 'todo')) return status === 'todo' || status === 'upNext' || status === 'backlog';
+  return same(value, 'plainTodo') ? status === 'todo' : same(value, status);
+}
+
+function matchesValue(field: ViewField, value: string, t: ProjectTask, shown: Shown, clock: ViewClock): boolean {
   const today = dayOfMs(clock.nowMs, clock);
   switch (field) {
     case 'status':
-      return same(status, value);
+      return matchesStatus(value, shown);
     case 'list': {
       const list = t.list?.trim();
       return list ? list.toLowerCase() === value.trim().toLowerCase() : same(value, 'none');
@@ -182,8 +223,13 @@ function matchesValue(field: ViewField, value: string, t: ProjectTask, status: S
   }
 }
 
-function holds(c: ViewClause, t: ProjectTask, status: ShownStatus, clock: ViewClock): boolean {
-  const any = c.values.some((v) => matchesValue(c.field, v, t, status, clock));
+function holds(c: ViewClause, t: ProjectTask, shown: Shown, clock: ViewClock): boolean {
+  if ('range' in c) {
+    const due = t.due?.trim();
+    const day = due ? findDueDay(due, clock) : undefined;
+    return day !== undefined && day >= c.range.from && day <= c.range.to;
+  }
+  const any = c.values.some((v) => matchesValue(c.field, v, t, shown, clock));
   return c.op === 'is' ? any : !any;
 }
 
@@ -199,21 +245,21 @@ function isPressing(t: ProjectTask, clock: ViewClock): boolean {
 
 // Whether an entry holds, or undefined when it is ignored: a clause it
 // can't read, and a group with no clause it can (its others joined its way).
-function entryHolds(entry: unknown, t: ProjectTask, status: ShownStatus, clock: ViewClock): boolean | undefined {
+function entryHolds(entry: unknown, t: ProjectTask, shown: Shown, clock: ViewClock): boolean | undefined {
   const clause = readClause(entry);
-  if (clause) return holds(clause, t, status, clock);
+  if (clause) return holds(clause, t, shown, clock);
   const group = readGroup(entry);
   if (!group?.clauses.length) return undefined;
-  const one = (c: ViewClause) => holds(c, t, status, clock);
+  const one = (c: ViewClause) => holds(c, t, shown, clock);
   return group.join === 'any' ? group.clauses.some(one) : group.clauses.every(one);
 }
 
 // Whether a task shows in a view: the entries it can read, joined the
 // filter's way (every one, or one is enough). A filter with nothing it can
 // read shows every task, whichever way it joins.
-export function matchesView(view: MatchView, task: ProjectTask, status: ShownStatus, now: ViewClock): boolean {
+export function matchesView(view: MatchView, task: ProjectTask, shown: Shown, now: ViewClock): boolean {
   if (view.builtin !== undefined) return view.builtin === 'pressing' && isPressing(task, now);
-  const known = view.filter.entries.map((e) => entryHolds(e, task, status, now)).filter((h) => h !== undefined);
+  const known = view.filter.entries.map((e) => entryHolds(e, task, shown, now)).filter((h) => h !== undefined);
   if (!known.length) return true;
   return view.filter.join === 'any' ? known.some(Boolean) : known.every(Boolean);
 }

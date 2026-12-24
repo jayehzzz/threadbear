@@ -1,0 +1,183 @@
+{
+  "about": "Which of a done card's follow-ups were started in a new thread, from the notes that left (runner/src/runner/new-threads.ts), so each row links to its thread (\"Started in a new thread\") on every device and after a restart. input: the card's rows (next), the thread's notes, and the seq of the card's message (card), as only a note after it is about its rows. expect: the row's index to its thread. The copies: desktop/core/src/reducer/row.rs started_note_row, ios/ThreadbearKit Turns.startedRows, android-native/kit Turns.startedRows and web/src/turns.ts startedRows.",
+  "platforms": [
+    "desktop",
+    "ios",
+    "android",
+    "web"
+  ],
+  "cases": [
+    {
+      "name": "the row its words are",
+      "input": {
+        "next": [
+          "Ship it",
+          "Look at the site"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Look at the site\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {
+        "1": "th_a"
+      }
+    },
+    {
+      "name": "a row cut short in the note",
+      "input": {
+        "next": [
+          "Ship it",
+          "Run the upload end-to-end test against the staging bucket, then write up what it found and send the numbers to the team in the channel"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Run the upload end-to-end test against the staging bucket, then write up what it found and send the numbers to the te...\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {
+        "1": "th_a"
+      }
+    },
+    {
+      "name": "two rows it could be: neither",
+      "input": {
+        "next": [
+          "Run the tests on Mac",
+          "Run the tests on Windows"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Run the tests...\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {}
+    },
+    {
+      "name": "both started",
+      "input": {
+        "next": [
+          "Ship it",
+          "Look at the site"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Ship it\".",
+            "startedThreadId": "th_a"
+          },
+          {
+            "seq": 7,
+            "text": "Started a new thread from a follow-up: \"Look at the site\".",
+            "startedThreadId": "th_b"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {
+        "0": "th_a",
+        "1": "th_b"
+      }
+    },
+    {
+      "name": "a note from before this card",
+      "input": {
+        "next": [
+          "Ship it"
+        ],
+        "notes": [
+          {
+            "seq": 3,
+            "text": "Started a new thread from a follow-up: \"Ship it\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {}
+    },
+    {
+      "name": "a note with no thread, from an older runner",
+      "input": {
+        "next": [
+          "Ship it"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Ship it\"."
+          }
+        ],
+        "card": 5
+      },
+      "expect": {}
+    },
+    {
+      "name": "another kind of note",
+      "input": {
+        "next": [
+          "Ship it"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Hibernating until \"Ship it\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {}
+    },
+    {
+      "name": "a row that ends in dots itself",
+      "input": {
+        "next": [
+          "Ship it",
+          "And then..."
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"And then...\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {
+        "1": "th_a"
+      }
+    },
+    {
+      "name": "one row's own dots or a longer row cut short: neither",
+      "input": {
+        "next": [
+          "Run the tests...",
+          "Run the tests on Windows"
+        ],
+        "notes": [
+          {
+            "seq": 6,
+            "text": "Started a new thread from a follow-up: \"Run the tests...\".",
+            "startedThreadId": "th_a"
+          }
+        ],
+        "card": 5
+      },
+      "expect": {}
+    }
+  ]
+}

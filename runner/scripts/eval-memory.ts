@@ -16,9 +16,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HAIKU, OPUS } from '../src/models/index.ts';
-import { alert, codeHash, decide, harnessProblems, loadState, report, RETRY_MS, rulesHash, RERUNS, saveState, settle, stateDir, summary, suspects, type Fingerprint, type Plan, type State } from '../evals/memory/auto.ts';
+import { alert, codeHash, decide, forgetGone, harnessProblems, loadState, report, RETRY_MS, rulesHash, RERUNS, saveState, settle, stateDir, summary, suspects, type Fingerprint, type Plan, type State } from '../evals/memory/auto.ts';
 import { claudeLab, codexLab, liveRules, MODELS } from '../evals/memory/live.ts';
-import { contractRows, jobs, runAll, SUITES, tmpRoot, type Ctx, type Job, type Pick, type Row, type Suite } from '../evals/memory/suites.ts';
+import { caseExists, contractRows, jobs, runAll, SUITES, tmpRoot, type Ctx, type Job, type Pick, type Row, type Suite } from '../evals/memory/suites.ts';
 
 const SCRIPT = fileURLToPath(import.meta.url);
 const RUNNER = path.resolve(path.dirname(SCRIPT), '..');
@@ -139,6 +139,7 @@ async function auto(a: Args): Promise<void> {
       for (const r of await runAll(again, a.workers, line)) reruns.set(r.key, [...(reruns.get(r.key) ?? []), r]);
     }
     const harness = harnessProblems(rows, missing);
+    forgetGone(state, caseExists);
     const outcome = settle(state, rows, reruns, harness, now);
     state.lastRunAt = new Date(now).toISOString();
     if (harness.length) {

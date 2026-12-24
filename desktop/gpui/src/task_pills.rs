@@ -50,7 +50,7 @@ impl Pill {
         }
         let t = app.task_for("", id)?;
         Some(Self {
-            status: app.task_status(&t),
+            status: app.task_standing(&t).status,
             id: t.id,
             number: t.number.into(),
             title: t.title,
@@ -60,11 +60,7 @@ impl Pill {
 
     fn contents(&self, cx: &App) -> impl IntoIterator<Item = AnyElement> {
         [
-            match self.status {
-                Status::Doing => crate::spinner::TurningArc::new(12., style::status_progress(cx))
-                    .into_any_element(),
-                status => crate::project_tasks::status_icon(status, cx),
-            },
+            crate::project_tasks::status_turning(self.status, cx),
             div().child(format!("#{}", self.number)).into_any_element(),
             div()
                 .text_color(style::secondary_text(cx))

@@ -1,0 +1,5 @@
+{
+  "setup": "./worktree-setup.sh",
+  "check": "./check.sh --quick",
+  "keep": ["ios/ThreadbearKit/.build", "desktop/target"]
+}

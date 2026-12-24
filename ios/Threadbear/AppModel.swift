@@ -198,6 +198,7 @@ final class AppModel {
     /// Whether the reply box's slash command palette can ask the runner
     /// for a thread's list (backend API 62, phone:slashCommands).
     var canUseSlashCommands: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.slashCommandsAPIVersion }
+    var canAskPRs: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.prStatesAPIVersion }
     var canStop: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.stopAPIVersion }
     /// An archive note's Should've shown me: the backend takes the verdict on unarchive (API 156).
     var canSayShouldHaveShown: Bool { isFake || (apiVersion ?? 0) >= BackendCompatibility.shouldHaveShownAPIVersion }
@@ -254,6 +255,7 @@ final class AppModel {
     /// Why a thread's list didn't come: its runner is away, or it failed.
     var slashCommandsProblem: [String: String] = [:]
     @ObservationIgnored private var slashLoading: Set<String> = []
+    @ObservationIgnored private var prFactsByThread: [String: PRFacts] = [:]
     /// The commands picked from the palette lately, newest first (synced via `userPrefs.recentSlash`).
     var recentSlashCommands: [String] = UserDefaults.standard.stringArray(forKey: "recentSlashCommands") ?? []
     /// Last-used new-thread picker choices (synced via `userPrefs.lastPicker`).
@@ -770,6 +772,40 @@ final class AppModel {
             } catch {
                 self?.slashCommandsProblem[threadId] = "Couldn't get its commands: \(error.localizedDescription)"
             }
+        }
+    }
+
+    /// What's known of the PRs a thread links to, for their pills. Kept for
+    /// the session, so one opened again has them from the start.
+    func prFacts(_ threadId: String) -> PRFacts {
+        if let known = prFactsByThread[threadId] { return known }
+        let facts = PRFacts { [weak self] urls in await self?.askPRs(threadId, urls) ?? [] }
+        prFactsByThread[threadId] = facts
+        return facts
+    }
+
+    /// Asks the thread's runner about them. Anything that stops it answering
+    /// leaves the pills with what their links say, so there's nothing to tell.
+    private func askPRs(_ threadId: String, _ urls: [String]) async -> [PRFact] {
+        guard canAskPRs, let backend else { return [] }
+        return await withTaskGroup(of: [PRFact].self) { group in
+            group.addTask {
+                guard let id = try? await backend.prStates(threadId: threadId, urls: urls) else { return [] }
+                do {
+                    for try await status in backend.command(id) {
+                        if status?.state == .done { return status?.prs ?? [] }
+                        if status?.state == .failed { return [] }
+                    }
+                } catch {}
+                return []
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(20))
+                return []
+            }
+            let first = await group.next() ?? []
+            group.cancelAll()
+            return first
         }
     }
 
@@ -1313,7 +1349,11 @@ final class AppModel {
             // -ThreadbearEmptyInbox: nothing in the inbox from the start, one running.
             if args.contains("-ThreadbearEmptyInbox") { fake.keepOnly(["a5", "a6", "a7"]) }
             // -ThreadbearTaskViews: the Mac's saved task views synced, as the Tasks page's chips.
-            if args.contains("-ThreadbearTaskViews") { fake.showTaskViews() }
+            // -ThreadbearInboxTasks: and two of them ticked for the Inbox.
+            let inInbox = args.contains("-ThreadbearInboxTasks")
+            if inInbox || args.contains("-ThreadbearTaskViews") { fake.showTaskViews(inInbox: inInbox) }
+            // -ThreadbearPRs: and a thread whose reply links pull requests, "prs".
+            if args.contains("-ThreadbearPRs") { fake.showPRs() }
             // -ThreadbearFinishSoon: the running thread's turn ends after a while, to see its row move.
             // -ThreadbearSlowAnswers: answers to cards take a few seconds to reach the "runner".
             if args.contains("-ThreadbearSlowAnswers") { fake.answerDelay = .seconds(3) }

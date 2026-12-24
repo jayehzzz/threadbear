@@ -1141,7 +1141,8 @@ fn testOriginIsReadAndCarriedToTheRow() {
             wake_reason: None,
             answers: vec![],
             edit_of: None,
-            review: None
+            review: None,
+            reply: None
         }
     );
     let model = from_events(vec![e, user(2, "Thanks")]);

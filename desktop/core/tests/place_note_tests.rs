@@ -77,6 +77,8 @@ fn every_kind_of_place_line_stays_out_of_the_work() {
         "Hibernating until Wed 25 Nov, 9:00 am, as the agent was asked to.",
         "Woken by you on Tue 24 Nov, 3:32 pm.",
         "Moved to Hibernating on Tue 24 Nov, 3:32 pm: nothing needs you, and a schedule brings it back.",
+        "Back to waiting for Priya to send the test files.",
+        "Back to hibernating until Wed 25 Nov, 9:00 am.",
     ] {
         let model = from_events(vec![
             user(1, "Do it"),

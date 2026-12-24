@@ -20,11 +20,9 @@ export type CarryOn = {
   open: (threadId: string) => void;
 };
 
-export function FollowUpRow({ words, note, saved, suggested, pickOne, on, explained, disabled, onTick, onExplain, onSave, carryOn }: {
+export function FollowUpRow({ words, saved, suggested, pickOne, on, explained, disabled, onTick, onExplain, onSave, carryOn, startedIn }: {
   // The row's words as shown (links as their titles).
   words: ReactNode;
-  // Why it's suggested, the muted line under it.
-  note?: ReactNode;
   // "Saved as #N", once saved as a task.
   saved?: string;
   suggested?: boolean;
@@ -41,6 +39,9 @@ export function FollowUpRow({ words, note, saved, suggested, pickOne, on, explai
   onSave?: () => void;
   // Start it in a new thread, where the backend can.
   carryOn?: CarryOn;
+  // The thread it was started in, from the note that left: a link to it
+  // under the row, on every device and after a reload.
+  startedIn?: { href: string; open: () => void };
 }) {
   const s = carryOn?.state;
   const starting = s !== undefined && (s.kind === 'sending' || s.kind === 'waiting' || s.kind === 'slow');
@@ -55,7 +56,6 @@ export function FollowUpRow({ words, note, saved, suggested, pickOne, on, explai
         <span>
           {words}
           {suggested ? <span className="pick"><span className="star" aria-hidden>★</span> Recommended</span> : null}
-          {note ? <span className="desc">{note}</span> : null}
           {saved ? <span className="desc">{saved}</span> : null}
         </span>
       </button>
@@ -78,7 +78,17 @@ export function FollowUpRow({ words, note, saved, suggested, pickOne, on, explai
                 close();
               }}
             />
-            {carryOn?.started ? (
+            {startedIn ? (
+              <MenuAction
+                icon={<Icon.TurnDownRight />}
+                label="Open the new thread"
+                title="Open the thread this was started in"
+                run={() => {
+                  startedIn.open();
+                  close();
+                }}
+              />
+            ) : carryOn?.started ? (
               // Started: the item opens that thread rather than starting another.
               <MenuAction
                 icon={<Icon.TurnDownRight />}
@@ -129,7 +139,23 @@ export function FollowUpRow({ words, note, saved, suggested, pickOne, on, explai
           </>
         )}
       </Pop>
-      {carryOn && s ? (
+      {startedIn ? (
+        <div className="follow-up-status">
+          <a
+            className="follow-up-started"
+            href={startedIn.href}
+            title="Open the thread this was started in"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+              e.preventDefault();
+              startedIn.open();
+            }}
+          >
+            Started in a new thread
+            <Icon.ArrowUpRight />
+          </a>
+        </div>
+      ) : carryOn && s ? (
         starting ? (
           <div className="follow-up-status" role="status">
             {slow ? (

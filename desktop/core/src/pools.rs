@@ -207,6 +207,10 @@ pub fn to_json(pool: &Pool) -> Value {
     if !pool.backup.is_empty() {
         v["backup"] = json!(pool.backup);
     }
+    if !pool.folders.is_empty() {
+        // Said either way: left out, the runner keeps it as it was.
+        v["keepThreads"] = json!(pool.keep_threads);
+    }
     v
 }
 
@@ -269,6 +273,17 @@ mod tests {
             account_ids: logins.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn keeping_threads_is_said_either_way_for_a_pool_with_folders() {
+        let mut pool = pool("client", &["alex"]);
+        assert_eq!(to_json(&pool).get("keepThreads"), None);
+        pool.folders = vec!["~/clients".into()];
+        assert_eq!(to_json(&pool)["keepThreads"], json!(false));
+        pool.keep_threads = true;
+        let back: Pool = serde_json::from_value(to_json(&pool)).unwrap();
+        assert!(back.keep_threads);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use super::*;
 
 use crate::task_pills::Pill;
+use threadbear_core::project_tasks::Status;
 use threadbear_core::task_calendar::{
     by_local_day, local_due, month_of, shift_month, weeks, Datelike as _,
 };
@@ -48,8 +49,8 @@ impl Threadbear {
 
     pub(super) fn render_task_calendar(
         &self,
-        matching: &[(&ProjectTask, Status)],
-        all: &[(&ProjectTask, Status)],
+        matching: &[(&ProjectTask, Standing)],
+        all: &[(&ProjectTask, Standing)],
         lines: &[Line],
         (sort, show): (TaskSort, Show),
         cx: &mut Context<Self>,
@@ -377,7 +378,7 @@ impl Threadbear {
         today: NaiveDate,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (task, status) = (line.task, line.status);
+        let (task, Standing { status, needs_you }) = (line.task, line.standing);
         let closed = task.state.closed();
         let late = !closed && day < today;
         let selected = self
@@ -418,6 +419,18 @@ impl Threadbear {
                     .when(closed, |el| el.line_through())
                     .child(task.title.clone()),
             )
+            // No room for the badge on a day: its hand alone.
+            .when(needs_you, |el| {
+                el.child(tipped_as(
+                    div().id("needs-you").flex_none().child(
+                        crate::icons::symbol("task.needsyou")
+                            .with_size(px(11.))
+                            .text_color(style::needs_you(cx)),
+                    ),
+                    "This one is waiting on you",
+                    Role::Image,
+                ))
+            })
             .on_drag(self.task_drag_pill(task, status), |drag, _, _, cx| {
                 cx.new(|_| drag.clone())
             });

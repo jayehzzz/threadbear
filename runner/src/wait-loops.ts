@@ -41,7 +41,7 @@ export const WAIT_LOOP_REASON = [
   "If it waits on a job this turn started in the background (your own `tb land`, a build), don't poll it and don't snooze: end the turn without snooze and you get a turn when the job ends. Snoozing stops the job, and a `tb land` still waiting in the queue leaves the queue.",
   // A one-off (`when`) whose check prints nothing is skipped and done for
   // good, so the wait would be dropped (Codex's review, 18 Nov): cron only.
-  `If it waits on something outside this CLI (CI, a deploy, a PR merging, another thread, a person, a time), don't run it. Call schedule_message with cron "*/5 * * * *" and \`check\` set to a command that prints only once it's ready, saying in the message what to do then and to delete the schedule; then end_turn with snooze. The thread hibernates and the check wakes it.`,
+  `If it waits on something outside this CLI (CI, a deploy, a PR merging, another thread, a person, a time), don't run it. Call schedule_message with cron "*/5 * * * *" and \`check\` set to a command that prints only once it's ready, saying in the message what to do then and to delete the schedule (with \`waitingFor\` when it's work you started, like an upload); then end_turn with snooze. The thread hibernates and the check wakes it.`,
   `If it's a short wait you'll use within this turn (a server starting, a build you need next), add \`${SHORT_WAIT_MARK}\` at the end of the command and run it again.`,
 ].join(' ');
 

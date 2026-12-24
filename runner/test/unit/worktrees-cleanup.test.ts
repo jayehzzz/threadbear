@@ -79,6 +79,38 @@ test('a thread stopped while its fresh worktree is set up is told of the move wi
   assert.equal(h.runner.threads.get(id)!.rec.agentNotice, undefined, 'told once');
 });
 
+test("a message its agent was told to leave alone is still told of when the thread's worktree has gone and it moves", async () => {
+  const notIt = '[Threadbear] Before this, a Slack message from "Priya" woke this thread, and the user said it wasn\'t what it was waiting for. Don\'t act on that message, and check anything you had half done because of it.';
+  for (const to of ['a fresh worktree', 'the main checkout', 'a folder picked while it was set up'] as const) {
+    const picked = to === 'a folder picked while it was set up';
+    const { main } = makeRepo(...(picked ? [PATCH(`{ setup: "touch .setup-ran; sleep 1" }`)] : []));
+    const h = harness();
+    const { id, w } = await threadWithWorktree(h, main);
+    h.runner.update({ threadId: id, archived: true });
+    await until(() => notes(h, id).some((n) => n.startsWith('Removed')), 'the cleanup');
+    // Something else at its path, so no fresh one can be made there.
+    if (to === 'the main checkout') sh(main, `git worktree add -q --detach ${w.path} main`);
+    const { rec, rt } = h.runner.threads.get(id)!;
+    rec.agentNotice = `[Threadbear] You're now in /an/older/folder.\n\n${notIt}`;
+    h.runner.send(id, 'More please');
+    if (picked) {
+      await until(() => fs.existsSync(path.join(w.path, '.setup-ran')), 'the fresh worktree');
+      h.runner.interrupt(id);
+      await until(() => !rt.turn, 'stopped');
+      h.runner.update({ threadId: id, cwd: tmpDir() });
+      await until(() => !rt.preparing, 'setup done');
+      h.runner.send(id, 'More please');
+    }
+    await until(() => h.adapter.sessions.length === 2, 'a new CLI');
+    await until(() => h.adapter.last.sent.length > 0, 'its message');
+    const text = h.adapter.last.sent.at(-1)!.text;
+    assert.equal(text.split(notIt).length, 2, `${to}: ${text}`);
+    assert.ok(!text.includes('/an/older/folder'), to);
+    assert.equal(text.includes(to === 'the main checkout' ? "You're now in the main checkout" : "You're now in a fresh worktree"), !picked, to);
+    assert.equal(rec.agentNotice, undefined, `${to}: told once`);
+  }
+});
+
 test('a thread archived again while its fresh worktree is made owes its cleanup, and is not set up', async () => {
   const { main } = makeRepo();
   const h = harness();

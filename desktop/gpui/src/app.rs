@@ -116,6 +116,8 @@ pub struct Threadbear {
     pub(crate) failed_on_account: HashMap<String, String>,
     /// Each Claude login's cloud token card (token_card.rs).
     pub(crate) token_cards: crate::token_card::TokenCards,
+    /// The owner's cloud runner, and how setting it up is going (cloud_card.rs).
+    pub(crate) cloud: crate::cloud_card::Cloud,
     /// Logins a Use a reset is on its way for (`use_reset`).
     pub(crate) resetting: std::collections::HashSet<String>,
     /// The Threads button's badge, kept until the app next changes (the same
@@ -205,7 +207,6 @@ pub struct Threadbear {
     pub(crate) supports_persistent_once: bool,
     /// The Scheduled view: the list, its folded headings, what's on the way
     /// (scheduled.rs).
-    pub(crate) editing_watches: HashSet<String>,
     pub(crate) scheduled: crate::scheduled::ScheduledState,
     /// The schedule editor, while it's up (schedule_editor.rs).
     pub(crate) schedule_editor: Option<Entity<crate::schedule_editor::ScheduleEditor>>,
@@ -222,6 +223,10 @@ pub struct Threadbear {
     pub(crate) recipes: crate::recipes::RecipesState,
     /// The Live pages list and its views (live_pages_list.rs).
     pub(crate) live_pages: crate::live_pages_list::LivePagesState,
+    /// The quilt of earned squares (quilt.rs).
+    pub(crate) quilt: crate::quilt::QuiltState,
+    /// The Plugins page (plugins_page.rs).
+    pub(crate) plugins_page: crate::plugins_page::PluginsState,
     /// The Memory Vault browser view (memory_vault.rs).
     pub(crate) memory_vault: crate::memory_vault::MemoryVaultState,
     /// Bumped on every `plugins.updated` notification so Settings › Plugins refreshes.
@@ -628,6 +633,7 @@ impl Threadbear {
             .cloned()
             .collect();
         sidebar.section_order = settings.section_order();
+        sidebar.choices = settings.saved.sections_shown.clone().unwrap_or_default();
         let scheduled = crate::scheduled::ScheduledState::new(
             settings.saved.collapsed_schedule_sections.as_deref(),
         );
@@ -693,6 +699,7 @@ impl Threadbear {
             menus_stale: true,
             failed_on_account: HashMap::new(),
             token_cards: Default::default(),
+            cloud: Default::default(),
             resetting: Default::default(),
             inbox_count_cache: Default::default(),
             sections_cache: Default::default(),
@@ -735,7 +742,6 @@ impl Threadbear {
             website_url: None,
             schedules_supported: false,
             supports_persistent_once: false,
-            editing_watches: HashSet::new(),
             scheduled,
             schedule_editor: None,
             shows_home: false,
@@ -743,6 +749,8 @@ impl Threadbear {
             librarian: crate::librarian::LibrarianState::new(),
             recipes: crate::recipes::RecipesState::new(),
             live_pages: crate::live_pages_list::LivePagesState::new(live_pages_hide_one_offs),
+            quilt: Default::default(),
+            plugins_page: Default::default(),
             memory_vault: crate::memory_vault::MemoryVaultState::new(),
             agent_plugins_rev: 0,
             librarian_pokes: crate::home_page::Pokes::new(crate::home_page::Art::Librarian),
@@ -1058,7 +1066,7 @@ impl Threadbear {
     /// Opens the panel at `place`, or brings it to the front where it is. A
     /// pane section becomes the thread's chosen one, as a click on its rail
     /// button makes it (`showRequested`).
-    fn show_requested(
+    pub(crate) fn show_requested(
         &mut self,
         panel: &threadbear_core::panel_requests::RequestedPanel,
         place: &threadbear_core::panel_requests::RequestedPlace,
@@ -1202,10 +1210,13 @@ impl Threadbear {
                     self.load_user_prefs(cx);
                     self.load_schedules(cx);
                     self.load_remote(cx);
+                    self.load_cloud(cx);
                     self.load_clis(cx);
                     self.load_connectors(cx);
                     self.load_recipes(cx);
                     self.load_live_pages(false, cx);
+                    self.quilt_connected(cx);
+                    self.load_plugins_page(cx);
                     self.load_memory_vault(cx);
                     self.load_artifact_access_requests(cx);
                     self.load_setup_devices(cx);
@@ -1322,20 +1333,16 @@ impl Threadbear {
                         }
                     }
                 }
+                "cloudRunner.changed" => self.cloud_changed(&params, cx),
                 "thread.deleted" => {
                     let id = params["threadId"].as_str().unwrap_or("");
                     crate::terminal::thread_deleted(id, cx);
-                    if !self.moved_away(id, cx) {
-                        crate::open_motion::forget_titles(|t| t != id);
-                        self.kept.forget(id, cx);
-                        // Its panel of its own goes with it (`forget`).
-                        self.close_thread_panel(id, cx);
-                        self.close_review_pane(id, cx);
-                        self.threads.remove(id);
-                        self.failed_on_account.remove(id);
-                        self.remote.recent.forget(id);
-                        self.pending_updates.forget(id);
-                        self.refresh_dock_badge();
+                    // It goes on as another, on Cloud (cloud_card.rs).
+                    let moved_to = params["movedTo"].as_str().filter(|to| !to.is_empty());
+                    if let Some(to) = moved_to {
+                        self.follow_moved(id.to_owned(), to.to_owned(), cx);
+                    } else if !self.moved_away(id, cx) {
+                        self.forget_thread(id, cx);
                     } else {
                         self.apply_remote_index(false, cx);
                     }
@@ -1361,6 +1368,7 @@ impl Threadbear {
                     ))
                 }
                 "recipes.updated" => self.load_recipes(cx),
+                "quilt.updated" => self.quilt_updated(&params, cx),
                 "artifacts.updated" => self.live_pages_updated(&params["pages"], cx),
                 "artifacts.dataChanged" => {
                     if let Some(path) = params["path"].as_str() {
@@ -1386,6 +1394,7 @@ impl Threadbear {
                 "memoryVault.updated" => self.load_memory_vault(cx),
                 "plugins.updated" => {
                     self.agent_plugins_rev = self.agent_plugins_rev.wrapping_add(1);
+                    self.load_plugins_page(cx);
                 }
                 "settings.updated" => {
                     self.runner_settings_state
@@ -1393,8 +1402,12 @@ impl Threadbear {
                     self.sync_default_folder(cx);
                     self.load_memory_vault(cx);
                     self.load_project_tasks(cx);
-                    // The Live pages list's experiment may have been switched.
+                    // The Live pages list's experiment may have been switched,
+                    // or the Plugins page's.
                     self.load_live_pages(false, cx);
+                    self.load_plugins_page(cx);
+                    // Or Cloud's.
+                    self.load_cloud(cx);
                     // Small jobs may have a pool now: ⌘K asks again.
                     self.anything_ask_off = false;
                 }
@@ -1521,6 +1534,20 @@ impl Threadbear {
                 &self.settings,
             );
         }
+        self.refresh_dock_badge();
+    }
+
+    /// A deleted thread, out of everything kept by its id.
+    pub(crate) fn forget_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        crate::open_motion::forget_titles(|t| t != id);
+        self.kept.forget(id, cx);
+        // Its panel of its own goes with it (`forget`).
+        self.close_thread_panel(id, cx);
+        self.close_review_pane(id, cx);
+        self.threads.remove(id);
+        self.failed_on_account.remove(id);
+        self.remote.recent.forget(id);
+        self.pending_updates.forget(id);
         self.refresh_dock_badge();
     }
 
@@ -2738,6 +2765,7 @@ impl Threadbear {
         }
         sidebar["recipes"] = self.recipes_dump();
         sidebar["livePages"] = self.live_pages_dump(cx);
+        sidebar["plugins"] = self.plugins_dump();
         if self.archive_on() {
             sidebar["archive"] = self.archive_search_dump(cx);
         }
@@ -2758,6 +2786,7 @@ impl Threadbear {
                 Some(SidebarMode::Projects) => json!({ "title": "Projects" }),
                 Some(SidebarMode::Tasks) => json!({"title":"Tasks"}),
                 Some(SidebarMode::LivePages) => json!({ "title": threadbear_core::live_pages::TITLE }),
+                Some(SidebarMode::Plugins) => json!({ "title": threadbear_core::plugins_page::TITLE }),
                 Some(_) => self.librarian_home_dump(),
                 None => Value::Null,
             },
@@ -2786,7 +2815,7 @@ impl Threadbear {
             "keyHints": self.key_hints_dump(cx),
             "zoom": crate::style::zoom_percent(),
             "archivedNote": self.archived_note.as_ref().map(|n| n.thread.clone()),
-            "inboxEndNote": self.inbox_end_note.as_ref().map(|n| if n.empty { "empty" } else { "end" }),
+            "inboxEndNote": self.inbox_end_note.as_ref().map(|n| n.why.name()),
             "rails": self.rails_dump(cx),
             // What Settings' Runners and Connectors and the Updates panel say.
             "runners": self.runners_dump(cx),
@@ -2818,6 +2847,8 @@ impl Threadbear {
         dump["importNote"] = json!(self.import_note);
         // A virtual runner's thread waiting on a cloud token (token_card.rs).
         dump["tokenCard"] = self.token_card_dump();
+        // A thread waiting to start on Cloud (cloud_card.rs).
+        dump["cloudCard"] = self.cloud_card_dump();
         // Panels pinned to their threads (pinned_panels.rs).
         dump["pinnedPanels"] = self.pinned_panels_dump(cx);
         // GitHub PR panels open in the dock (pr_view.rs).
@@ -2842,6 +2873,10 @@ impl Threadbear {
         dump["threadPicker"] = self
             .composer(cx)
             .map_or(Value::Null, |c| c.read(cx).thread_picker_dump(cx));
+        // The : emoji list there (emoji_palette.rs).
+        dump["emojiPicker"] = self
+            .composer(cx)
+            .map_or(Value::Null, |c| c.read(cx).emoji_picker_dump(cx));
         // The tour or a page's intro on show, and Finish setting up (tour.rs, setup_panel.rs).
         dump["tour"] = self.tour_dump(cx);
         dump["setup"] = self.setup_dump(cx);
@@ -2868,6 +2903,7 @@ impl Threadbear {
                 .and_then(|p| p.read(cx).entering.box_drop());
             json!({ "thread": id, "how": how.name(), "boxDrop": dropped })
         });
+        dump["quilt"] = self.quilt_dump(cx);
         dump["milestoneNote"] = json!(self.milestone.note.map(threadbear_core::milestones::title));
         dump["systemAccent"] = json!(Rgba::from(crate::style::control_accent(cx)));
         // The small motions, as last seen (juice.feature): the row a click
@@ -3351,7 +3387,9 @@ impl Render for Threadbear {
                 s.set_placeholder(search_placeholder, window, cx)
             });
         }
-        let open_menu = self.render_open_menu();
+        let open_menu = self
+            .render_open_menu()
+            .or_else(|| self.render_icon_picker(cx));
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu
             .into_iter()
@@ -3364,7 +3402,7 @@ impl Render for Threadbear {
         // below (a live page in the transcript drew over the viewer: Gemini's
         // review, 19 Nov).
         let tour = self.updates_panel.tour.is_open();
-        let intro = self.tour.tour.is_on() || self.hello.at.is_some();
+        let intro = self.tour.tour.is_on() || self.hello.at.is_some() || self.quilt.is_open();
         let pages = {
             let side = self.side.read(cx);
             crate::web_panels::sweeper(

@@ -103,7 +103,7 @@ object LabReviewText {
         is ThreadItem.Message -> if (item.message.turn == cardTurn) item.message.seq else null
         is ThreadItem.Tools -> item.items.filter { it.turn == cardTurn }.maxOfOrNull { it.seq }
         is ThreadItem.Worked -> item.worked.items.mapNotNull { maxTurnSeq(it, cardTurn) }.maxOrNull()
-        is ThreadItem.Gap, is ThreadItem.Note -> null
+        is ThreadItem.Gap, is ThreadItem.Note, is ThreadItem.Reply -> null
     }
 
     /**

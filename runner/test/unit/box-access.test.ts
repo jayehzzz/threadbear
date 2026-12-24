@@ -86,13 +86,13 @@ test("a box hears and takes its own thread's commands, never another thread's or
 
 test('every function a box key has no business with is refused, owner-only ones and all', async () => {
   const s = await setup();
-  const modules = [sync, relay, moves, boxes, load('archive')];
+  const modules = [sync, relay, moves, boxes, load('archive'), load('cloudHost')];
   const refused: string[] = [];
   for (const fn of Object.keys(ACCESS).filter((f) => !BOX_CALLS.has(f))) {
     const mod = modules.find((m) => m[fn]);
     assert.ok(mod, `found ${fn}`);
     // Actions ask the gate through a query; the rest at their first line.
-    const ctx = ['setCloudToken', 'mintBootToken', 'startThread', 'putSegment'].includes(fn) ? s.a : s.ctx;
+    const ctx = ['setCloudToken', 'mintBootToken', 'startThread', 'putSegment', 'setUpCloud'].includes(fn) ? s.a : s.ctx;
     const err = await mod[fn].handler(ctx, { key: s.boxKey }).then(
       () => null,
       (e: { data?: { kind?: string; message?: string } }) => e,

@@ -1,0 +1,13 @@
+{
+  "reach": { "git": true },
+  "contributions": [
+    {
+      "id": "worktrees",
+      "kind": "panel",
+      "title": "Worktrees",
+      "icon": "arrow.triangle.branch",
+      "where": { "files": [".git"] },
+      "read": { "script": "app.mikecann.threadbear/worktrees.js", "cacheMs": 15000 }
+    }
+  ]
+}

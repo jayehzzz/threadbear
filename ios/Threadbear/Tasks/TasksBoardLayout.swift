@@ -2,12 +2,13 @@ import SwiftUI
 import ThreadbearKit
 
 /// The Board: one status column a screen, the next one peeking in, swiped
-/// between or picked from the tabs above. No swipes on the cards (they'd
+/// between or picked from the tabs above, which sit under their status
+/// group. No swipes on the cards (they'd
 /// fight the paging and the back swipe): tap one to open it, hold for its menu.
 struct TasksBoardLayout: View {
     let store: TasksStore
     let actions: TaskActions
-    @State private var shownColumn: String?
+    @State private var shownColumn: TaskStatus?
 
     var body: some View {
         let columns = store.columns
@@ -36,34 +37,27 @@ struct TasksBoardLayout: View {
         }
     }
 
-    private func tabs(_ columns: [TaskBoardColumn], current: String?) -> some View {
+    private func tabs(_ columns: [TaskBoardColumn], current: TaskStatus?) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
-                HStack(spacing: 18) {
-                    ForEach(columns) { column in
-                        let on = column.id == current
-                        Button {
-                            withAnimation(.snappy) { shownColumn = column.id }
-                        } label: {
-                            VStack(spacing: 5) {
-                                HStack(spacing: 5) {
-                                    Text(column.title).fontWeight(on ? .semibold : .regular)
-                                    Text("\(column.lines.count)").foregroundStyle(.secondary).monospacedDigit()
+                HStack(spacing: 28) {
+                    ForEach(TaskStatusGroup.allCases, id: \.self) { group in
+                        let own = columns.filter { $0.status.group == group }
+                        if !own.isEmpty {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(group.title)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityAddTraits(.isHeader)
+                                HStack(spacing: 18) {
+                                    ForEach(own) { tab($0, on: $0.id == current) }
                                 }
-                                .foregroundStyle(column.title == "Needs you" ? AnyShapeStyle(Look.needsYou) : on ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                                Capsule().fill(on ? Color.primary : .clear).frame(height: 2.5)
                             }
-                            .fixedSize()
-                            .frame(minHeight: 40)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .id(column.id)
-                        .accessibilityLabel("\(column.title), \(column.lines.count)")
-                        .accessibilityAddTraits(on ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 16)
+                .padding(.top, 6)
             }
             .scrollIndicators(.hidden)
             .onChange(of: current) { _, id in
@@ -74,11 +68,33 @@ struct TasksBoardLayout: View {
         .font(.body)
     }
 
+    private func tab(_ column: TaskBoardColumn, on: Bool) -> some View {
+        Button {
+            withAnimation(.snappy) { shownColumn = column.id }
+        } label: {
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Text(column.status.title).fontWeight(on ? .semibold : .regular)
+                    Text("\(column.lines.count)").foregroundStyle(.secondary).monospacedDigit()
+                }
+                .foregroundStyle(on ? .primary : .secondary)
+                Capsule().fill(on ? Color.primary : .clear).frame(height: 2.5)
+            }
+            .fixedSize()
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(column.id)
+        .accessibilityLabel("\(column.status.title), \(column.lines.count)")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
     private func columnView(_ column: TaskBoardColumn) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Self.columnMark(column.title)
-                Text(column.title).font(.headline)
+                TaskStatusMark(status: column.status)
+                Text(column.status.title).font(.headline)
                 Text("\(column.lines.count)").foregroundStyle(.secondary).monospacedDigit()
             }
             .padding(.horizontal, 14)
@@ -99,28 +115,10 @@ struct TasksBoardLayout: View {
         .background(Color(.secondarySystemBackground).opacity(0.7), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    /// The column's status circle, as its tasks have it.
-    @ViewBuilder static func columnMark(_ title: String) -> some View {
-        Group {
-            switch title {
-            case "In progress": Image(systemName: "circle.lefthalf.filled").foregroundStyle(Color.accentColor)
-            case "Needs you": Image(systemName: "questionmark.circle").foregroundStyle(Look.needsYou)
-            case "Waiting": Image(systemName: "circle.dashed").foregroundStyle(.yellow)
-            case "Done": Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            case "Dropped": Image(systemName: "xmark.circle").foregroundStyle(.secondary)
-            case "Backlog": Image(systemName: "tray").foregroundStyle(.secondary)
-            case "Up next": Image(systemName: "arrow.up.circle").foregroundStyle(.secondary)
-            default: Image(systemName: "circle").foregroundStyle(.secondary)
-            }
-        }
-        .font(.title3)
-        .accessibilityHidden(true)
-    }
-
     private func card(_ line: TaskLine) -> some View {
         let t = line.task
         return Button { actions.open(t) } label: {
-            TaskRowLabel(line: line, actions: actions, projectTitle: store.projectTitle)
+            TaskRowLabel(line: line, actions: actions, projectTitle: store.projectTitle, showsStatus: false)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))

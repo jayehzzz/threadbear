@@ -10,6 +10,7 @@
 // without bytes counted); never in runnerStorage, the pictures' allowance.
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
+import { INDEX_SHARE } from '../runner/src/archive-limits';
 import { SEG_MAX_BYTES, SEG_MAX_PARTS } from '../runner/src/archive-segment';
 
 const MIB = 1024 * 1024;
@@ -201,7 +202,18 @@ export async function writeStaging(ctx: MutationCtx, runnerId: string, row: Stag
   else await ctx.db.insert('archiveStaging', { runnerId, ...fields });
 }
 
+// Retired segments leavingBytes counts at most (a put retires MAX_REPLACES at
+// most): any past it count as still there, so there's less room, never more.
+const MAX_LEAVING = 4 * MAX_REPLACES;
+
 export type IndexRoom = 'ok' | 'later' | 'full' | 'gone' | 'tooMany';
+
+/** Bytes of retired segments still stored: gone within 30 s, so no room is kept from a new one for them. */
+export async function leavingBytes(ctx: QueryCtx | MutationCtx): Promise<number> {
+  let bytes = 0;
+  for (const s of await ctx.db.query('archiveSegments').withIndex('by_retireAt', (q) => q.gt('retireAt', 0)).take(MAX_LEAVING)) bytes += s.bytes;
+  return bytes;
+}
 
 /**
  * Whether `runnerId` may store one more index part of `charge` for the put
@@ -217,15 +229,15 @@ export type IndexRoom = 'ok' | 'later' | 'full' | 'gone' | 'tooMany';
  *   most PUT_MAX_PARTS files and PUT_MAX_BYTES. Of that, as much as the live
  *   segments it replaces (bytes and files) needs no room: they go 30 s after
  *   the put. What's past them must fit, with everything else stored (the
- *   put's own stored parts taken out, as they're counted in it), under the
- *   limit and the files cap, and a charged runner's allowance; a put that
- *   replaces something may use the margin there (RESEND_BYTES and
- *   RESEND_FILES), as a text re-send may.
+ *   put's own stored parts taken out, as they're counted in it), under
+ *   INDEX_SHARE of the limit (the end is kept for live text), leaving out
+ *   segments retired and not purged yet (leavingBytes); and
+ *   under the files cap and a charged runner's allowance, where a put that
+ *   replaces something may use the margin (RESEND_FILES, RESEND_BYTES).
  *
- * So nothing but the one put in flight, and no more of it than what it
- * replaces, ever takes the total past the limit plus the margin (and the
- * files cap, and an allowance plus the margin). A replacement that doesn't
- * grow is never refused for room, even with the total past a limit the
+ * So nothing but the one put in flight, no more of it than what it
+ * replaces, and for 30 s what puts just replaced, ever takes the total past that
+ * share. A replacement that doesn't grow is never refused for room, even with the total past a limit the
  * owner has lowered, while every segment it names is live. A charged runner
  * whose allowance the owner has taken back gets nothing, not even that.
  *
@@ -271,7 +283,8 @@ export async function indexRoom(ctx: QueryCtx | MutationCtx, runnerId: string, s
   const extra = replaces.length ? RESEND_BYTES : 0;
   const extraFiles = replaces.length ? RESEND_FILES : 0;
   const total = await archiveTotal(ctx);
-  if (total.bytes - stored.bytes + grow.bytes > (await textLimit(ctx)) + extra || total.files - stored.files + grow.files > ARCHIVE_CAP_FILES + extraFiles) return 'later';
+  const bytes = total.bytes - stored.bytes - (await leavingBytes(ctx)) + grow.bytes;
+  if (bytes > INDEX_SHARE * (await textLimit(ctx)) || total.files - stored.files + grow.files > ARCHIVE_CAP_FILES + extraFiles) return 'later';
   if (charged && (usageBytes(row) - stored.bytes + grow.bytes > RUNNER_ARCHIVE_BYTES + extra || usageFiles(row) - stored.files + grow.files > RUNNER_ARCHIVE_FILES + extraFiles)) return 'later';
   return 'ok';
 }

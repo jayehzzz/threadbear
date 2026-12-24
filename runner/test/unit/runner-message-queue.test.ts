@@ -61,6 +61,23 @@ for (const peer of [false, true]) test(`${peer ? 'another thread' : 'Mike'} can 
   assert.deepEqual(h.runner.mustGet(thread.id).rec.queue.map(q => q.text), ['Old reminder']);
 });
 
+// The sidebar's timer counted from lastActivityAt, so another thread's message
+// 56 minutes into a turn started it again (22 Dec 2026).
+test('a message into a turn moves its last activity, not when the turn started', () => {
+  const { h, thread, s } = running();
+  const says = () => h.runner.summary(h.runner.mustGet(thread.id));
+  const started = says().turnStartedAt;
+  assert.equal(started, new Date(h.clock.now()).toISOString());
+  h.clock.advance(56 * 60_000);
+  h.runner.send(thread.id, '[Sent by the agent in the thread "Event brief" (12345678)]\n\nMine is on main.');
+  assert.equal(says().lastActivityAt, new Date(h.clock.now()).toISOString());
+  assert.equal(says().turnStartedAt, started);
+  s.result();
+  assert.equal(says().turnStartedAt, started, 'the message is answered in the same turn');
+  s.result();
+  assert.equal(says().turnStartedAt, undefined, 'only during a turn');
+});
+
 for (const queued of [false, true]) test(`a peer stop ${queued ? 'queues' : 'steers'} ahead of continuations with distinct schedule ids`, () => {
   const { h, thread, turnId, s } = running();
   for (let i = 0; i < 4; i++) h.runner.sendScheduled(thread.id, `Continue phase ${i}`, `schedule-${i}`, 'slot');
@@ -768,6 +785,27 @@ test('a retry after partial append (user.message wrote, turn.started failed) doe
   await tick(8);
   const rows = h.events(thread.id).filter((e) => e.type === 'user.message' && e.turnId === sent.turnId);
   assert.equal(rows.length, 1, 'original user.message row is reused instead of duplicated');
+});
+
+test("a retry after turn.started wrote counts from it, as the transcript does", async () => {
+  const { h, thread, s } = running();
+  const sent = h.runner.send(thread.id, 'An email', [], { queue: true, outside: 'email' });
+  const emit = h.runner.emit.bind(h.runner);
+  let failNote = true;
+  h.runner.emit = ((st, body, turnId) => {
+    if (failNote && body.type === 'system.note' && 'outside' in body && body.outside) throw new Error('ENOSPC');
+    return emit(st, body, turnId);
+  }) as typeof h.runner.emit;
+  s.result();
+  await tick(8);
+  assert.equal(h.runner.mustGet(thread.id).rec.queue.length, 1);
+  failNote = false;
+  h.clock.advance(SAVE_RETRY_MS);
+  await tick(8);
+  const started = h.events(thread.id).filter((e) => e.type === 'turn.started' && e.turnId === sent.turnId);
+  assert.equal(started.length, 1);
+  assert.notEqual(started[0]!.ts, new Date(h.clock.now()).toISOString());
+  assert.equal(h.runner.summary(h.runner.mustGet(thread.id)).turnStartedAt, started[0]!.ts);
 });
 
 test('sending A, B, A while start fails keeps all three instead of dropping the second A', async () => {

@@ -1,9 +1,9 @@
 // A project's tasks and open questions on its page (docs/protocol/projects.md,
 // "Tasks"), grouped as the Mac's project page has them
-// (desktop/core/src/project_tasks.rs, `grouped`): Needs you first, then In
-// progress, Waiting, To do, and the closed ones last, each top-level task
-// with its subtasks nested under it whatever their own status. No React
-// here, so the tests can run it bare.
+// (desktop/core/src/project_tasks.rs, `grouped`): In progress first, then To
+// do, and the closed ones last, each top-level task with its subtasks nested
+// under it whatever their own status. No React here, so the tests can run it
+// bare.
 import { linkWords } from './format.ts';
 import { showsWorking, waitStateOf, type ThreadRow } from './sections.ts';
 
@@ -38,19 +38,31 @@ export type ProjectTask = {
   updatedAt?: string;
 };
 
-export type Status = 'needsYou' | 'doing' | 'waiting' | 'todo' | 'upNext' | 'backlog' | 'done' | 'dropped';
-export const STATUS_ORDER: Status[] = ['needsYou', 'doing', 'waiting', 'upNext', 'todo', 'backlog', 'done', 'dropped'];
+// How far a task is, and apart from that whether it's the user's turn
+// (docs/protocol/task-workspace.md, "Status, and whether it needs you").
+export type Status = 'upNext' | 'todo' | 'backlog' | 'doing' | 'waiting' | 'done' | 'dropped';
+export type Shown = { status: Status; needsYou: boolean };
 
-export const HEADINGS: Record<Status, string> = {
-  needsYou: 'Needs you',
-  doing: 'In progress',
-  waiting: 'Waiting',
+export const STATUS_LABELS: Record<Status, string> = {
   upNext: 'Up next',
   todo: 'To do',
   backlog: 'Backlog',
+  doing: 'In progress',
+  waiting: 'Waiting',
   done: 'Done',
   dropped: 'Dropped',
 };
+
+// The three groups the statuses come in, each in order, as menus list them.
+type StatusGroup = { title: string; statuses: Status[] };
+const TODO: StatusGroup = { title: 'To do', statuses: ['upNext', 'todo', 'backlog'] };
+const IN_PROGRESS: StatusGroup = { title: 'In progress', statuses: ['doing', 'waiting'] };
+const COMPLETE: StatusGroup = { title: 'Complete', statuses: ['done', 'dropped'] };
+export const STATUS_GROUPS = [TODO, IN_PROGRESS, COMPLETE];
+// A list's headings: what's under way before what's still to do.
+export const HEADED_GROUPS = [IN_PROGRESS, TODO, COMPLETE];
+
+export const isToDo = (s: Status) => TODO.statuses.includes(s);
 
 export const isClosed = (s: TaskState | Status) => s === 'done' || s === 'dropped';
 
@@ -66,37 +78,48 @@ export function threadLive(r: ThreadRow): ThreadLive {
   return showsWorking(r) ? 'running' : 'idle';
 }
 
-// How a task shows: its stored state, raised by what its threads are doing. A
-// question, a task on Mike, or one whose thread waits on him, needs him; a
-// question or task on Mike whose thread is running is in progress till it stops.
-export function statusOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): Status {
-  if (t.state === 'done' || t.state === 'dropped') return t.state;
-  const lives = t.threadIds.map(live);
-  if (lives.includes('needsYou')) return 'needsYou';
-  const onMike = t.type === 'question' || t.owner?.kind === 'you';
-  if (onMike) return lives.includes('running') ? 'doing' : 'needsYou';
-  if (t.state === 'doing' || lives.includes('running')) return 'doing';
-  if (t.state === 'waiting') return 'waiting';
-  return 'todo';
+// The status a list stands for: Backlog and Up next are kept as lists.
+export function statusOfList(list: string | undefined): 'backlog' | 'upNext' | undefined {
+  const name = list?.trim().toLowerCase();
+  return name === 'backlog' ? 'backlog' : name === 'up next' ? 'upNext' : undefined;
 }
 
-type TaskRow = { task: ProjectTask; depth: number; status: Status };
-export type TaskGroup = { status: Status; rows: TaskRow[] };
+// Its stored state, in progress while a thread of its runs, and a to do in
+// the Backlog or Up next list named after it.
+function statusOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): Status {
+  if (isClosed(t.state)) return t.state;
+  if (t.state === 'doing' || t.threadIds.some((id) => live(id) === 'running')) return 'doing';
+  if (t.state === 'waiting') return 'waiting';
+  return statusOfList(t.list) ?? 'todo';
+}
+
+// Whether it's Mike's turn, whatever its status: a thread of its waits on
+// him, or, with none running, it's a question or a job somebody else left him
+// that isn't started or put in the Backlog.
+function needsYouOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): boolean {
+  if (isClosed(t.state)) return false;
+  const lives = t.threadIds.map(live);
+  if (lives.includes('needsYou')) return true;
+  if (lives.includes('running')) return false;
+  if (t.type === 'question') return true;
+  const leftHim = t.owner?.kind === 'you' && (t.by ?? 'you') !== 'you';
+  return leftHim && ['upNext', 'todo', 'waiting'].includes(statusOf(t, live));
+}
+
+export const shownOf = (t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): Shown => ({ status: statusOf(t, live), needsYou: needsYouOf(t, live) });
+
+type TaskRow = Shown & { task: ProjectTask; depth: number };
+export type TaskGroup = { group: StatusGroup; rows: TaskRow[] };
 
 const byOrder = (a: ProjectTask, b: ProjectTask) => a.order - b.order || a.number - b.number;
 
-export function grouped(tasks: ProjectTask[], live: (threadId: string) => ThreadLive | undefined, workspace = false): TaskGroup[] {
-  const statuses = new Map<string, Status>();
-  for (const task of tasks) {
-    const status = statusOf(task, live);
-    const list = task.list === 'Backlog' ? 'backlog' : task.list === 'Up next' ? 'upNext' : 'todo';
-    statuses.set(task.id, workspace && status === 'todo' ? list : status);
-  }
+export function grouped(tasks: ProjectTask[], live: (threadId: string) => ThreadLive | undefined): TaskGroup[] {
+  const shown = new Map(tasks.map((t) => [t.id, shownOf(t, live)]));
   const children = new Map<string, ProjectTask[]>();
   const tops: ProjectTask[] = [];
   for (const t of tasks) {
     // A parent that isn't in the list (closed long ago) leaves it on top.
-    if (t.parentId !== undefined && t.parentId !== t.id && statuses.has(t.parentId) && (!workspace || statuses.get(t.id) === statuses.get(t.parentId))) {
+    if (t.parentId !== undefined && t.parentId !== t.id && shown.has(t.parentId)) {
       const list = children.get(t.parentId) ?? [];
       list.push(t);
       children.set(t.parentId, list);
@@ -106,23 +129,24 @@ export function grouped(tasks: ProjectTask[], live: (threadId: string) => Thread
   }
   tops.sort(byOrder);
   for (const list of children.values()) list.sort(byOrder);
-  const groups = new Map<Status, TaskRow[]>();
-  for (const top of tops) {
-    const status = statuses.get(top.id)!;
-    const rows = groups.get(status) ?? [];
-    groups.set(status, rows);
+  const under = (top: ProjectTask): TaskRow[] => {
+    const rows: TaskRow[] = [];
     const stack: [ProjectTask, number][] = [[top, 0]];
     let seen = 0;
     while (stack.length) {
       const [t, depth] = stack.pop()!;
       // A loop in parentIds can't spin forever.
       if (++seen > tasks.length) break;
-      rows.push({ task: t, depth, status: statuses.get(t.id)! });
+      rows.push({ task: t, depth, ...shown.get(t.id)! });
       const kids = children.get(t.id) ?? [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], depth + 1]);
     }
-  }
-  return STATUS_ORDER.filter((s) => groups.has(s)).map((status) => ({ status, rows: groups.get(status)! }));
+    return rows;
+  };
+  return HEADED_GROUPS.map((group) => ({
+    group,
+    rows: group.statuses.flatMap((status) => tops.filter((t) => shown.get(t.id)!.status === status).flatMap(under)),
+  })).filter((g) => g.rows.length);
 }
 
 export const ownerLabel = (o: TaskOwner | undefined): string | undefined => (o === undefined ? undefined : o.kind === 'you' ? 'You' : o.kind === 'person' ? o.name : 'Agent');
@@ -174,16 +198,6 @@ export function followUpTitle(text: string): string {
     if (cut && cut.length <= TASK_TITLE_MAX) return cut;
   }
   return words.slice(0, TASK_TITLE_MAX);
-}
-
-// Why each follow-up is suggested (a thread's nextNotes, API 163), one per
-// row of `next`, the muted line under it: a row past the end, or with
-// anything but a string, has "" and no line; notes past the rows are dropped.
-export function followUpNotes(count: number, notes: readonly unknown[] | undefined): string[] {
-  return Array.from({ length: count }, (_, i) => {
-    const n = notes?.[i];
-    return typeof n === 'string' ? n.trim() : '';
-  });
 }
 
 // Start it in a new thread on a Done card's follow-up (phone:carryOn, API
@@ -247,14 +261,10 @@ export function followUpMessage(follow: readonly string[], explain: readonly str
   return parts.join('\n\n');
 }
 
-// Save as task's details for a follow-up, as link words: why it was
-// suggested when the title holds the whole row, the whole row then why when
-// the title had to be cut, and the whole row when there's no why.
-export function followUpDetails(text: string, why = ''): string {
-  const row = linkWords(text).trim();
-  const reason = linkWords(why).trim();
-  if (!reason) return row;
-  return followUpTitle(text) === cleanTitle(row) ? reason : `${row}\n\n${reason}`;
+// Save as task's details for a follow-up: the whole row, as link words, as
+// the title may have had to cut it.
+export function followUpDetails(text: string): string {
+  return linkWords(text).trim();
 }
 
 // A task on its way: shown at once as a row with no number, until the live
@@ -270,5 +280,9 @@ export function withAdding(tasks: ProjectTask[], adding: readonly Adding[]): Pro
   const last = Math.max(0, ...tasks.filter((t) => t.parentId === undefined).map((t) => t.order));
   return [...tasks, ...waiting.map((a, i): ProjectTask => ({ id: `pending:${a.key}`, number: 0, type: 'task', title: a.title, state: 'todo', threadIds: [], order: last + 1 + i, rev: 0 }))];
 }
+
+// The projects a task is in, by name.
+export const memberships = (t: ProjectTask): string[] => t.projectIds ?? (t.projectId && t.projectId !== 'unfiled' ? [t.projectId] : []);
+export const projectLabel = (t: ProjectTask, projects: ReadonlyMap<string, string>): string => memberships(t).map((id) => projects.get(id) ?? 'Archived project').join(' · ') || 'No project';
 
 export const isPending = (t: ProjectTask) => t.id.startsWith('pending:');

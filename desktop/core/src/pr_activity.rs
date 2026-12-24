@@ -12,6 +12,7 @@
 //! first line of words: who is a bot is GitHub's (`bot`, from the runner).
 
 use crate::inbox::{ago, parse_ms};
+use crate::pr_code::{starts_folded, ActivityFilter};
 use crate::pull_requests::PrActivity;
 use markdown::mdast::Node;
 use std::ops::Range;
@@ -21,15 +22,16 @@ const SUMMARY_MAX: usize = 160;
 
 // ---------------------------------------------------------------- rows
 
-/// One row of Activity: a person's entry, drawn in full, or a bot's entry
-/// or run of entries, folded to a line. Each holds indexes into the PR's
-/// `activity`, oldest first.
+/// One row of Activity: an entry drawn in full (a person's), or an entry or
+/// run of entries folded to a line (a bot's, and a comment on a line of code
+/// once it's resolved). Each holds indexes into the PR's `activity`, oldest
+/// first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivityRow {
-    Person(usize),
+    Full(usize),
     /// One entry, or a run of the same bot's entries of the same kind and
     /// verdict, oldest first.
-    Bot(Vec<usize>),
+    Folded(Vec<usize>),
 }
 
 impl ActivityRow {
@@ -37,8 +39,8 @@ impl ActivityRow {
     /// which stays the same as a run grows with newer entries.
     pub fn key(&self, activity: &[PrActivity]) -> String {
         match self {
-            ActivityRow::Person(i) => activity.get(*i).map(activity_key).unwrap_or_default(),
-            ActivityRow::Bot(run) => {
+            ActivityRow::Full(i) => activity.get(*i).map(activity_key).unwrap_or_default(),
+            ActivityRow::Folded(run) => {
                 let first = run
                     .first()
                     .and_then(|i| activity.get(*i))
@@ -56,27 +58,40 @@ impl ActivityRow {
 
 /// An entry's key for what's kept about it (open or shut, its markdown
 /// views): its kind, author and time, so a new comment arriving doesn't
-/// shift another's state as an index would.
+/// shift another's state as an index would. Comments on lines of code sent
+/// with one review share all three, so those have GitHub's id too.
 pub fn activity_key(a: &PrActivity) -> String {
-    format!("{}|{}|{}", a.kind, a.author, a.at)
+    match a.id.as_ref().filter(|_| a.kind == "line") {
+        Some(id) => format!("line|{}|{}|{id}", a.author, a.at),
+        None => format!("{}|{}|{}", a.kind, a.author, a.at),
+    }
 }
 
-/// Whether two entries fold into one run: the same bot, the same kind and
-/// the same verdict, so an approval never hides among comments.
+/// Whether two folded entries fold into one run: the same bot, the same kind
+/// and the same verdict, so an approval never hides among comments. On lines
+/// of code only resolved ones do: each still open is a row of its own.
 fn is_same_run(a: &PrActivity, b: &PrActivity) -> bool {
-    a.bot && b.bot && a.author == b.author && a.kind == b.kind && a.review == b.review
+    let folds = |a: &PrActivity| a.bot && a.code.as_ref().is_none_or(|c| c.resolved);
+    folds(a) && folds(b) && a.author == b.author && a.kind == b.kind && a.review == b.review
 }
 
-/// The rows Activity draws, in time order. An entry without `bot` (an older
-/// runner's) is a person's.
-pub fn list_activity_rows(activity: &[PrActivity]) -> Vec<ActivityRow> {
+/// The rows Activity draws of what `filter` takes, in time order. An entry
+/// without `bot` (an older runner's) is a person's.
+pub fn list_activity_rows(
+    activity: &[PrActivity],
+    filter: ActivityFilter,
+    seen: Option<i64>,
+) -> Vec<ActivityRow> {
     let mut rows: Vec<ActivityRow> = Vec::new();
     for (i, a) in activity.iter().enumerate() {
-        if !a.bot {
-            rows.push(ActivityRow::Person(i));
+        if !filter.takes(a, seen) {
             continue;
         }
-        if let Some(ActivityRow::Bot(run)) = rows.last_mut() {
+        if !starts_folded(a) {
+            rows.push(ActivityRow::Full(i));
+            continue;
+        }
+        if let Some(ActivityRow::Folded(run)) = rows.last_mut() {
             if run
                 .last()
                 .and_then(|j| activity.get(*j))
@@ -86,35 +101,44 @@ pub fn list_activity_rows(activity: &[PrActivity]) -> Vec<ActivityRow> {
                 continue;
             }
         }
-        rows.push(ActivityRow::Bot(vec![i]));
+        rows.push(ActivityRow::Folded(vec![i]));
     }
     rows
 }
 
-/// Whether any entry is a bot's, for "Show bots in full".
-pub fn has_bots(activity: &[PrActivity]) -> bool {
-    activity.iter().any(|a| a.bot)
-}
-
 /// What the entry did, after its author's name: "commented", "reviewed",
-/// "approved" or "asked for changes".
+/// "approved", "asked for changes", or "commented on a line" with "replied"
+/// for those under it.
 pub fn verdict_words(a: &PrActivity) -> &'static str {
     match a.review.as_deref() {
         Some("approved") => "approved",
         Some("changes") => "asked for changes",
         _ if a.kind == "review" => "reviewed",
+        _ if a.kind == "line" => match &a.code {
+            Some(code) if code.line.is_none() => "commented on a file",
+            Some(code) if code.start_line.is_some() => "commented on some lines",
+            Some(_) => "commented on a line",
+            None => "replied",
+        },
         _ => "commented",
     }
 }
 
-/// A run's size in words: "4 reviews", "2 comments".
+/// What an entry is called: "review", "comment", or "comment on code".
+pub fn entry_noun(a: &PrActivity, n: usize) -> &'static str {
+    match (a.kind.as_str(), n) {
+        ("review", 1) => "review",
+        ("review", _) => "reviews",
+        ("line", 1) => "comment on code",
+        ("line", _) => "comments on code",
+        (_, 1) => "comment",
+        _ => "comments",
+    }
+}
+
+/// A run's size in words: "4 reviews", "2 comments", "3 comments on code".
 pub fn describe_run(a: &PrActivity, n: usize) -> String {
-    let noun = if a.kind == "review" {
-        "review"
-    } else {
-        "comment"
-    };
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+    format!("{n} {}", entry_noun(a, n))
 }
 
 /// How old a run is, "4d – 3d" from its first entry to its last, or one age
@@ -387,7 +411,7 @@ pub fn split_body_blocks(text: &str) -> Vec<BodyBlock> {
 }
 
 /// `text` with every `<details>` block taken out.
-fn drop_details(text: &str) -> String {
+pub(crate) fn drop_details(text: &str) -> String {
     let masked = mask(text);
     let mut out = String::new();
     let mut cursor = 0;
@@ -815,7 +839,7 @@ mod tests {
             at: at.into(),
             review: review.map(str::to_owned),
             bot,
-            avatar: None,
+            ..Default::default()
         }
     }
 
@@ -847,15 +871,15 @@ mod tests {
             &at(6),
         ));
         list.push(entry("sam", "comment", None, false, &at(7)));
-        let rows = list_activity_rows(&list);
+        let rows = list_activity_rows(&list, ActivityFilter::Everything, None);
         assert_eq!(
             rows,
             vec![
-                ActivityRow::Bot(vec![0]),
-                ActivityRow::Bot(vec![1, 2, 3, 4]),
-                ActivityRow::Bot(vec![5]),
-                ActivityRow::Bot(vec![6]),
-                ActivityRow::Person(7),
+                ActivityRow::Folded(vec![0]),
+                ActivityRow::Folded(vec![1, 2, 3, 4]),
+                ActivityRow::Folded(vec![5]),
+                ActivityRow::Folded(vec![6]),
+                ActivityRow::Full(7),
             ]
         );
         assert_eq!(describe_run(&list[1], 4), "4 reviews");
@@ -866,7 +890,10 @@ mod tests {
             5,
             entry("review-bot", "review", Some("commented"), true, &at(4)),
         );
-        assert_eq!(list_activity_rows(&list)[1].key(&list), key);
+        assert_eq!(
+            list_activity_rows(&list, ActivityFilter::Everything, None)[1].key(&list),
+            key
+        );
         assert_ne!(rows[0].key(&list), key);
     }
 
@@ -881,12 +908,56 @@ mod tests {
             entry("review-bot", "comment", None, true, "5"),
         ];
         assert_eq!(
-            list_activity_rows(&list),
+            list_activity_rows(&list, ActivityFilter::Everything, None),
             vec![
-                ActivityRow::Bot(vec![0]),
-                ActivityRow::Bot(vec![1]),
-                ActivityRow::Bot(vec![2, 3]),
-                ActivityRow::Bot(vec![4]),
+                ActivityRow::Folded(vec![0]),
+                ActivityRow::Folded(vec![1]),
+                ActivityRow::Folded(vec![2, 3]),
+                ActivityRow::Folded(vec![4]),
+            ]
+        );
+    }
+
+    /// A comment on a line of code, one of a review's: all the same time.
+    fn on_line(author: &str, bot: bool, id: &str, resolved: bool) -> PrActivity {
+        let mut a = entry(author, "line", None, bot, "1");
+        a.id = Some(id.into());
+        let code =
+            serde_json::json!({ "thread": id, "path": "a.ts", "line": 4, "resolved": resolved });
+        a.code = Some(serde_json::from_value(code).unwrap());
+        a
+    }
+
+    #[test]
+    fn open_comments_on_code_have_a_row_each_and_resolved_ones_fold_together() {
+        let list = vec![
+            on_line("review-bot", true, "PRRC_1", true),
+            on_line("review-bot", true, "PRRC_2", true),
+            on_line("review-bot", true, "PRRC_3", false),
+            on_line("review-bot", true, "PRRC_4", false),
+            on_line("ann", false, "PRRC_5", false),
+            on_line("ann", false, "PRRC_6", true),
+        ];
+        assert_eq!(
+            list_activity_rows(&list, ActivityFilter::Everything, None),
+            vec![
+                ActivityRow::Folded(vec![0, 1]),
+                ActivityRow::Folded(vec![2]),
+                ActivityRow::Folded(vec![3]),
+                ActivityRow::Full(4),
+                ActivityRow::Folded(vec![5]),
+            ]
+        );
+        assert_ne!(activity_key(&list[2]), activity_key(&list[3]));
+        assert_eq!(describe_run(&list[0], 2), "2 comments on code");
+        assert_eq!(verdict_words(&list[4]), "commented on a line");
+        // A run under a filter is of what's left.
+        assert_eq!(
+            list_activity_rows(&list, ActivityFilter::Unresolved, None),
+            vec![
+                ActivityRow::Folded(vec![2]),
+                ActivityRow::Folded(vec![3]),
+                ActivityRow::Full(4),
             ]
         );
     }
@@ -896,10 +967,9 @@ mod tests {
         let json = r#"[{"kind":"comment","author":"deploy-bot","body":"x","at":"1"},
                        {"kind":"comment","author":"deploy-bot","body":"y","at":"2"}]"#;
         let list: Vec<PrActivity> = serde_json::from_str(json).unwrap();
-        assert!(!has_bots(&list));
         assert_eq!(
-            list_activity_rows(&list),
-            vec![ActivityRow::Person(0), ActivityRow::Person(1)]
+            list_activity_rows(&list, ActivityFilter::Everything, None),
+            vec![ActivityRow::Full(0), ActivityRow::Full(1)]
         );
         // And a newer runner's fields, with ones this app doesn't know yet.
         let json = r#"{"kind":"review","author":"r","body":"","at":"1","review":"approved","bot":true,"avatar":"https://avatars.githubusercontent.com/u/1","later":1}"#;

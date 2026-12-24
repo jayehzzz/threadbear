@@ -4,7 +4,9 @@ import { makeHarness, tick } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { NO_WAKE_TIME } from '../../src/runner.ts';
-import { awayFor, hibernateNote, localWhen, parseWakeTime, readWakeAnswer, wakePrompt } from '../../src/wake-when.ts';
+import { waitStateOf } from '../../src/wait-state.ts';
+import { wakeNote } from '../../src/wake-note.ts';
+import { awayFor, hibernateNote, localWhen, parseWakeTime, personOf, privateWait, readWakeAnswer, wakePrompt } from '../../src/wake-when.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 
 const DAY = 86_400_000;
@@ -226,7 +228,32 @@ test('hibernateWhen: a private folder sends his words alone', async () => {
   assert.equal(asked.length, 2);
   assert.doesNotMatch(asked[1].prompt, /workbench/);
   assert.deepEqual(res.thread.wakeWhen, { said: 'next time I talk about woodworking', topic: 'woodworking' });
-  assert.equal(res.thread.snoozedUntil, NO_WAKE_TIME);
+  assert.equal(res.thread.snoozedUntil, inAWeek(h));
+});
+
+test("a private folder: what its agent waits for goes to no model, and it's read here", async () => {
+  const { h, thread, asked } = setup(() => ok({ until: null, topic: 'sent', why: 'x' }));
+  // A worktree of a private repo, a thread moved out of one: main.ts's check
+  // knows them, where the folder alone doesn't say.
+  h.runner.threadPrivate = () => true;
+  const limited = await h.runner.hibernateWhen({ threadId: thread.id, said: 'until Priya approves the merger, or in 3 days at the latest', by: 'agent' });
+  assert.deepEqual(limited.thread.wakeWhen, { said: 'until Priya approves the merger, or in 3 days at the latest', topic: 'Priya approves the merger', agent: true });
+  assert.equal(limited.thread.snoozedUntil, new Date(h.clock.now() + 3 * 86_400_000).toISOString());
+  const open = await h.runner.hibernateWhen({ threadId: thread.id, said: 'until Priya or Tom approves the merger', by: 'agent' });
+  assert.equal(open.thread.wakeWhen!.topic, 'Priya or Tom approves the merger');
+  assert.equal(open.thread.snoozedUntil, inAWeek(h));
+  // A limit on a new line is read, and one that has passed is a check soon.
+  const broken = await h.runner.hibernateWhen({ threadId: thread.id, said: 'until Priya replies,\nor in 2 days', by: 'agent' });
+  assert.deepEqual([broken.thread.wakeWhen!.topic, broken.thread.snoozedUntil], ['Priya replies', new Date(h.clock.now() + 2 * 86_400_000).toISOString()]);
+  assert.equal(privateWait('until Priya replies, or 2020-01-01', h.clock.now()).until, new Date(h.clock.now() + 3_600_000).toISOString());
+  assert.equal(asked.length, 0);
+  assert.deepEqual(h.runner.waitingTopics(), []);
+  assert.deepEqual(h.runner.mailThreads(), [], 'nor is it offered to the email watcher');
+  // Marked private while it was being read: the same, not its words alone.
+  const late = setup((p) => (p.cwd ? { ok: false, reason: 'private', message: 'private' } : ok({ until: null, topic: 'sent', why: 'x' })));
+  const res = await late.h.runner.hibernateWhen({ threadId: late.thread.id, said: 'until Priya approves the merger', by: 'agent' });
+  assert.equal(late.asked.length, 1);
+  assert.equal(res.thread.wakeWhen!.topic, 'Priya approves the merger');
 });
 
 test('a topic waits for the librarian: waitingTopics lists it, wakeForTopic brings it back unread with where', async () => {
@@ -431,4 +458,190 @@ test('end_turn snooze: not with needs "you", an interrupted turn, a past time, o
   const t = h.runner.get(thread.id);
   assert.ok(t.archivedAt);
   assert.equal(t.snoozedUntil, undefined, 'archive wins');
+});
+
+// 22 Dec 2026: an agent's wait for someone's reply came back from the model
+// as only a date, as it was told a reply can't be watched for. The email
+// watcher does watch for them, so the note lost what the thread waited for,
+// and its latest time gave its agent no turn. The model now says who a wait
+// is for (`person`). Matching words for it got both of these lists wrong.
+const NOT_PEOPLE: [said: string, topic: string][] = [
+  ['until the fix for dropped messages lands on main', 'the fix for dropped messages is on main'],
+  ['until scheduled messages is on main', 'scheduled messages is on main'],
+  ['until the email watcher change for group messages ships', 'the email watcher change has shipped'],
+  ['until the thread that sends emails has landed', 'the thread that sends emails has landed'],
+  ['until the bug is confirmed fixed', 'the bug is confirmed fixed'],
+  ['until the release is confirmed', 'the release is confirmed'],
+  ['until the runner responds to pings again', 'the runner responds to pings again'],
+  ['until the API responds again', 'the API responds again'],
+  ['until thread abc has replied', 'thread abc has replied'],
+  ['until the council answers', 'the council has answered'],
+  ['until codex replies', 'codex has replied'],
+];
+const PEOPLE: [said: string, topic: string, person: string][] = [
+  ['until Priya sends the test files', 'Priya has sent the test files', 'Priya to send the test files'],
+  ['until Tom or Ana replies with a quote', 'Tom or Ana has replied with a quote', 'Tom or Ana to quote'],
+  ['until Dana replies on Slack about the export bug, or Friday', 'Dana has replied on Slack about the export bug', 'Dana to reply about the export bug'],
+  ['until Priya approves the draft', 'Priya has approved the draft', 'Priya to approve the draft'],
+  ['when the plumber calls', 'the plumber has called', 'the plumber to call'],
+  ['until Jo lets us know', 'Jo has let us know', 'Jo to let us know'],
+];
+const settle = async () => {
+  await tick();
+  await tick();
+};
+const inTwoDays = (h: ReturnType<typeof makeHarness>) => new Date(h.clock.now() + 2 * DAY).toISOString();
+const inAWeek = (h: ReturnType<typeof makeHarness>) => new Date(h.clock.now() + 7 * DAY).toISOString();
+// What a hibernating thread with commits not on main yet is waiting on.
+const withUnlanded = (h: ReturnType<typeof makeHarness>, id: string) =>
+  waitStateOf({ ...h.runner.get(id), looseEnds: { ends: [{ kind: 'unlanded' }] } }, { now: h.clock.now(), scheduled: false });
+
+test('personOf: who a wait is for is one line, capped, and never an answer that names no one', () => {
+  assert.equal(personOf(' Priya to send\n the  test files. '), 'Priya to send the test files');
+  assert.equal(personOf('Waiting for Priya to reply'), 'Priya to reply');
+  const long = personOf(`Priya to send ${'the test files and '.repeat(20)}`)!;
+  assert.ok(long.length <= 120 && long.endsWith('…'), long);
+  assert.equal(personOf(long), long, 'the same each time a record loads');
+  for (const v of [undefined, null, true, 1, {}, ['Priya'], '', ' . ', 'null', 'None', 'true', 'nobody']) assert.equal(personOf(v), undefined, JSON.stringify(v));
+});
+
+test("hibernateWhen: what each answer about a person does to an agent's wait", async () => {
+  for (const [said, topic, person] of PEOPLE) {
+    for (const time of [true, false]) {
+      const { h, thread } = setup(() => ok({ until: time ? inTwoDays(h) : null, topic, person, why: 'a person' }));
+      turnWithSnooze(h, thread.id, { needs: 'nothing', snooze: said });
+      await settle();
+      const t = h.runner.get(thread.id);
+      assert.deepEqual(t.wakeWhen, { said, topic, person, agent: true }, said);
+      assert.deepEqual(checkSummary(t), []);
+      // The time it gives, or a week: a watcher that's off never wakes it.
+      assert.equal(t.snoozedUntil, time ? inTwoDays(h) : inAWeek(h), said);
+      const note = h.events(thread.id).at(-1).text as string;
+      assert.ok(note.startsWith(`Hibernating until ${topic}, or `) && note.endsWith(` at the latest. The agent said "${said}".`), note);
+      assert.equal(withUnlanded(h, thread.id), 'hibernating', said);
+      // Not the librarian's to hear, and not woken by it if asked.
+      assert.deepEqual(h.runner.waitingTopics(), []);
+      const other = h.runner.create({ text: 'Something else', accountId: 'claude-3' }).thread.id;
+      assert.equal(h.runner.wakeForTopic(thread.id, other), false);
+    }
+  }
+  // Not a person, whether the model says so, leaves it out or gives nonsense: as it always was.
+  for (const person of [null, undefined, true, 'null']) {
+    for (const [said, topic] of person === null ? NOT_PEOPLE : NOT_PEOPLE.slice(0, 2)) {
+      const { h, thread } = setup(() => ok({ until: null, topic, person, why: 'an event' }));
+      turnWithSnooze(h, thread.id, { needs: 'nothing', snooze: said });
+      await settle();
+      const t = h.runner.get(thread.id);
+      assert.deepEqual(t.wakeWhen, { said, topic, agent: true }, said);
+      assert.equal(t.snoozedUntil, NO_WAKE_TIME, said);
+      assert.equal(h.events(thread.id).at(-1).text, `Hibernating until ${topic}. The agent said "${said}".`);
+      assert.equal(withUnlanded(h, thread.id), 'landing', said);
+    }
+  }
+});
+
+test("hibernateWhen: what each answer about a person does to Alex's own words, and what it wakes with", async () => {
+  for (const [said, topic, person] of PEOPLE) {
+    for (const told of [topic, null]) {
+      const { h, thread } = setup(() => ok({ until: null, topic: told, person, why: 'a person' }));
+      const res = await h.runner.hibernateWhen({ threadId: thread.id, said });
+      assert.deepEqual(res.thread.wakeWhen, { said, person }, said);
+      assert.equal(res.topic, undefined, 'a topic of his is something he talks about');
+      assert.equal(res.person, person);
+      assert.equal(res.thread.snoozedUntil, inAWeek(h));
+      assert.deepEqual(checkSummary(res.thread), []);
+      assert.deepEqual(h.runner.waitingTopics(), []);
+      const note = h.events(thread.id).at(-1).text as string;
+      assert.ok(note.startsWith(`Hibernating until ${told ?? `you hear back, waiting for ${person}`}, or `) && note.endsWith(` at the latest. You said "${said}".`), note);
+      // What the phone's row says, after "Until", and what the email watcher's sorter reads.
+      assert.equal(wakeNote(res.thread), `you hear back, waiting for ${person}`);
+      assert.equal(h.runner.mailThreads().find((m) => m.id === thread.id)?.waits, said);
+      assert.equal(withUnlanded(h, thread.id), 'hibernating');
+      // Its latest time: back in the inbox with no turn, saying who for, and
+      // the agent hears the same with his next message.
+      h.clock.advance(7 * DAY);
+      await tick();
+      const t = h.runner.get(thread.id);
+      assert.deepEqual([t.snoozedUntil, t.status, Boolean(t.woke)], [undefined, 'idle', true]);
+      assert.equal(h.events(thread.id).filter((e) => e.type === 'system.note').at(-1).text, `Woke up after 7 days: you were waiting for ${person}.`);
+      h.runner.send(thread.id, 'Any news?');
+      await tick();
+      const sent = h.adapter.last.sent.at(-1)!.text;
+      assert.ok(sent.includes(`The user had hibernated it waiting for ${person} (they said "${said}")`), sent);
+    }
+  }
+  // Not a person: the librarian listens for it, with no limit it wasn't given.
+  for (const [said, topic] of NOT_PEOPLE) {
+    const { h, thread } = setup(() => ok({ until: null, topic, person: null, why: 'an event' }));
+    const res = await h.runner.hibernateWhen({ threadId: thread.id, said });
+    assert.deepEqual(res.thread.wakeWhen, { said, topic }, said);
+    assert.equal(res.thread.snoozedUntil, NO_WAKE_TIME);
+    assert.deepEqual(h.runner.waitingTopics().map((w) => w.topic), [topic]);
+    assert.match(h.events(thread.id).at(-1).text, /^Hibernating until you next talk about /);
+  }
+});
+
+test("an agent's wait on a person: its own words stand in for a missing topic, and its latest time gives it a turn", async () => {
+  const said = 'until Tom replies with a quote.';
+  const { h, thread, asked } = setup(() => ok({ until: inTwoDays(h), topic: null, person: 'Tom to quote', why: 'Two working days' }));
+  turnWithSnooze(h, thread.id, { needs: 'nothing', snooze: said });
+  await settle();
+  assert.match(asked[0].system!, /"person": "who, to do what, or null"/);
+  assert.deepEqual(h.runner.get(thread.id).wakeWhen, { said, topic: 'Tom replies with a quote', person: 'Tom to quote', agent: true });
+  // What the email watcher's sorter reads beside each email.
+  assert.equal(h.runner.mailThreads().find((m) => m.id === thread.id)?.waits, said);
+  h.clock.advance(2 * DAY);
+  await tick();
+  const check = h.events(thread.id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.ok(check.includes(`You hibernated this thread until: ${said}`), check);
+  assert.match(check, /was the latest it would wait/);
+});
+
+test("hibernateWhen: an answer to an agent's words never settles Alex's own wait in the same words", async () => {
+  const said = 'until Priya replies';
+  const answers: ((r: ModelResult<string>) => void)[] = [];
+  const { h, thread } = setup(() => new Promise((r) => answers.push(r)));
+  turnWithSnooze(h, thread.id, { needs: 'nothing', snooze: said });
+  await settle();
+  // He puts it away himself while the agent's is worked out.
+  const his = h.runner.hibernateWhen({ threadId: thread.id, said });
+  await tick();
+  assert.equal(answers.length, 2);
+  answers[0](ok({ until: null, topic: 'Priya has replied', person: 'Priya to reply', why: 'x' }));
+  await settle();
+  assert.deepEqual(h.runner.get(thread.id).wakeWhen, { said, pending: true }, 'still his, still being worked out');
+  answers[1](ok({ until: null, topic: 'Priya has replied', person: 'Priya to reply', why: 'x' }));
+  assert.deepEqual((await his).thread.wakeWhen, { said, person: 'Priya to reply' });
+});
+
+test('a private folder: nothing is listened for, so its waits always have a latest time and say so', async () => {
+  for (const by of ['agent', undefined] as const) {
+    const { h, thread } = setup(() => ok({ until: null, topic: 'the shed has a roof', why: 'x' }));
+    const said = 'when the shed has a roof';
+    h.runner.models!.isPrivateFolder = () => true;
+    const res = await h.runner.hibernateWhen({ threadId: thread.id, said, ...(by ? { by } : {}) });
+    assert.equal(res.thread.snoozedUntil, inAWeek(h));
+    assert.match(h.events(thread.id).at(-1).text, / at the latest\. .*Threadbear watches for nothing in a private folder, so it wakes then\.$/);
+    // Its title and topic never go in the look at another thread.
+    assert.deepEqual(h.runner.waitingTopics(), []);
+    h.runner.models!.isPrivateFolder = () => false;
+    assert.deepEqual(h.runner.waitingTopics().map((w) => w.topic), ['the shed has a roof']);
+  }
+});
+
+test('a thread that came from a private folder stays unseen even before main.ts says how to tell', async () => {
+  const { h, thread, asked } = setup(() => ok({ until: null, topic: 'sent', why: 'x' }));
+  h.runner.threads.get(thread.id)!.rec.wasPrivate = true;
+  await h.runner.hibernateWhen({ threadId: thread.id, said: 'until Priya replies', by: 'agent' });
+  assert.equal(asked.length, 0);
+  assert.deepEqual(h.runner.mailThreads(), []);
+});
+
+test('who a wait is for is kept from a record on disk or another runner only as a line of text', async () => {
+  const { normaliseRecord } = await import('../../src/store.ts');
+  for (const [person, kept] of [['Priya to\nreply', 'Priya to reply'], [true, undefined], ['  ', undefined], [{ a: 1 }, undefined]] as const) {
+    const rec: Record<string, unknown> = { snoozedUntil: NO_WAKE_TIME, wakeWhen: { said: 'x', person } };
+    normaliseRecord(rec);
+    assert.deepEqual(rec.wakeWhen, { said: 'x', ...(kept ? { person: kept } : {}) }, JSON.stringify(person));
+  }
 });

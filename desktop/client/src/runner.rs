@@ -54,6 +54,12 @@ pub fn timeout_for(method: &str, params: &Value) -> Duration {
         "actions.run" => Duration::from_secs(11 * 60),
         // claude setup-token waits on Mike in the browser, 10 minutes at most.
         "cloudTokens.make" => Duration::from_secs(11 * 60),
+        // Fly makes the app and its key, and the backend may first need a
+        // key of its own set, a minute or two each (cloud-runner.ts).
+        "cloudRunner.create" => Duration::from_secs(6 * 60),
+        // Run here first has Cloud promise it won't start the thread too,
+        // which takes a minute or two when it has to wake (cloud-start.md).
+        "threads.cloudStart" => Duration::from_secs(4 * 60),
         // A slow parse of "when" on the pool's CLI, a Convex CLI's first key.
         "threads.hibernateWhen" | "panels.convexDeployments" | "panels.convexKey" => {
             Duration::from_secs(150)
@@ -63,6 +69,12 @@ pub fn timeout_for(method: &str, params: &Value) -> Duration {
         // and still take it (19 Nov: four minutes, then it went). Better a
         // long wait than a box that says it wasn't sent when it was.
         "threads.send" => Duration::from_secs(5 * 60),
+        // A comment's pictures upload first, for up to three minutes
+        // (github-pr.ts, prAct): given up on sooner, it could say it failed
+        // and still go up.
+        "github.prAct" => Duration::from_secs(4 * 60),
+        // The PR is read, then a model writes for up to 90 s (pr-draft.ts).
+        "github.prDraft" => Duration::from_secs(150),
         _ => Duration::from_secs(120),
     }
 }
@@ -180,6 +192,19 @@ impl RpcError {
     /// Made up on this side: no connection, it closed, or no answer in time.
     pub fn is_connection(&self) -> bool {
         matches!(self.code, NOT_CONNECTED | CLOSED | TIMED_OUT)
+    }
+
+    /// This Mac's runner handed it to Convex for another runner and never
+    /// heard whether it was taken (`data.mayHaveArrived`, relay.ts).
+    pub fn is_unconfirmed_by_convex(&self) -> bool {
+        self.data
+            .as_ref()
+            .is_some_and(|d| d["mayHaveArrived"] == true)
+    }
+
+    /// It may have gone through all the same, so it isn't a no.
+    pub fn may_have_arrived(&self) -> bool {
+        matches!(self.code, CLOSED | TIMED_OUT) || self.is_unconfirmed_by_convex()
     }
 
     /// A send (or `threads.update`) the restarting runner refused before
@@ -1232,5 +1257,28 @@ mod tests {
         assert!(e(NOT_CONNECTED, "Not connected to the runner").turned_away_by_restart());
         // It may have arrived: that's for `send_through_restart` to find out.
         assert!(!e(CLOSED, "The connection to the runner closed").turned_away_by_restart());
+    }
+
+    #[test]
+    fn a_send_nobody_confirmed_may_have_arrived() {
+        let e = |code, data: Option<Value>| RpcError {
+            code,
+            message: "x".into(),
+            data,
+        };
+        let unconfirmed = e(-32000, Some(serde_json::json!({ "mayHaveArrived": true })));
+        assert!(unconfirmed.is_unconfirmed_by_convex() && unconfirmed.may_have_arrived());
+        for code in [CLOSED, TIMED_OUT] {
+            assert!(e(code, None).may_have_arrived());
+            assert!(!e(code, None).is_unconfirmed_by_convex());
+        }
+        for no in [
+            e(NOT_CONNECTED, None),
+            e(-32000, None),
+            e(-32000, Some(serde_json::json!({ "mayHaveArrived": false }))),
+            e(-32000, Some(serde_json::json!("mayHaveArrived"))),
+        ] {
+            assert!(!no.may_have_arrived());
+        }
     }
 }

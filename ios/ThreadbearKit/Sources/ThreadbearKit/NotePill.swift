@@ -68,6 +68,9 @@ public struct NotePill: Sendable, Hashable {
     /// A schedule's message, as Markdown: the box draws it like a reply's
     /// words in place of `full`.
     public var message: String?
+    /// The thread a follow-up was started in: the pill opens it, in place
+    /// of a box (the Mac's note_pill `link`).
+    public var startedThreadId: String?
 
     public init(kind: Kind, warning: Bool = false, headline: String, detail: String? = nil, full: String, facts: [NoteFact] = []) {
         self.kind = kind
@@ -85,7 +88,7 @@ public struct NotePill: Sendable, Hashable {
 
     /// Whether opening it shows anything the pill doesn't.
     public var opens: Bool {
-        !facts.isEmpty || (!full.isEmpty && full != pillText)
+        startedThreadId == nil && (!facts.isEmpty || (!full.isEmpty && full != pillText))
     }
 
     /// A usage limit moved the thread to another model or login ("Out of
@@ -116,6 +119,7 @@ public struct NotePill: Sendable, Hashable {
         } else {
             self = Self.fallback(full)
         }
+        startedThreadId = message.startedThreadId.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// A sentence with no card: its first clause as the headline when

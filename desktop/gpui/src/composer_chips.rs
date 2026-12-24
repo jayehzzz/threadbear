@@ -1,6 +1,7 @@
 // The row under the composer's text: "+" (pictures and the folder), the
 // account, model and permission chips and the context ring (ComposerControls.swift).
 // The numbers are the Swift app's, at 100% zoom.
+use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::composer::Composer;
 use crate::style::{self, size};
@@ -83,6 +84,27 @@ impl Composer {
     /// guess) first, as it's what a click just changed, then the pane's copy.
     /// For the new-thread page's box, what the draft is set to.
     pub(crate) fn chip_data(&self, cx: &App) -> ChipData {
+        let mut data = self.all_chip_data(cx);
+        // A thread its folder keeps on a pool is offered only that pool. One
+        // still elsewhere (the switch is new) shows where it is until its
+        // next turn moves it.
+        let kept = data.summary.as_ref().and_then(|s| {
+            let kept = threadbear_core::new_thread::kept_pool(
+                &data.logins.pools,
+                s.kept_pool_id.as_deref(),
+                &s.cwd,
+                &crate::files::home_dir(),
+            )?;
+            let there = data.is_new || kept.account_ids.contains(&s.account_id);
+            there.then(|| kept.id.clone())
+        });
+        if let Some(kept) = kept {
+            data.logins = data.logins.only_pool(&kept);
+        }
+        data
+    }
+
+    fn all_chip_data(&self, cx: &App) -> ChipData {
         let Some(app) = self.app.upgrade() else {
             return ChipData {
                 summary: None,
@@ -405,7 +427,7 @@ impl Composer {
         if !self.can_take_pictures(cx) {
             return;
         }
-        let paths = crate::composer_media::choose_images(self.svg_previews(cx), window, cx);
+        let paths = crate::composer_media::choose_images(true, window, cx);
         cx.spawn_in(window, async move |this, cx| match paths.await {
             Ok(Some(paths)) => {
                 this.update_in(cx, |this, window, cx| this.take_paths(paths, window, cx))
@@ -548,11 +570,17 @@ impl Composer {
                         )),
                 );
                 let others = self.app.upgrade().is_some_and(|a| {
-                    let remote = &a.read(cx).remote;
-                    !remote.runners.is_empty() || !remote.services().is_empty()
+                    let t = a.read(cx);
+                    !t.remote.runners.is_empty() || !t.runs_on_services().is_empty()
                 });
+                let held = data
+                    .summary
+                    .as_ref()
+                    .is_some_and(|s| s.cloud_start.is_some());
                 if data.is_new && others {
                     row = row.child(self.render_runs_on_chip(cx));
+                } else if held {
+                    row = row.child(held_chip(cx)).child(chip_divider(cx));
                 } else if others {
                     // This Mac's thread, once there are other machines: which
                     // one it's on, and its menu to move it (machine_menu_rows).
@@ -1067,18 +1095,17 @@ impl Composer {
                 (t.runner_icon_symbol(Some(&runner)), tip)
             }
             None => match self.app.upgrade().and_then(|a| {
-                a.read(cx)
-                    .new_thread
-                    .picks
-                    .service
-                    .clone()
-                    .map(|s| a.read(cx).service_name_of(&s))
+                a.read(cx).new_thread.picks.service.clone().map(|s| {
+                    let name = a.read(cx).service_name_of(&s);
+                    if s == threadbear_core::cloud::CLOUD {
+                        format!("Runs on {name}, your own machine on Fly")
+                    } else {
+                        format!("Runs on {name}, a machine of its own")
+                    }
+                })
             }) {
                 // A virtual runner: a machine of its own for this thread.
-                Some(name) => (
-                    crate::icons::VIRTUAL_RUNNER,
-                    format!("Runs on {name}, a machine of its own"),
-                ),
+                Some(tip) => (crate::icons::VIRTUAL_RUNNER, tip),
                 None => (
                     self.app
                         .upgrade()
@@ -1526,6 +1553,33 @@ fn machine_slot() -> Div {
     let mut d = div().min_w_0();
     d.style().flex_shrink = Some(MACHINE_SHRINK);
     d
+}
+
+/// Where a thread held for Cloud is going. No menu: its card has the way back
+/// to this Mac (cloud_card.rs).
+fn held_chip(cx: &App) -> AnyElement {
+    h_flex()
+        .id("composer-runner-name")
+        .test_support()
+        .a11y_role(Role::GenericContainer)
+        .aria_label(threadbear_core::cloud::NAME)
+        .flex_none()
+        .gap(px(4.))
+        .h(px(26.))
+        .px(px(7.))
+        .child(
+            crate::icons::symbol(crate::icons::VIRTUAL_RUNNER)
+                .with_size(px(size::CHIP - 1.))
+                .text_color(style::faint_icon(cx)),
+        )
+        .child(
+            div()
+                .text_size(px(size::CHIP))
+                .text_color(style::quiet_text(cx))
+                .child(threadbear_core::cloud::NAME),
+        )
+        .tip("Waiting to start on Cloud")
+        .into_any_element()
 }
 
 fn chip_divider(cx: &App) -> impl IntoElement {
@@ -3432,7 +3486,10 @@ pub(crate) fn model_pick(
     data: &ChipData,
 ) -> Option<PickChange> {
     let settings = data.settings()?;
-    let model = (!row.is_default).then(|| row.id.clone());
+    // An existing thread names the row even when it's the default one: there
+    // that's the model last in use, and null would run the login's own default
+    // instead (Sonnet, then Opus, then back to Sonnet before sending ran Opus).
+    let model = (!row.is_default || !data.is_new).then(|| row.id.clone());
     if settings.uses_pools() {
         if column == UNPOOLED_COLUMN {
             if settings.is_pinned_to_unpooled() && provider == settings.provider {
@@ -4137,6 +4194,60 @@ fn unpooled_provider_switch(
 ) -> Option<(String, String)> {
     let account = logins.accounts.iter().find(|a| a.provider_id() == column)?;
     Some((account.id.clone(), row.id.clone()))
+}
+
+#[cfg(test)]
+mod model_pick_tests {
+    use super::{model_pick, ChipData};
+    use serde_json::{json, Value};
+    use threadbear_core::inbox::ThreadSummary;
+    use threadbear_core::logins::RunnerLogins;
+
+    /// What picking Sonnet sends, on a thread that last ran it.
+    fn picking_sonnet(model: Option<&str>, is_new: bool) -> Value {
+        let logins = RunnerLogins::from_hello(&json!({
+            "accounts": [{ "id": "claude-main", "provider": "claude", "defaultModel": "opus", "models": [
+                { "id": "opus", "model": "claude-opus-5-5", "title": "Opus 5.5" },
+                { "id": "sonnet", "model": "claude-sonnet-5-5", "title": "Sonnet 5.5" }
+            ]}],
+            "pools": [{ "id": "main", "title": "Main", "accountIds": ["claude-main"] }],
+            "defaults": { "cwd": "/x", "accountId": "claude-main", "models": { "claude": "sonnet" } }
+        }));
+        let data = ChipData {
+            summary: Some(ThreadSummary {
+                account_id: "claude-main".into(),
+                provider: "claude".into(),
+                pool_id: Some("main".into()),
+                model: model.map(str::to_owned),
+                model_in_use: Some("claude-sonnet-5-5".into()),
+                ..Default::default()
+            }),
+            logins,
+            is_new,
+            away: None,
+            runner: None,
+        };
+        let sections = data.settings().unwrap().sections("main", "");
+        let row = sections
+            .iter()
+            .flat_map(|s| &s.rows)
+            .find(|r| r.id == "sonnet")
+            .unwrap();
+        assert!(row.is_default);
+        model_pick(row, "main", "claude", &data).unwrap().params
+    }
+
+    #[test]
+    fn going_back_to_the_model_last_in_use_names_it() {
+        for own in [Some("opus"), None] {
+            assert_eq!(picking_sonnet(own, false), json!({ "model": "sonnet" }));
+        }
+    }
+
+    #[test]
+    fn the_default_on_a_new_thread_stays_unset() {
+        assert_eq!(picking_sonnet(None, true), json!({ "model": null }));
+    }
 }
 
 #[cfg(test)]

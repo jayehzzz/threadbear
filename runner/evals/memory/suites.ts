@@ -74,6 +74,13 @@ type Cases = { recall: RecallCase[]; dreamer: DreamerCase[]; merge: MergeCase[];
 
 const CASES: Cases = JSON.parse(fs.readFileSync(path.join(HERE, 'cases.json'), 'utf8'));
 
+// Whether a result's key is for a case still in cases.json (a contract row's
+// id is its case's with a suffix). One renamed or removed never runs again.
+export function caseExists(key: string): boolean {
+  const id = key.split(':')[1] ?? '';
+  return Object.values(CASES).some((list: { id: string }[]) => list.some((c) => id === c.id || id.startsWith(`${c.id}_`)));
+}
+
 const keyOf = (suite: Suite, id: string, lab: Lab, arm?: string) => [suite, id, lab, ...(arm ? [arm] : [])].join(':');
 
 function sandbox(ctx: Ctx, name: string): { root: string; work: string; data: string } {

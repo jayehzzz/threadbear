@@ -63,6 +63,24 @@ test("a trusted project patch keeps its buttons and panels, but its hooks, setup
   assert.deepEqual(w.keep, ['.env']);
 });
 
+test("a trusted repo's worktree.json keeps its caches and check, but its setup and teardown are dropped, and it says why", async () => {
+  const root = tmpDir();
+  const folder = path.join(root, 'repo');
+  write(folder, {
+    '.git/HEAD': 'ref: refs/heads/main\n',
+    '.threadbear/worktree.json': JSON.stringify({ setup: './setup.sh', teardown: './down.sh', check: './check.sh', keep: ['target'] }),
+    'setup.sh': 'echo setup\n',
+    'down.sh': 'echo down\n',
+    'check.sh': 'echo check\n',
+  });
+  const trust = new PatchTrust();
+  trust.trustCurrent([path.join(folder, '.threadbear', 'worktree.json')]);
+  const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
+  assert.equal(set.patches[0]?.liveError, CLICKS_ONLY_NOTE);
+  const { patch: _p, file: _f, folder: _d, ...w } = (await findWorktreePatch(folder, root, new Map(), undefined, trust))!;
+  assert.deepEqual(w, { check: './check.sh', keep: ['target'], heldSetup: './setup.sh' });
+});
+
 test("a trusted project patch's live functions run no commands", async () => {
   const root = tmpDir();
   const repo = path.join(root, 'R');

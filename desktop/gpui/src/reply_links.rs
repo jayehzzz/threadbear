@@ -52,7 +52,7 @@ const REST: Duration = Duration::from_millis(60);
 const PEEK_AFTER: Duration = Duration::from_millis(500);
 /// The button a probe "lets go of": the side forward button. The app goes
 /// forward on its press, never its release (shell.rs).
-const PROBE_BUTTON: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
+pub(crate) const PROBE_BUTTON: MouseButton = MouseButton::Navigate(NavigationDirection::Forward);
 
 // ---------------------------------------------------------------- what a click does, remembered
 
@@ -788,7 +788,7 @@ pub(crate) fn link_aware(
         .into_any_element()
 }
 
-// ---------------------------------------------------------------- dragging a file link out
+// ---------------------------------------------------------------- dragging a link out
 
 /// A left press on a file link in a reply, which becomes a drag of the file
 /// once the pointer moves `DRAG_AFTER` (TextKit's mouseDown and
@@ -797,9 +797,18 @@ pub(crate) fn link_aware(
 /// of replies in the Swift app and found the GPUI one selecting the words
 /// instead (16 Nov).
 struct LinkPress {
-    /// The file the link names, found and noted as it was pressed.
-    file: crate::file_drag::DraggedFile,
+    what: Pressed,
     at: Point<Pixels>,
+}
+
+/// What a pressed link drags.
+enum Pressed {
+    /// The file it names, found and noted as it was pressed.
+    File(crate::file_drag::DraggedFile),
+    /// Another thread, or a PR, which the message box takes as its chip as
+    /// it takes one from the sidebar or a pill (Mike, 22 Dec 2026).
+    Thread(crate::composer_inline::DraggedThread),
+    Pr(crate::pr_pills::PrPill),
 }
 
 thread_local! {
@@ -813,36 +822,59 @@ const DRAG_AFTER: f64 = 4.;
 /// Mac's thread, it's kept for a drag and the words aren't selected from it,
 /// as in the Swift app (TextKit's `peek(at:)` finds the file on the press
 /// too). The text view says which link it went down on
-/// (`take_pressed_link`). A web page's link, one to a file that isn't
-/// there, or one in another Mac's thread selects as ever.
+/// (`take_pressed_link`). A link to a thread the app has, or to a PR, is
+/// kept the same way, whichever Mac's thread it's in. A web page's link, one
+/// to a file that isn't there, or a file's in another Mac's thread selects
+/// as ever.
 fn link_pressed(pane: &WeakEntity<ThreadPane>, event: &MouseDownEvent, cx: &mut App) {
     let Some(url) = gpui_kit::base::GlobalState::take_pressed_link(cx) else {
         return;
     };
     let Some(pane) = pane.upgrade() else { return };
-    // Another Mac's paths are that Mac's: never a file here to hand out
-    // (file_drag.rs).
-    if event.click_count != 1 || event.modifiers.modified() || pane.read(cx).summary.is_remote() {
+    if event.click_count != 1 || event.modifiers.modified() {
         return;
     }
-    let Some(LinkTarget::File(Some(file))) = pane.read(cx).link_target(&url) else {
+    let Some(what) = pane.read(cx).pressed_link(&url, cx) else {
         return;
     };
-    if policy::local_metadata(Path::new(&file.path)).is_err() {
-        return;
-    }
     gpui_kit::base::GlobalState::suppress_text_selection(cx);
-    let file = crate::file_drag::grab(PathBuf::from(file.path));
     LINK_PRESS.with(|p| {
         *p.borrow_mut() = Some(LinkPress {
-            file,
+            what,
             at: event.position,
         })
     });
 }
 
-/// The pointer moving with a file link pressed, anywhere in the window
-/// (`watch`): far enough, and the file goes with it. Gone or swapped since
+impl ThreadPane {
+    /// What a press on the link `url` would drag, if anything.
+    fn pressed_link(&self, url: &str, cx: &App) -> Option<Pressed> {
+        if let Some(rules::ThreadLink::Thread(id)) = rules::thread_link(url) {
+            let app = self.app.upgrade()?;
+            let app = app.read(cx);
+            // The whole id, as an agent often links a thread by its start.
+            let id = threadbear_core::link_marks::resolve_in(&id, app.threads.keys())?;
+            return Some(Pressed::Thread(app.dragged_thread(&id)));
+        }
+        if let Some(pill) = crate::pr_pills::PrPill::link(url, cx) {
+            return Some(Pressed::Pr(pill));
+        }
+        // Another Mac's paths are that Mac's: never a file here to hand out
+        // (file_drag.rs).
+        if self.summary.is_remote() {
+            return None;
+        }
+        let Some(LinkTarget::File(Some(file))) = self.link_target(url) else {
+            return None;
+        };
+        policy::local_metadata(Path::new(&file.path)).ok()?;
+        let file = crate::file_drag::grab(PathBuf::from(file.path));
+        Some(Pressed::File(file))
+    }
+}
+
+/// The pointer moving with a link pressed, anywhere in the window (`watch`):
+/// far enough, and its file, thread or PR goes with it. A file gone or swapped since
 /// the press, the drag hands nothing on (`DraggedFile::still_grabbed`; Codex's
 /// review, 16 Nov).
 fn drag_moved(event: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
@@ -860,9 +892,26 @@ fn drag_moved(event: &MouseMoveEvent, window: &mut Window, cx: &mut App) {
             None
         }
     });
-    if let Some(press) = press {
-        crate::file_drag::start(press.file, window, cx);
+    match press.map(|p| p.what) {
+        Some(Pressed::File(file)) => crate::file_drag::start(file, window, cx),
+        Some(Pressed::Thread(thread)) => start_chip(thread, window, cx),
+        Some(Pressed::Pr(pr)) => start_chip(pr, window, cx),
+        None => {}
     }
+}
+
+/// Starts dragging a chip, drawn as itself with the pointer a little way in
+/// from its left end.
+fn start_chip<T: Render + Clone>(chip: T, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|_| chip.clone());
+    let drag = AnyDrag {
+        view: view.into(),
+        value: std::sync::Arc::new(chip),
+        cursor_offset: point(px(14.), px(10.)),
+        cursor_style: None,
+        external_payload_source: None,
+    };
+    cx.start_drag(drag, window);
 }
 
 /// The menu for a right-click on a reply: the link's, if the press is on a
@@ -2184,6 +2233,18 @@ fn find_link(
     let ask = |at: Point<Pixels>, window: &mut Window, cx: &mut App| {
         link_at(at, window, cx).as_deref() == Some(url)
     };
+    // A PR's pill (pr_pills.rs) isn't in the paragraph's text: it's a control
+    // of its own among the words, which answers for its link.
+    let pills: Vec<Point<Pixels>> = gpui_kit::test::TestQueryExt::elements(window)
+        .into_iter()
+        .filter(|e| e.visible() && e.role() == Some(Role::Link) && e.path().contains(&mine))
+        .map(|e| e.visible_bounds().center())
+        .collect();
+    for at in pills {
+        if ask(at, window, cx) {
+            return Some(at);
+        }
+    }
     for (text, bounds) in &texts {
         if let Some(guess) = shaped_middle(text, words, bounds, window) {
             let nudge = gpui_kit::px(style::zoomed(6.));

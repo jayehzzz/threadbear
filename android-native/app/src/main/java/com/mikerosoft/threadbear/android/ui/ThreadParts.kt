@@ -92,10 +92,11 @@ import kotlinx.coroutines.launch
 
 /**
  * One row of a thread, a turn's working, or a work: link's sheet. `review`
- * is another lab's review, drawn over the reply it goes with.
+ * is another lab's review, drawn over the reply it goes with; `unread`,
+ * for the message that woke the thread, that its agent hasn't seen it.
  */
 @Composable
-fun ItemView(item: ThreadItem, pinned: Map<Int, List<MessageImage>> = emptyMap(), nested: Boolean = false, review: PhoneLabReview? = null) {
+fun ItemView(item: ThreadItem, pinned: Map<Int, List<MessageImage>> = emptyMap(), nested: Boolean = false, review: PhoneLabReview? = null, unread: Boolean = false) {
     if (review != null && item is ThreadItem.Message) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ReviewRow(review)
@@ -116,6 +117,7 @@ fun ItemView(item: ThreadItem, pinned: Map<Int, List<MessageImage>> = emptyMap()
         is ThreadItem.Worked -> WorkedView(item.worked)
         is ThreadItem.Gap -> GapView(item.gap)
         is ThreadItem.Note -> LoginNoteView(item.message)
+        is ThreadItem.Reply -> WokenByRow(item.message, unread)
     }
 }
 
@@ -145,7 +147,11 @@ fun LoginNoteView(m: PhoneMessage) {
     val view = remember(m) { NoteView.of(m) }
     val actions = LocalNoteActions.current
     val buttons = actions?.buttons?.invoke(m, view).orEmpty()
-    NoteLine(view, m.at, "note-${m.seq}", buttons = buttons, press = { actions?.press?.invoke(it) })
+    val push = LocalPushThread.current
+    NoteLine(
+        view, m.at, "note-${m.seq}", buttons = buttons, press = { actions?.press?.invoke(it) },
+        link = m.startedThreadId?.let { id -> { push(id) } },
+    )
 }
 
 /**

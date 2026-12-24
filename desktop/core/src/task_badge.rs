@@ -3,7 +3,8 @@
 //! (`taskBadge`). The badges now come from saved views
 //! (`task_views::count_badges`); these are only read, once, to give the
 //! retired built-in Pressing view its filter (`task_views::migrate_pressing`).
-//! Also the day a task is due, which the views match on.
+//! Also the day a task is due, which the views match on. It uses neither
+//! `task_views` nor `task_calendar`, which both read days from here.
 
 use chrono::{DateTime, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -74,7 +75,18 @@ pub fn due_day<Tz: TimeZone>(due: &str, zone: &Tz) -> Option<NaiveDate> {
     if let Ok(at) = DateTime::parse_from_rfc3339(due) {
         return Some(at.with_timezone(zone).date_naive());
     }
-    due.get(..10)?.parse().ok()
+    read_day(due.get(..10)?)
+}
+
+/// A plain day, as a due date or a view's date op holds it: `YYYY-MM-DD` and
+/// nothing else, and a real one.
+pub(crate) fn read_day(value: &str) -> Option<NaiveDate> {
+    let shaped = value.len() == 10
+        && value.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    shaped.then(|| value.parse().ok())?
 }
 
 #[cfg(test)]
@@ -85,6 +97,15 @@ mod tests {
 
     fn day(s: &str) -> NaiveDate {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn due_day_takes_a_plain_date_only_as_the_other_apps_read_it() {
+        let zone = FixedOffset::east_opt(0).unwrap();
+        assert_eq!(due_day("2026-01-05 noon", &zone), Some(day("2026-01-05")));
+        for odd in ["2026-1-02 09:00", "+2026-1-05", "02026-1-05"] {
+            assert_eq!(due_day(odd, &zone), None, "{odd}");
+        }
     }
 
     #[test]

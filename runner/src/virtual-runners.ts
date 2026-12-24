@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { untrustedGit } from './safe-git.ts';
 import path from 'node:path';
-import type { Account } from './protocol.ts';
+import type { Account, Pool } from './protocol.ts';
 import { ErrorCode, RpcError, remoteCreateMode } from './protocol.ts';
 import type { Logger } from './log.ts';
 import { cloneableUrl, originUrl, withoutCredentials } from './move-git.ts';
@@ -35,6 +35,8 @@ export type VirtualRunnerDeps = {
   accounts(): Account[];
   // The login a new thread with only a pool would start on (Runner's pool pick).
   poolLogin?(poolId: string): Account | undefined;
+  // The pool a folder keeps its threads on (Pool.keepThreads).
+  keptPool?(cwd: string): Pool | undefined;
   claudePath(): string;
   // The new thread, listed and openable at once, before the sidebar's list has its row (relay.ts made).
   made(row: { runnerId: string; threadId: string; cwd: string; accountId: string; title: string; preview: string; createdAt: string }): void;
@@ -77,25 +79,27 @@ export function boxOrigin(url: string): string | undefined {
   return cloneableUrl(https) ? https : undefined;
 }
 
+const lower = (who: string) => (who === 'A box' ? 'a box' : who);
+
 /**
  * Which repo a folder on this Mac is, for a box to clone: its origin without
  * credentials (one with none is refused), the folder's path from the repo's
  * top, and the branch to start from: the current branch's upstream on
  * origin, else origin's default branch, else main.
  */
-export async function repoOf(cwd: string): Promise<Repo> {
+export async function repoOf(cwd: string, who = 'A box'): Promise<Repo> {
   const r = await untrustedGit(cwd, ['rev-parse', '--show-toplevel'], { timeoutMs: 10_000 });
   const top = r.ok ? r.stdout.trim() : '';
   if (!top) {
     const reason = r.stderr.split('\n').map((l) => l.replace(/^(fatal|error): /, '').trim()).find(Boolean) ?? 'git failed';
-    if (r.ok || /not a git repository/i.test(reason)) throw bad(`${cwd} isn't in a git repo, so a box can't clone it. Pick a repo's folder.`);
-    throw bad(`A box can't start from ${cwd}: ${reason}`);
+    if (r.ok || /not a git repository/i.test(reason)) throw bad(`${cwd} isn't in a git repo, so ${lower(who)} can't clone it. Pick a repo's folder.`);
+    throw bad(`${who} can't start from ${cwd}: ${reason}`);
   }
   const raw = await originUrl(top);
   const origin = raw ? withoutCredentials(raw) : '';
-  if (!origin) throw bad(`${path.basename(top)} has no origin a box can clone from. Push it somewhere first.`);
+  if (!origin) throw bad(`${path.basename(top)} has no origin ${lower(who)} can clone from. Push it somewhere first.`);
   const reachable = boxOrigin(origin);
-  if (!reachable) throw bad(`A box can't reach ${origin}: it clones over https. Use a repo whose origin is an https address, or on GitHub.`);
+  if (!reachable) throw bad(`${who} can't reach ${origin}: it clones over https. Use a repo whose origin is an https address, or on GitHub.`);
   const rel = path.relative(realpath(top), realpath(cwd)).split(path.sep).join('/');
   const upstream = await git(top, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
   const fromOrigin = (ref: string | undefined) => (ref?.startsWith('origin/') ? ref.slice('origin/'.length) : undefined);
@@ -173,6 +177,8 @@ export class VirtualRunners {
     const account = accountId ? this.deps.accounts().find((a) => a.id === accountId) : poolId ? this.deps.poolLogin?.(poolId) : undefined;
     if (!account) throw bad(accountId ? `There's no login ${accountId} on this Mac.` : 'Pick a Claude login for the thread.');
     if (account.provider !== 'claude') throw bad(`${account.title} isn't a Claude login: a virtual runner runs Claude Code.`);
+    const kept = this.deps.keptPool?.(cwd);
+    if (kept && !kept.accountIds.includes(account.id)) throw bad(`This folder's threads are kept on ${kept.title}. Pick one of its logins.`);
     const login = account.email ?? account.id;
     const threadId = crypto.randomUUID();
     const mode = remoteCreateMode(p.permissionMode);

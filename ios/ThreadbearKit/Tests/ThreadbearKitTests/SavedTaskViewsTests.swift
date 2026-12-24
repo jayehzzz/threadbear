@@ -13,16 +13,13 @@ struct SavedTaskViewsTests {
         var view: SavedTaskView
         var task: PhoneTask?
         var status: String?
+        var needsYou: Bool?
         var now: String?
         var expect: JSONValue
     }
 
     struct Cases: Decodable {
         var cases: [Case]
-    }
-
-    static func status(_ word: String) -> TaskStatus? {
-        TaskStatus.allCases.first { ViewClause.word($0) == word }
     }
 
     /// "2026-12-16T12:00:00+08:00" as the moment and the offset it was in.
@@ -47,9 +44,9 @@ struct SavedTaskViewsTests {
         #expect(cases.count >= 200)
         for c in cases {
             if let task = c.task {
-                let status = try #require(c.status.flatMap(Self.status), "\(c.name): status")
+                let status = try #require(c.status.flatMap(TaskStatus.init(rawValue:)), "\(c.name): status")
                 let (now, zone) = try #require(c.now.flatMap(Self.clock), "\(c.name): now")
-                #expect(c.view.matches(task, status: status, now: now, timeZone: zone) == c.expect.bool, "\(c.name)")
+                #expect(c.view.matches(task, status: status, needsYou: c.needsYou ?? false, now: now, timeZone: zone) == c.expect.bool, "\(c.name)")
             } else {
                 let want = Shows(showsClosed: c.expect["showsClosed"]?.bool ?? false, showsAgentAdded: c.expect["showsAgentAdded"]?.bool ?? false)
                 #expect(Shows(showsClosed: c.view.showsClosed, showsAgentAdded: c.view.showsAgentAdded) == want, "\(c.name)")

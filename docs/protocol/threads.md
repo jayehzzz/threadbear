@@ -1090,6 +1090,23 @@ gives no clear answer has no guess. The guesses are kept on the thread's
 record as `inboxGuess: { seq, guesses: [{ by, skip, why }] }` (`by` is the
 model's id, or `"rule"`), which no summary carries.
 
+**A question settled elsewhere.** A card that asked Mike something gets no
+guess, as it needs him. Once what he said in another thread has `resolved`
+every ask on it with no turn (needs-you.md, "Asks settled elsewhere"), the
+guess is made then (`clearedCard`), under the same rules. The model is also
+shown what was asked, how it was settled, and that no turn has run there
+since, so a decision the agent still has to act on is a show. His having seen
+the card doesn't hold it, as he'd left it there for the question.
+
+It stays in the inbox if anything else happens there before the model answers
+(an approval, a snooze and its wake, a note), if he opens or changes it
+(`threadTouched`), with work, mail or a message still on its way, a plan
+waiting for his go-ahead, another thread waiting on it, an unread mark, or a
+runner handing over. So does a card with a rule's ask on it, or one held for a
+job (`afterJobs`), and cards cleared earlier are never gone back to. On 23 Dec
+2026 a CI fix whose one question he'd answered in another thread sat in his
+inbox with nothing on it.
+
 **A guess lost with its runner.** A guess takes a few seconds, and a
 runner handing over lets a thread go half a second after its turn ends,
 so the guess being made there is dropped (seven of Mike's first sixteen

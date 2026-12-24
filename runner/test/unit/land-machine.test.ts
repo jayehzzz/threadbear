@@ -182,7 +182,7 @@ test('waitingLine reports when the holder is waiting for check hosts to come bac
     pid: process.pid,
     waitingHosts: { attempt: 2, retryAt: now + 25_000 },
   });
-  const line = waitingLine(common, times, undefined, now);
+  const line = waitingLine(common, times, { waitingSince: now }, now);
   assert.match(line, /waiting for check hosts to come back online \(retry #2, next try in 25s\)/);
   setRunning(common, undefined);
 });

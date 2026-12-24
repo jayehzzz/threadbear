@@ -13,20 +13,25 @@ use crate::project_tasks::TaskMenuAction;
 use crate::sidebar::{MenuAction, MenuRow};
 use crate::style::{self, px};
 use crate::task_workspace::Filter;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{h_flex, ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::json;
-use threadbear_core::project_tasks::{ProjectTask, Status};
+use threadbear_core::project_tasks::{status_of_list, ProjectTask, Standing, StatusGroup};
 use threadbear_core::task_calendar::TaskLayout;
+use threadbear_core::task_capture::today;
 use threadbear_core::task_view::Show;
 use threadbear_core::task_views::{
     self as views, At, BadgeColor, ChipOp, Clause, Clock, Condition, Field, Join, Op, ParsedView,
     Refused, TaskView, ViewFilter,
 };
 use threadbear_core::user_prefs::{TaskViewsSync, UserPrefsPatch};
+
+mod days;
+pub(crate) mod icon_picker;
 
 /// What the page is filtered by, resolved: a view, a project, or nothing.
 #[derive(Clone, Debug)]
@@ -37,10 +42,10 @@ pub(crate) enum Lens {
 }
 
 impl Lens {
-    pub(crate) fn matches(&self, task: &ProjectTask, status: Status, clock: &Clock) -> bool {
+    pub(crate) fn matches(&self, task: &ProjectTask, standing: Standing, clock: &Clock) -> bool {
         match self {
             Self::All => true,
-            Self::View(view) => view.matches(task, status, clock),
+            Self::View(view) => view.matches(task, standing, clock),
             Self::Project(id) => task.memberships().contains(id),
         }
     }
@@ -138,19 +143,23 @@ pub(crate) struct ViewUndo {
 pub(crate) enum ViewAction {
     Rename(String),
     Edit(String),
+    /// The card of icons under its row (icon_picker.rs).
+    ChangeIcon(String),
     Duplicate(String),
     /// Asks first when the view holds a Tasks badge.
     Delete(String),
     /// A view given a Tasks badge's colour (taken off the view that had
     /// it), or (None) its colour taken away.
     Badge(String, Option<BadgeColor>),
+    /// Its open tasks put in the Inbox, or taken out (inbox_tasks.rs).
+    Inbox(String, bool),
     /// The Tasks button's None: that colour's badge goes.
     TakeBadge(BadgeColor),
     /// An op picked from a chip's op menu, and where that menu was.
     SetOp(ChipRef, ChipOp, Point<Pixels>),
-    /// A value ticked on a chip's menu, and where that menu was, to open it
-    /// again there.
-    Tick(ChipRef, String, Point<Pixels>),
+    /// Values ticked on a chip's menu (one, or a status group's together),
+    /// and where that menu was, to open it again there.
+    Tick(ChipRef, Vec<String>, Point<Pixels>),
     Remove(ChipRef),
     /// A chip's Or… (And… on an "or" line): another condition beside it,
     /// joined the other way to the line.
@@ -192,9 +201,9 @@ pub(crate) struct DashedChip {
 }
 
 /// What's on the open view's line but not saved: on this Mac alone, never
-/// in Undo. The dashed chip and a chip's Is/Is not with nothing ticked go
-/// when their menu closes with nothing done; the new group when it closes
-/// empty. All of it goes when another view is picked.
+/// in Undo. The dashed chip and a chip's op with nothing ticked or picked go
+/// when their menu or calendar closes with nothing done; the new group when
+/// it closes empty. All of it goes when another view is picked.
 #[derive(Default)]
 pub(crate) struct Pending {
     /// The view it's on.
@@ -202,15 +211,21 @@ pub(crate) struct Pending {
     chip: Option<DashedChip>,
     /// The new group's finished conditions, till it has two and is saved.
     group: Option<Vec<Condition>>,
-    /// A chip whose op was changed from an empty one to Is or Is not: shown
-    /// so, with nothing ticked, till a value is.
+    /// A chip whose op was changed to one its values can't fill
+    /// (`Refused::NeedsValue`): shown so, with nothing ticked or picked, till
+    /// a value or its days are.
     op: Option<(ChipRef, Op)>,
-    /// The menu whose closing, with nothing done, ends what's pending.
+    /// The calendar open on a chip with a date op (days.rs).
+    days: Option<days::DayPicker>,
+    /// A press on a chip's own values closed its calendar: that click
+    /// doesn't open it again.
+    closed: crate::due_calendar::ClosedOutside,
+    /// The menu (or calendar) whose closing, with nothing done, ends what's pending.
     menu: u64,
     _watch: Vec<Subscription>,
-    /// Where the dashed chip's values (or op) part was drawn, so its menu
-    /// opens under it.
-    anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// Where each chip's values (or op) part was last drawn, by `chip_key`,
+    /// so the dashed one's menu, and any one's calendar, opens under it.
+    drawn: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>>>,
     /// The menu (by `menu`'s count) drawn under the dashed chip rather
     /// than where it was asked for.
     follow: Option<u64>,
@@ -237,11 +252,11 @@ impl Pending {
 
     fn clear(&mut self) {
         let menu = self.menu;
-        let anchor = self.anchor.clone();
+        let drawn = self.drawn.clone();
         let line_menu = self.line_menu.take();
         *self = Self {
             menu,
-            anchor,
+            drawn,
             line_menu,
             ..Self::default()
         };
@@ -249,6 +264,30 @@ impl Pending {
 
     fn held(&self, i: usize) -> Option<&Condition> {
         self.group.as_ref()?.get(i)
+    }
+}
+
+/// A chip as its parts' ids have it.
+fn chip_key(chip: ChipRef) -> String {
+    match chip {
+        ChipRef::Saved(At {
+            entry,
+            choice: Some(choice),
+        }) => format!("{entry}-{choice}"),
+        ChipRef::Saved(At {
+            entry,
+            choice: None,
+        }) => entry.to_string(),
+        ChipRef::Dashed => "new".to_owned(),
+        ChipRef::Held(i) => format!("held-{i}"),
+    }
+}
+
+/// The row that adds a choice beside a chip, by how it joins.
+fn choice_word(join: Join) -> &'static str {
+    match join {
+        Join::Or => "Or…",
+        Join::And => "And…",
     }
 }
 
@@ -496,8 +535,11 @@ impl Threadbear {
 
     /// Whether a task shows under the left bar's pick, before the switches.
     pub(crate) fn task_lens_matches(&self, task: &ProjectTask) -> bool {
-        self.task_lens()
-            .matches(task, self.task_status(task), &Clock::local(crate::now_ms()))
+        self.task_lens().matches(
+            task,
+            self.task_standing(task),
+            &Clock::local(crate::now_ms()),
+        )
     }
 
     /// Picking a view that's gone, or one in the back/forward history,
@@ -510,6 +552,7 @@ impl Threadbear {
         if gone {
             self.tasks.page.filter = Filter::All;
         }
+        self.drop_stray_icon_picker();
     }
 
     /// The saved view open now, if a saved view is.
@@ -671,12 +714,14 @@ impl Threadbear {
             return;
         }
         let mut params = json!({ "text": said });
-        if let Some(view) = sentence
+        let changing = sentence
             .target
             .as_deref()
             .and_then(|id| self.find_task_view(id))
-        {
-            params["current"] = view.as_current();
+            .map(TaskView::as_current);
+        let is_change = changing.is_some();
+        if let Some(current) = changing {
+            params["current"] = current;
         }
         sentence.note = None;
         self.tasks.page.next_parse += 1;
@@ -690,7 +735,10 @@ impl Threadbear {
                 let parsed = match result {
                     Ok(value) => serde_json::from_value::<ParsedView>(value).unwrap_or_default(),
                     Err(error) => ParsedView {
-                        reason: Some(format!("Couldn't read that: {}.", error.message)),
+                        reason: Some(views::parse_refusal(error.code, &error.message, is_change)),
+                        // Its own reason shows, not the one for an answer
+                        // that left this out.
+                        changed: Some(true),
                         ..ParsedView::default()
                     },
                 };
@@ -722,7 +770,7 @@ impl Threadbear {
         let target = sentence.target.clone();
         // A runner from before changes in words read it as a new view.
         let refused = (target.is_some() && parsed.changed != Some(true))
-            .then(|| "The runner needs updating to change a view in words.".to_owned());
+            .then(|| views::OLD_RUNNER.to_owned());
         let note = parsed.note();
         let read = match (refused, parsed.view) {
             (None, Some(read)) => read,
@@ -844,8 +892,10 @@ impl Threadbear {
         let seed = self.new_view_seed();
         copy.id = views::new_view_id(seed, self.list_task_views());
         copy.name = views::tidy_name(&format!("{} copy", copy.name)).unwrap_or(copy.name);
-        // One view holds each badge: the copy has none.
+        // One view holds each badge: the copy has none, and shows nothing
+        // in the Inbox until it's asked to.
         copy.set_badge(None);
+        copy.set_in_inbox(false);
         let new_id = copy.id.clone();
         self.write_task_views(
             |list| {
@@ -902,6 +952,9 @@ impl Threadbear {
         };
         if editing {
             self.tasks.page.edit = ViewEdit::Idle;
+        }
+        if self.tasks.page.pending.on(id) {
+            self.drop_pending();
         }
         self.write_task_views(|list| list.retain(|v| v.id != id), cx);
         self.settle_task_filter();
@@ -1018,6 +1071,7 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_day_picker(window, cx);
         self.open_menu(None, rows, position, false, window, cx);
         self.tasks.page.pending.line_menu = self.find_open_menu_view().map(|m| m.downgrade());
     }
@@ -1042,8 +1096,8 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_line_menu(rows, position, window, cx);
         self.keep_pending();
+        self.open_line_menu(rows, position, window, cx);
         let token = self.tasks.page.pending.menu;
         let Some(menu) = self.find_open_menu_view() else {
             return;
@@ -1073,8 +1127,8 @@ impl Threadbear {
         }
     }
 
-    /// The op a chip shows with nothing ticked, after Is or Is not was
-    /// picked on an empty one.
+    /// The op a chip shows with nothing ticked or picked yet, after one its
+    /// values couldn't fill was chosen.
     fn find_pending_op(&self, chip: ChipRef) -> Option<Op> {
         self.find_pending()?
             .op
@@ -1082,8 +1136,36 @@ impl Threadbear {
             .map(|(_, op)| op)
     }
 
+    /// The op a chip shows: the one pending on it, or its own. None for a
+    /// dashed one with none picked.
+    fn find_shown_op(&self, chip: ChipRef) -> Option<ChipOp> {
+        if chip == ChipRef::Dashed {
+            return self.find_pending()?.chip?.op.map(ChipOp::from);
+        }
+        match self.find_pending_op(chip) {
+            Some(op) => Some(op.into()),
+            None => self.find_chip(chip).map(|c| c.chip_op()),
+        }
+    }
+
+    /// Whether a chip shows something the filter doesn't have saved: its
+    /// menu or calendar closing with nothing done ends that.
+    fn is_chip_unsaved(&self, chip: ChipRef) -> bool {
+        !matches!(chip, ChipRef::Saved(_)) || self.find_pending_op(chip).is_some()
+    }
+
+    /// How a choice added beside a saved chip joins it, when there's room
+    /// for one.
+    fn find_choice_join(&self, at: At) -> Option<Join> {
+        let filter = &self.find_open_view()?.filter;
+        filter
+            .has_room_for_choice(at)
+            .then(|| filter.choice_join(at))
+    }
+
     /// The menu a chip's values segment opens, or None when it has none
-    /// (an empty op, or nothing there).
+    /// (an empty op, or nothing there). A date op has a calendar instead
+    /// (`open_day_picker`).
     fn chip_values_menu(&self, chip: ChipRef, position: Point<Pixels>) -> Option<Vec<MenuRow>> {
         let (field, ticked, choice) = match (chip, self.find_chip(chip)) {
             (ChipRef::Dashed, _) => {
@@ -1100,35 +1182,36 @@ impl Threadbear {
         Some(self.value_menu(chip, field, &ticked, choice, position))
     }
 
-    /// A chip's op menu: its field's ops, the one it shows ticked.
+    /// A chip's op menu: its field's ops, the one it shows ticked, with a
+    /// line between its parts.
     fn chip_op_menu(&self, chip: ChipRef, position: Point<Pixels>) -> Option<Vec<MenuRow>> {
-        let (field, shown) = match chip {
-            ChipRef::Dashed => {
-                let dashed = self.find_pending()?.chip?;
-                (dashed.field, dashed.op.map(ChipOp::from))
-            }
-            _ => {
-                let c = self.find_chip(chip)?;
-                let shown = self
-                    .find_pending_op(chip)
-                    .map_or_else(|| c.chip_op(), ChipOp::from);
-                (c.field, Some(shown))
-            }
+        let field = match chip {
+            ChipRef::Dashed => self.find_pending()?.chip?.field,
+            _ => self.find_chip(chip)?.shown(),
         };
+        let shown = self.find_shown_op(chip);
         Some(
             field
                 .ops()
                 .iter()
-                .map(|op| {
-                    MenuRow::plain(op.label(field), act(ViewAction::SetOp(chip, *op, position)))
-                        .checked(shown == Some(*op))
+                .flat_map(|op| {
+                    let row = MenuRow::plain(
+                        op.label(field),
+                        act(ViewAction::SetOp(chip, *op, position)),
+                    )
+                    .checked(shown == Some(*op));
+                    field
+                        .op_starts_part(*op)
+                        .then(MenuRow::separator)
+                        .into_iter()
+                        .chain([row])
                 })
                 .collect(),
         )
     }
 
-    /// Opens a chip's values menu (or, with no values to pick, its op
-    /// menu) once the menu that's closing has gone, or its close takes the
+    /// Opens a chip's values menu or calendar (or, with no values to pick,
+    /// its op menu) once the menu that's closing has gone, or its close takes the
     /// new one. A pending chip's is watched, so closing it ends the chip.
     fn reopen_chip_menu(
         &mut self,
@@ -1157,7 +1240,13 @@ impl Threadbear {
         if pending.follow != Some(pending.menu) {
             return None;
         }
-        let bounds = pending.anchor.get()?;
+        self.under_chip(ChipRef::Dashed)
+    }
+
+    /// Just under a chip's values, once it's been drawn.
+    fn under_chip(&self, chip: ChipRef) -> Option<Point<Pixels>> {
+        let drawn = self.tasks.page.pending.drawn.borrow();
+        let bounds = drawn.get(&chip_key(chip))?;
         Some(point(bounds.left(), bounds.bottom() + px(4.)))
     }
 
@@ -1168,7 +1257,13 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pending = !matches!(chip, ChipRef::Saved(_)) || self.find_pending_op(chip).is_some();
+        self.close_other_day_picker(chip, window, cx);
+        let op = self.find_shown_op(chip).and_then(ChipOp::wire);
+        if let Some(op) = op.filter(|op| op.is_date_op()) {
+            self.open_day_picker(chip, op, position, window, cx);
+            return;
+        }
+        let pending = self.is_chip_unsaved(chip);
         let Some(menu) = self
             .chip_values_menu(chip, position)
             .or_else(|| (chip == ChipRef::Dashed).then(|| self.chip_op_menu(chip, position))?)
@@ -1189,13 +1284,14 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_other_day_picker(chip, window, cx);
         let Some(menu) = self.chip_op_menu(chip, position) else {
             return;
         };
-        if matches!(chip, ChipRef::Saved(_)) && self.find_pending_op(chip).is_none() {
-            self.open_line_menu(menu, position, window, cx);
-        } else {
+        if self.is_chip_unsaved(chip) {
             self.open_pending_menu(menu, position, window, cx);
+        } else {
+            self.open_line_menu(menu, position, window, cx);
         }
     }
 
@@ -1232,8 +1328,9 @@ impl Threadbear {
     }
 
     /// A dashed chip (or a chip in the new group) finished: saved where it
-    /// was going, and its values open again for more ticks. The new group
-    /// is saved once it holds two.
+    /// was going, and its values open again for more ticks (an empty op has
+    /// none, and a date op's days are all picked). The new group is saved
+    /// once it holds two.
     fn finish_chip(
         &mut self,
         c: Condition,
@@ -1242,7 +1339,7 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let empty_op = c.chip_op().is_empty_op();
+        let takes_more = !c.chip_op().is_empty_op() && !c.op.is_date_op();
         if let Some(pending) = self.pending_mut() {
             pending.chip = None;
         }
@@ -1292,7 +1389,7 @@ impl Threadbear {
                 }
             }
         };
-        if let (Some(next), false) = (next, empty_op) {
+        if let (Some(next), true) = (next, takes_more) {
             self.reopen_chip_menu(next, position, window, cx);
         }
         cx.notify();
@@ -1310,19 +1407,30 @@ impl Threadbear {
                 this.start_renaming_view(&id, window, cx);
             }),
             ViewAction::Edit(id) => self.start_changing_view(&id, window, cx),
+            ViewAction::ChangeIcon(id) => cx.defer_in(window, move |this, window, cx| {
+                this.open_icon_picker(&id, window, cx);
+            }),
             ViewAction::Duplicate(id) => self.duplicate_view(&id, cx),
             ViewAction::Delete(id) => self.ask_to_delete_view(&id, window, cx),
             ViewAction::Badge(id, color) => {
                 self.write_task_views(|list| views::give_badge(list, &id, color), cx);
             }
+            ViewAction::Inbox(id, on) => self.write_task_views(
+                |list| {
+                    if let Some(v) = list.iter_mut().find(|v| v.id == id) {
+                        v.set_in_inbox(on);
+                    }
+                },
+                cx,
+            ),
             ViewAction::TakeBadge(color) => {
                 self.write_task_views(|list| views::take_badge(list, color), cx);
             }
             ViewAction::SetOp(chip, op, position) => {
                 self.set_chip_op(chip, op, position, window, cx)
             }
-            ViewAction::Tick(chip, value, position) => {
-                self.tick_chip(chip, &value, position, window, cx);
+            ViewAction::Tick(chip, values, position) => {
+                self.tick_chip(chip, &values, position, window, cx);
             }
             ViewAction::Remove(chip) => self.remove_chip(chip, cx),
             ViewAction::AddChoice(at, c) => self.change_open_view(cx, |v| {
@@ -1338,7 +1446,10 @@ impl Threadbear {
                     place,
                 });
                 pending.op = None;
-                pending.anchor.set(None);
+                pending
+                    .drawn
+                    .borrow_mut()
+                    .remove(&chip_key(ChipRef::Dashed));
                 if place == Place::NewGroup && pending.group.is_none() {
                     pending.group = Some(Vec::new());
                 }
@@ -1400,8 +1511,8 @@ impl Threadbear {
         };
         let mut changed = c.clone();
         match changed.set_op(op) {
-            // Is or Is not on an empty op: shown with nothing ticked, its
-            // values open, saved once one is.
+            // Shown with nothing ticked or picked, its values or calendar
+            // open, saved once one is.
             Err(Refused::NeedsValue) => {
                 if let (Some(wire), Some(pending)) = (op.wire(), self.pending_mut()) {
                     pending.op = Some((chip, wire));
@@ -1444,7 +1555,7 @@ impl Threadbear {
     fn tick_chip(
         &mut self,
         chip: ChipRef,
-        value: &str,
+        values: &[String],
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1454,7 +1565,7 @@ impl Threadbear {
                 return;
             };
             let op = dashed.op.unwrap_or(Op::Is);
-            let c = Condition::new(dashed.field, op, vec![value.to_owned()]);
+            let c = Condition::new(dashed.field, op, values.to_vec());
             self.finish_chip(c, dashed.place, position, window, cx);
             return;
         }
@@ -1463,13 +1574,13 @@ impl Threadbear {
         };
         let kept = match self.find_pending_op(chip) {
             Some(op) => {
-                c.set_op_value(op, value);
+                c.set_op_values(op, values);
                 if let Some(pending) = self.pending_mut() {
                     pending.op = None;
                 }
                 true
             }
-            None => c.toggle_value(value),
+            None => c.toggle_values(values),
         };
         if kept {
             self.put_chip(chip, c, cx);
@@ -1517,6 +1628,10 @@ impl Threadbear {
     /// the line (a dashed chip in a group, an op with no value) would point
     /// at the wrong one, so it goes. The new group stays.
     fn drop_pending_on_line(&mut self) {
+        let days = self.tasks.page.pending.days.take();
+        if let Some(days) = days {
+            self.end_days(&days);
+        }
         let pending = &mut self.tasks.page.pending;
         pending.op = None;
         if pending
@@ -1566,6 +1681,43 @@ fn act(action: ViewAction) -> MenuAction {
     MenuAction::ProjectTask(TaskMenuAction::View(action))
 }
 
+/// Status's values: each group's own line, which ticks or unticks all of it
+/// (a dash when some are), with its statuses under it. A ticked value that's
+/// none of them (`needsYou` in an old mixed condition) comes after, there to
+/// untick.
+fn status_value_rows(ticked: &[String], tick: impl Fn(Vec<String>) -> MenuAction) -> Vec<MenuRow> {
+    let now = Condition::new(Field::Status, Op::Is, ticked.to_vec());
+    let on = now.statuses();
+    let mut rows = Vec::new();
+    for group in StatusGroup::ALL {
+        let statuses = group.statuses();
+        let count = statuses.iter().filter(|s| on.contains(s)).count();
+        let all = statuses.iter().map(|s| s.wire().to_owned()).collect();
+        rows.push(
+            MenuRow::plain(group.heading(), tick(all))
+                .checked(count == statuses.len())
+                .heads(count > 0 && count < statuses.len()),
+        );
+        rows.extend(statuses.iter().map(|s| {
+            MenuRow::item(s.heading(), s.symbol(), tick(vec![s.wire().to_owned()]))
+                .checked(on.contains(s))
+        }));
+    }
+    rows.extend(
+        ticked
+            .iter()
+            .filter(|v| {
+                Condition::new(Field::Status, Op::Is, vec![(*v).clone()])
+                    .statuses()
+                    .is_empty()
+            })
+            .map(|v| {
+                MenuRow::plain(Field::Status.value_label(v), tick(vec![v.clone()])).checked(true)
+            }),
+    );
+    rows
+}
+
 // The left bar.
 impl Threadbear {
     /// The Tasks button's menu's colours: each a submenu of the views, the
@@ -1584,7 +1736,7 @@ impl Threadbear {
                 .map(|v| {
                     MenuRow::item(
                         v.name.clone(),
-                        v.symbol(),
+                        icon_picker::view_symbol(v),
                         act(ViewAction::Badge(v.id.clone(), Some(color))),
                     )
                     .checked(holder == Some(v.id.as_str()))
@@ -1603,6 +1755,40 @@ impl Threadbear {
             );
         }
         rows
+    }
+
+    /// The Threads list's menu's Tasks in the Inbox: every view, ticked if
+    /// its tasks show there, with how many it has. None with no views, or
+    /// the Tasks page off.
+    pub(crate) fn inbox_views_menu(&self) -> Option<MenuRow> {
+        let views = self.list_task_views();
+        if !self.task_workspace_on() || views.is_empty() {
+            return None;
+        }
+        let rows = views
+            .iter()
+            .map(|v| {
+                MenuRow::item(
+                    v.name.clone(),
+                    icon_picker::view_symbol(v),
+                    act(ViewAction::Inbox(v.id.clone(), !v.in_inbox())),
+                )
+                .checked(v.in_inbox())
+                .with_detail(self.count_open_in_view(v).to_string())
+            })
+            .collect();
+        Some(MenuRow::submenu("Tasks in the Inbox", "checklist", rows))
+    }
+
+    /// How many open tasks a view shows.
+    fn count_open_in_view(&self, view: &TaskView) -> usize {
+        let clock = views::Clock::local(crate::now_ms());
+        self.tasks
+            .by_project
+            .values()
+            .flatten()
+            .filter(|t| !t.state.closed() && view.matches(t, self.task_standing(t), &clock))
+            .count()
     }
 
     /// A view's right-click menu's Tasks badge: the three colours, its own
@@ -1647,11 +1833,22 @@ impl Threadbear {
             MenuRow::item("Rename", "pencil", act(ViewAction::Rename(id.clone()))),
             MenuRow::item("Edit…", "bubble.left", act(ViewAction::Edit(id.clone()))),
             MenuRow::item(
+                "Change icon…",
+                "lucide:shapes",
+                act(ViewAction::ChangeIcon(id.clone())),
+            ),
+            MenuRow::item(
                 "Duplicate",
                 "doc.on.doc",
                 act(ViewAction::Duplicate(id.clone())),
             ),
             self.view_badge_menu(view, cx),
+            MenuRow::item(
+                "Show in Inbox",
+                "tray",
+                act(ViewAction::Inbox(id.clone(), !view.in_inbox())),
+            )
+            .checked(view.in_inbox()),
             MenuRow::separator(),
             MenuRow::item("Delete", "trash", act(ViewAction::Delete(id))),
         ]
@@ -1675,7 +1872,7 @@ impl Threadbear {
     fn render_view_row(&self, view: &TaskView, count: usize, cx: &mut Context<Self>) -> AnyElement {
         let filter = Filter::View(view.id.clone());
         let active = self.tasks.page.filter == filter;
-        let symbol = view.symbol();
+        let symbol = icon_picker::view_symbol(view);
         let icon = crate::icons::symbol(symbol)
             .with_size(px(14.))
             .text_color(if active {
@@ -1693,6 +1890,7 @@ impl Threadbear {
             symbol,
         };
         let slot = style::faint_text(cx);
+        let (drawn, drawn_id) = (self.tasks.page.drawn_rows.clone(), view.id.clone());
         let row = crate::task_workspace::render_filter_row(
             &format!("task-view-{}", view.id),
             icon,
@@ -1701,6 +1899,20 @@ impl Threadbear {
             badge,
             active,
             cx,
+        )
+        .relative()
+        // Where it is, for the card of icons that opens under it.
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    drawn.borrow_mut().insert(drawn_id, bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
         )
         .on_drag(drag, |drag, _, _, cx| {
             cx.new(|_| ViewGhost {
@@ -1712,20 +1924,26 @@ impl Threadbear {
         .on_drop(cx.listener(move |this, drag: &DraggedView, _, cx| {
             this.move_view(&drag.id, &onto, cx);
         }));
-        tipped(row, format!("Show {} in Tasks", view.name))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.tasks.page.filter = Filter::View(id.clone());
-                this.drop_pending();
-                this.cancel_view_edit(cx);
-                this.set_mode(crate::shell::SidebarMode::Tasks, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    this.open_menu(None, menu.clone(), ev.position, false, window, cx);
-                }),
-            )
-            .into_any_element()
+        let tip = format!("Show {} in Tasks", view.name);
+        // No tooltip over the card of icons open under it.
+        let row = if self.has_icon_picker(&view.id) {
+            crate::a11y::A11yRole::a11y_role(row.test_support(), Role::Button).aria_label(tip)
+        } else {
+            tipped(row, tip)
+        };
+        row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.tasks.page.filter = Filter::View(id.clone());
+            this.drop_pending();
+            this.cancel_view_edit(cx);
+            this.set_mode(crate::shell::SidebarMode::Tasks, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                this.open_menu(None, menu.clone(), ev.position, false, window, cx);
+            }),
+        )
+        .into_any_element()
     }
 
     /// "＋ New view".
@@ -1775,6 +1993,7 @@ impl Threadbear {
             Field::List => tasks
                 .iter()
                 .filter_map(|t| t.list.as_deref())
+                .filter(|l| status_of_list(l).is_none())
                 .for_each(&mut push),
             Field::Tag => tasks
                 .iter()
@@ -1808,6 +2027,12 @@ impl Threadbear {
     }
 
     fn describe_values(&self, c: &Condition) -> String {
+        if c.field == Field::Status {
+            return c.value_labels().join(", ");
+        }
+        if let Some(days) = c.days_label(today()) {
+            return days;
+        }
         c.values
             .iter()
             .map(|v| self.describe_value(c.field, v))
@@ -1816,16 +2041,16 @@ impl Threadbear {
     }
 
     /// A condition in words, as its chip reads: "Priority is High",
-    /// "Due date is empty".
+    /// "Due date is empty", "Due date is before 25 Dec".
     fn describe_condition(&self, c: &Condition) -> String {
-        let op = c.chip_op();
+        let (field, op) = (c.shown(), c.chip_op());
         if op.is_empty_op() {
-            format!("{} {}", c.field.label(), op.word(c.field))
+            format!("{} {}", field.label(), op.word(field))
         } else {
             format!(
                 "{} {} {}",
-                c.field.label(),
-                op.word(c.field),
+                field.label(),
+                op.word(field),
                 self.describe_values(c)
             )
         }
@@ -1842,38 +2067,37 @@ impl Threadbear {
         choice: Option<At>,
         position: Point<Pixels>,
     ) -> Vec<MenuRow> {
-        let mut values = self.list_field_values(field);
-        for v in ticked {
-            if !values.contains(v) {
-                values.push(v.clone());
+        let tick = |values| act(ViewAction::Tick(chip, values, position));
+        let mut rows: Vec<MenuRow> = if field == Field::Status {
+            status_value_rows(ticked, tick)
+        } else {
+            let mut values = self.list_field_values(field);
+            for v in ticked {
+                if !values.contains(v) {
+                    values.push(v.clone());
+                }
             }
-        }
-        let mut rows: Vec<MenuRow> = values
-            .into_iter()
-            .map(|v| {
-                let on = ticked.contains(&v);
-                MenuRow::item(
-                    self.describe_value(field, &v),
-                    field.symbol(),
-                    act(ViewAction::Tick(chip, v, position)),
-                )
-                .checked(on)
-            })
-            .collect();
-        let filter = self.find_open_view().map(|v| &v.filter);
-        if let (Some(at), Some(filter)) = (choice, filter) {
-            if filter.has_room_for_choice(at) {
-                let word = match filter.choice_join(at) {
-                    Join::Or => "Or…",
-                    Join::And => "And…",
-                };
-                rows.push(MenuRow::separator());
-                rows.push(MenuRow::submenu(
-                    word,
-                    "plus",
-                    self.add_choice_menu(|c| ViewAction::AddChoice(at, c)),
-                ));
-            }
+            values
+                .into_iter()
+                .map(|v| {
+                    let on = ticked.contains(&v);
+                    MenuRow::item(
+                        self.describe_value(field, &v),
+                        field.symbol(),
+                        tick(vec![v]),
+                    )
+                    .checked(on)
+                })
+                .collect()
+        };
+        let choice = choice.and_then(|at| Some((at, self.find_choice_join(at)?)));
+        if let Some((at, join)) = choice {
+            rows.push(MenuRow::separator());
+            rows.push(MenuRow::submenu(
+                choice_word(join),
+                "plus",
+                self.add_choice_menu(|c| ViewAction::AddChoice(at, c)),
+            ));
         }
         rows
     }
@@ -1884,9 +2108,10 @@ impl Threadbear {
         Field::PICKABLE
             .into_iter()
             .map(|field| {
-                let mut rows: Vec<MenuRow> = [ChipOp::IsEmpty, ChipOp::IsNotEmpty]
-                    .into_iter()
-                    .filter_map(|op| {
+                let mut rows: Vec<MenuRow> = field
+                    .ops()
+                    .iter()
+                    .filter_map(|&op| {
                         let c = Condition::empty(field, op)?;
                         Some(MenuRow::plain(op.label(field), act(act_on(c))))
                     })
@@ -1895,13 +2120,14 @@ impl Threadbear {
                 if !rows.is_empty() && !values.is_empty() {
                     rows.push(MenuRow::separator());
                 }
-                rows.extend(values.into_iter().map(|v| {
-                    MenuRow::item(
-                        self.describe_value(field, &v),
-                        field.symbol(),
-                        act(act_on(Condition::new(field, Op::Is, vec![v]))),
-                    )
-                }));
+                let is = |values| act(act_on(Condition::new(field, Op::Is, values)));
+                if field == Field::Status {
+                    rows.extend(status_value_rows(&[], is));
+                } else {
+                    rows.extend(values.into_iter().map(|v| {
+                        MenuRow::item(self.describe_value(field, &v), field.symbol(), is(vec![v]))
+                    }));
+                }
                 MenuRow::submenu(field.label(), field.symbol(), rows)
             })
             .collect()
@@ -1972,41 +2198,27 @@ impl Threadbear {
     }
 
     /// A chip: `Field | op ▾ | values | ×`, with no values for an empty op,
-    /// "choose…" before anything's picked, and a dashed outline while it
-    /// isn't saved.
+    /// "choose…" before anything's picked ("25 Dec – choose…" with only the
+    /// first of two days), and a dashed outline while it isn't saved.
     fn render_view_chip(&self, chip: ChipRef, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let at_id = match chip {
-            ChipRef::Saved(At {
-                entry,
-                choice: Some(choice),
-            }) => format!("{entry}-{choice}"),
-            ChipRef::Saved(At {
-                entry,
-                choice: None,
-            }) => entry.to_string(),
-            ChipRef::Dashed => "new".to_owned(),
-            ChipRef::Held(i) => format!("held-{i}"),
-        };
+        let at_id = chip_key(chip);
         // What it shows: its field, its op (None: not picked), and its
         // values (None: no values part; Some(None): nothing ticked yet).
-        let (field, op, values): (Field, Option<ChipOp>, Option<Option<String>>) = match chip {
-            ChipRef::Dashed => {
-                let dashed = self.find_pending()?.chip?;
-                let op = dashed.op.map(ChipOp::from);
-                (dashed.field, op, op.map(|_| None))
-            }
-            _ => {
-                let c = self.find_chip(chip)?;
-                match self.find_pending_op(chip) {
-                    Some(op) => (c.field, Some(op.into()), Some(None)),
-                    None => {
-                        let op = c.chip_op();
-                        let values = (!op.is_empty_op()).then(|| Some(self.describe_values(&c)));
-                        (c.field, Some(op), values)
-                    }
-                }
-            }
+        let saved = self.find_chip(chip);
+        let field = match &saved {
+            Some(c) => c.shown(),
+            None => self.find_pending()?.chip?.field,
         };
+        let op = self.find_shown_op(chip);
+        let first_day = self
+            .find_first_day(chip)
+            .map(|day| views::day_label(day, today()));
+        let values: Option<Option<String>> = op.filter(|op| !op.is_empty_op()).map(|_| {
+            saved
+                .as_ref()
+                .filter(|_| first_day.is_none() && self.find_pending_op(chip).is_none())
+                .map(|c| self.describe_values(c))
+        });
         let dashed = chip == ChipRef::Dashed;
         let hover = style::hover_fill(cx);
         let secondary = style::secondary_text(cx);
@@ -2018,24 +2230,30 @@ impl Threadbear {
             .child(label);
         // A press on a pending chip keeps it while its menu goes; one on any
         // other chip lets the open menu close, and what it left unfinished
-        // goes with it.
-        let mine = !matches!(chip, ChipRef::Saved(_)) || self.find_pending_op(chip).is_some();
+        // goes with it. A calendar (this chip's or another's) closes after
+        // the click instead, so there only the click keeps it (one dragged
+        // off is no click).
+        let mine = self.is_chip_unsaved(chip);
         let keep_mine = move |this: &mut Self| {
-            if mine {
+            if mine && this.tasks.page.pending.days.is_none() {
                 this.keep_pending();
             }
         };
         let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| keep_mine(this));
-        // The dashed chip's part its menu opens under: its values, or its op
-        // while it has none.
-        let anchor = (chip == ChipRef::Dashed).then(|| self.tasks.page.pending.anchor.clone());
-        let measure = move |el: Stateful<Div>, here: bool| match anchor.clone().filter(|_| here) {
-            Some(cell) => el.relative().child(
+        // The part its calendar (or a dashed chip's menu) opens under: its
+        // values, or its op while it has none.
+        let picking = self.has_day_picker(chip);
+        let follows = picking || dashed;
+        let drawn = self.tasks.page.pending.drawn.clone();
+        let drawn_key = at_id.clone();
+        let measure = move |el: Stateful<Div>| {
+            el.relative().child(
                 canvas(
                     move |bounds, window, _| {
-                        // Its menu is placed by this, so draw again once
-                        // it moves.
-                        if cell.replace(Some(bounds)) != Some(bounds) {
+                        let was = drawn.borrow_mut().insert(drawn_key, bounds);
+                        // What's under it is placed by this, so draw again
+                        // once it moves.
+                        if follows && was != Some(bounds) {
                             window.on_next_frame(|window, _| window.refresh());
                         }
                     },
@@ -2045,8 +2263,19 @@ impl Threadbear {
                 .top_0()
                 .left_0()
                 .size_full(),
-            ),
-            None => el,
+            )
+        };
+        let (measure_op, measure_values) = match &values {
+            None => (Some(measure), None),
+            Some(_) => (None, Some(measure)),
+        };
+        // No tooltip over the calendar the press just opened.
+        let named = move |el: Stateful<Div>, tip: String| {
+            if picking {
+                crate::a11y::A11yRole::a11y_role(el.test_support(), Role::Button).aria_label(tip)
+            } else {
+                tipped(el, tip)
+            }
         };
         let op_part = self
             .chip_part(format!("view-chip-{at_id}-op"), false, cx)
@@ -2058,9 +2287,15 @@ impl Threadbear {
                 Some(op) => Self::menu_words(op.word(field), cx),
                 None => h_flex().child(Self::choose_placeholder(cx)),
             });
-        let op_part = tipped(
-            measure(op_part, values.is_none()),
-            if op.is_some() {
+        let op_part = match measure_op {
+            Some(measure) => measure(op_part),
+            None => op_part,
+        };
+        let op_part = named(
+            op_part,
+            if field == Field::NeedsYou {
+                "Needs you: choose yes or no".to_owned()
+            } else if op.is_some() {
                 format!("{label} {op_word}: choose how it compares")
             } else {
                 format!("Choose how {} compares", label.to_lowercase())
@@ -2073,28 +2308,41 @@ impl Threadbear {
             let part = self.chip_part(format!("view-chip-{at_id}-values"), false, cx);
             let part = match shown {
                 Some(text) => part.child(text),
-                None => part.child(Self::choose_placeholder(cx)),
+                None => part.child(
+                    h_flex()
+                        .children(first_day.map(|day| format!("{day} –\u{a0}")))
+                        .child(Self::choose_placeholder(cx)),
+                ),
             };
-            let part = measure(part, true);
+            let part = match measure_values {
+                Some(measure) => measure(part),
+                None => part,
+            };
             // Title text comes from the sentence only.
             if field == Field::Title {
                 return part.into_any_element();
             }
             let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| keep_mine(this));
-            tipped(
+            let key = at_id.clone();
+            named(
                 part.cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_mouse_down(MouseButton::Left, keep),
-                format!("Choose which {} it shows", label.to_lowercase()),
+                match op.and_then(ChipOp::wire) {
+                    Some(Op::Between) => "Pick its first and last day".to_owned(),
+                    Some(op) if op.is_date_op() => "Pick the day it compares with".to_owned(),
+                    _ => format!("Choose which {} it shows", label.to_lowercase()),
+                },
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.open_chip_menu(chip, ev.position(), window, cx);
+                if !this.tasks.page.pending.closed.just_closed(&key) {
+                    this.open_chip_menu(chip, ev.position(), window, cx);
+                }
             }))
             .into_any_element()
         });
-        // As it's saved: a chip showing Is with nothing ticked yet is still
-        // its empty op.
-        let remove_tip = match self.find_chip(chip) {
+        // As it's saved, whatever op it shows with nothing ticked yet.
+        let remove_tip = match saved {
             Some(c) => format!("Remove {}", self.describe_condition(&c)),
             None => format!("Drop this {} condition", label.to_lowercase()),
         };
@@ -2243,9 +2491,10 @@ impl Threadbear {
             (_, false) => "There's room for no more in this group",
         };
         let pending = place == Place::NewGroup;
-        // Only the new group's own ＋ keeps it while its menu goes.
+        // Only the new group's own ＋ keeps it while its menu goes (a
+        // calendar goes after the click, which keeps it then).
         let keep = cx.listener(move |this, _: &MouseDownEvent, _, _| {
-            if pending {
+            if pending && this.tasks.page.pending.days.is_none() {
                 this.keep_pending();
             }
         });
@@ -2477,9 +2726,11 @@ impl Threadbear {
                     this.undo_view_change(cx);
                 }))
             });
+        let calendar = self.render_day_picker(cx);
         line.child(add)
             .child(edit)
             .children(undo)
+            .children(calendar)
             .into_any_element()
     }
 

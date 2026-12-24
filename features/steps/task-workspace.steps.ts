@@ -1,5 +1,7 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { okValue } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
@@ -7,15 +9,15 @@ type Label = { label: string; x: number; y: number };
 
 // Only visible rows have labels. Wheel over a row, since the filters and
 // the thread panels on either side scroll independently. A calendar can
-// have no task on screen yet (CI's window is short, and the toolbar wraps
-// to two lines), so its Next month arrow will do: the toolbar above the
-// list doesn't scroll with it.
+// have several empty weeks before the first task. Keep wheeling at the
+// same spot in the grid after the Next month arrow scrolls out of view.
 async function scrollTaskList(world: ThreadbearWorld, target?: string) {
+  let calendarPoint: Label | undefined;
   await world.until(target ?? 'the top of Tasks', async () => {
     const labels = JSON.parse(await world.app.do({ cmd: 'labels' })) as Label[];
     if (target && labels.some(item => item.label === target)) return true;
-    const row = labels.find(item => item.label.startsWith('Open task '))
-      ?? labels.find(item => item.label === 'Next month');
+    calendarPoint ??= labels.find(item => item.label === 'Next month');
+    const row = labels.find(item => item.label.startsWith('Open task ')) ?? calendarPoint;
     if (!row) return false;
     await world.app.do({ cmd: 'point', x: row.x, y: row.y, scrollY: target ? -4 : 100 });
     return !target;
@@ -57,11 +59,26 @@ Then(/^New task has even gaps around Save and (no|all six) shortcut badges$/, as
   if (keys.join(' ') !== expected) throw new Error(`Expected keys "${expected}", saw "${keys.join(' ')}"`);
 });
 
-Then('the thread has {int} task control(s) named {string}', async function (this: ThreadbearWorld, count: number, name: string) {
-  await this.until(`${count} task controls named "${name}"`, async () => {
-    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+// The task list can extend below the fold. Count the whole list for
+// membership assertions, but still wait for a visible control before clicks.
+async function waitForTaskControls(world: ThreadbearWorld, count: number, name: string, all: boolean) {
+  await world.until(`${count} task controls named "${name}"`, async () => {
+    const labels = JSON.parse(await world.app.do({ cmd: 'labels', all })) as Label[];
     return labels.filter((item) => item.label === name).length === count;
   });
+}
+
+Then('the thread has {int} task control(s) named {string}', async function (this: ThreadbearWorld, count: number, name: string) {
+  await waitForTaskControls(this, count, name, false);
+});
+
+Then('the whole list has {int} task control(s) named {string}', async function (this: ThreadbearWorld, count: number, name: string) {
+  await waitForTaskControls(this, count, name, true);
+});
+
+Then('the New task dialog has closed', async function (this: ThreadbearWorld) {
+  // render_chips keeps this label even while the Save button says Saving….
+  await waitForTaskControls(this, 0, 'Choose projects for this task', true);
 });
 
 Then('the activity bar has no Tasks button', async function (this: ThreadbearWorld) {
@@ -81,7 +98,7 @@ Then('the task {string} is {word} with {int} linked thread(s)', async function (
 
 Then('the task {string} appears before {string} in Tasks', async function (this: ThreadbearWorld, first: string, second: string) {
   await this.until(`"${first}" above "${second}" in Tasks`, async () => {
-    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+    const labels = JSON.parse(await this.app.do({ cmd: 'labels', all: true })) as Label[];
     const index = (title: string) => labels.findIndex(item => item.label === `Open task ${title}`);
     return index(first) >= 0 && index(first) < index(second);
   });
@@ -104,14 +121,6 @@ Then('the task {string} was saved to be titled in the background, with {string} 
   });
 });
 
-Then('the task {string} was saved with {string} as its details', async function (this: ThreadbearWorld, title: string, details: string) {
-  await this.until(`"${title}" saved with its details`, async () => {
-    const response = await this.app.do({ cmd: 'mock', method: 'taskByTitle', params: { title } });
-    const { task } = JSON.parse(okValue(response)) as { task?: { details?: string } };
-    return task?.details === details;
-  });
-});
-
 When('the small model fills in {string} as {word} priority, due {string}', async function (this: ThreadbearWorld, title: string, priority: string, due: string) {
   okValue(await this.app.do({ cmd: 'mock', method: 'taskAutoFilled', params: { title, fields: { priority, due } } }));
 });
@@ -123,6 +132,63 @@ function localDay(days: number): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
+
+const DAYS_FROM_NOW: Record<string, number> = { yesterday: -1, today: 0, tomorrow: 1 };
+function dayNamed(word: string): string {
+  const days = DAYS_FROM_NOW[word];
+  assert.ok(days !== undefined, `no day called "${word}"`);
+  return localDay(days);
+}
+
+// A day in the calendar a Due chip opens (task_views/days.rs). Each day is
+// named by its date, and one the month doesn't show is an arrow away.
+When('I pick {string} in the calendar', async function (this: ThreadbearWorld, word: string) {
+  const day = dayNamed(word);
+  await this.until(`${day} in the calendar`, async () => {
+    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+    if (labels.some((item) => item.label === day)) return true;
+    const shown = labels.map((item) => item.label).filter((l) => /^\d{4}-\d\d-\d\d$/.test(l)).sort();
+    const first = shown[0];
+    if (first) await this.app.do({ cmd: 'click', tip: day < first ? '‹' : '›' });
+    return false;
+  });
+  await this.app.do({ cmd: 'click', tip: day });
+});
+
+When('I press the control {string} and let go {int} ms later', async function (this: ThreadbearWorld, name: string, holdMs: number) {
+  const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+  const at = labels.find((item) => item.label === name);
+  assert.ok(at, `no "${name}" on screen`);
+  await this.app.do({ cmd: 'point', x: at.x, y: at.y, holdMs });
+});
+
+When('I press the control {string} and let go above it', async function (this: ThreadbearWorld, name: string) {
+  const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+  const at = labels.find((item) => item.label === name);
+  assert.ok(at, `no "${name}" on screen`);
+  await this.app.do({ cmd: 'point', x: at.x, y: at.y, toX: at.x, toY: at.y - 100 });
+});
+
+// A condition by its chip's ×, with <today> and the like as the chip says
+// that day: "25 Dec", and the year when it isn't this one.
+Then('the view has the condition {string}', async function (this: ThreadbearWorld, condition: string) {
+  const said = condition.replace(/<(\w+)>/g, (_, word: string) => {
+    const [year, month, day] = dayNamed(word).split('-').map(Number) as [number, number, number];
+    const name = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][month - 1];
+    return `${day} ${name}${year === new Date().getFullYear() ? '' : ` ${year}`}`;
+  });
+  await this.until(`the condition "${said}"`, async () => {
+    const labels = JSON.parse(await this.app.do({ cmd: 'labels' })) as Label[];
+    return labels.some((item) => item.label === `Remove ${said}`);
+  });
+});
+
+Given('the task {string} is due on another day in the current calendar grid', async function (this: ThreadbearWorld, title: string) {
+  // Yesterday can be outside the calendar grid when the first falls on Monday.
+  const today = new Date();
+  const due = localDay(today.getDate() === 1 && today.getDay() === 1 ? 1 : -1);
+  okValue(await this.app.do({ cmd: 'mock', method: 'taskAutoFilled', params: { title, fields: { due } } }));
+});
 
 Then('the task {string} was saved due tomorrow', async function (this: ThreadbearWorld, title: string) {
   const want = localDay(1);
@@ -186,6 +252,33 @@ When('I right-click the view {string} in Tasks and choose {string}', async funct
   await this.app.do({ cmd: 'menu-popover', click: line });
 });
 
+// Change icon's search (task_views/icon_picker.rs), which has the keyboard
+// once it opens.
+When('I type {string} in the icon search', async function (this: ThreadbearWorld, text: string) {
+  await this.app.do({ cmd: 'type', here: true, text });
+});
+
+When('I press Return in the icon search', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'return' });
+});
+
+async function waitForSavedIcon(world: ThreadbearWorld, name: string, icon: string | undefined) {
+  const home = (await world.app.do({ cmd: 'data-dir' })).replace(/^.*?ok /, '').trim();
+  await world.until(`"${name}" saved with ${icon ?? 'no icon'}`, async () => {
+    const saved = JSON.parse(fs.readFileSync(path.join(home, 'desktop-settings.json'), 'utf8')) as { taskViews?: { name: string; icon?: string }[] };
+    const view = saved.taskViews?.find((v) => v.name === name);
+    return view !== undefined && view.icon === icon;
+  });
+}
+
+Then('the view {string} was saved with the icon {string}', async function (this: ThreadbearWorld, name: string, icon: string) {
+  await waitForSavedIcon(this, name, icon);
+});
+
+Then('the view {string} was saved with no icon', async function (this: ThreadbearWorld, name: string) {
+  await waitForSavedIcon(this, name, undefined);
+});
+
 // An agent's subtask nobody has touched for two weeks sinks into its
 // parent's quiet line on the Tasks page.
 Given('nobody has touched the task {string} for {int} days', async function (this: ThreadbearWorld, title: string, daysAgo: number) {
@@ -217,6 +310,44 @@ When('the agent there finishes my task {string}', async function (this: Threadbe
   const d = await this.app.dump();
   okValue(await this.app.do({ cmd: 'mock', method: 'taskClosing', params: { title, threadId: d.selection?.id } }));
   await finishTurn(this, d.selection?.id, []);
+});
+
+// The thread a task's Start made, whose id only the runner knows, once its
+// first turn is over.
+async function threadOnTask(world: ThreadbearWorld, title: string): Promise<string> {
+  let id: string | undefined;
+  await world.until(`an idle thread on "${title}"`, async () => {
+    const { task } = JSON.parse(okValue(await world.app.do({ cmd: 'mock', method: 'taskByTitle', params: { title } }))) as { task?: { threadIds: string[] } };
+    id = task?.threadIds[0];
+    if (!id) return false;
+    const { events } = JSON.parse(okValue(await world.app.do({ cmd: 'mock', method: 'threadEvents', params: { threadId: id } }))) as { events: { type: string }[] };
+    return events.at(-1)?.type === 'turn.completed';
+  }, 30_000);
+  assert.ok(id);
+  return id;
+}
+
+When('the agent on the task {string} asks {string} offering {string}', async function (this: ThreadbearWorld, title: string, action: string, options: string) {
+  const threadId = await threadOnTask(this, title);
+  const asks = [{ action, options: options.split(' | '), suggested: 0 }];
+  okValue(await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId, text: 'One thing to settle first.', hz: 120, completed: { needs: 'you', asks } } }));
+});
+
+Then('the agent on the task {string} was told {string}', async function (this: ThreadbearWorld, title: string, answer: string) {
+  const threadId = await threadOnTask(this, title);
+  // The question's own turn can still be the last completed turn while
+  // the reply is in flight. Wait for the answer itself before continuing.
+  await this.until(`the agent on "${title}" to receive "${answer}"`, async () => {
+    const response = await this.app.do({ cmd: 'mock', method: 'threadEvents', params: { threadId } });
+    const { events } = JSON.parse(okValue(response)) as { events: { type: string; answers?: { answer: string }[] }[] };
+    return events.findLast((event) => event.type === 'user.message')?.answers?.[0]?.answer === answer;
+  });
+});
+
+When('the agent on the task {string} finishes it', async function (this: ThreadbearWorld, title: string) {
+  const threadId = await threadOnTask(this, title);
+  okValue(await this.app.do({ cmd: 'mock', method: 'taskClosing', params: { title, threadId } }));
+  okValue(await this.app.do({ cmd: 'mock', method: 'stream', params: { threadId, text: 'The new mailbox works.', hz: 120, completed: { needs: 'nothing' } } }));
 });
 
 // Another device saving the whole saved views list, as the user's synced

@@ -447,9 +447,23 @@ impl ThreadPane {
         // An old transcript's turn, over by now (`shows_old_turn`): no
         // count and a still paw, till it's caught up.
         let old = self.shows_old_turn();
-        let started_at = started_at.filter(|_| !old).and_then(|s| {
-            threadbear_core::juice::turn_start(s, crate::now_ms() as f64 / 1000., created)
-        });
+        // The runner's own word for it first, which the sidebar's row counts
+        // from too, so the two agree (22 Dec 2026). A sub-agent's pane has
+        // its parent's summary, so it goes by its own.
+        let said = self
+            .subagent_id
+            .is_none()
+            .then(|| self.summary.turn_start(crate::now_ms()))
+            .flatten();
+        let started_at = said
+            .or_else(|| {
+                threadbear_core::juice::turn_start(
+                    started_at?,
+                    crate::now_ms() as f64 / 1000.,
+                    created,
+                )
+            })
+            .filter(|_| !old);
         self.ensure_ticking(started_at.is_some(), cx);
         let quiet = style::quiet_text(cx);
         let text = match started_at {

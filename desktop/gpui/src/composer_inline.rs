@@ -67,6 +67,29 @@ impl Render for DraggedThread {
     }
 }
 
+/// Has `layer`, over the whole thread, take a task's or a PR's pill let go
+/// over the message box.
+pub(crate) fn take_pills(layer: Div, composer: &Entity<Composer>) -> Div {
+    let (task_drop, pr_drop) = (composer.clone(), composer.clone());
+    layer
+        .on_drop(move |task: &crate::task_pills::Pill, window, cx| {
+            let at = window.mouse_position();
+            task_drop.update(cx, |c, cx| {
+                if c.box_under(at, cx).as_ref() == Some(&c.input) {
+                    c.take_task_drop(task, at, window, cx);
+                }
+            });
+        })
+        .on_drop(move |pr: &crate::pr_pills::PrPill, window, cx| {
+            let at = window.mouse_position();
+            pr_drop.update(cx, |c, cx| {
+                if c.box_under(at, cx).as_ref() == Some(&c.input) {
+                    c.take_pr_drop(pr, at, window, cx);
+                }
+            });
+        })
+}
+
 /// A file chip's symbol, by the file's name: a film for a video, a waveform
 /// for sound, a page for anything else (a folder's name rarely says it's one).
 pub(crate) fn file_symbol(name: &str) -> &'static str {
@@ -260,6 +283,12 @@ impl Composer {
                 .tip(task.label())
                 .into_any_element();
         }
+        if let Some(pr) = chip
+            .filter(|c| c.kind == MentionKind::Pr)
+            .and_then(|c| crate::pr_pills::PrPill::chip(&c.title, &c.url, cx))
+        {
+            return pr.face(ctx.is_selected(), cx).into_any_element();
+        }
         let body = div()
             .h_full()
             .flex()
@@ -303,6 +332,7 @@ impl Composer {
                             source: PathBuf::from(&image.path),
                             image: Some(image),
                             dropping: None,
+                            place: Default::default(),
                         },
                     );
                 }
@@ -359,11 +389,20 @@ impl Composer {
                             source: PathBuf::from(&image.path),
                             image: Some(image),
                             dropping: None,
+                            place: Default::default(),
                         },
                     );
                     Some(crate::composer::picture_token(&id))
                 }
-                DraftPiece::Mention(mention, link) => Some(self.mention_token(mention, link)),
+                DraftPiece::Mention(mention, link) => {
+                    // Its state, for the pill's colour. After this, as the
+                    // app may be what's putting it in.
+                    if mention.kind == MentionKind::Pr {
+                        let url = mention.url.clone();
+                        cx.defer(move |cx| crate::pr_pills::ask(&url, cx));
+                    }
+                    Some(self.mention_token(mention, link))
+                }
             });
         }
         let selected = !target.read(cx).selected_range().is_empty();
@@ -497,6 +536,19 @@ impl Composer {
         let target = self.input.clone();
         self.caret_to_drop(&target, at, cx);
         let link = inline::task_reference(&task.id, task.number, &task.title) + " ";
+        self.insert_pieces(inline::draft_pieces(&link, 0), &[], window, cx);
+    }
+
+    pub(crate) fn take_pr_drop(
+        &mut self,
+        pr: &crate::pr_pills::PrPill,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.input.clone();
+        self.caret_to_drop(&target, at, cx);
+        let link = pr.reference() + " ";
         self.insert_pieces(inline::draft_pieces(&link, 0), &[], window, cx);
     }
 

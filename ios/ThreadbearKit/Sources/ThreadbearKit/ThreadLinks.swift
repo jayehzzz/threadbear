@@ -97,7 +97,7 @@ public enum ThreadLinks {
         case let .message(message): matches(message, q) ? message.seq : nil
         case let .tools(run): run.last { matches($0, q) }?.seq
         case let .worked(worked): worked.items.reversed().lazy.compactMap { step(in: $0, q) }.first
-        case .gap, .note: nil
+        case .gap, .note, .reply: nil
         }
     }
 
@@ -133,7 +133,7 @@ private extension ThreadItem {
         case let .message(message): message.seq == seq
         case let .tools(run): run.contains { $0.seq == seq }
         case let .worked(worked): worked.items.contains { $0.holds(seq) }
-        case .gap, .note: false
+        case .gap, .note, .reply: false
         }
     }
 }

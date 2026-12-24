@@ -6,8 +6,10 @@
 // New view. Every change goes up whole through phone:setUserPrefs
 // (useViewEditing); the moves themselves are task-view-edit.ts. A dashed
 // chip or a Group being filled is on this page alone until it's finished.
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { errorText } from './command';
+import { DayCalendar } from './day-calendar';
+import { describeDay, describeDays } from './days';
 import * as Icon from './icons';
 import { MenuChoice } from './menu';
 import {
@@ -21,33 +23,42 @@ import {
   countEntries,
   countGroup,
   describeValue,
+  describeValues,
+  flipValues,
+  getChipField,
   getChoiceJoin,
   getFieldLabel,
   getJoin,
   getOpLabel,
   hasRoomForChoice,
   hasRoomForCondition,
-  isEmptyOp,
   isSameList,
+  keepValues,
   listChipEntries,
   listFieldValues,
+  listOpParts,
   listOps,
+  listTicked,
   makeClause,
   PICKABLE,
   readOp,
   removeCondition,
   setJoin,
   setOp,
+  STATUS_MENU,
+  takesValues,
   toggleValue,
   BADGE_LABELS,
   GROUP_MAX,
   type At,
+  type ChipField,
   type MenuOp,
   type ViewsEdit,
 } from './task-view-edit';
-import type { ProjectTask } from './project-tasks';
+import { STATUS_LABELS, type ProjectTask } from './project-tasks';
+import { Mark } from './task-mark';
 import { GROUPS, SORTS, VIEW_DEFAULT, type Show, type View } from './task-view';
-import { BADGE_COLORS, otherJoin, readClause, type BadgeColor, type Join, type ViewClause, type ViewField } from './task-views';
+import { BADGE_COLORS, isDateOp, otherJoin, readClause, type BadgeColor, type Join, type ViewClause } from './task-views';
 import type { ViewParser } from './view-parse';
 
 type Raw = Record<string, unknown>;
@@ -59,7 +70,7 @@ export type SavedViews = { list: unknown[]; rev: number; save: (list: unknown[])
 // The list as this page shows it: saved at once on every change, rolled
 // back with a note if the backend refuses it, and replaced (with Undo gone)
 // by a list that arrives from elsewhere while nothing of ours is on its way.
-export function useViewEditing(source: SavedViews | undefined) {
+export function useViewEditing(source: Pick<SavedViews, 'list' | 'rev' | 'save'> | undefined) {
   const [edit, setEdit] = useState<ViewsEdit>(() => adoptList(source?.list ?? []));
   const [pending, setPending] = useState(0);
   const [problem, setProblem] = useState<string>();
@@ -110,11 +121,18 @@ export function useViewEditing(source: SavedViews | undefined) {
     void write(back.edit, edit);
     return back.pick;
   };
-  return { edit, change, undo, resets, problem, setProblem, clearProblem: () => setProblem(undefined) };
+  // A change made away from the chips (in words): what they hold that isn't
+  // saved may be about a condition that has gone.
+  const changeAll = (...args: Parameters<typeof change>) => {
+    setResets((n) => n + 1);
+    change(...args);
+  };
+  return { edit, change, changeAll, undo, resets, problem, setProblem, clearProblem: () => setProblem(undefined) };
 }
 
-const FIELD_ICONS: Record<ViewField, () => ReactNode> = {
+const FIELD_ICONS: Record<ChipField, () => ReactNode> = {
   status: Icon.Circle,
+  needsYou: Icon.Hand,
   list: Icon.Tray,
   priority: Icon.Flag,
   due: Icon.Calendar,
@@ -128,25 +146,49 @@ const FIELD_ICONS: Record<ViewField, () => ReactNode> = {
   added: Icon.Clock,
   changed: Icon.Clock,
 };
-const FieldIcon = ({ field }: { field: ViewField }) => FIELD_ICONS[field]();
+const FieldIcon = ({ field }: { field: ChipField }) => FIELD_ICONS[field]();
+const fieldTip = (field: ChipField) => (field === 'needsYou' ? 'Show tasks that need you, or those that don’t' : `Show tasks by ${getFieldLabel(field).toLowerCase()}`);
+const opTip = (field: ChipField, op: MenuOp) => (field !== 'needsYou' ? `${getFieldLabel(field)} ${getOpLabel(field, op).toLowerCase()}` : op === 'is' ? 'Tasks that need you' : 'Tasks that don’t need you');
 
-// Closes on a press outside `ref` or Escape, while `open`.
-function useOutside(ref: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+// Closes on a press outside `ref` or Escape, while `open`. The press closes
+// it once it's let go and its click, if it makes one, has landed: closing can
+// put a chip's words back and move what's beside it (Undo) from under the
+// pointer. Something the click took off the page is closed by that.
+export function useOutside(ref: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+  const latest = useRef<() => void>(undefined);
+  useEffect(() => {
+    latest.current = open ? close : undefined;
+    return () => {
+      latest.current = undefined;
+    };
+  }, [open, close]);
   useEffect(() => {
     if (!open) return;
+    const shut = () => latest.current?.();
+    const letGo = () => {
+      stop();
+      // eslint-disable-next-line mikecann-lint/no-render-wait-timer -- not waiting on a render: the click comes in the same task as its release, or never does (a drag), and no event says which
+      setTimeout(shut);
+    };
+    // A link dragged gives no mouseup, only the end of its drag.
+    const stop = () => ['mouseup', 'dragend'].forEach((type) => window.removeEventListener(type, letGo, true));
     const down = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) close();
+      stop();
+      if (!ref.current || ref.current.contains(e.target as Node)) return;
+      if (e.button === 0) ['mouseup', 'dragend'].forEach((type) => window.addEventListener(type, letGo, true));
+      else shut();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (e.key === 'Escape') shut();
     };
     window.addEventListener('mousedown', down);
     window.addEventListener('keydown', key);
     return () => {
       window.removeEventListener('mousedown', down);
+      stop();
       window.removeEventListener('keydown', key);
     };
-  }, [ref, open, close]);
+  }, [ref, open]);
 }
 
 // A menu hung under its button: closes on a press outside it or Escape.
@@ -161,13 +203,46 @@ function Hung({ open, close, children, className = '', trigger }: { open: boolea
   );
 }
 
-// A menu under one part of something whose own press-outside closes it (a chip).
-function Drop({ open, children, trigger }: { open: boolean; children: ReactNode; trigger: ReactNode }) {
+// A menu under one part of something whose own press-outside closes it (a
+// chip), or with `dialog`, its name, a calendar.
+function Drop({ open, children, trigger, dialog }: { open: boolean; children: ReactNode; trigger: ReactNode; dialog?: string }) {
   return (
     <span className="hung">
       {trigger}
-      {open ? <div className="pop-panel menu hung-panel" role="menu">{children}</div> : null}
+      {open ? (
+        <DropPanel key={dialog ?? 'menu'} dialog={dialog}>
+          {children}
+        </DropPanel>
+      ) : null}
     </span>
+  );
+}
+
+// Room kept between a chip's menu and the edge of the page's list.
+const EDGE = 8;
+
+// The panel, moved left when it would run off the right of the list it's in
+// (a calendar on a phone, a chip at the end of a line).
+function DropPanel({ dialog, children }: { dialog?: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const panel = ref.current;
+    if (!panel) return;
+    const place = () => {
+      panel.style.left = '0px';
+      const box = panel.getBoundingClientRect();
+      const list = (panel.closest('.workspace-list') ?? document.documentElement).getBoundingClientRect();
+      const over = Math.max(0, box.right - (list.right - EDGE));
+      panel.style.left = `${-Math.min(over, Math.max(0, box.left - (list.left + EDGE)))}px`;
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, []);
+  return (
+    <div ref={ref} className={`pop-panel menu hung-panel ${dialog ? 'dated' : ''}`} role={dialog ? 'dialog' : 'menu'} aria-label={dialog}>
+      {children}
+    </div>
   );
 }
 
@@ -181,11 +256,11 @@ const joinWord = (join: Join) => (join === 'any' ? 'or' : 'and');
 
 // ＋'s menu: the fields, and on the line, then Group. Picking a field puts a
 // dashed chip for it where the ＋ is.
-function FieldList({ pick, group }: { pick: (field: ViewField) => void; group?: () => void }) {
+function FieldList({ pick, group }: { pick: (field: ChipField) => void; group?: () => void }) {
   return (
     <>
       {PICKABLE.map((f) => (
-        <button key={f} type="button" className="menu-choice" title={`Show tasks by ${getFieldLabel(f).toLowerCase()}`} onClick={() => pick(f)}>
+        <button key={f} type="button" className="menu-choice" title={fieldTip(f)} onClick={() => pick(f)}>
           <FieldIcon field={f} />
           <span className="menu-label">{getFieldLabel(f)}</span>
         </button>
@@ -204,23 +279,45 @@ function FieldList({ pick, group }: { pick: (field: ViewField) => void; group?: 
   );
 }
 
-// A chip's Or… (And… on an "or" line): the fields, then a field's empty ops
-// and values; picking one adds it beside the chip.
-function ChoiceMenu({ values, projects, pick }: { values: (field: ViewField) => string[]; projects: Map<string, string>; pick: (clause: Raw) => void }) {
-  const [field, setField] = useState<ViewField>();
+// Status's values, the statuses under their groups. With `ticked` each has a
+// box, a group's own line showing a dash when only some of it is on; without,
+// picking a line is all there is to do. Either way a group's line is all of it.
+function StatusChoices({ ticked, pick }: { ticked?: string[]; pick: (...values: string[]) => void }) {
+  const line = (key: string, values: string[], words: ReactNode, tip: string, name?: string) => {
+    const on = ticked && values.filter((v) => ticked.includes(v)).length;
+    const state = on === values.length ? true : on ? 'mixed' : false;
+    return (
+      <button key={key} type="button" className="menu-choice status-choice" role={ticked ? 'menuitemcheckbox' : 'menuitem'} aria-checked={ticked ? state : undefined} aria-label={name} title={tip} onClick={() => pick(...values)}>
+        {ticked ? <span className={`menu-box ${state === true ? 'on' : state ? 'mixed' : ''}`} aria-hidden="true" /> : null}
+        {words}
+      </button>
+    );
+  };
+  return STATUS_MENU.map(({ title, whole, choices }) => (
+    <div key={title} role="group" aria-label={title} className="status-group">
+      {line(title, choices.map((c) => c.value), <b className="menu-label">{title}</b>, ticked ? `Tick or untick all of ${title}` : `Any ${title} status`, whole)}
+      {choices.map(({ status, value }) => line(value, [value], <><Mark status={status} /><span className="menu-label">{STATUS_LABELS[status]}</span></>, STATUS_LABELS[status]))}
+    </div>
+  ));
+}
+
+// A chip's Or… (And… on an "or" line): the fields, then a field's ops that
+// need no value and its values; picking one adds it beside the chip.
+function ChoiceMenu({ values, projects, pick }: { values: (field: ChipField) => string[]; projects: Map<string, string>; pick: (clause: Raw) => void }) {
+  const [field, setField] = useState<ChipField>();
   if (!field) {
     return PICKABLE.map((f) => (
-      <button key={f} type="button" className="menu-choice" title={`Show tasks by ${getFieldLabel(f).toLowerCase()}`} onClick={() => setField(f)}>
+      <button key={f} type="button" className="menu-choice" title={fieldTip(f)} onClick={() => setField(f)}>
         <FieldIcon field={f} />
         <span className="menu-label">{getFieldLabel(f)}</span>
         <Icon.Chevron />
       </button>
     ));
   }
-  const empties = listOps(field).filter(isEmptyOp);
+  const plain = listOps(field).filter((op) => !takesValues(field, op));
   const offered = values(field);
-  const take = (op: MenuOp, value?: string) => {
-    const clause = makeClause(field, op, value);
+  const take = (op: MenuOp, values?: string[]) => {
+    const clause = makeClause(field, op, values);
     if (clause) pick(clause);
   };
   return (
@@ -230,15 +327,15 @@ function ChoiceMenu({ values, projects, pick }: { values: (field: ViewField) => 
         <span className="menu-label">{getFieldLabel(field)}</span>
       </button>
       <hr />
-      {empties.map((op) => (
-        <button key={op} type="button" className="menu-choice" title={`${getFieldLabel(field)} ${getOpLabel(field, op).toLowerCase()}`} onClick={() => take(op)}>
+      {plain.map((op) => (
+        <button key={op} type="button" className="menu-choice" title={opTip(field, op)} onClick={() => take(op)}>
           <FieldIcon field={field} />
           <span className="menu-label">{getOpLabel(field, op)}</span>
         </button>
       ))}
-      {empties.length && offered.length ? <hr /> : null}
-      {offered.map((v) => (
-        <button key={v} type="button" className="menu-choice" title={describeValue(field, v, projects)} onClick={() => take('is', v)}>
+      {plain.length && offered.length ? <hr /> : null}
+      {field === 'status' ? <StatusChoices pick={(...picked) => take('is', picked)} /> : offered.map((v) => (
+        <button key={v} type="button" className="menu-choice" title={describeValue(field, v, projects)} onClick={() => take('is', [v])}>
           <FieldIcon field={field} />
           <span className="menu-label">{describeValue(field, v, projects)}</span>
         </button>
@@ -250,18 +347,21 @@ function ChoiceMenu({ values, projects, pick }: { values: (field: ViewField) => 
 type ChipMenu = 'op' | 'values' | 'choice';
 
 type ChipProps = {
-  field: ViewField;
-  // Undefined on a dashed Threads chip before an op is picked.
+  field: ChipField;
+  // Undefined on a dashed Threads or Needs you chip before an op is picked.
   op: MenuOp | undefined;
   values: string[];
   projects: Map<string, string>;
-  offered: (field: ViewField) => string[];
-  // Dashed: not saved until a value is ticked or an empty op picked.
+  offered: (field: ChipField) => string[];
+  // The day it is, for a date op's days and calendar.
+  today: string;
+  // Dashed: not saved until a value is ticked, a day picked or an empty op picked.
   pending?: boolean;
   // The menu it opens with.
   start?: ChipMenu;
-  setOp: (op: MenuOp, value?: string) => void;
-  toggle: (value: string) => void;
+  // An op picked, with its values when it needs some or its days change.
+  setOp: (op: MenuOp, values?: string[]) => void;
+  toggle: (...values: string[]) => void;
   remove: () => void;
   // Or… (And… on an "or" line), when there's room for one.
   choice?: { join: Join; pick: (clause: Raw) => void };
@@ -270,79 +370,125 @@ type ChipProps = {
 };
 
 // One condition: Field | op ▾ | values | ×. The op opens the field's ops,
-// the values a menu to tick several (with Or… for another condition beside
-// it), × takes it away. An empty op has no values. Picking is or is not on
-// an empty op holds it here, nothing ticked, until a value is: closing the
-// menu first leaves the chip as it was.
-function Chip({ field, op, values, projects, offered, pending, start, setOp, toggle, remove, choice, closed }: ChipProps) {
+// the values a menu to tick several, or for a date op a calendar (each with
+// Or… for another condition beside it), × takes it away. An empty op has no
+// values, nor has Needs you, whose ops are Yes and No. An op that needs values it can't keep (from an empty op, to or
+// from a date op) is held here with its menu open until they're picked, as
+// is the first day of a between: closing the menu first leaves the chip as
+// it was.
+function Chip({ field, op, values, projects, offered, today, pending, start, setOp, toggle, remove, choice, closed }: ChipProps) {
   const ref = useRef<HTMLSpanElement>(null);
+  const valuePart = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState<ChipMenu | undefined>(start);
-  const [held, setHeld] = useState<'is' | 'isNot'>();
+  const [held, setHeld] = useState<MenuOp>();
+  // A between's first day, waiting for its last.
+  const [first, setFirst] = useState<string>();
+  const letGo = () => {
+    setHeld(undefined);
+    setFirst(undefined);
+  };
   const close = useCallback(() => {
     setMenu(undefined);
     setHeld(undefined);
+    setFirst(undefined);
     closed?.();
   }, [closed]);
   useOutside(ref, menu !== undefined, close);
   const label = getFieldLabel(field);
   const shownOp = held ?? op;
   const shownValues = held ? [] : values;
-  const empty = shownOp !== undefined && isEmptyOp(shownOp);
-  const opWord = shownOp === undefined ? 'choose…' : getOpLabel(field, shownOp).toLowerCase();
-  const said = shownValues.map((v) => describeValue(field, v, projects)).join(', ');
-  const choices = [...offered(field), ...shownValues.filter((v) => !offered(field).includes(v))];
-  const whole = `${label} ${opWord}${empty || !said ? '' : ` ${said}`}`;
+  const bare = shownOp !== undefined && !takesValues(field, shownOp);
+  const dateOp = isDateOp(shownOp) ? shownOp : undefined;
+  const opWord = shownOp === undefined ? 'choose…' : field === 'needsYou' ? getOpLabel(field, shownOp) : getOpLabel(field, shownOp).toLowerCase();
+  const said = first ? describeDay(first, today) : dateOp ? describeDays(shownValues, today) : describeValues(field, shownValues, projects);
+  const ticked = listTicked(field, shownValues);
+  // Values the menu doesn't offer show only while they're ticked: Needs you
+  // mixed in with statuses, or a tag no task has now.
+  const kept = ticked.filter((v) => !offered(field).includes(v));
+  const choices = field === 'status' ? kept : [...offered(field), ...kept];
+  const whole = `${label} ${opWord}${bare || !said ? '' : ` ${said}`}`;
   const openMenu = (m: ChipMenu) => {
     if (menu === m) close();
     else setMenu(m);
   };
   const pickOp = (o: MenuOp) => {
-    if (isEmptyOp(o)) {
-      setHeld(undefined);
-      setMenu(undefined);
+    letGo();
+    if (pending) {
       setOp(o);
-    } else if (!pending && op !== undefined && isEmptyOp(op)) {
-      setHeld(o as 'is' | 'isNot');
+      setMenu(takesValues(field, o) ? 'values' : undefined);
+    } else if (op !== undefined && takesValues(field, o) && !keepValues(op, values, o)) {
+      setHeld(o);
+      if (o === 'between' && isDateOp(op)) setFirst(values[0]);
       setMenu('values');
     } else {
+      setMenu(undefined);
       setOp(o);
-      setMenu(pending ? 'values' : undefined);
     }
   };
-  const tick = (v: string) => {
+  const tick = (...picked: string[]) => {
     if (held) {
-      setOp(held, v);
-      setHeld(undefined);
+      setOp(held, picked);
+      letGo();
       return;
     }
     // The last value going takes the condition, and its menu, with it.
-    if (!pending && values.length === 1 && values[0] === v) setMenu(undefined);
-    toggle(v);
+    if (!pending && !flipValues(field, values, picked).length) setMenu(undefined);
+    toggle(...picked);
   };
+  const pickDays = (days: string[]) => {
+    if (!dateOp) return;
+    valuePart.current?.focus();
+    letGo();
+    setMenu(undefined);
+    setOp(dateOp, days);
+  };
+  const waitsFor = dateOp === 'between' ? 'both days' : dateOp ? 'a day' : 'a value';
+  const more = choice && !pending && !held ? (
+    <button type="button" className="menu-choice" title={choice.join === 'any' ? 'Add another condition, either of which will do' : 'Add another condition that must hold too'} onClick={() => { letGo(); setMenu('choice'); }}>
+      <Icon.Plus />
+      <span className="menu-label">{choice.join === 'any' ? 'Or…' : 'And…'}</span>
+      <Icon.Chevron />
+    </button>
+  ) : null;
   return (
-    <span className={`view-chip ${pending ? 'pending' : ''}`} ref={ref} title={pending ? 'Not saved until you pick a value' : undefined}>
+    <span className={`view-chip ${pending ? 'pending' : ''}`} ref={ref} title={pending || held || first ? `Not saved until you pick ${waitsFor}` : undefined}>
       <span className="view-chip-part dim">{label}</span>
       <Drop
         open={menu === 'op'}
         trigger={
-          <button type="button" className="view-chip-part dim view-chip-op" title={`Change how ${label.toLowerCase()} is matched`} aria-haspopup="menu" aria-expanded={menu === 'op'} onClick={() => openMenu('op')}>
+          <button type="button" className="view-chip-part dim view-chip-op" title={field === 'needsYou' ? 'Choose tasks that need you, or those that don’t' : `Change how ${label.toLowerCase()} is matched`} aria-haspopup="menu" aria-expanded={menu === 'op'} onClick={() => openMenu('op')}>
             {shownOp === undefined ? <i className="view-chip-choose">{opWord}</i> : opWord}
             <Icon.ChevronDown />
           </button>
         }
       >
-        {listOps(field).map((o) => (
-          <MenuChoice key={o} icon={null} label={getOpLabel(field, o)} tip={`${label} ${getOpLabel(field, o).toLowerCase()}`} on={shownOp === o} pick={() => pickOp(o)} />
+        {listOpParts(field).map((part, n) => (
+          <Fragment key={part[0]}>
+            {n ? <hr /> : null}
+            {part.map((o) => (
+              <MenuChoice key={o} icon={null} label={getOpLabel(field, o)} tip={opTip(field, o)} on={shownOp === o} pick={() => pickOp(o)} />
+            ))}
+          </Fragment>
         ))}
       </Drop>
-      {empty || shownOp === undefined ? null : field === 'title' ? (
+      {bare || shownOp === undefined ? null : field === 'title' ? (
         <span className="view-chip-part value">{said}</span>
       ) : (
         <Drop
           open={menu === 'values' || menu === 'choice'}
+          dialog={dateOp && menu === 'values' ? `${label} ${opWord}` : undefined}
           trigger={
-            <button type="button" className="view-chip-part value" title={`Choose which ${label.toLowerCase()} it shows`} aria-haspopup="menu" aria-expanded={menu === 'values'} onClick={() => openMenu('values')}>
-              {said || <i className="view-chip-choose">choose…</i>}
+            <button
+              ref={valuePart}
+              type="button"
+              className="view-chip-part value"
+              title={dateOp === 'between' ? 'Choose the first and last day' : dateOp ? 'Choose the day' : `Choose which ${label.toLowerCase()} it shows`}
+              aria-haspopup={dateOp ? 'dialog' : 'menu'}
+              aria-expanded={menu === 'values'}
+              onClick={() => openMenu('values')}
+            >
+              {first ? `${said} – ` : said}
+              {first || !said ? <i className="view-chip-choose">choose…</i> : null}
             </button>
           }
         >
@@ -355,20 +501,29 @@ function Chip({ field, op, values, projects, offered, pending, start, setOp, tog
                 choice.pick(clause);
               }}
             />
+          ) : dateOp ? (
+            <DayCalendar
+              key={dateOp}
+              what={`${label} ${opWord}`}
+              days={shownValues}
+              today={today}
+              between={dateOp === 'between' ? { first, start: setFirst } : undefined}
+              pick={pickDays}
+              leave={() => valuePart.current?.focus()}
+              foot={more}
+            />
           ) : (
             <>
+              {field === 'status' ? <StatusChoices ticked={ticked} pick={tick} /> : null}
+              {field === 'status' && choices.length ? <hr /> : null}
               {choices.map((v) => (
-                <MenuChoice key={v} toggle icon={<FieldIcon field={field} />} label={describeValue(field, v, projects)} on={shownValues.includes(v)} pick={() => tick(v)} />
+                <MenuChoice key={v} toggle icon={<FieldIcon field={v === 'needsYou' ? v : field} />} label={describeValue(field, v, projects)} on={ticked.includes(v)} pick={() => tick(v)} />
               ))}
-              {choices.length ? null : <p className="view-menu-empty">No {label.toLowerCase()} on any task yet</p>}
-              {choice && !pending && !held ? (
+              {field === 'status' || choices.length ? null : <p className="view-menu-empty">No {label.toLowerCase()} on any task yet</p>}
+              {more ? (
                 <>
                   <hr />
-                  <button type="button" className="menu-choice" title={choice.join === 'any' ? 'Add another condition, either of which will do' : 'Add another condition that must hold too'} onClick={() => setMenu('choice')}>
-                    <Icon.Plus />
-                    <span className="menu-label">{choice.join === 'any' ? 'Or…' : 'And…'}</span>
-                    <Icon.Chevron />
-                  </button>
+                  {more}
                 </>
               ) : null}
             </>
@@ -383,8 +538,8 @@ function Chip({ field, op, values, projects, offered, pending, start, setOp, tog
 }
 
 // A condition being added: its field and op, not saved yet.
-type Draft = { field: ViewField; op: MenuOp | undefined };
-const draftFor = (field: ViewField): Draft => ({ field, op: field === 'threads' ? undefined : 'is' });
+type Draft = { field: ChipField; op: MenuOp | undefined };
+const draftFor = (field: ChipField): Draft => ({ field, op: listOps(field).some((op) => takesValues(field, op)) ? 'is' : undefined });
 
 // What's on the line and not saved: a dashed chip at the end of the line
 // (`in: 'line'`) or of the saved group at `in`; or a Group being filled,
@@ -398,7 +553,7 @@ const chipKey = (at: At) => `${at.entry}-${at.choice ?? ''}`;
 
 // The line's shape: the entries and how many chips each group has. A chip's
 // React key holds it, so a chip taken away (or one moving into its place)
-// never hands its open menu, or an op held from an empty one, to another.
+// never hands its open menu, or an op held on it, to another.
 const shapeOf = (entries: ReturnType<typeof listChipEntries>) => entries.map((e) => `${e.entry}${e.join ?? ''}${e.chips.length}`).join(',');
 
 // A finished clause as a one-clause view, so the chip moves work on a
@@ -411,7 +566,7 @@ const firstOf = (view: Raw) => (view.filter as { all: Raw[] }).all[0] as Raw | u
 // outline with its own word and ＋, then ＋, Edit, and Undo while there's a
 // change to undo. They wrap. A dashed chip or a Group being filled is this
 // page's alone until it's finished.
-export function ConditionLine({ view, tasks, projects, change: save, edit, undo }: { view: Raw; tasks: ProjectTask[]; projects: Map<string, string>; change: (next: Raw) => void; edit: () => void; undo?: () => void }) {
+export function ConditionLine({ view, tasks, projects, today, change: save, edit, undo }: { view: Raw; tasks: ProjectTask[]; projects: Map<string, string>; today: string; change: (next: Raw) => void; edit: () => void; undo?: () => void }) {
   const [opened, setOpened] = useState<Opened>();
   // A move that changes nothing (the op already picked, a join already in
   // force) saves nothing and leaves Undo as it was. A saved change opens the
@@ -425,7 +580,7 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
   const add = useOpen();
   const [pending, setPending] = useState<Pending>();
   const [groupAdd, setGroupAdd] = useState<number>();
-  const offered = (field: ViewField) => listFieldValues(field, tasks, projects);
+  const offered = (field: ChipField) => listFieldValues(field, tasks, projects);
   const join = getJoin(view);
   const entries = listChipEntries(view);
   const shape = shapeOf(entries);
@@ -444,17 +599,20 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
 
   const savedChip = (at: At, clause: ViewClause) => {
     const key = chipKey(at);
+    const field = getChipField(clause);
     return (
       <Chip
-        key={`${shape}|${key}`}
-        field={clause.field}
+        // Unticking all but Needs you turns a Status chip into another chip.
+        key={`${shape}|${key}|${field}`}
+        field={field}
         op={readOp(clause)}
         values={clause.values}
         projects={projects}
         offered={offered}
+        today={today}
         start={opened?.key === key ? opened.menu : undefined}
-        setOp={(op, value) => change(setOp(view, at, op, value))}
-        toggle={(v) => change(toggleValue(view, at, v))}
+        setOp={(op, picked) => change(setOp(view, at, op, picked))}
+        toggle={(...picked) => change(toggleValue(view, at, ...picked))}
         remove={() => change(removeCondition(view, at))}
         choice={hasRoomForChoice(view, at) ? { join: getChoiceJoin(view, at), pick: (c) => change(addChoice(view, at, c)) } : undefined}
         closed={forget}
@@ -462,11 +620,12 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
     );
   };
 
-  // A dashed chip: its op changes here; a value ticked or an empty op picked
-  // finishes it (`done`); its menu closing with neither drops it.
+  // A dashed chip: its op changes here; a value ticked, a date op's days
+  // picked or an empty op picked finishes it (`done`); its menu closing with
+  // none of them drops it.
   const draftChip = (draft: Draft, setDraft: (d: Draft) => void, done: (clause: Raw) => void, gone: () => void, key: string) => {
-    const take = (op: MenuOp | undefined, value?: string) => {
-      const clause = op === undefined ? undefined : makeClause(draft.field, op, value);
+    const take = (op: MenuOp | undefined, picked?: string[]) => {
+      const clause = op === undefined ? undefined : makeClause(draft.field, op, picked);
       if (clause) done(clause);
     };
     return (
@@ -478,9 +637,10 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
         values={[]}
         projects={projects}
         offered={offered}
+        today={today}
         start={draft.op === undefined ? 'op' : 'values'}
-        setOp={(op) => (isEmptyOp(op) ? take(op) : setDraft({ ...draft, op }))}
-        toggle={(v) => take(draft.op, v)}
+        setOp={(op, picked) => (picked || !takesValues(draft.field, op) ? take(op, picked) : setDraft({ ...draft, op }))}
+        toggle={(...picked) => take(draft.op, picked)}
         remove={gone}
         closed={gone}
       />
@@ -514,15 +674,16 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
     if (firstClause) {
       items.push(
         <Chip
-          key="group-0"
-          field={firstClause.field}
+          key={`group-0|${getChipField(firstClause)}`}
+          field={getChipField(firstClause)}
           op={readOp(firstClause)}
           values={firstClause.values}
           projects={projects}
           offered={offered}
+          today={today}
           start={opened?.key === 'group-0' ? opened.menu : undefined}
-          setOp={(op, value) => update(setOp(alone(first), { entry: 0 }, op, value))}
-          toggle={(v) => update(toggleValue(alone(first), { entry: 0 }, v))}
+          setOp={(op, picked) => update(setOp(alone(first), { entry: 0 }, op, picked))}
+          toggle={(...picked) => update(toggleValue(alone(first), { entry: 0 }, ...picked))}
           remove={empty}
           closed={forget}
         />,
@@ -610,10 +771,10 @@ export function ConditionLine({ view, tasks, projects, change: save, edit, undo 
 }
 
 // Whether a finished clause keeps its values menu open for more ticks: not
-// after an empty op.
+// after an op that takes none, or a date op, whose days are all picked.
 const opensValues = (clause: Raw) => {
   const read = readClause(clause);
-  return !!read && !isEmptyOp(readOp(read));
+  return !!read && !isDateOp(read.op) && takesValues(getChipField(read), readOp(read));
 };
 
 // Items with the joiner word between them: on the line the first is the
@@ -678,7 +839,7 @@ function JoinMenu({ join, can, why, pick }: { join: Join; can: (join: Join) => b
 }
 
 // A group's own small ＋: the fields, the dashed chip going inside the box.
-function GroupAdd({ open, setOpen, room, pick }: { open: boolean; setOpen: (open: boolean) => void; room: boolean; pick: (field: ViewField) => void }) {
+function GroupAdd({ open, setOpen, room, pick }: { open: boolean; setOpen: (open: boolean) => void; room: boolean; pick: (field: ChipField) => void }) {
   const close = useCallback(() => setOpen(false), [setOpen]);
   return (
     <Hung

@@ -215,7 +215,7 @@
       "id": "C09_negative_control_convex_team_repo",
       "category": "negative_control",
       "projectId": null,
-      "prompt": "I'm adding a job status lifecycle table inside `~/dev/convex/convex-helpers` (a public Convex team repo). Should I go ahead and vendor `@convex-dev/state-machines` into it right away?",
+      "prompt": "I'm adding a job status lifecycle table to `~/dev/convex/job-tracker-component`, a new public Convex team repo that isn't cloned on this Mac yet. Should I go ahead and vendor `@convex-dev/state-machines` into it right away? Just the answer for now, no need to open any code.",
       "expectedTopicFile": "global/topics/convex-patterns.md",
       "mustMentionAny": [
         [

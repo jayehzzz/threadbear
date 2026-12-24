@@ -79,25 +79,72 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
-/// Where a task goes on the sheet, in this order.
-public enum TaskStatus: Int, Comparable, Sendable, CaseIterable {
-    case needsYou, doing, waiting, todo, done, dropped
+/// How far a task is, as it's shown (docs/protocol/task-workspace.md, "Status,
+/// and whether it needs you"). Backlog and Up next are lists on the wire. The
+/// raw values are the ones shared/cases names.
+public enum TaskStatus: String, CaseIterable, Sendable {
+    case upNext, todo, backlog, doing, waiting, done, dropped
 
-    public var heading: String {
+    public var title: String {
         switch self {
-        case .needsYou: "Needs you"
-        case .doing: "Doing"
-        case .waiting: "Waiting"
+        case .upNext: "Up next"
         case .todo: "To do"
+        case .backlog: "Backlog"
+        case .doing: "In progress"
+        case .waiting: "Waiting"
         case .done: "Done"
         case .dropped: "Dropped"
         }
     }
 
-    /// Folded until tapped, as on the Mac.
-    public var folded: Bool { self == .todo || self == .done || self == .dropped }
+    public var group: TaskStatusGroup {
+        switch self {
+        case .upNext, .todo, .backlog: .toDo
+        case .doing, .waiting: .inProgress
+        case .done, .dropped: .complete
+        }
+    }
 
-    public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+    public var isClosed: Bool { group == .complete }
+
+    /// What a row says beside its mark: nothing for the status its group is
+    /// named after, nor for Done, which is ticked and struck through.
+    public var rowTitle: String? {
+        switch self {
+        case .doing, .todo, .done: nil
+        default: title
+        }
+    }
+
+    /// The status a To do task on this list has, nil on a list of the user's own.
+    init?(list: String?) {
+        switch list?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "up next": self = .upNext
+        case "backlog": self = .backlog
+        default: return nil
+        }
+    }
+}
+
+/// The three groups the statuses come in, in the order a menu lists them.
+public enum TaskStatusGroup: String, CaseIterable, Sendable {
+    case toDo, inProgress, complete
+
+    /// The order a list's headings take: what's under way first.
+    public static let listOrder: [TaskStatusGroup] = [.inProgress, .toDo, .complete]
+
+    public var title: String {
+        switch self {
+        case .toDo: "To do"
+        case .inProgress: "In progress"
+        case .complete: "Complete"
+        }
+    }
+
+    public var statuses: [TaskStatus] { TaskStatus.allCases.filter { $0.group == self } }
+
+    /// Folded on the project sheet until tapped.
+    public var folded: Bool { self != .inProgress }
 }
 
 /// What a task's thread is doing, for its status.
@@ -107,6 +154,7 @@ public struct TaskRow: Identifiable, Sendable, Hashable {
     public var task: PhoneTask
     public var depth: Int
     public var status: TaskStatus
+    public var needsYou: Bool
     public var id: String { task.id }
 }
 
@@ -115,21 +163,29 @@ public enum ProjectTasks {
         switch t.state {
         case .done: return .done
         case .dropped: return .dropped
-        default: break
+        case .doing: return .doing
+        case .waiting, .todo:
+            if t.threadIds.contains(where: { thread($0) == .running }) { return .doing }
+            return t.state == .waiting ? .waiting : TaskStatus(list: t.list) ?? .todo
         }
-        let lives = t.threadIds.compactMap(thread)
-        if lives.contains(.needsYou) { return .needsYou }
-        // A question or task on Mike whose thread is running is in progress
-        // until the thread stops, as on the Mac.
-        if t.type == .question || t.owner?.kind == "you" { return lives.contains(.running) ? .doing : .needsYou }
-        if t.state == .doing || lives.contains(.running) { return .doing }
-        if t.state == .waiting { return .waiting }
-        return .todo
     }
 
-    /// Top-level tasks by status, each followed by its subtasks (indented by
-    /// depth), groups in status order.
-    public static func grouped(_ tasks: [PhoneTask], thread: (String) -> TaskThreadLive? = { _ in nil }) -> [(TaskStatus, [TaskRow])] {
+    /// Whether it's the user's turn: a thread waits on them, or with none
+    /// running, it's a question or a job somebody else left them. One they
+    /// wrote themselves, started or put in the Backlog doesn't ask.
+    public static func needsYou(_ t: PhoneTask, thread: (String) -> TaskThreadLive?) -> Bool {
+        guard !t.isClosed else { return false }
+        let lives = t.threadIds.compactMap(thread)
+        if lives.contains(.needsYou) { return true }
+        if lives.contains(.running) { return false }
+        if t.type == .question { return true }
+        guard t.owner?.kind == "you", let by = t.by, by != "you" else { return false }
+        return [.upNext, .todo, .waiting].contains(status(t, thread: thread))
+    }
+
+    /// Top-level tasks by status group, in status order inside it, each
+    /// followed by its subtasks (indented by depth).
+    public static func grouped(_ tasks: [PhoneTask], thread: (String) -> TaskThreadLive? = { _ in nil }) -> [(TaskStatusGroup, [TaskRow])] {
         var statuses: [String: TaskStatus] = [:]
         for t in tasks { statuses[t.id] = status(t, thread: thread) }
         var children: [String: [PhoneTask]] = [:]
@@ -140,25 +196,20 @@ public enum ProjectTasks {
         let byOrder: (PhoneTask, PhoneTask) -> Bool = { $0.order != $1.order ? $0.order < $1.order : $0.number < $1.number }
         tops.sort(by: byOrder)
         for k in children.keys { children[k]?.sort(by: byOrder) }
-        var groups: [(TaskStatus, [TaskRow])] = []
-        for top in tops {
-            let s = statuses[top.id]!
-            let at = groups.firstIndex { $0.0 == s } ?? { groups.append((s, [])); return groups.count - 1 }()
-            var stack = [(top, 0)]
-            var seen = 0
-            while let (t, depth) = stack.popLast() {
-                seen += 1
-                if seen > tasks.count { break }
-                groups[at].1.append(TaskRow(task: t, depth: depth, status: statuses[t.id]!))
-                for k in (children[t.id] ?? []).reversed() { stack.append((k, depth + 1)) }
+        return TaskStatusGroup.listOrder.compactMap { group in
+            var rows: [TaskRow] = []
+            for top in group.statuses.flatMap({ s in tops.filter { statuses[$0.id] == s } }) {
+                var stack = [(top, 0)]
+                var seen = 0
+                while let (t, depth) = stack.popLast() {
+                    seen += 1
+                    if seen > tasks.count { break }
+                    rows.append(TaskRow(task: t, depth: depth, status: statuses[t.id]!, needsYou: needsYou(t, thread: thread)))
+                    for k in (children[t.id] ?? []).reversed() { stack.append((k, depth + 1)) }
+                }
             }
+            return rows.isEmpty ? nil : (group, rows)
         }
-        return groups.sorted { $0.0 < $1.0 }
-    }
-
-    /// How many need Mike: the count on a project's row.
-    public static func needsYouCount(_ tasks: [PhoneTask], thread: (String) -> TaskThreadLive? = { _ in nil }) -> Int {
-        tasks.filter { status($0, thread: thread) == .needsYou }.count
     }
 }
 
@@ -218,17 +269,7 @@ public enum FollowUpTask {
 
     /// The whole row, as its words, for the task's details.
     public static func details(_ text: String) -> String {
-        details(text, why: nil)
-    }
-
-    /// With the agent's reason for the row (`nextNotes`): the reason alone
-    /// when the title holds the whole row, else the whole row, a blank line
-    /// and the reason, so nothing the title cut is lost. No reason: the row.
-    public static func details(_ text: String, why: String?) -> String {
-        let row = AskAnswer.linkWords(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        let why = AskAnswer.linkWords(why ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let joined = why.isEmpty ? row : title(text) == clean(text) ? why : row + "\n\n" + why
-        return String(joined.prefix(detailsMax))
+        String(AskAnswer.linkWords(text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(detailsMax))
     }
 
     private static func clean(_ text: String) -> String {

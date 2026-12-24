@@ -48,6 +48,8 @@ async function ownerUpload(s: S, id: string, bytes = 1): Promise<string> {
   return id;
 }
 
+const PAGE = '<meta name="viewport" content="width=1280, height=960"><h1>Live</h1>';
+
 test('relay:queueCommand accepts designReviews and respondReview with validation and reply pictures', async () => {
   const s = await setup();
   const listCmd = await call(s.ctx, relayApi.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'designReviews', args: {} });
@@ -165,7 +167,7 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
         upload: async () => 'st-reply',
         download: async (url) => {
           downloaded.push(url);
-          return url.includes('html') ? Buffer.from('<h1>Live</h1>') : Buffer.from('PNGDATA');
+          return url.includes('html') ? Buffer.from(PAGE) : Buffer.from('PNGDATA');
         },
         post: async (_kind, fn, args) => {
           if (fn === 'relay:queueCommand') {
@@ -227,7 +229,9 @@ test('Relay lists, fetches (with local asset caching), and responds to design re
     assert.ok(cachedStill.startsWith(cacheDir) && cachedStill.endsWith('.png'), cachedStill);
     assert.ok(cachedHtml.startsWith(cacheDir) && cachedHtml.endsWith('.html'), cachedHtml);
     assert.equal(fs.readFileSync(cachedStill, 'utf8'), 'PNGDATA');
-    assert.equal(fs.readFileSync(cachedHtml, 'utf8'), '<h1>Live</h1>');
+    assert.equal(fs.readFileSync(cachedHtml, 'utf8'), PAGE);
+    // The size the page says, which the other runner doesn't send.
+    assert.deepEqual([review.options[0]!.shots![0]!.media!.width, review.options[0]!.shots![0]!.media!.height], [1280, 960]);
     assert.equal(downloaded.length, 2);
 
     // 3. reviews.respond sends picks + reply + picture and returns answered review.

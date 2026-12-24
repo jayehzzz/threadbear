@@ -71,6 +71,10 @@ export function isCarryOn(msg: { text: string; origin?: MessageOrigin }): boolea
 // What the agent is told when Mike writes a message while its question or
 // approval card is still open (sendTo).
 export const WROTE_INSTEAD = "The user didn't answer this; they wrote you a message instead, which comes next. Read it before asking again.";
+/** Whether a refusal's text is that, not the user's: at first (30 Oct 2026) it named the user, and still does in threads from then. */
+export function wroteInstead(message: string | undefined): boolean {
+  return /^[^\n]{1,80} didn't answer this; (?:he|they) wrote you a message instead, which comes next\. Read it before asking again\.$/.test(message ?? '');
+}
 
 // What a pool thread is told when it carries on by itself after its login
 // ran dry (docs/protocol/settings.md, "Pools").

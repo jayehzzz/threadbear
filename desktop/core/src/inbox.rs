@@ -7,97 +7,13 @@ use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct EventSource {
-    pub kind: String,
-    pub label: String,
-    pub url: Option<String>,
-    pub thread_id: Option<String>,
-    pub status: Option<String>,
-    pub checked_at: Option<String>,
-    pub condition: Option<String>,
+/// `ThreadSummary::waiting_for_work`: "the YouTube upload", and "Checked
+/// every 5 minutes. Carries on by itself once it's over."
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct WaitingForWork {
+    pub what: String,
     #[serde(default)]
-    pub direct_message: bool,
-}
-
-impl EventSource {
-    pub fn name(&self) -> &'static str {
-        match self.kind.as_str() {
-            "slack" => "Slack",
-            "email" => "Email",
-            "chat" => "Chat",
-            "github" => "GitHub",
-            "thread" => "Threadbear",
-            _ => "Event",
-        }
-    }
-
-    /// What a person sees the source called: a chat's own app (Messenger),
-    /// every other kind its service.
-    pub fn service(&self) -> &str {
-        if self.kind == "chat" {
-            &self.label
-        } else {
-            self.name()
-        }
-    }
-
-    pub fn symbol(&self) -> &'static str {
-        match self.kind.as_str() {
-            "slack" => "number",
-            "email" => "envelope",
-            "chat" => "bubble.left",
-            "github" => "arrow.triangle.branch",
-            "thread" => "bubble.left.and.bubble.right",
-            _ => "eye",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct EventWatch {
-    pub id: String,
-    pub title: String,
-    pub until: String,
-    pub since: Option<String>,
-    pub person: Option<String>,
-    pub photo: Option<String>,
-    pub sources: Vec<EventSource>,
-    #[serde(default)]
-    pub stopped: bool,
-    #[serde(default)]
-    pub undo: bool,
-}
-
-impl EventWatch {
-    /// The live watch replaces the runner's plain text fallback on this desktop.
-    pub fn covers_note(&self, note: &str) -> bool {
-        note == "Stopped watching."
-            || note
-                .strip_prefix("Hibernating until the first match for “")
-                .and_then(|s| s.strip_prefix(&self.title))
-                .is_some_and(|tail| tail.starts_with("”, or "))
-    }
-
-    pub fn message_noun(&self) -> &'static str {
-        if self.sources.iter().any(|s| s.direct_message) {
-            "message"
-        } else {
-            "reply"
-        }
-    }
-
-    /// Keep original indices even when the inline sentence groups a person's
-    /// Slack, chat and email together. A click must edit the sources it named.
-    pub fn reply_indices(&self) -> Vec<usize> {
-        self.sources
-            .iter()
-            .enumerate()
-            .filter(|(_, source)| matches!(source.kind.as_str(), "email" | "slack" | "chat"))
-            .map(|(index, _)| index)
-            .collect()
-    }
+    pub line: String,
 }
 
 pub struct ThreadList {
@@ -222,6 +138,9 @@ pub struct ThreadSummary {
     pub pending_reviews: Option<u64>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub last_activity_at: String,
+    /// When the turn under way started (`turnStartedAt`).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub turn_started_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub updated_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
@@ -232,8 +151,10 @@ pub struct ThreadSummary {
     pub snoozed_until_release: Option<bool>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub wake_when: Option<Value>,
+    /// Who wrote what just woke it, while "Not it, keep waiting" can put it
+    /// back (`threads.keepWaiting`). Read with `woke_for`.
     #[serde(default, deserialize_with = "crate::wire::field")]
-    pub event_watch: Option<EventWatch>,
+    pub keep_waiting: Option<Value>,
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub waiting_on: Option<Vec<Value>>,
     /// Hibernating until Mike's app restarts onto the build its turn landed
@@ -244,6 +165,11 @@ pub struct ThreadSummary {
     /// waitForRuns): its work isn't over until they have.
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub awaiting_runs: Option<bool>,
+    /// Work it started outside its CLI (an upload) that a schedule it booked
+    /// watches: what, and a line on when that's looked at. Says why it's
+    /// under Running while its wait state is `job` with no background job.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub waiting_for_work: Option<WaitingForWork>,
     /// Waiting to hear the app restarted onto a build with this commit
     /// (wait_for_app_restart), hibernating or not: the Updates panel lists
     /// it with whether the build on its way has it.
@@ -261,6 +187,10 @@ pub struct ThreadSummary {
     pub quietly_archived: Option<QuietlyArchived>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub waiting_for_room: Option<Value>,
+    /// The pool its folder keeps its threads on, as the runner last saw it
+    /// (`new_thread::kept_pool`).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub kept_pool_id: Option<String>,
     /// Whether a turn that hits its login's limit waits for room and carries
     /// on by itself: on unless Mike turned it off on the limit box, when the
     /// runner sends `false` (and nothing otherwise).
@@ -353,6 +283,9 @@ pub struct ThreadSummary {
     /// thread (panel_requests.rs).
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub panel_request: Option<crate::panel_requests::PanelRequest>,
+    /// It waits here to start on Cloud, its message in its queue (cloud.rs).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub cloud_start: Option<crate::cloud::CloudStart>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -493,16 +426,6 @@ pub struct Project {
 }
 
 impl ThreadSummary {
-    pub fn find_local_watch(&self) -> Option<&EventWatch> {
-        self.event_watch
-            .as_ref()
-            .filter(|watch| !watch.sources.is_empty() && !self.is_remote() && !self.is_archived())
-    }
-
-    pub fn hides_done_archive(&self) -> bool {
-        self.find_local_watch().is_some_and(|w| !w.stopped)
-    }
-
     /// While it's on its way to another machine, what its box says in place
     /// of the words ("Moving to bruce…"): anything typed or answered now
     /// could land on the wrong side of the move, so the box and the card
@@ -669,7 +592,9 @@ impl ThreadSummary {
     /// The runner only sends either while the thread is hibernating.
     pub fn waiting_on_work(&self) -> bool {
         if let Some(s) = self.wait_state() {
-            return !self.is_archived() && matches!(s, "onThreads" | "landing" | "appRestart");
+            return !self.is_archived()
+                && (matches!(s, "onThreads" | "landing" | "appRestart")
+                    || self.own_work().is_some());
         }
         if self.is_archived()
             || (self.snoozed_until.is_none() && self.snoozed_until_restart != Some(true))
@@ -685,6 +610,19 @@ impl ThreadSummary {
                 .any(|w| w.get("done").and_then(Value::as_bool) != Some(true))
             || self.waiting_to_land().is_some()
     }
+    /// Whether its done card has no Archive: the job isn't over while its own
+    /// work is still going.
+    pub fn hides_done_archive(&self) -> bool {
+        self.own_work().is_some()
+    }
+    /// Its own work outside its CLI that it's waiting on, while nothing it
+    /// runs itself is still going (that has its own words).
+    pub fn own_work(&self) -> Option<&WaitingForWork> {
+        let going = self.background.as_ref().is_some_and(|b| !b.is_empty());
+        self.waiting_for_work
+            .as_ref()
+            .filter(|_| self.wait_state() == Some("job") && !going)
+    }
     /// Hibernating until something its own agent is watching for ("when the
     /// landing finishes") while its commits aren't on main yet: waiting to
     /// land, so still working. One Mike hibernated himself isn't. Gives the
@@ -694,8 +632,10 @@ impl ThreadSummary {
             return None;
         }
         let wake = self.wake_when.as_ref()?;
-        // Watching for something to happen, not just a time in its words.
+        // Watching for something to happen, not just a time in its words,
+        // nor waiting for a person (person_wait.rs).
         if wake.get("agent").and_then(Value::as_bool) != Some(true)
+            || wake.get("person").is_some_and(Value::is_string)
             || wake.get("topic").and_then(Value::as_str).is_none()
         {
             return None;
@@ -713,6 +653,16 @@ impl ThreadSummary {
     }
     pub fn snoozed_until_ms(&self) -> Option<i64> {
         self.snoozed_until.as_deref().and_then(parse_ms)
+    }
+    /// The time a snoozed thread wakes by, if it has a real one: the runner's
+    /// 9999-12-31 for a topic or restart isn't one (`WakeWords.time`).
+    pub(crate) fn wake_time(&self) -> Option<i64> {
+        // 200 years from 1970: any real time is well before it.
+        const FAR_OFF: i64 = 200 * 365 * 86_400 * 1000;
+        if self.snoozed_until_restart == Some(true) {
+            return None;
+        }
+        self.snoozed_until_ms().filter(|&until| until < FAR_OFF)
     }
     /// How much an inbox thread wants Mike, lowest first: InboxUrgency, whose
     /// cases are shared with the phone and the website (and tested below).
@@ -747,6 +697,16 @@ impl ThreadSummary {
     pub fn wants_you(&self) -> bool {
         self.urgency() <= 2
     }
+    /// Waits on an answer now: `wants_you`, less one at its login's usage limit
+    /// (it carries on by itself) and one that's put away. With no wait state,
+    /// one read but not answered still counts, as the runner has it.
+    pub fn awaits_answer(&self, now_ms: i64) -> bool {
+        let wants = match self.wait_state() {
+            Some(state) => state != "limit" && self.wants_you(),
+            None => self.wants_you() || self.waiting_on_mike(),
+        };
+        wants && !self.is_archived() && !self.snoozed(now_ms)
+    }
     /// The line under a row's title: its projects, or its folder (`ProjectMark.place`).
     pub fn place(&self) -> String {
         match self.projects.as_deref() {
@@ -769,6 +729,24 @@ impl ThreadSummary {
             .or_else(|| self.updated_at.as_deref().and_then(parse_ms))
             .or_else(|| self.created_at.as_deref().and_then(parse_ms))
             .unwrap_or(0)
+    }
+    /// When the turn under way started (seconds since 1970), as its runner
+    /// says: what its row and its "Bear with me" line both count from. None
+    /// from a runner that doesn't say, or for a time that can't be right.
+    pub fn turn_start(&self, now_ms: i64) -> Option<f64> {
+        let seconds =
+            |at: &Option<String>| at.as_deref().and_then(parse_ms).map(|ms| ms as f64 / 1000.);
+        crate::juice::turn_start(
+            seconds(&self.turn_started_at)?,
+            now_ms as f64 / 1000.,
+            seconds(&self.created_at),
+        )
+    }
+    /// What a working row's timer counts from. The last activity, which a
+    /// message sent into the turn moves, only when there's no start.
+    pub fn working_since_ms(&self, now_ms: i64) -> i64 {
+        self.turn_start(now_ms)
+            .map_or_else(|| self.activity_ms(), |s| (s * 1000.) as i64)
     }
     pub fn archived_ms(&self) -> Option<i64> {
         self.archived_at.as_deref().and_then(parse_ms)
@@ -1079,6 +1057,26 @@ pub fn wakes(schedules: &[crate::highlights::Schedule]) -> HashMap<String, Wake>
     soonest
 }
 
+/// Next Thread That Needs You: the first of `rows` after `current` that waits
+/// on an answer, going round to the top once. `rows` are Starred's and the
+/// Inbox's as the sidebar draws them. None when no other thread is waiting.
+pub fn next_needing_you<'a>(
+    rows: &[&'a ThreadSummary],
+    current: Option<&str>,
+    now_ms: i64,
+) -> Option<&'a str> {
+    let start = rows
+        .iter()
+        .position(|t| Some(t.id.as_str()) == current)
+        .map_or(0, |at| at + 1);
+    let (above, below) = rows.split_at(start);
+    below
+        .iter()
+        .chain(above)
+        .find(|t| Some(t.id.as_str()) != current && t.awaits_answer(now_ms))
+        .map(|t| t.id.as_str())
+}
+
 /// `ThreadSections.needsYouCount`: the threads waiting on Mike, for the Dock
 /// badge, without sorting anything: one in the Inbox, or starred and awake,
 /// that wants him (`wants_you`).
@@ -1353,7 +1351,12 @@ fn section_of_legacy(
         && t.waiting_for_room.is_none()
         && wakes.contains_key(&t.id)
     {
-        "hibernating"
+        // Its own work that the schedule watches: still going.
+        if t.waiting_for_work.is_some() {
+            "running"
+        } else {
+            "hibernating"
+        }
     } else {
         "inbox"
     }
@@ -1683,6 +1686,59 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn next_needing_you_goes_down_the_rows_and_round_past_threads_that_can_wait() {
+        let in_state = |n: u32, state: &str| thread(n, json!({ "waitState": state }));
+        let starred = in_state(1, "needsYou");
+        let done = in_state(2, "done");
+        let card = in_state(3, "card");
+        let limit = in_state(4, "limit");
+        let review = in_state(5, "review");
+        let rows = [&starred, &done, &card, &limit, &review];
+        let next = |current: Option<&str>| next_needing_you(&rows, current, 0);
+        assert_eq!(next(None), Some(starred.id.as_str()));
+        assert_eq!(next(Some(&starred.id)), Some(card.id.as_str()));
+        assert_eq!(next(Some(&done.id)), Some(card.id.as_str()));
+        assert_eq!(next(Some(&card.id)), Some(review.id.as_str()));
+        assert_eq!(next(Some(&review.id)), Some(starred.id.as_str()), "round");
+        // Just answered, so it's under Running: from the top.
+        assert_eq!(next(Some("elsewhere")), Some(starred.id.as_str()));
+        // The open one is the only one waiting.
+        assert_eq!(next_needing_you(&[&done, &card], Some(&card.id), 0), None);
+        assert_eq!(next_needing_you(&[&done, &limit], None, 0), None);
+    }
+
+    #[test]
+    fn next_needing_you_leaves_out_threads_put_away_or_with_an_answer_on_its_way() {
+        let asleep = thread(
+            1,
+            json!({ "needsYou": true, "starredAt": "2026-12-01T00:00:00Z", "snoozedUntil": "2038-01-01T00:00:00Z" }),
+        );
+        let answered = as_sending(&thread(2, json!({ "waitState": "needsYou" })));
+        // A runner from before wait states.
+        let old_runner = thread(3, json!({ "needsYou": true }));
+        let rows = [&asleep, &answered, &old_runner];
+        assert_eq!(
+            next_needing_you(&rows, None, 0),
+            Some(old_runner.id.as_str())
+        );
+        assert_eq!(next_needing_you(&rows, Some(&old_runner.id), 0), None);
+    }
+
+    #[test]
+    fn next_needing_you_comes_back_to_a_question_read_but_not_answered() {
+        // Reading it took its `needsYou` off, and there's no wait state: an
+        // older runner's, or a row the app has just changed itself.
+        let asked = |ticked: bool| json!({ "needs": "you", "needsYou": false, "asks": [{ "action": "Which one?", "ticked": ticked }] });
+        let read = thread(1, asked(false));
+        let answered = thread(2, asked(true));
+        assert_eq!(
+            next_needing_you(&[&answered, &read], None, 0),
+            Some(read.id.as_str())
+        );
+        assert_eq!(next_needing_you(&[&answered], None, 0), None);
+    }
+
+    #[test]
     fn grouping_keeps_the_sort_and_puts_no_project_last_unless_it_needs_you() {
         let in_project = |n: u32, id: &str, title: &str| {
             thread(n, json!({ "projects": [{ "id": id, "title": title }] }))
@@ -1804,7 +1860,6 @@ mod tests {
         for value in [Value::Null, json!(3), json!({}), json!("p_a")] {
             let row = thread(1, json!({"coordinatorProjectId": value}));
             assert_eq!(section_of(&row, now(), &HashMap::new()), "inbox");
-            assert!(!row.hides_done_archive());
         }
     }
 
@@ -2289,67 +2344,5 @@ mod tests {
                 ..Default::default()
             }
         );
-    }
-}
-
-#[cfg(test)]
-mod event_watch_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn direct_message_changes_the_watch_sentence() {
-        let mut watch: EventWatch = serde_json::from_value(json!({
-            "id":"w","title":"New DM","until":"later",
-            "sources":[{"kind":"slack","label":"Your DM","directMessage":true},
-                       {"kind":"email","label":"Review"}]
-        }))
-        .unwrap();
-        assert_eq!(watch.message_noun(), "message");
-        watch.sources.remove(0);
-        assert_eq!(watch.message_noun(), "reply");
-    }
-
-    #[test]
-    fn chat_source_waits_for_the_persons_message() {
-        let watch: EventWatch = serde_json::from_value(json!({
-            "id":"w","title":"Chris on Messenger","until":"later","person":"Chris",
-            "sources":[{"kind":"github","label":"Build"},
-                       {"kind":"chat","label":"Messenger","directMessage":true}]
-        }))
-        .unwrap();
-        assert_eq!(watch.reply_indices(), [1]);
-        assert_eq!(watch.message_noun(), "message");
-        assert_eq!(watch.sources[1].name(), "Chat");
-        assert_eq!(watch.sources[1].service(), "Messenger");
-        assert_eq!(watch.sources[0].service(), "GitHub");
-        assert_eq!(watch.sources[1].symbol(), "bubble.left");
-    }
-
-    #[test]
-    fn watch_person_scopes_the_reply_sources_in_wire_order() {
-        let summary: ThreadSummary = serde_json::from_value(json!({
-            "id":"t", "eventWatch":{
-                "id":"v1","person":"Ada Pace", "title":"Reply or build", "until":"2026-12-21T10:00:00Z",
-                "sources":[{"kind":"github","label":"Build"},{"kind":"email","label":"Case"},
-                           {"kind":"thread","label":"Report"},{"kind":"slack","label":"#dev"}]
-            }
-        })).unwrap();
-        assert!(summary.hides_done_archive());
-        let watch = summary.event_watch.unwrap();
-        assert!(watch.covers_note(
-            "Hibernating until the first match for “Reply or build”, or Friday at the latest."
-        ));
-        assert!(!watch.covers_note(
-            "Hibernating until the first match for “Another reply”, or Friday at the latest."
-        ));
-        assert_eq!(watch.reply_indices(), [1, 3]);
-        assert_eq!(watch.sources[0].name(), "GitHub");
-        assert!(!watch.undo && !watch.stopped);
-        // A malformed source must never shift the next source's action onto it.
-        let malformed: ThreadSummary = serde_json::from_value(json!({
-            "id":"t", "eventWatch":{"id":"v1","title":"Update","until":"later","sources":[null,{"kind":"slack","label":"#dev"}]}
-        })).unwrap();
-        assert!(malformed.event_watch.is_none());
     }
 }

@@ -535,7 +535,10 @@ export class Gateway {
     try {
       const upstreamResult = await (stop?.aborted
         ? Promise.reject(new Error("Connectors is closing"))
-        : connection.callTool(original, args, { signal: stop ? AbortSignal.any(signal ? [signal, stop] : [stop]) : signal }))
+        : connection.callTool(original, args, {
+            agentId: ctx.agent.id,
+            signal: stop ? AbortSignal.any(signal ? [signal, stop] : [stop]) : signal,
+          }))
         .catch((error: unknown) => {
           // Stopped for a reload: answer as if the wait ran out.
           if (!stop?.aborted || !longPoll) throw error;

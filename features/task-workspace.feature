@@ -26,11 +26,11 @@ Feature: Tasks across projects
     And the activity bar's "Tasks" button is lit
     And the task "Compare SQLite and plain files" appears before "Relay keys" in Tasks
     And the task "Relay keys" appears before "Pick a sidebar layout for tasks" in Tasks
-    And the thread has 1 task control named "Low priority"
-    And the thread has 1 task control named "Medium priority"
-    And the thread has 2 task controls named "High priority"
-    And the thread has 0 task controls named "Open task Ship the release notes"
-    And the thread has 0 task controls named "Open task Retry with backoff"
+    And the whole list has 1 task control named "Low priority"
+    And the whole list has 1 task control named "Medium priority"
+    And the whole list has 2 task controls named "High priority"
+    And the whole list has 0 task controls named "Open task Ship the release notes"
+    And the whole list has 0 task controls named "Open task Retry with backoff"
     When I press the control "Show Needs you in Tasks"
     Then the thread has 1 task control named "Open task Pick a sidebar layout for tasks"
     And the thread has 0 task controls named "Open task Relay keys"
@@ -42,6 +42,7 @@ Feature: Tasks across projects
 
   @projects.tasks @task-workspace
   Scenario: The calendar puts each task on the day it's due, subtasks too
+    Given the task "Retry with backoff" is due on another day in the current calendar grid
     # As short as CI's window, so what's below the fold is scrolled to everywhere.
     When the window is 1024 by 640 points
     And I click "Tasks" in the activity bar
@@ -79,6 +80,28 @@ Feature: Tasks across projects
     When I right-click the view "Up next" in Tasks and choose "Tasks badge > Blue"
     Then the activity bar's "Tasks" button's red badge counts 2
 
+  # Mike picked a search over every icon (23 Dec 2026), not a short grid or
+  # emoji and colours. Back to automatic shows only on a view with one picked.
+  @projects.tasks @task-workspace
+  Scenario: A view's icon is picked from its right-click menu
+    When I click "Tasks" in the activity bar
+    And I right-click the view "Up next" in Tasks and choose "Change icon…"
+    Then the thread has 1 task control named "Briefcase"
+    And the thread has 0 task controls named "Take the icon from what this view shows"
+    When I type "trip" in the icon search
+    Then the thread has 1 task control named "Plane"
+    And the thread has 0 task controls named "Briefcase"
+    When I press Return in the icon search
+    Then the thread has 0 task controls named "Plane"
+    And the view "Up next" was saved with the icon "plane"
+    When I right-click the view "Up next" in Tasks and choose "Change icon…"
+    And I press the control "Take the icon from what this view shows"
+    Then the thread has 0 task controls named "Briefcase"
+    And the view "Up next" was saved with no icon
+    When I right-click the view "Up next" in Tasks and choose "Change icon…"
+    And I close the menu
+    Then the thread has 0 task controls named "Briefcase"
+
   # Deleting the view a badge counts would take the badge with it.
   @projects.tasks @task-workspace
   Scenario: Deleting a view that holds a badge asks first
@@ -104,9 +127,13 @@ Feature: Tasks across projects
     Then the task "Pick a sidebar layout for tasks" appears before "Relay keys" in Tasks
     When I press the control "Group tasks"
     And I choose "Status" in the menu
-    Then the task "Pick a sidebar layout for tasks" appears before "Make uploads resume after a crash" in Tasks
-    When I scroll down in Tasks to "Hide Backlog tasks"
-    Then the thread has 1 task control named "Hide Backlog tasks"
+    # In progress (Waiting with it) comes before To do, whatever was added first.
+    Then the task "Make uploads resume after a crash" appears before "Relay keys" in Tasks
+    And the thread has 1 task control named "Hide In progress tasks"
+    And the thread has 0 task controls named "Hide Waiting tasks"
+    When I scroll down in Tasks to "Open task Pick a sidebar layout for tasks"
+    Then the task "Relay keys" appears before "Pick a sidebar layout for tasks" in Tasks
+    And the thread has 1 task control named "Hide To do tasks"
     When I scroll back to the top of Tasks
     And I press the control "Choose which tasks show"
     And I choose "Subtasks as their own rows" in the menu
@@ -128,11 +155,12 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Try out the new mailbox" where the cursor is
     And I press Return
-    Then the thread has 0 task controls named "Choose projects for this task"
+    Then the New task dialog has closed
     When I press the control "Show No project in Tasks"
     Then the thread has 1 task control named "Open task Try out the new mailbox"
     When I press the control "Open task Try out the new mailbox"
-    And I press the control "Move to Up next without starting a thread"
+    And I press the control "Change task status"
+    And I choose "Up next" in the menu
     And I press the control "Show Up next in Tasks"
     Then the thread has 1 task control named "Open task Try out the new mailbox"
     When I press the control "Draft a thread for #1"
@@ -140,6 +168,31 @@ Feature: Tasks across projects
     And the task "Try out the new mailbox" is todo with 0 linked threads
     When I press Return
     Then the task "Try out the new mailbox" is doing with 1 linked thread
+
+  @projects.tasks @task-workspace
+  Scenario: Start works on a task in the background, and its panel asks and closes it
+    When I click "Tasks" in the activity bar
+    And I press the control "New task from anywhere"
+    And I type "Try out the new mailbox" where the cursor is
+    And I press Return
+    Then the New task dialog has closed
+    When I press the control "Show No project in Tasks"
+    Then the thread has 1 task control named "Open task Try out the new mailbox"
+    When I press the control "Open task Try out the new mailbox"
+    And I press the control "Start work on #1 and stay here"
+    Then the task "Try out the new mailbox" is doing with 1 linked thread
+    And the thread has 1 task control named "Close task details (Esc)"
+    And the thread has 0 task controls named "Start work on #1 and stay here"
+    When the agent on the task "Try out the new mailbox" asks "Keep the old mailbox too?" offering "Keep it | Drop it"
+    Then the thread has 1 task control named "Answer “Keep it”"
+    When I press the control "Answer “Keep it”"
+    Then the agent on the task "Try out the new mailbox" was told "Keep it"
+    And the thread has 1 task control named "Close task details (Esc)"
+    When the agent on the task "Try out the new mailbox" finishes it
+    Then the thread has 1 task control named "Mark this task complete"
+    And the thread has 0 task controls named "Answer “Keep it”"
+    When I press the control "Mark this task complete"
+    Then the task "Try out the new mailbox" is done with 1 linked thread
 
   @projects.tasks
   Scenario: Project tasks alone leave the global Tasks rail hidden
@@ -152,9 +205,11 @@ Feature: Tasks across projects
     When I click "Tasks" in the activity bar
     And I press the control "Show Backlog in Tasks"
     And I press the control "Open task Compare SQLite and plain files"
-    Then the thread has 1 task control named "Unlink Compare SQLite and plain files for the runner from this task"
-    When I press the control "Unlink Compare SQLite and plain files for the runner from this task"
-    Then the thread has 0 task controls named "Unlink Compare SQLite and plain files for the runner from this task"
+    # Nobody has started it: a thread that only filed it isn't on its card.
+    Then the thread has 1 task control named "Start work on #6 and stay here"
+    When I press the control "This task’s threads"
+    And I choose "Compare SQLite and plain files for the runner > Unlink from this task" in the menu
+    Then the thread has 0 task controls named "This task’s threads"
     And the task "Compare SQLite and plain files" is todo with 0 linked threads
 
   @projects.tasks @task-workspace
@@ -292,7 +347,7 @@ Feature: Tasks across projects
     And I press the control "Show Backlog in Tasks"
     Then the thread has 0 task controls named "Open task Relay keys"
     And the thread has 0 task controls named "Put the views back as they were before that change"
-    When I press the control "Remove Status is To do"
+    When I press the control "Remove Status is To do (all)"
     Then the thread has 1 task control named "Open task Relay keys"
     When I press the control "Show All tasks in Tasks"
     And I press the control "Show Backlog in Tasks"
@@ -344,7 +399,7 @@ Feature: Tasks across projects
     And the thread has 0 task controls named "Open task Compare SQLite and plain files"
     When I press the control "List is empty: choose how it compares"
     And I choose "Is" in the menu
-    Then the menu lists "Backlog | Milestone 1"
+    Then the menu lists "Milestone 1"
     And the thread has 1 task control named "List is: choose how it compares"
     And the thread has 1 task control named "Remove List is empty"
     And the thread has 0 task controls named "Open task Compare SQLite and plain files"
@@ -352,8 +407,173 @@ Feature: Tasks across projects
     Then the thread has 1 task control named "List is empty: choose how it compares"
     When I press the control "List is empty: choose how it compares"
     And I choose "Is" in the menu
-    And I choose "Backlog" in the menu
-    Then the thread has 1 task control named "Remove List is Backlog"
+    And I choose "Milestone 1" in the menu
+    Then the thread has 1 task control named "Remove List is Milestone 1"
+    And the thread has 1 task control named "Open task Pick a sidebar layout for tasks"
+    And the thread has 0 task controls named "Open task Compare SQLite and plain files"
+
+  # Statuses come in three groups, as Notion's do: a group's line ticks all
+  # of it, so a view doesn't list In progress and Waiting one by one.
+  @projects.tasks @task-workspace
+  Scenario: Ticking a status group in a view's filter takes every status in it
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Remove List is Backlog"
+    And I press the control "Choose which status it shows"
+    Then the menu lists "[x] To do | [x] Up next | [x] Backlog | In progress | Waiting | Complete | Done | Dropped"
+    When I choose "Backlog" in the menu
+    Then the thread has 1 task control named "Remove Status is Up next, To do"
+    And the thread has 0 task controls named "Open task Compare SQLite and plain files"
+    When I choose "In progress" in the menu
+    Then the thread has 1 task control named "Remove Status is Up next, To do, In progress (all)"
+    And the thread has 1 task control named "Open task Relay keys"
+    And the thread has 1 task control named "Open task Make uploads resume after a crash"
+
+  @projects.tasks @task-workspace
+  Scenario: Needs you is a yes or no of its own, whatever a task's status
+    When I click "Tasks" in the activity bar
+    # One in progress and one to do.
+    Then the whole list has 2 task controls named "This one is waiting on you"
+    When I press the control "Show Needs you in Tasks"
+    Then the thread has 1 task control named "Remove Needs you yes"
+    And the thread has 1 task control named "Open task Make uploads resume after a crash"
+    And the thread has 1 task control named "Open task Pick a sidebar layout for tasks"
+    When I press the control "Needs you: choose yes or no"
+    And I choose "No" in the menu
+    Then the thread has 1 task control named "Remove Needs you no"
+    And the thread has 0 task controls named "Open task Make uploads resume after a crash"
+    And the thread has 1 task control named "Open task Relay keys"
+
+  @projects.tasks @task-workspace
+  Scenario: A task's status menu moves it to the Backlog and back out
+    When I click "Tasks" in the activity bar
+    And I right-click the task "Relay keys" in Tasks and choose "Status > Up next"
+    And I press the control "Show Up next in Tasks"
+    Then the thread has 1 task control named "Open task Relay keys"
+    When I right-click the task "Relay keys" in Tasks and choose "Status > Waiting"
+    Then the thread has 0 task controls named "Open task Relay keys"
+    And the task "Relay keys" is waiting with 0 linked threads
+
+  # Due compares with days of your own too (Notion's): the op opens a month
+  # calendar where the values would be, and the day picked saves at once.
+  @projects.tasks @task-workspace
+  Scenario: A Due chip is before a day I pick from the calendar
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I choose "Today" in the menu
+    And I press the control "Due date is: choose how it compares"
+    Then the menu lists "[x] Is | Is not | Is on | Is before | Is after | Is on or before | Is on or after | Is between | Is empty | Is not empty"
+    When I choose "Is before" in the menu
+    Then the thread has 1 task control named "Pick the date for tomorrow"
+    And the thread has 1 task control named "Due date is before: choose how it compares"
+    And the thread has 1 task control named "Remove Due date is Today"
+    When I pick "tomorrow" in the calendar
+    Then the view has the condition "Due date is before <tomorrow>"
+    And the thread has 0 task controls named "Pick the date for tomorrow"
+    And the thread has 1 task control named "Open task Compare SQLite and plain files"
+    When I press the control "Pick the day it compares with"
+    And I press the control "Pick the date for today"
+    Then the view has the condition "Due date is before <today>"
+    And the thread has 0 task controls named "Open task Compare SQLite and plain files"
+    When I press the control "Due date is before: choose how it compares"
+    And I choose "Is on or before" in the menu
+    Then the view has the condition "Due date is on or before <today>"
+    And the thread has 0 task controls named "Pick the date for tomorrow"
+    And the thread has 1 task control named "Open task Compare SQLite and plain files"
+    When I press the control "Put the views back as they were before that change"
+    Then the view has the condition "Due date is before <today>"
+
+  # Between takes two clicks, in either order; a first day alone isn't saved.
+  @projects.tasks @task-workspace
+  Scenario: A new Due chip is between two days, picked last day first
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I press the control "Due date is: choose how it compares"
+    And I choose "Is between" in the menu
+    Then the thread has 1 task control named "Pick the first day"
+    When I pick "tomorrow" in the calendar
+    Then the thread has 1 task control named "Pick the last day"
+    And the thread has 1 task control named "Drop this due date condition"
+    And the thread has 0 task controls named "Put the views back as they were before that change"
+    When I pick "today" in the calendar
+    Then the view has the condition "Due date is between <today> – <tomorrow>"
+    And the thread has 0 task controls named "Pick the last day"
+    And the thread has 1 task control named "Open task Compare SQLite and plain files"
+    When I press the control "Due date is between: choose how it compares"
+    And I choose "Is after" in the menu
+    Then the view has the condition "Due date is after <today>"
+    And the thread has 0 task controls named "Open task Compare SQLite and plain files"
+
+  @projects.tasks @task-workspace
+  Scenario: Closing the calendar without picking leaves the chip as it was
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I press the control "Due date is: choose how it compares"
+    And I choose "Is on" in the menu
+    Then the thread has 1 task control named "Drop this due date condition"
+    When I close the menu
+    Then the thread has 0 task controls named "Pick the date for tomorrow"
+    And the thread has 0 task controls named "Drop this due date condition"
+    And the thread has 0 task controls named "Put the views back as they were before that change"
+    When I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I press the control "Due date is: choose how it compares"
+    And I choose "Is on" in the menu
+    And I press the control "Pick the date for today"
+    And I press the control "Due date is on: choose how it compares"
+    And I choose "Is between" in the menu
+    Then the thread has 1 task control named "Pick the last day"
+    And the thread has 1 task control named "Due date is between: choose how it compares"
+    # A press on the chip's own days closes it too, and doesn't open it again.
+    When I press the control "Pick its first and last day"
+    Then the thread has 0 task controls named "Pick the last day"
+    And the thread has 0 task controls named "Pick the first day"
+    And the thread has 1 task control named "Due date is on: choose how it compares"
+    And the view has the condition "Due date is on <today>"
+    # So does a press that's dragged off what it was on.
+    When I press the control "Due date is on: choose how it compares"
+    And I choose "Is between" in the menu
+    And I press the control "Due date is between: choose how it compares" and let go above it
+    Then the thread has 0 task controls named "Pick the last day"
+    And the thread has 1 task control named "Due date is on: choose how it compares"
+    # Taking another chip away drops a new one still waiting for its day.
+    When I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I press the control "Due date is: choose how it compares"
+    And I choose "Is before" in the menu
+    And I press the control "Remove Status is To do (all)"
+    Then the thread has 0 task controls named "Drop this due date condition"
+    And the thread has 0 task controls named "Remove Status is To do (all)"
+    # Undo is hit where it was pressed, though the chip gets shorter as it goes.
+    When I press the control "Due date is on: choose how it compares"
+    And I choose "Is between" in the menu
+    And I press the control "Put the views back as they were before that change"
+    Then the thread has 1 task control named "Remove Status is To do (all)"
+    And the thread has 0 task controls named "Pick the last day"
+    And the thread has 1 task control named "Due date is on: choose how it compares"
+
+  @projects.tasks @task-workspace
+  Scenario: A Due chip goes from a day back to Is once a value is ticked
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Add a condition"
+    And I choose "Due date" in the menu
+    And I press the control "Due date is: choose how it compares"
+    And I choose "Is after" in the menu
+    And I press the control "Pick the date for today"
+    Then the thread has 0 task controls named "Open task Compare SQLite and plain files"
+    When I press the control "Due date is after: choose how it compares"
+    And I choose "Is" in the menu
+    Then the menu lists "Overdue | Today | Tomorrow | This week | Next 7 days | This month"
+    And the view has the condition "Due date is after <today>"
+    When I choose "Today" in the menu
+    Then the thread has 1 task control named "Remove Due date is Today"
     And the thread has 1 task control named "Open task Compare SQLite and plain files"
 
   # ＋ puts a dashed chip on the line with its values open; it's saved once
@@ -413,6 +633,8 @@ Feature: Tasks across projects
     Then the thread has 1 task control named "Add a condition to this group"
     When I choose "Priority" in the menu
     And I choose "Medium" in the menu
+    And the menu lists "[x] Medium"
+    And I close the menu
     Then the thread has 1 task control named "Remove Priority is Medium"
     And the thread has 0 task controls named "Put the views back as they were before that change"
     And the thread has 1 task control named "Open task Compare SQLite and plain files"
@@ -423,7 +645,10 @@ Feature: Tasks across projects
     And the thread has 1 task control named "Remove Priority is Low"
     And the thread has 1 task control named "Put the views back as they were before that change"
     And the thread has 1 task control named "Open task Compare SQLite and plain files"
-    When I press the control "Remove Priority is Low"
+    # Low's menu is still up, and in a window 1,000 or so wide (GitHub's
+    # Windows) it covers the chip's ×.
+    When I close the menu
+    And I press the control "Remove Priority is Low"
     Then the thread has 0 task controls named "A group joins the other way to the line: a task shows when any of these holds"
     And the thread has 0 task controls named "Open task Compare SQLite and plain files"
 
@@ -433,7 +658,7 @@ Feature: Tasks across projects
   Scenario: With one condition saved the word beside a new one isn't a menu yet
     When I click "Tasks" in the activity bar
     And I press the control "Show Backlog in Tasks"
-    And I press the control "Remove Status is To do"
+    And I press the control "Remove Status is To do (all)"
     And I press the control "Add a condition"
     And I choose "Priority" in the menu
     Then the thread has 1 task control named "With two conditions saved you can switch this to or"
@@ -478,7 +703,7 @@ Feature: Tasks across projects
     And I press the control "Show Backlog in Tasks"
     Then the thread has 1 task control named "Open task Compare SQLite and plain files"
     When I press the control "Say what to change"
-    Then the thread has 1 task control named "Now: Status is To do and List is Backlog"
+    Then the thread has 1 task control named "Now: Status is To do (all) and List is Backlog"
     When I type "only ones with no due date by friday" where the cursor is
     And I press Return
     Then the thread has 1 task control named "Remove Due date is empty"
@@ -512,12 +737,23 @@ Feature: Tasks across projects
     And I press the control "Say what to change"
     And I type "old runner" where the cursor is
     And I press Return
-    Then the thread has 1 task control named "The runner needs updating to change a view in words."
+    Then the thread has 1 task control named "The runner needs updating to change this view in words."
     When I press the control "Leave the view as it is"
     Then the thread has 1 task control named "Show Backlog in Tasks"
     And the thread has 0 task controls named "Show High, no date in Tasks"
     And the thread has 1 task control named "Open task Compare SQLite and plain files"
     And the thread has 0 task controls named "Remove Priority is High"
+
+  @projects.tasks @task-workspace
+  Scenario: A runner too old for a view's dates says it needs updating
+    When I click "Tasks" in the activity bar
+    And I press the control "Show Backlog in Tasks"
+    And I press the control "Say what to change"
+    And I type "runner from before dates" where the cursor is
+    And I press Return
+    Then the thread has 1 task control named "The runner needs updating to change this view in words."
+    When I press the control "Leave the view as it is"
+    Then the thread has 1 task control named "Open task Compare SQLite and plain files"
 
   @projects.tasks @task-workspace
   Scenario: Each view keeps its own layout, and All tasks keeps the app's
@@ -612,7 +848,6 @@ Feature: Tasks across projects
     Then the thread has 0 task controls named "Choose projects for this task"
     And the card in the composer says "Done"
     And the task "Turn on the lint rule that sorts imports" is todo with 0 linked threads
-    And the task "Turn on the lint rule that sorts imports" was saved with "Nothing stops new files drifting back: ESLint runs in CI but has no import order rule yet." as its details
     When I click "Tasks" in the activity bar
     And I press the control "Show Backlog in Tasks"
     Then the thread has 1 task control named "Open task Turn on the lint rule that sorts imports"
@@ -670,17 +905,21 @@ Feature: Tasks across projects
     Given nobody has touched the task "Retry with backoff" for 20 days
     When I click "Tasks" in the activity bar
     Then the thread has 1 task control named "Show subtasks of Make uploads resume after a crash"
-    And the thread has 0 task controls named "Open task Resume from the last good chunk"
+    And the whole list has 0 task controls named "Open task Resume from the last good chunk"
     When I press the control "Show subtasks of Make uploads resume after a crash"
+    And I scroll down in Tasks to "Open task Resume from the last good chunk"
     Then the thread has 1 task control named "Open task Resume from the last good chunk"
-    And the thread has 0 task controls named "Open task Retry with backoff"
+    And the whole list has 0 task controls named "Open task Retry with backoff"
     When I scroll down in Tasks to "Show 1 quiet subtask of Make uploads resume after a crash"
     And I press the control "Show 1 quiet subtask of Make uploads resume after a crash"
     And I scroll down in Tasks to "Open task Retry with backoff"
     Then the thread has 1 task control named "Open task Retry with backoff"
-    When I press the control "Hide subtasks of Make uploads resume after a crash"
-    Then the thread has 0 task controls named "Open task Resume from the last good chunk"
-    And the thread has 0 task controls named "Open task Retry with backoff"
+    When I scroll back to the top of Tasks
+    And I press the control "Hide subtasks of Make uploads resume after a crash"
+    Then the whole list has 1 task control named "Show subtasks of Make uploads resume after a crash"
+    And the whole list has 0 task controls named "Open task Resume from the last good chunk"
+    When I scroll down in Tasks to "Open task Pick a sidebar layout for tasks"
+    Then the whole list has 0 task controls named "Open task Retry with backoff"
 
   @projects.tasks @task-workspace
   Scenario: New task shows shortcuts even after Tab and keeps Save centred
@@ -739,17 +978,20 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Water the plants" where the cursor is
     And I press Return
-    Then the task "Water the plants" was saved with "list priority projects tags due kind" left on automatic
+    Then the New task dialog has closed
+    And the task "Water the plants" was saved with "list priority projects tags due kind" left on automatic
     When I press the control "New task from anywhere"
     And I type "Sweep the yard" where the cursor is
     And I press the control "Set priority"
     And I press the control "Remove the priority"
     And I press Return
-    Then the task "Sweep the yard" was saved with "list projects tags due kind" left on automatic
+    Then the New task dialog has closed
+    And the task "Sweep the yard" was saved with "list projects tags due kind" left on automatic
     When the small model fills in "Water the plants" as high priority, due "2026-12-22"
     And I press the control "Show All tasks in Tasks"
     And I press the control "Open task Water the plants"
-    Then the thread has 2 task controls named "Filled in from what you wrote. Change it to make it yours"
+    Then the thread has 1 task control named "Change priority. Filled in from what you wrote"
+    And the thread has 1 task control named "Change the due date. Filled in from what you wrote"
 
   @projects.tasks @task-workspace
   Scenario: A task's due date is picked from a calendar and cleared from its chip
@@ -757,8 +999,10 @@ Feature: Tasks across projects
     And I press the control "New task from anywhere"
     And I type "Pack the picnic blanket" where the cursor is
     And I press Return
-    And I press the control "Show No project in Tasks"
-    And I press the control "Open task Pack the picnic blanket"
+    Then the New task dialog has closed
+    When I press the control "Show No project in Tasks"
+    Then the thread has 1 task control named "Open task Pack the picnic blanket"
+    When I press the control "Open task Pack the picnic blanket"
     And I press the control "Set a due date"
     And I press the control "Due tomorrow"
     Then the task "Pack the picnic blanket" was saved due tomorrow
@@ -771,7 +1015,7 @@ Feature: Tasks across projects
   Scenario: A task's right-click menu has every field, and Delete removes it for good after asking
     When I click "Tasks" in the activity bar
     And I right-click the task "Relay keys" in Tasks
-    Then the row's menu offers "Open | Draft a thread for it | Mark done | Status | Priority | List | Projects | Owner | Type | Copy title | Copy #5 | Delete…"
+    Then the row's menu offers "Open | Start work on it | Draft a thread for it | Mark done | Status | Priority | List | Projects | Owner | Type | Copy title | Copy #5 | Delete…"
     When I right-click the task "Relay keys" in Tasks and choose "Mark done"
     Then the task "Relay keys" is done with 0 linked threads
     When I press the control "Put the task back as it was"

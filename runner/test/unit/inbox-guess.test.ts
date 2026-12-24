@@ -12,6 +12,7 @@ import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
+import { OPUS } from '../../src/models/index.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 import { GUESS_CATCH_UP_MS, INBOX_GUESS_FILE, pendingStepWhy, readGuess, replyHasVisuals } from '../../src/runner/inbox-guess.ts';
 import { codeModeGeneratesVisual } from '../../src/visual-tool.ts';
@@ -44,7 +45,7 @@ function setup(o: { quiet?: boolean; strong?: Answer | ((n: number) => Answer); 
       asked.push(p);
       if (o.hold) await o.hold;
       const a = (typeof o.strong === 'function' ? o.strong(asked.length) : o.strong) ?? '{"guess":"skip","why":"It only did what he picked."}';
-      return typeof a === 'string' ? { ok: true, value: a, model: 'claude-opus-5-5' } : a;
+      return typeof a === 'string' ? { ok: true, value: a, model: OPUS } : a;
     },
   };
   const h = makeHarness(home, {}, { models, ...(o.taskWaitWhy ? { taskWaitWhy: o.taskWaitWhy } : {}), ...(o.forgetTaskRowsWith ? { forgetTaskRowsWith: o.forgetTaskRowsWith } : {}) });
@@ -80,7 +81,7 @@ test("a finished thread asks only the strong model, and Opus's show keeps it in 
   assert.equal(line.threadId, id);
   assert.equal(typeof line.seq, 'number');
   assert.deepEqual(line.guesses, [
-    { by: 'claude-opus-5-5', skip: false, why: 'It landed past failing tests, which he may want to know.', strong: true },
+    { by: OPUS, skip: false, why: 'It landed past failing tests, which he may want to know.', strong: true },
   ]);
   // Only the strong model is asked, shown what he asked and what came back as data.
   assert.equal(h.asked.length, 1);
@@ -131,7 +132,7 @@ test('suggested follow-ups are shown to the model rather than auto-forced to sho
   assert.equal(h.asked.length, 1);
   assert.match(h.asked[0].prompt, /Suggested follow-ups the agent offered on the done card:/);
   assert.match(h.asked[0].prompt, /- Stop the Threadbear transcript jumping when a long reply arrives/);
-  assert.equal(h.lines()[0].prompt, 6);
+  assert.equal(h.lines()[0].prompt, 7);
 });
 
 // His task an agent finished waits on the thread's done card for his tick
@@ -356,6 +357,122 @@ test('a thread that asks him something is not guessed', async () => {
   assert.deepEqual(h.lines(), []);
 });
 
+// 23 Dec 2026: "Fix Box image" asked whether to stop a stuck test. He said yes
+// in another thread, its card cleared, and it sat in his inbox with nothing on it.
+function settleElsewhere(h: H, id: string, indexes: number[]) {
+  const st = h.runner.threads.get(id)!;
+  h.runner.resolveAsks(st, indexes);
+  h.runner.emit(st, { type: 'system.note', text: 'Ticked off "Stop the stuck test?": already handled in "Daily canary".', elsewhere: true });
+  h.runner.guessSettledCard(st);
+}
+
+test('a thread whose every question was settled elsewhere is judged then, seen or not', async () => {
+  const h = setup();
+  const id = mine(h);
+  finish(h, id, { needs: 'you', asks: [{ question: 'Stop the stuck test?' }, { question: 'Update the docs?' }] });
+  h.runner.markSeen(id, 10_000);
+  settleElsewhere(h, id, [0]);
+  await settle();
+  assert.equal(h.asked.length, 0, 'one question is still his');
+  settleElsewhere(h, id, [1]);
+  await until(() => Boolean(h.runner.get(id).quietlyArchived), 'the thread archived');
+  assert.equal(h.asked.length, 1);
+  assert.match(h.asked[0].prompt, /Landed on main, and the setting is gone\./);
+  assert.match(h.asked[0].prompt, /- Stop the stuck test\?/);
+  assert.match(h.asked[0].prompt, /already handled in "Daily canary"/);
+  assert.match(notes(h, id).at(-1)!, /^Archived by Quiet inbox on .*: what it asked you was settled elsewhere, and Opus judged/);
+});
+
+test('a settled question keeps the other rules: a show, a star or a message meanwhile leaves it in the inbox', async () => {
+  const ask = { needs: 'you', asks: [{ question: 'Stop the stuck test?' }] };
+  const shown = setup({ strong: '{"guess":"show","why":"He asked for the comparison."}' });
+  const a = mine(shown);
+  finish(shown, a, ask);
+  settleElsewhere(shown, a, [0]);
+  await until(() => shown.lines().length === 1, 'the guess written down');
+  await settle();
+  assert.equal(shown.runner.get(a).archivedAt, undefined);
+
+  const starred = setup();
+  const b = mine(starred);
+  finish(starred, b, ask);
+  starred.runner.update({ threadId: b, starred: true });
+  settleElsewhere(starred, b, [0]);
+  await until(() => starred.lines().length === 1, 'the guess written down');
+  await settle();
+  assert.equal(starred.runner.get(b).archivedAt, undefined);
+
+  const busy = slow();
+  const c = mine(busy);
+  finish(busy, c, ask);
+  settleElsewhere(busy, c, [0]);
+  await until(() => busy.asked.length === 1, 'the model asked');
+  busy.runner.send(c, 'And the docs?');
+  busy.answer();
+  await settle();
+  assert.equal(busy.runner.get(c).archivedAt, undefined);
+  assert.deepEqual(busy.lines(), []);
+});
+
+// Codex's review, 23 Dec 2026: a cleared card isn't `finished`, which each of these would have dropped.
+test('anything that happens while a settled question is judged leaves the thread in the inbox', async () => {
+  const ask = { needs: 'you', asks: [{ question: 'Stop the stuck test?' }] };
+  const meanwhile: Record<string, (h: H, id: string) => void> = {
+    'an approval': (h, id) => {
+      const st = h.runner.threads.get(id)!;
+      st.rec.status = 'waiting';
+      st.rt.approvals.set('a1', { approvalId: 'a1' } as never);
+    },
+    'a snooze that woke': (h, id) => {
+      h.runner.update({ threadId: id, snoozedUntil: new Date(h.clock.now() + 60_000).toISOString() });
+      h.runner.update({ threadId: id, snoozedUntil: null });
+    },
+    'an unread mark': (h, id) => void (h.runner.threads.get(id)!.rec.forceUnread = true),
+    'him opening it': (h, id) => void h.runner.markSeen(id, 10_000),
+    'a job whose result is still to be read': (h, id) => void h.runner.threads.get(id)!.rt.finished.push({ id: 'b1' } as never),
+    'a sub-agent running': (h, id) => void (h.runner.threads.get(id)!.rec.subagents = [{ id: 's1', status: 'running' }] as never),
+    'a message a Stop kept back': (h, id) => void (h.runner.threads.get(id)!.rec.interruptedMessages = [1] as never),
+    'a handover under way': (h, id) => void (h.runner.threads.get(id)!.rt.holds = new Set(['handover']) as never),
+    'him renaming it': (h, id) => void h.runner.update({ threadId: id, title: 'Keep this one' }),
+    'a plan waiting for his go-ahead': (h, id) => void (h.runner.threads.get(id)!.rec.openPlan = 'p1'),
+    'an email held for it': (h, id) => void (h.runner.threads.get(id)!.rec.heldMail = [{}] as never),
+    'a button still running': (h, id) => void (h.runner.threads.get(id)!.rt.runningActions = new Set(['land'])),
+    'another thread waiting on it': (h, id) => {
+      const other = mine(h, 'Release it');
+      h.runner.threads.get(other)!.rec.waitingOn = [{ threadId: id, until: 'the run is green' }] as never;
+    },
+    'a check-in booked': (h, id) => void (h.runner.schedulesFor = () => [{ id: 'c1', threadId: id, title: 'Look again', enabled: true, nextRunAt: new Date(h.clock.now() + 60_000).toISOString() }] as never),
+    'a note': (h, id) => void h.runner.emit(h.runner.threads.get(id)!, { type: 'system.note', text: 'Related update.' }),
+  };
+  await Promise.all(Object.entries(meanwhile).map(async ([what, happens]) => {
+    const h = slow();
+    const id = mine(h);
+    finish(h, id, ask);
+    settleElsewhere(h, id, [0]);
+    await until(() => h.asked.length === 1, `the model asked (${what})`);
+    happens(h, id);
+    h.answer();
+    await settle();
+    assert.equal(h.runner.get(id).archivedAt, undefined, what);
+    assert.deepEqual(quietLines(h), [], what);
+  }));
+});
+
+test('a card cleared before a runner took the thread on is left where it is', async () => {
+  const h = slow();
+  const id = mine(h);
+  finish(h, id, { needs: 'you', asks: [{ question: 'Stop the stuck test?' }] });
+  settleElsewhere(h, id, [0]);
+  await until(() => h.asked.length === 1, 'the old runner asking');
+  await h.runner.letGo(h.runner.threads.get(id)!);
+  const b = next(h.home, [id]);
+  b.runner.adopt(id);
+  h.answer();
+  await settle();
+  assert.equal(b.asked.length, 0);
+  assert.equal(b.runner.get(id).archivedAt, undefined);
+});
+
 test('a helper thread is not guessed: it archives itself already', async () => {
   const h = setup();
   const parent = mine(h);
@@ -406,7 +523,7 @@ function next(home: string, skip: string[], answer = '{"guess":"skip","why":"A r
       generate: async (p: GenerateParams): Promise<ModelResult<string>> => {
         if (p.feature !== 'inboxGuess') return { ok: false, reason: 'off', message: 'not the guess' };
         asked.push(p);
-        return { ok: true, value: answer, model: 'claude-opus-5-5' };
+        return { ok: true, value: answer, model: OPUS };
       },
     },
   });

@@ -28,8 +28,8 @@ struct TaskActions {
 
     /// A status picked from a menu: the one it has, on a task an agent
     /// finished, says it isn't; any other moves it.
-    func pick(_ task: PhoneTask, _ pick: TaskStatusPick) {
-        if pick.isCurrent(for: task), finished(task) { notFinished(task) } else { change(task, pick.edits) }
+    func pick(_ task: PhoneTask, _ status: TaskStatus) {
+        if status.isCurrent(for: task), finished(task) { notFinished(task) } else { change(task, status.listEdits(for: task)) }
     }
 }
 
@@ -40,46 +40,22 @@ enum AgentFinishedWords {
     }
 }
 
-/// A task's status as its circle, as the Mac draws it.
-struct TaskStatusCircle: View {
-    let task: PhoneTask
-    let status: TaskStatus
-
-    var body: some View {
-        Group {
-            if task.state == .done {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            } else if task.state == .dropped {
-                Image(systemName: "xmark.circle").foregroundStyle(.secondary)
-            } else if task.type == .question || status == .needsYou {
-                Image(systemName: "questionmark.circle").foregroundStyle(Look.needsYou)
-            } else if status == .doing {
-                Image(systemName: "circle.lefthalf.filled").foregroundStyle(Color.accentColor)
-            } else if status == .waiting {
-                Image(systemName: "circle.dashed").foregroundStyle(.yellow)
-            } else {
-                Image(systemName: "circle").foregroundStyle(.secondary)
-            }
-        }
-        .font(.title2.weight(.light))
-        .accessibilityHidden(true)
-    }
-}
-
-/// The circle as a button: ticks the task off, or opens a closed one again.
+/// The status mark as a button: ticks the task off, or opens a closed one again.
 struct TaskTickButton: View {
     let task: PhoneTask
     let status: TaskStatus
     let actions: TaskActions
+    @ScaledMetric(relativeTo: .title2) private var size = 21
 
     var body: some View {
         Button { actions.tick(task) } label: {
-            TaskStatusCircle(task: task, status: status)
+            // Ticked at once, while the row keeps its place for a moment.
+            TaskStatusMark(status: task.state == .done ? .done : task.state == .dropped ? .dropped : status, size: min(size, 30))
                 .frame(width: 30, height: 30)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
-        // Plain, not borderless: that tints the circle with the accent.
+        // Plain, not borderless: that tints the mark with the accent.
         .buttonStyle(.plain)
         .accessibilityLabel(task.isClosed ? "Open \(task.title) again" : "Tick off \(task.title)")
         .sensoryFeedback(.success, trigger: task.state == .done) { _, done in done }
@@ -138,8 +114,8 @@ struct SubtaskCount: View {
     }
 }
 
-/// The one quiet line under a title: priority, projects, Needs you or
-/// Waiting, the due date and the subtasks done.
+/// The one quiet line under a title: Needs you, priority, projects, the
+/// status when its group doesn't say it, the due date and the subtasks done.
 struct TaskQuietLine: View {
     let line: TaskLine
     let today: TaskDay
@@ -148,6 +124,8 @@ struct TaskQuietLine: View {
     var showsProjects = true
     /// Under a day's heading, where the day says it.
     var showsDue = true
+    /// Off on the Board, whose column says it.
+    var showsStatus = true
     /// An agent says it finished it: said in place of its status word.
     var finished = false
 
@@ -155,24 +133,36 @@ struct TaskQuietLine: View {
         let t = line.task
         let due = TaskDates.findDueDay(t.due).map { TaskDates.getDueLabel($0, today: today) }
         let projects = TaskView.memberships(t).map(projectTitle)
-        let word = line.status == .needsYou ? "Needs you" : line.status == .waiting ? "Waiting" : nil
+        let word = showsStatus ? line.status.rowTitle : nil
         let parts: [Text] = [
             showsProjects && !projects.isEmpty ? Text(projects.joined(separator: ", ")) : nil,
             finished ? Optional(AgentFinishedWords.text.foregroundStyle(.green))
-                : word.map { Text($0).foregroundStyle(line.status == .needsYou ? Look.needsYou : .secondary) },
+                : word.map { Text($0) },
             due.flatMap { d in showsDue ? d : nil }.map { Text($0.text).foregroundStyle(Self.tint($0.tone, closed: t.isClosed)) },
         ].compactMap { $0 }
-        if t.priority != nil || !parts.isEmpty || line.subtasks != nil {
-            HStack(spacing: 6) {
-                PriorityMark(priority: t.priority)
-                if !parts.isEmpty {
-                    parts.dropFirst().reduce(parts[0]) { $0 + Text("  ·  ").foregroundStyle(.tertiary) + $1 }
-                        .lineLimit(1)
-                }
-                if let sub = line.subtasks { SubtaskCount(done: sub.done, total: sub.total) }
+        let hasDetails = t.priority != nil || !parts.isEmpty || line.subtasks != nil
+        let details = HStack(spacing: 6) {
+            PriorityMark(priority: t.priority)
+            if !parts.isEmpty {
+                parts.dropFirst().reduce(parts[0]) { $0 + Text("  ·  ").foregroundStyle(.tertiary) + $1 }
+                    .lineLimit(1)
             }
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
+            if let sub = line.subtasks { SubtaskCount(done: sub.done, total: sub.total) }
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        if line.needsYou, !t.isClosed {
+            if hasDetails {
+                // On a line of its own rather than cutting the rest short.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { NeedsYouBadge(); details }
+                    VStack(alignment: .leading, spacing: 4) { NeedsYouBadge(); details }
+                }
+            } else {
+                NeedsYouBadge()
+            }
+        } else if hasDetails {
+            details
         }
     }
 
@@ -191,7 +181,8 @@ struct TaskQuietLine: View {
         var parts: [String] = []
         if let p = t.priority { parts.append("\(p) priority") }
         parts += TaskView.memberships(t).map(projectTitle)
-        parts.append(TaskView.heading(t, line.status))
+        parts.append(line.status.title)
+        if line.needsYou, !t.isClosed { parts.append("Needs you") }
         if finished { parts.append("an agent says it's finished") }
         if let day = TaskDates.findDueDay(t.due) {
             let label = TaskDates.getDueLabel(day, today: today)
@@ -210,6 +201,7 @@ struct TaskRowLabel: View {
     let projectTitle: (String) -> String
     var depth = 0
     var showsDue = true
+    var showsStatus = true
 
     var body: some View {
         let t = line.task
@@ -221,7 +213,7 @@ struct TaskRowLabel: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
             TaskQuietLine(line: line, today: actions.today, projectTitle: projectTitle, showsProjects: depth == 0, showsDue: showsDue,
-                          finished: actions.finished(t))
+                          showsStatus: showsStatus, finished: actions.finished(t))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -239,13 +231,7 @@ struct TaskMenuItems: View {
             actions.tick(task)
         }
         if actions.canEdit {
-            Menu("Status", systemImage: "circle.dashed") {
-                ForEach(TaskStatusPick.allCases, id: \.self) { pick in
-                    Button { actions.pick(task, pick) } label: {
-                        if pick.isCurrent(for: task) { Label(pick.title, systemImage: "checkmark") } else { Text(pick.title) }
-                    }
-                }
-            }
+            Menu("Status", systemImage: "circle.dashed") { TaskStatusItems(task: task, actions: actions) }
             Menu("Priority", systemImage: "flag") { TaskPriorityItems(task: task, actions: actions) }
             Menu("Due", systemImage: "calendar") { TaskDueItems(task: task, actions: actions) }
         }

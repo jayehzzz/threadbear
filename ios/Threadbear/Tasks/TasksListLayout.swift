@@ -23,9 +23,13 @@ struct TasksListLayout: View {
                     }
                 } header: {
                     if !group.section.title.isEmpty {
-                        Text(group.section.title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(group.section.title)
+                            Text("\(group.section.lines.count)").foregroundStyle(.tertiary).monospacedDigit()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityElement(children: .combine)
                     }
                 }
             }

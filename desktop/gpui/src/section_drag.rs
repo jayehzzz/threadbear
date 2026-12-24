@@ -168,6 +168,7 @@ impl Threadbear {
                 .shown_sections(cx, now_ms())
                 .iter()
                 .filter(|s| !s.rows.is_empty() || s.key == "inbox")
+                .filter(|s| self.section_shows(s.key))
                 .map(|s| s.key)
                 .collect(),
         }

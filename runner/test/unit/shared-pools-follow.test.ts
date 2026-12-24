@@ -149,3 +149,17 @@ test('adoption waits for a backend that can store configured backup choices', as
     fs.rmSync(mac.dir, { recursive: true, force: true });
   }
 });
+
+test("a pool that keeps its folders' threads stays local until the backend can say so", async () => {
+  const local: Pool[] = [{ id: 'client', title: 'Client', accountIds: ['claude-1'], folders: ['~/clients'], keepThreads: true }];
+  const b = fakeBackend();
+  const old = follower(MAC, 'laptop', local);
+  old.sp.attach(b.backend);
+  await settle();
+  assert.deepEqual(b.calls, []);
+  assert.equal(old.sp.pools(MAC), undefined, "runner.json's stay in force");
+  const now = follower(MAC, 'laptop', local);
+  now.sp.attach({ ...b.backend, keeps: true });
+  await settle();
+  assert.deepEqual(now.sp.pools(MAC), local);
+});

@@ -12,7 +12,6 @@ import { movingPacked, PACKED_REFUSAL } from '../moves.ts';
 import type { QueuedSend } from '../store.ts';
 import { parkRecord } from '../place.ts';
 import { copyImageInto, extForMediaType, imageRefFor, readImageInfo } from '../media.ts';
-import { experimentOn } from '../experiments.ts';
 import { paths } from '../config.ts';
 import { copyReviewMedia } from '../review-media.ts';
 import fs from 'node:fs';
@@ -26,9 +25,6 @@ export const reviewsPart = {
     const st = this.mustGet(threadId);
     this.checkAccepting();
     const input = reviewInput(raw, st.rec.cwd);
-    if (input.options.some(o => o.question) && !experimentOn(this.cfg.home, 'multiReview')) {
-      throw new RpcError(ErrorCode.badParams, 'Tabbed comparisons need the multiReview experiment.');
-    }
     const id = crypto.randomUUID();
     const dir = path.join(this.store.mediaDir(threadId), 'reviews', id);
     const now = this.isoNow();
@@ -156,11 +152,15 @@ export const reviewsPart = {
   // (even mid-turn) with nothing left to do. So his own message, from the
   // app or the phone, closes every open review as superseded; the card
   // and window stay readable. Runner, schedule and agent-to-thread
-  // messages aren't him and leave reviews open.
+  // messages aren't him and leave reviews open. So does one holding several
+  // questions, as a message rarely settles them all, and one he put off with
+  // Decide later. A single question under a tab name is an ordinary review
+  // (the apps draw it as one): left out here, one from 17 Dec 2026 settled in
+  // the thread held it in the Inbox for five days, over a booked check-in.
   supersedeReviews(this: Runner, st: ThreadState, text: string, opts: SendOptions): void {
     if (!fromMike(text, opts)) return;
     for (const review of st.rec.reviews ?? []) {
-      if (review.status !== 'pending' || review.options.some(o => o.question)) continue;
+      if (review.status !== 'pending' || staysOpen(review, st.rec.reviews ?? [])) continue;
       this.persistReview(st, {...review, status: 'superseded', revision: review.revision + 1, updatedAt: this.isoNow()});
     }
   },
@@ -373,6 +373,14 @@ function withSavedImages(review: DesignReview, raw: ReviewDraft): ReviewDraft {
   const images = !('images' in raw) && review.draft.images?.length ? {images: review.draft.images} : {};
   const marks = !('marks' in raw) && review.draft.marks?.length ? {marks: review.draft.marks} : {};
   return 'images' in images || 'marks' in marks ? {...raw, ...images, ...marks} : raw;
+}
+
+// Whether a message of his in the thread leaves this review waiting.
+function staysOpen(review: DesignReview, all: DesignReview[]): boolean {
+  const questions = new Set(review.options.flatMap(o => o.question ?? []));
+  if (questions.size !== 1) return questions.size > 1;
+  const [question] = questions;
+  return all.some(r => r.title === review.title && r.response?.later?.includes(question!));
 }
 
 // A follow-up needs its own id for delivery deduplication, and its own

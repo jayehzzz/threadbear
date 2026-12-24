@@ -11,12 +11,14 @@ import { PATIENCE_MS } from '../helpers/patience.ts';
 import type { Logger } from '../../src/log.ts';
 import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import type { ModelResult } from '../../src/models/index.ts';
+import type { MailReply } from '../../src/protocol.ts';
 import { HELD_MAIL_HEAD } from '../../src/runner/mail.ts';
 import { OUTSIDE_LIFTED, OUTSIDE_LIFTED_BY_MODE, OUTSIDE_LIFTED_BY_SETTING } from '../../src/runner/outside.ts';
 import { SettingsService, settingsMethods } from '../../src/settings.ts';
 import { MailPins } from '../../src/mail-pins.ts';
+import type { MoveRow } from '../../src/moves.ts';
 import { FakeClock, type Clock } from '../../src/clock.ts';
-import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, spawnMark, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailWatchSettings, mailWatchStatus, messageNoun, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailDecision, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
+import { BELL_CHECK_MS, BELL_RETRY_MS, RING_GAP_MS, PASS_CHECK_SYSTEM, spawnBell, spawnMark, emailBlock, MailWatch, SORT_SYSTEM, UNTRUSTED, digestText, dueSlot, isBuildEmail, mailReply, mailWatchSettings, mailWatchStatus, messageNoun, migrateMailWatchSetting, parseEmails, quoted, readSort, setMailWatchEnabled, type Email, type MailDecision, type MailThread, type BellEvents, type MailWatchDeps, type MailWatchSettings } from '../../src/mail-watch.ts';
 
 const quietLog = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
@@ -27,14 +29,18 @@ function fakeClock(start = Date.parse('2026-11-20T01:30:00Z')) {
   return { now: () => now, setTimeout: () => ({ cancel() {} }), set: (t: number) => (now = t) };
 }
 
+// A host with no email kept beside another to sort again (mailToSortAgain).
+const NONE_KEPT = { mailToSortAgain: () => [], settleMailAgain: () => undefined };
+
 // A watcher over a fake host, mailbox and model.
-function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id: string; title: string }[]; emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; mark?: MailWatchDeps['mark']; log?: Logger; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; passes?: boolean; pins?: MailWatchDeps['pins']; userHome?: string } = {}) {
+function watcher(opts: { emails?: Email[][]; answers?: string[]; settings?: MailWatchSettings; threads?: MailThread[]; check?: boolean; decisions?: string; home?: string; run?: () => Promise<string>; mark?: MailWatchDeps['mark']; log?: Logger; clock?: Clock; bell?: MailWatchDeps['bell']; looks?: () => boolean; canSort?: () => boolean; onWatching?: (on: boolean) => void; host?: Partial<MailWatchDeps['host']>; passes?: boolean; pins?: MailWatchDeps['pins']; userHome?: string; isPrivate?: MailWatchDeps['isPrivate'] } = {}) {
   const home = opts.home ?? tmpDir();
   const userHome = opts.userHome ?? tmpDir();
   // Tests that pass their own clock (the doorbell's) never call set.
   const clock = (opts.clock ?? fakeClock()) as ReturnType<typeof fakeClock>;
   const calls: Call[] = [];
   const woke: { id: string; text: string }[] = [];
+  const replies: Omit<MailReply, 'id'>[] = [];
   const held: { id: string; text: string }[] = [];
   const sent: { id: string; text: string; outside?: true }[] = [];
   const passed: { id: string; text: string; answers?: string }[] = [];
@@ -56,6 +62,8 @@ function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id:
     log: opts.log ?? quietLog,
     timeZone: 'Australia/Perth',
     looks: opts.looks ?? (() => true),
+    ...(opts.canSort ? { canSort: opts.canSort } : {}),
+    ...(opts.onWatching ? { onWatching: opts.onWatching } : {}),
     ...(opts.bell ? { bell: opts.bell } : {}),
     ...(opts.pins ? { pins: opts.pins } : {}),
     settings: () => ({ command: 'fetch', ...(decisionsFile ? { decisions: [decisionsFile] } : {}), ...opts.settings }),
@@ -63,7 +71,7 @@ function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id:
     mark: opts.mark ?? (async (_cmd, decisions) => {
       marked.push(decisions);
     }),
-    isPrivate: (cwd) => cwd.startsWith('/private-'),
+    isPrivate: opts.isPrivate ?? ((cwd) => cwd.startsWith('/private-')),
     generate: async (p): Promise<ModelResult<string>> => {
       calls.push({ system: p.system, prompt: p.prompt, ...(p.strong ? { strong: true } : {}) });
       if (p.strong) return { ok: true, value: JSON.stringify({ ok: opts.check ?? true, why: 'covered' }), model: 'opus' };
@@ -71,9 +79,8 @@ function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id:
       return a === undefined ? { ok: false, reason: 'off', message: 'no model' } : { ok: true, value: a, model: 'haiku' };
     },
     host: {
-      matchWatchEmail: opts.matchWatchEmail,
       mailThreads: () => threads,
-      wakeForMail: (id, text) => (woke.push({ id, text }), true),
+      wakeForMail: (id, text, _source, reply) => (woke.push({ id, text }), replies.push(reply), true),
       holdMail: (id, text) => (held.push({ id, text }), true),
       passMail: (id, text, o) => (opts.passes === false ? false : (passed.push({ id, text, ...o }), true)),
       send: (id, text, _why, o) => (sent.push({ id, text, ...(o?.outside ? { outside: true as const } : {}) }), true),
@@ -84,9 +91,11 @@ function watcher(opts: { matchWatchEmail?: (email: Email, text: string) => { id:
         return id;
       },
       open: (id) => opened.has(id),
+      ...NONE_KEPT,
+      ...opts.host,
     },
   });
-  return { w, home, clock, calls, woke, held, passed, sent, started, marked, opened, state: () => w.read() };
+  return { w, home, clock, calls, woke, replies, held, passed, sent, started, marked, opened, state: () => w.read() };
 }
 
 const PETER: Email = { id: 'g:1a1f:2', account: 'mike@example.com', from: 'Peter <pb@example.com>', subject: 'Calendar voting website', text: 'Thanks Mike. 1. Everyone picks their 1st, 2nd and 3rd favourites.', threadId: '1a1f' };
@@ -96,6 +105,101 @@ const PARKED: MailThread = { id: '403bb720-e49c-4011-8603-52ab5ace4fa5', title: 
 const WALKIES: MailThread = { id: '105a9cba-0000-4000-8000-000000000000', title: 'Walkies release', brief: 'Build 2611122341 in review' };
 
 const sortAnswer = (rows: object[]) => JSON.stringify({ emails: rows });
+
+test('mailWatch: the reply a woken thread shows has a name, never an address, and only a link that is safe to open', async () => {
+  const slack: Email = { id: 's:1', from: 'Priya Shah (Slack)', source: 'Slack', subject: 'Message', date: '2026-11-20T01:00:00+08:00', text: ' Here are the test files. ', url: 'slack://channel?team=T1&id=C1' };
+  assert.deepEqual(mailReply(slack), { from: 'Priya Shah', app: 'Slack', text: 'Here are the test files.', at: '2026-11-19T17:00:00.000Z', url: 'slack://channel?team=T1&id=C1' });
+  assert.deepEqual(mailReply({ id: 'g:1', from: '"Priya Shah" <priya@example.com>', subject: ' Test files ', date: 'Fri, 20 Nov 2026 09:00:00 +0800', url: 'https://mail.example.com/1' }), { from: 'Priya Shah', subject: 'Test files', at: '2026-11-20T01:00:00.000Z', url: 'https://mail.example.com/1' });
+  for (const from of ['priya@example.com', '<priya@example.com>', '"priya@example.com" <priya@example.com>', undefined]) assert.deepEqual(mailReply({ id: 'g:2', ...(from ? { from } : {}) }), { from: 'Someone' }, String(from));
+  assert.equal(mailReply({ id: 'g:3', from: 'Pri\u202eya\n Shah <p@example.com>' }).from, 'Priya Shah');
+  for (const url of ['http://example.com', 'javascript:alert(1)', 'file:///etc/passwd', 'https://', 'nope', 'https://priya:pw@example.com/', 'https://slack.com@example.com/', 'https:\\\\a@example.com', 'https://localhost/x', 'https://10.0.0.1/x', 'slack:', 'slack://a@channel']) assert.equal(mailReply({ ...slack, url }).url, undefined, url);
+  // As the parser reads it, which is what a click opens.
+  assert.equal(mailReply({ ...slack, url: ' HTTPS://Example.Slack.com/a b\u202e ' }).url, 'https://example.slack.com/a%20b%E2%80%AE');
+  // Nothing that hides in the text or turns it back to front, and no blank parts.
+  assert.deepEqual(mailReply({ id: 'g:4', from: 'Priya\u0007 <p@example.com>', subject: 'In\u2067voice\n due', text: ' One\u202e\r\ntwo\u0000\tthree\u061c ' }), { from: 'Priya', subject: 'Invoice due', text: 'One\ntwo three' });
+  assert.deepEqual(mailReply({ id: 'g:5', from: '\u202e', subject: '\u200b\u2066 ', text: ' \u0000\ufeff ' }), { from: 'Someone' });
+  assert.ok(mailReply({ id: 'g:6', from: 'Priya', subject: 's'.repeat(3000) }).subject!.length <= 500);
+  assert.equal(mailReply({ ...slack, date: 'this morning' }).at, undefined);
+  const long = mailReply({ ...slack, text: 'a'.repeat(5000) }).text!;
+  assert.ok(long.length <= 2001 && long.endsWith('…'), String(long.length));
+  // It goes with the wake, beside the text the agent gets.
+  const t = watcher({ emails: [[PETER]], answers: [sortAnswer([{ id: PETER.id, wake: ['403bb720'] }])], threads: [PARKED] });
+  await t.w.look();
+  assert.deepEqual(t.replies, [{ from: 'Peter', subject: 'Calendar voting website', text: PETER.text }]);
+});
+
+test('mailWatch: the runner hears whether it is watching as it starts and when that changes', async () => {
+  const said: boolean[] = [];
+  let enabled = true;
+  const t = watcher({ onWatching: (on) => said.push(on), settings: { get enabled() { return enabled; } } as MailWatchSettings });
+  t.w.tellWatching();
+  assert.deepEqual(said, [], 'never started');
+  t.w.start();
+  assert.deepEqual(said, [true]);
+  enabled = false;
+  t.w.tellWatching();
+  assert.deepEqual(said, [true, false]);
+  t.w.stop();
+  t.w.tellWatching();
+  assert.equal(said.length, 2, 'nothing more once this runner has handed over');
+});
+
+test('mailWatch: it counts as watching only where its looks really happen', async () => {
+  const on = watcher();
+  assert.equal(on.w.watching(), false, 'never started: a box, or a copy of real data');
+  on.w.start();
+  assert.equal(on.w.watching(), true);
+  on.w.stop();
+  assert.equal(on.w.watching(), false, 'handed over to another runner');
+  for (const [name, opts] of [
+    ['a second runner', { looks: () => false }],
+    ['no model to sort with', { canSort: () => false }],
+    ['paused', { settings: { enabled: false } }],
+    ['no command', { settings: { command: ' ' } }],
+  ] as const) {
+    const t = watcher(opts);
+    t.w.start();
+    assert.equal(t.w.watching(), false, name);
+  }
+  // Its command failing once is a blip; again and again, nothing is read.
+  let fails = true;
+  const bad = watcher({ run: async () => { if (fails) throw new Error('signed out'); return '[]'; } });
+  bad.w.start();
+  const seen: boolean[] = [];
+  for (let i = 0; i < 4; i++) {
+    await bad.w.look();
+    seen.push(bad.w.watching());
+  }
+  assert.deepEqual(seen, [true, true, false, false]);
+  // Still so for a runner that starts meanwhile, and until a look works.
+  const next = watcher({ home: bad.home });
+  next.w.start();
+  assert.equal(next.w.watching(), false);
+  fails = false;
+  await bad.w.look();
+  assert.equal(bad.w.watching(), true);
+});
+
+test('mailWatch: with new emails and no model answering, look after look, nothing is being read', async () => {
+  const none = undefined as unknown as string;
+  const t = watcher({ emails: [[PETER], [PETER], [PETER], [PETER]], answers: [none, none, none, sortAnswer([])] });
+  t.w.start();
+  const seen: boolean[] = [];
+  for (let i = 0; i < 3; i++) {
+    await t.w.look();
+    seen.push(t.w.watching());
+  }
+  assert.deepEqual(seen, [true, true, false]);
+  await t.w.look();
+  assert.equal(t.w.watching(), true);
+  // Read or gone from the inbox instead: nothing is stuck any more.
+  const gone = watcher({ emails: [[PETER], [PETER], [PETER], []] });
+  gone.w.start();
+  for (let i = 0; i < 3; i++) await gone.w.look();
+  assert.equal(gone.w.watching(), false);
+  await gone.w.look();
+  assert.equal(gone.w.watching(), true);
+});
 
 test('mailWatch: the command prints a list of emails, and junk entries are dropped', () => {
   const list = parseEmails(JSON.stringify([PETER, { id: 'x' }, { from: 'no id' }, 'nope', { id: 'y', subject: 'ok', snippet: 'from snippet' }]));
@@ -120,23 +224,6 @@ test('mailWatch: a chat message keeps a plain source name, and an email has none
   assert.equal(messageNoun(chat), 'a Messenger message');
   assert.equal(messageNoun({ source: 'Instagram' }), 'an Instagram message');
   assert.equal(messageNoun(mail), 'an email');
-});
-
-test('mailWatch: an explicit event match is marked once and never sorted or passed again', async () => {
-  const seen: string[] = [];
-  const t = watcher({
-    emails: [[PETER], [PETER]],
-    matchWatchEmail: (mail, text) => {
-      assert.ok(text.startsWith(UNTRUSTED));
-      seen.push(mail.id);
-      return [{ id: PARKED.id, title: PARKED.title }];
-    },
-  });
-  assert.equal((await t.w.look())?.woke, 1);
-  assert.equal((await t.w.look())?.woke, 0);
-  assert.deepEqual(seen, [PETER.id]);
-  assert.deepEqual(t.state().seen, seen);
-  assert.deepEqual(t.calls, []);
 });
 
 test('mailWatch: an email a hibernating thread waits on wakes it, with the email', async () => {
@@ -375,6 +462,7 @@ test('mailWatch: a look given up on at handover changes nothing after', async ()
       run: () => new Promise((resolve) => (printed = resolve)),
       generate: (p) => new Promise((resolve) => (p.strong ? (checked = resolve) : (sorted = resolve))),
       host: {
+        ...NONE_KEPT,
         mailThreads: () => [thread],
         wakeForMail: (id) => (woke.push(id), true),
         holdMail: () => true,
@@ -386,6 +474,7 @@ test('mailWatch: a look given up on at handover changes nothing after', async ()
     });
     const looking = w.look();
     const tick = () => new Promise((r) => setImmediate(r));
+    await tick();
     // Peter's email wakes its thread; Apple's is to be acted on, once checked.
     const sort = sortAnswer([
       { id: PETER.id, wake: ['403bb720'] },
@@ -439,7 +528,7 @@ test('mailWatch: a given-up look whose save fails still lets the handover go on'
     settings: () => ({ command: 'fetch' }),
     run: () => new Promise(() => {}),
     generate: async () => ({ ok: false, reason: 'off', message: 'no model' }),
-    host: { mailThreads: () => [], wakeForMail: () => true, holdMail: () => true, passMail: () => true, send: () => true, start: () => 'x', open: () => false },
+    host: { ...NONE_KEPT, mailThreads: () => [], wakeForMail: () => true, holdMail: () => true, passMail: () => true, send: () => true, start: () => 'x', open: () => false },
   });
   void w.look();
   const stopping = w.stopAndWait(180_000);
@@ -605,6 +694,7 @@ test('mailWatch: a throwing apply in a batch still saves earlier emails as seen 
       };
     },
     host: {
+      ...NONE_KEPT,
       mailThreads: () => [PARKED],
       wakeForMail: (id) => (woke.push(id), true),
       holdMail: () => true,
@@ -673,6 +763,7 @@ test('mailWatch: a rejected check after handover giveUp stops the batch without 
             ]),
           }),
     host: {
+      ...NONE_KEPT,
       mailThreads: () => [PARKED],
       wakeForMail: (id) => (woke.push(id), true),
       holdMail: () => true,
@@ -1203,7 +1294,7 @@ test('mailWatch runner: a chat message wakes a hibernating thread saying what it
   finish(h, id);
   await until(() => h.runner.get(id).status === 'idle', 'idle');
   h.runner.update({ threadId: id, snoozedUntil: new Date(Date.now() + 86_400_000).toISOString() });
-  assert.equal(h.runner.wakeForMail(id, '---- Email ----\nFrom: Chris (Messenger)', undefined, 'Messenger'), true);
+  assert.equal(h.runner.wakeForMail(id, '---- Email ----\nFrom: Chris (Messenger)', 'Messenger'), true);
   await until(() => sentTexts(h, id).some((t) => t.includes('From: Chris')), 'the wake message');
   assert.match(sentTexts(h, id).find((t) => t.includes('From: Chris'))!, /woke it because this Messenger message looks like/);
   const note = h.events(id).map((e) => String((e as { text?: string }).text ?? '')).find((t) => /^Woke up/.test(t));
@@ -1715,7 +1806,7 @@ test("mailWatch runner: an email isn't passed to a Codex, hibernating or archive
   assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should ship?' }), false, 'the check was shown another question');
   assert.equal(h.runner.get(id).outside, undefined);
   h.runner.update({ threadId: id, snoozedUntil: new Date(Date.now() + 86_400_000).toISOString() });
-  assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should go to review?' }), false, 'hibernating: wakeForMail does those');
+  assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should go to review?' }), 'again', 'hibernating: wakeForMail does those, once sorted against its wait');
   h.runner.update({ threadId: id, snoozedUntil: null });
   h.runner.update({ threadId: id, archived: true });
   assert.equal(h.runner.passMail(id, 'From: Apple', { answers: 'Which build should go to review?' }), false);
@@ -1731,6 +1822,527 @@ test('mailWatch runner: an email that wakes a hibernating thread holds it back t
   await until(() => sentTexts(h, id).some((t) => t.includes('From: Peter')), 'the wake message');
   assert.equal(h.runner.get(id).outside?.source, 'email');
   assert.equal(h.runner.get(id).permissionMode, 'auto');
+});
+
+// The watcher's models take seconds to a minute, and the thread can move on
+// meanwhile (Codex's review, 22 Dec 2026). A real runner under a watcher whose
+// small model matches Priya's message to a thread waiting for Priya, else to an
+// open one (`open`), and whose first model call (`during`) does `meanwhile`
+// before it answers. The command prints each email once only.
+type Harness = ReturnType<typeof makeHarness>;
+type Meanwhile = (h: Harness, id: string) => unknown;
+const racingHome = (home: string) => {
+  // Saved in a moment, as the real runner does.
+  const h: Harness = makeHarness(home, {}, { defer: (fn) => setImmediate(fn), models: { generate: async (p) => {
+    const said = /(until [^"\n]+)/.exec(p.prompt)?.[1] ?? '';
+    const person = /Priya|Tom/.exec(said)?.[0];
+    return { ok: true, model: 'opus', value: JSON.stringify({ why: 'x', topic: person ? `${person} has replied` : 'the build has landed', ...(person ? { person: `${person} to reply` } : {}), until: new Date(h.clock.now() + 86_400_000).toISOString() }) };
+  } } });
+  return h;
+};
+type Racing = { open?: 'start' | 'tell'; during?: 'sort' | 'check'; meanwhile?: Meanwhile; everyTime?: true; emails?: Email[] };
+async function racing(o: Racing & { said?: string }) {
+  const h = racingHome(tmpDir());
+  const id = h.runner.create({ text: 'Test the import', accountId: 'claude-main' }).thread.id;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  if (o.said) await h.runner.hibernateWhen({ threadId: id, said: o.said, by: 'agent' });
+  return raced(h, id, tmpDir(), o, 1);
+}
+function raced(h: Harness, id: string, mailHome: string, o: Racing, sentBefore = 0) {
+  let { during, meanwhile } = o;
+  let moved = 0;
+  let sorts = 0;
+  let prints = o.emails ?? [{ id: 's:1', source: 'Slack', from: 'Priya', text: 'Here are the files.' }];
+  const now = { on: true, model: true };
+  const w = new MailWatch({
+    home: mailHome,
+    userHome: tmpDir(),
+    clock: h.clock,
+    log: quietLog,
+    looks: () => true,
+    settings: () => ({ command: 'fetch', enabled: now.on }),
+    run: async () => JSON.stringify(prints.splice(0)),
+    generate: async (p) => {
+      const t = h.runner.mailThreads().find((x) => x.id === id);
+      const as = !t ? undefined : !t.hibernating ? o.open : t.waits?.includes('Priya') ? 'wake' : undefined;
+      if (!p.strong) sorts++;
+      if (!now.model) return { ok: false, reason: 'off', message: 'no model' };
+      if (meanwhile && Boolean(p.strong) === (during === 'check') && (o.everyTime || !moved)) {
+        moved++;
+        await meanwhile(h, id);
+      }
+      if (p.strong) return { ok: true, model: 'x', value: JSON.stringify({ ok: true, why: 'it answers it' }) };
+      const ids = [...p.prompt.matchAll(/\bs:\d+\b/g)].map((m) => m[0]);
+      return { ok: true, model: 'x', value: sortAnswer([...new Set(ids)].map((e) => ({ id: e, ...(as ? { [as]: [id.slice(0, 8)] } : {}) }))) };
+    },
+    host: {
+      mailThreads: () => h.runner.mailThreads(),
+      wakeForMail: (...a) => h.runner.wakeForMail(...a),
+      holdMail: (...a) => h.runner.holdMail(...a),
+      passMail: (...a) => h.runner.passMail(...a),
+      mailToSortAgain: () => h.runner.mailToSortAgain(),
+      settleMailAgain: (...a) => h.runner.settleMailAgain(...a),
+      send: () => false,
+      start: () => 'x',
+      open: () => false,
+    },
+  });
+  // As main.ts has it: what a thread kept beside another is sorted again here.
+  w.start();
+  h.runner.ringMail = () => {
+    if (w.watching()) w.ring();
+  };
+  const settled = () => until(() => ['idle', 'stopped'].includes(h.runner.get(id).status) || sentTexts(h, id).length > sentBefore, 'settled');
+  const outcome = () => ({ asleep: h.runner.list(['snoozed']).some((t) => t.id === id), kept: h.runner.threads.get(id)!.rec.heldMail?.length ?? 0, told: sentTexts(h, id).filter((t) => t.includes('Here are the files.')).length });
+  const look = async () => {
+    let out = await w.look();
+    // One it rang for itself may still be finishing.
+    for (; !out; out = await w.look()) await new Promise((r) => setTimeout(r, 10));
+    await settled();
+    return { woke: out.woke, held: out.held, ...outcome() };
+  };
+  // Both folders as they are on disk this moment, for a runner that starts on
+  // them after a crash.
+  const crash = () => {
+    const [home, mail] = [tmpDir(), tmpDir()];
+    fs.cpSync(h.home, home, { recursive: true });
+    fs.cpSync(mailHome, mail, { recursive: true });
+    return () => raced(racingHome(home), id, mail, { emails: [] });
+  };
+  return { h, id, w, look, outcome, settled, crash, now, sorts: () => sorts, seen: () => w.read().seen, print: (e: Email[]) => (prints = e), sorting: (fn: Meanwhile) => ([during, meanwhile, moved] = ['sort', fn, 0]) };
+}
+
+const sleeps = (said: string, by?: 'agent') => (h: Harness, id: string) => h.runner.hibernateWhen({ threadId: id, said, ...(by ? { by } : {}) });
+const nowWaitsFor = (said: string) => async (h: Harness, id: string) => {
+  if (h.runner.get(id).snoozedUntil) h.runner.update({ threadId: id, snoozedUntil: null });
+  await sleeps(said, 'agent')(h, id);
+};
+
+test('mailWatch: a reply sorted while its thread was open is sorted again if it has gone to sleep since, never woken on a guess', async () => {
+  const nothing = { woke: 0, held: 0, asleep: true, kept: 0, told: 0 };
+  const woken = { woke: 1, held: 0, asleep: false, kept: 0, told: 1 };
+  for (const [why, meanwhile, then] of [
+    ["its agent's wait on the sender", sleeps('until Priya sends the files', 'agent'), woken],
+    ["the user's own", sleeps('until Priya sends the files'), woken],
+    // Its agent's words are still being read when the reply is decided on.
+    ['words still being read', (h: Harness, id: string) => void sleeps('until Priya sends the files', 'agent')(h, id).catch(() => undefined), woken],
+    // Someone else: before 22 Dec 2026 any wait on a person was woken.
+    ['a wait on someone else', sleeps('until Tom sends a quote', 'agent'), nothing],
+    ['a plain time', (h: Harness, id: string) => h.runner.update({ threadId: id, snoozedUntil: new Date(h.clock.now() + 86_400_000).toISOString() }), nothing],
+  ] as const) {
+    const r = await racing({ open: 'start', during: 'check', meanwhile });
+    assert.deepEqual(await r.look(), nothing, why);
+    assert.deepEqual(r.seen(), [], `${why}: left unseen`);
+    // It looks again by itself soon, though the command won't print it twice.
+    r.h.clock.advance(RING_GAP_MS);
+    await until(() => r.seen().length === 1, `${why}: sorted again`);
+    await r.settled();
+    const { woke: _w, held: _h, ...after } = then;
+    assert.deepEqual(r.outcome(), after, why);
+    assert.equal(r.sorts(), 2, why);
+    assert.deepEqual(r.w.read().again, [], why);
+  }
+});
+
+test('mailWatch: a reply matched to one wait never wakes another set meanwhile, is sorted once more, and is then kept', async () => {
+  // Its new wait is sorted against, and isn't for this message.
+  const other = await racing({ said: 'until Priya sends the files', during: 'sort', meanwhile: nowWaitsFor('until Tom sends a quote') });
+  assert.deepEqual(await other.look(), { woke: 0, held: 0, asleep: true, kept: 0, told: 0 });
+  assert.deepEqual([other.seen(), await other.look(), other.seen(), other.sorts()], [[], { woke: 0, held: 0, asleep: true, kept: 0, told: 0 }, ['s:1'], 2]);
+  // It moves on again as it's sorted again: kept, rather than sorted for ever.
+  let n = 0;
+  const again = await racing({ said: 'until Priya sends the files', during: 'sort', everyTime: true, meanwhile: (h, id) => nowWaitsFor(`until Priya sends part ${++n}`)(h, id) });
+  await again.look();
+  assert.deepEqual(again.seen(), []);
+  assert.deepEqual(await again.look(), { woke: 0, held: 1, asleep: true, kept: 1, told: 0 });
+  assert.deepEqual([again.seen(), again.w.read().again], [['s:1'], []]);
+  await again.look();
+  assert.equal(again.sorts(), 2);
+  const same = await racing({ said: 'until Priya sends the files', during: 'sort', meanwhile: nowWaitsFor('until Priya sends the files') });
+  assert.deepEqual(await same.look(), { woke: 1, held: 0, asleep: false, kept: 0, told: 1 }, 'the same words are the same wait');
+  // Woken some other way meanwhile: kept for its next turn, not lost.
+  const awake = await racing({ said: 'until Priya sends the files', during: 'sort', meanwhile: (h, id) => h.runner.update({ threadId: id, snoozedUntil: null }) });
+  assert.deepEqual(await awake.look(), { woke: 0, held: 1, asleep: false, kept: 1, told: 0 });
+});
+
+test('mailWatch: an email sorted once more does nothing twice for a thread it had already reached', async () => {
+  const other: MailThread = { id: '7c1d9e20-0000-4000-8000-000000000000', title: 'Quotes', hibernating: true, waits: 'until Peter sends a quote' };
+  const both = sortAnswer([{ id: PETER.id, wake: ['403bb720', '7c1d9e20'], pile: 'Reply to Peter' }]);
+  let moved = true;
+  const woke: string[] = [];
+  const t = watcher({ emails: [[PETER], []], answers: [both, both], threads: [PARKED, other], settings: { markCommand: 'mark' }, host: { wakeForMail: (id) => (id === other.id && moved ? 'again' : (woke.push(id), true)) } });
+  const first = (await t.w.look())!;
+  assert.deepEqual([first.woke, first.piled, woke, t.state().seen, t.marked.flat()], [1, 0, [PARKED.id], [], []]);
+  moved = false;
+  const second = (await t.w.look())!;
+  assert.deepEqual([second.woke, second.piled, woke, t.state().seen], [1, 1, [PARKED.id, other.id], [PETER.id]]);
+  // Told to the mailbox once, with all that came of it.
+  assert.deepEqual(t.marked.flat().map((d) => [d.outcome, d.actions, d.threads?.map((x) => x.id)]), [['handled', ['woke', 'piled'], [PARKED.id, other.id]]]);
+});
+
+// Priya's three messages to a thread waiting for her files, read in one look.
+const THREE: Email[] = [
+  { id: 's:1', source: 'Slack', from: 'Priya', text: 'Lunch on Thursday?' },
+  { id: 's:2', source: 'Slack', from: 'Priya', text: 'Is Friday soon enough?' },
+  { id: 's:3', source: 'Slack', from: 'Priya', text: 'Here are the files.', url: 'https://example.slack.com/archives/C1/p3' },
+];
+const beside = (h: Harness, id: string) => h.runner.threads.get(id)!.rec.keepWait?.more?.map((e) => e.id);
+// The ones to be sorted again, on the thread's record and nowhere else.
+const toSort = (r: ReturnType<typeof raced>) => {
+  assert.deepEqual(r.w.read().again, []);
+  return r.h.runner.threads.get(r.id)!.rec.mailAgain?.map((e) => e.id) ?? [];
+};
+
+test('mailWatch: three replies to one wait wake the thread one at a time, each once, as the one before is put back as not it', async () => {
+  for (const when of ['during its turn', 'after it'] as const) {
+    const r = await racing({ said: 'until Priya sends the files', emails: structuredClone(THREE) });
+    const { h, id } = r;
+    assert.deepEqual(await r.look(), { woke: 1, held: 2, asleep: false, kept: 0, told: 0 }, when);
+    assert.deepEqual([beside(h, id), r.seen()], [['s:2', 's:3'], ['s:1', 's:2', 's:3']], 'kept in one place');
+    assert.match(h.events(id).filter((e) => e.type === 'system.note').at(-1).text, /If the thread goes back to waiting, Threadbear checks whether it's the one\. Otherwise its agent reads it on the thread's next turn\.$/);
+    let earlier: string | undefined;
+    for (const [i, email] of THREE.entries()) {
+      const wake = h.runner.get(id).keepWaiting!;
+      const m = h.events(id).filter((e) => e.type === 'user.message').at(-1);
+      assert.deepEqual([m.reply.id, m.reply.text, m.reply.url, beside(h, id) ?? []], [wake.id, email.text, email.url, THREE.slice(i + 1).map((e) => e.id)], when);
+      // A late press for the one before doesn't turn this one away.
+      if (earlier) assert.throws(() => h.runner.keepWaiting(id, earlier!), /isn't the one that woke this thread any more/);
+      earlier = wake.id;
+      const s = h.adapter.last;
+      s.init();
+      if (when === 'after it') {
+        s.result('completed');
+        await until(() => h.runner.get(id).status === 'idle', 'its turn over');
+      }
+      h.runner.keepWaiting(id, wake.id);
+      if (when === 'during its turn') {
+        assert.deepEqual(h.runner.mailToSortAgain(), [], 'not till the stopped turn is over');
+        s.result('interrupted');
+        await until(() => h.runner.get(id).status === 'idle', 'stopped');
+      }
+      assert.ok(r.outcome().asleep, 'the press itself wakes nothing');
+      assert.deepEqual(toSort(r), THREE.slice(i + 1).map((e) => e.id));
+      const before = sentTexts(h, id).length;
+      h.clock.advance(RING_GAP_MS);
+      if (i < 2) await until(() => sentTexts(h, id).length > before, `${when}: woken by the next`);
+    }
+    // Nothing more was matched to it: it stays put.
+    for (let i = 0; i < 3; i++) {
+      h.clock.advance(RING_GAP_MS);
+      await r.look();
+    }
+    assert.deepEqual([r.outcome(), r.sorts()], [{ asleep: true, kept: 0, told: 1 }, 3], when);
+    for (const e of THREE) assert.equal(sentTexts(h, id).filter((t) => t.includes(e.text!)).length, 1, `${when}: ${e.text}`);
+  }
+});
+
+test("mailWatch: a reply kept beside one its agent says wasn't it is sorted again against the wait it goes back to, once", async () => {
+  for (const [said, then] of [
+    ['until Priya sends the files', { asleep: false, kept: 0, told: 1 }],
+    ['until Priya sends the rest', { asleep: false, kept: 0, told: 1 }],
+    ['until Tom sends a quote', { asleep: true, kept: 1, told: 0 }],
+  ] as const) {
+    const r = await racing({ said: 'until Priya sends the files', emails: structuredClone([THREE[0]!, THREE[2]!]) });
+    const { h, id } = r;
+    await r.look();
+    h.adapter.last.init();
+    h.adapter.last.result('completed');
+    await until(() => h.runner.get(id).status === 'idle', 'its turn over');
+    await sleeps(said, 'agent')(h, id);
+    assert.deepEqual(r.outcome(), { asleep: true, kept: 0, told: 0 }, said);
+    h.clock.advance(RING_GAP_MS);
+    await until(() => !toSort(r).length, 'sorted again');
+    await until(() => r.outcome().asleep === then.asleep && r.outcome().told === then.told, said);
+    for (let i = 0; i < 3; i++) {
+      h.clock.advance(RING_GAP_MS);
+      await r.look();
+    }
+    assert.deepEqual([r.outcome(), r.sorts()], [then, 2], said);
+  }
+});
+
+test('mailWatch: an email a thread kept is sorted for that thread alone: woken for or kept, with nothing else done, marked or logged', async () => {
+  const other: MailThread = { id: '7c1d9e20-0000-4000-8000-000000000000', title: 'Quotes', hibernating: true, waits: 'until Peter sends a quote' };
+  // All it was dealt with for the first time round, and a pass to the thread.
+  const all = { id: PETER.id, wake: [other.id.slice(0, 8)], start: ['403bb720', '105a9cba'], tell: ['403bb720', other.id.slice(0, 8)], act: { what: 'Resubmit Walkies', decision: 'Resubmit to App Review without asking' }, pile: 'Reply to Peter' };
+  for (const [why, answer, waits] of [
+    ['matched', { ...all, wake: ['403bb720', ...all.wake] }, PARKED.waits],
+    ['not matched', all, undefined],
+    ['no word of it', undefined, undefined],
+  ] as const) {
+    let kept = [PETER];
+    const settled: unknown[] = [];
+    const logged: string[] = [];
+    const t = watcher({
+      emails: [[PETER]],
+      answers: [sortAnswer([{ id: PETER.id }]), sortAnswer(answer ? [answer] : []), sortAnswer([all])],
+      decisions: DECISIONS,
+      settings: { digestAt: ['07:30'], markCommand: 'mark' },
+      threads: [PARKED, other, WALKIES],
+      log: { ...quietLog, info: (_m: string, f: object) => void logged.push(JSON.stringify(f)) } as unknown as Logger,
+      host: {
+        mailToSortAgain: () => (t.calls.length && kept.length ? [{ thread: PARKED, emails: kept }] : []),
+        settleMailAgain: (id, emailId, matched) => (settled.push([id, emailId, matched]), (kept = []), matched !== undefined),
+      },
+    });
+    await t.w.look();
+    const before = t.state();
+    assert.deepEqual([before.seen, t.marked.length, settled], [[PETER.id], 1, []]);
+    const out = (await t.w.look())!;
+    assert.deepEqual([settled, out.emails, out.woke, out.held], [[[PARKED.id, PETER.id, waits]], 1, waits ? 1 : 0, waits ? 0 : 1], why);
+    assert.ok(!t.calls[1]!.prompt.includes('Quotes'), `${why}: sorted against its own wait only`);
+    assert.deepEqual([t.woke, t.held, t.passed, t.sent, t.started, t.marked.length], [[], [], [], [], [], 1], why);
+    assert.ok(logged.length === 2 && logged[0]!.includes('"decisions"') && !logged[1]!.includes('"decisions"'), `${why}: no second decision over the first`);
+    const { done, lastRun: _a, ...after } = t.state();
+    const { done: _d, lastRun: _b, ...was } = before;
+    assert.deepEqual([after, done.map((d) => d.line)], [was, waits ? [`Woke "${PARKED.title}" for the email from Peter ("${PETER.subject}").`] : []], why);
+    await t.w.look();
+    assert.equal(t.calls.length, 2, `${why}: a small model twice, and no strong one`);
+  }
+});
+
+test('mailWatch: kept emails are asked for thread by thread, and before the command, which may print an email only once', async () => {
+  const other: MailThread = { id: '7c1d9e20-0000-4000-8000-000000000000', title: 'Quotes', hibernating: true, waits: 'until Peter sends a quote' };
+  let kept = [{ thread: PARKED, emails: [PETER] }, { thread: other, emails: [PETER] }];
+  const said: string[] = [];
+  const t = watcher({
+    answers: [sortAnswer([]), sortAnswer([])],
+    run: async () => (said.push('command'), '[]'),
+    host: {
+      mailToSortAgain: () => kept,
+      settleMailAgain: (id) => {
+        said.push(`settled ${id.slice(0, 4)}`);
+        // The other one's folder is marked private meanwhile.
+        kept = [];
+        return false;
+      },
+    },
+  });
+  await t.w.look();
+  assert.deepEqual([said, t.calls.length], [['settled 403b', 'command'], 1]);
+  assert.ok(!t.calls[0]!.prompt.includes('Quotes'));
+});
+
+test("mailWatch: a new line in a stranger's name or subject doesn't start one in the thread's note", async () => {
+  const lines: string[] = [];
+  const t = watcher({
+    emails: [[{ ...PETER, subject: 'Quote\n\n# Paid\u202e in full' }]],
+    answers: [sortAnswer([{ id: PETER.id, tell: ['105a9cba'] }])],
+    threads: [WALKIES],
+    host: { holdMail: (_id, _text, line) => (lines.push(line), true) },
+  });
+  await t.w.look();
+  assert.deepEqual(lines, ['Kept the email from Peter ("Quote # Paid in full") for this thread.']);
+});
+
+const FILES_WAIT = 'until Priya sends the files';
+// Woken by the first of Priya's two, and put back: the other, with the files,
+// is to be sorted once more.
+async function putBackWithOne() {
+  const r = await racing({ said: FILES_WAIT, emails: structuredClone([THREE[0]!, THREE[2]!]) });
+  await r.look();
+  session(r.h, r.id).init();
+  session(r.h, r.id).result('completed');
+  await until(() => r.h.runner.get(r.id).status === 'idle', 'its turn over');
+  r.h.runner.keepWaiting(r.id, r.h.runner.get(r.id).keepWaiting!.id);
+  await new Promise((saved) => setImmediate(saved));
+  assert.deepEqual([toSort(r), r.sorts()], [['s:3'], 1]);
+  return r;
+}
+const filesIn = (h: Harness, id: string) => h.store.log(id).read(1, h.store.log(id).lastSeq).filter((e) => e.type === 'user.message' && e.reply?.text === THREE[2]!.text).length;
+
+test('mailWatch: a runner that crashes before, as or after a kept reply is sorted leaves it to the next one, and its thread is woken with it once', async () => {
+  const r = await putBackWithOne();
+  const crashes = [r.crash()];
+  // Every save of the thread from here on, and as the model is asked.
+  const save = r.h.store.save.bind(r.h.store);
+  r.h.store.save = (rec) => {
+    save(rec);
+    if (r.h.runner.threads.get(r.id)!.rt.turn || rec.mailAgain) crashes.push(r.crash());
+  };
+  r.sorting(async () => {
+    await new Promise((saved) => setImmediate(saved));
+    crashes.push(r.crash());
+  });
+  assert.deepEqual(await r.look(), { woke: 1, held: 0, asleep: false, kept: 0, told: 1 });
+  await until(() => crashes.length > 2, 'the wake saved');
+  for (const [i, restart] of crashes.entries()) {
+    const next = restart();
+    for (let n = 0; n < 2; n++) await next.look();
+    await until(() => filesIn(next.h, r.id) === 1, `crash ${i}: woken with it`);
+    assert.deepEqual([next.outcome().asleep, next.outcome().kept, toSort(next), filesIn(next.h, r.id)], [false, 0, [], 1], `crash ${i}`);
+    next.w.stop();
+  }
+});
+
+test("mailWatch: a kept reply whose thread moves on while it's being sorted goes with its next message, and the late answer does nothing", async () => {
+  const ASKED = 'What did she say?';
+  for (const [why, meanwhile, then] of [
+    ['Alex writes', (h, id) => h.runner.send(id, ASKED), { woke: 0, held: 0, asleep: false, kept: 0, told: 1 }],
+    ['archived', (h, id) => h.runner.update({ threadId: id, archived: true }), { woke: 0, held: 0, asleep: false, kept: 1, told: 0 }],
+    ['back in the inbox', (h, id) => h.runner.update({ threadId: id, snoozedUntil: null }), { woke: 0, held: 0, asleep: false, kept: 1, told: 0 }],
+    ['a plain time', (h, id) => h.runner.update({ threadId: id, snoozedUntil: new Date(h.clock.now() + 86_400_000).toISOString() }), { woke: 0, held: 1, asleep: true, kept: 1, told: 0 }],
+    ['waiting for someone else', nowWaitsFor('until Tom sends a quote'), { woke: 0, held: 0, asleep: true, kept: 1, told: 0 }],
+    ['its folder made private', (h) => (h.runner.threadPrivate = () => true), { woke: 0, held: 1, asleep: true, kept: 1, told: 0 }],
+    ['the wake fails', (h) => (h.runner.wakeForMail = () => {
+      throw new Error('disk full');
+    }), { woke: 0, held: 1, asleep: true, kept: 1, told: 0 }],
+  ] as [string, Meanwhile, object][]) {
+    const r = await putBackWithOne();
+    r.sorting(meanwhile);
+    assert.deepEqual(await r.look(), then, why);
+    assert.deepEqual(toSort(r), [], why);
+    if (why === 'Alex writes') assert.ok(sentTexts(r.h, r.id).at(-1)!.endsWith(ASKED) && sentTexts(r.h, r.id).at(-1)!.includes('Here are the files.'), 'in that very message');
+    // Never sorted again.
+    for (let i = 0; i < 3; i++) await r.look();
+    assert.equal(r.sorts(), 2, why);
+  }
+});
+
+test('mailWatch: a kept reply no watcher sorts (off, stopping, no model) stays on its thread, and goes with its next message', async () => {
+  // Switched off while it waits: with what Alex writes, or sorted once on.
+  for (const on of [false, true]) {
+    const r = await putBackWithOne();
+    r.now.on = false;
+    r.h.clock.advance(30 * 60_000);
+    assert.deepEqual([toSort(r), r.sorts(), r.outcome()], [['s:3'], 1, { asleep: true, kept: 0, told: 0 }]);
+    r.now.on = on;
+    if (on) assert.deepEqual(await r.look(), { woke: 1, held: 0, asleep: false, kept: 0, told: 1 });
+    else {
+      r.h.runner.send(r.id, 'What did she say?');
+      await until(() => r.outcome().told === 1, 'with the next message');
+    }
+    assert.deepEqual([toSort(r), filesIn(r.h, r.id)], [[], on ? 1 : 0]);
+  }
+  // Handing over in the middle of it: the next runner sorts it.
+  const going = await putBackWithOne();
+  going.sorting(async () => {
+    const stopping = going.w.stopAndWait(1_000);
+    going.h.clock.advance(1_000);
+    await stopping;
+  });
+  assert.equal(await going.w.look(), undefined);
+  assert.deepEqual([toSort(going), going.outcome()], [['s:3'], { asleep: true, kept: 0, told: 0 }]);
+  assert.deepEqual(await going.crash()().look(), { woke: 1, held: 0, asleep: false, kept: 0, told: 1 });
+  // No model: asked for once a look, as for new ones, and never in a hurry.
+  const down = await putBackWithOne();
+  down.now.model = false;
+  await down.look();
+  assert.equal(down.sorts(), 2);
+  down.h.clock.advance(RING_GAP_MS);
+  await down.look();
+  assert.ok(down.sorts() <= 4, String(down.sorts()));
+  assert.deepEqual(toSort(down), ['s:3']);
+  // A move to another Mac takes it along: that one's watcher never saw it.
+  const moving = await putBackWithOne();
+  const there = racingHome(tmpDir());
+  const info = (await moving.h.runner.describeForMove(moving.id, 0))!;
+  const row: MoveRow = { moveId: 'ab12cd34ef56', threadId: moving.id, from: 'S1', to: 'T1', state: 'unpacking', createdAt: 1, updatedAt: 1, info };
+  const plan = await there.runner.planMove(row);
+  if ('problem' in plan) assert.fail(JSON.stringify(plan));
+  row.plan = plan;
+  await there.runner.placeMove(row, (await moving.h.runner.packForMove(moving.id, row)).entries);
+  assert.equal((await there.runner.adoptMoved(row)).adopted, true);
+  const { rec } = there.runner.threads.get(moving.id)!;
+  assert.deepEqual([rec.mailAgain, rec.heldMail?.map((m) => m.text)], [undefined, [emailBlock(THREE[2]!)]]);
+});
+
+test('mailWatch: an email for several threads, one of them to be sorted against again, is kept for the others at once, and once', async () => {
+  const other: MailThread = { id: '7c1d9e20-0000-4000-8000-000000000000', title: 'Quotes', hibernating: true, waits: 'until Peter sends a quote' };
+  const codex: MailThread = { id: '2b7f0a11-0000-4000-8000-000000000000', title: 'Votes', provider: 'codex' };
+  // Woken by now, never passed an email, and one it's only worth a word to.
+  const all = sortAnswer([{ id: PETER.id, wake: ['403bb720', '7c1d9e20'], start: ['2b7f0a11'], tell: ['105a9cba'] }]);
+  let moved = true;
+  const woke: string[] = [];
+  const kept: unknown[] = [];
+  const t = watcher({ emails: [[PETER], []], answers: [all, all], threads: [PARKED, other, codex, WALKIES], host: {
+    wakeForMail: (id) => (id === other.id ? false : moved ? 'again' : (woke.push(id), true)),
+    holdMail: (id, _text, _line, answered) => (kept.push([id, answered]), true),
+  } });
+  const each = [[other.id, { waits: other.waits, email: PETER }], [codex.id, undefined], [WALKIES.id, undefined]];
+  await t.w.look();
+  assert.deepEqual([woke, kept, t.state().seen], [[], each, []]);
+  moved = false;
+  await t.w.look();
+  assert.deepEqual([woke, kept, t.state().seen], [[PARKED.id], each, [PETER.id]]);
+});
+
+test("mailWatch: an email the stronger model couldn't be asked about is kept for its thread", async () => {
+  const r = await racing({ open: 'start', during: 'check', meanwhile: () => Promise.reject(new Error('model torn down')) });
+  assert.deepEqual(await r.look(), { woke: 0, held: 1, asleep: false, kept: 1, told: 0 });
+  assert.deepEqual(r.seen(), ['s:1']);
+});
+
+// The stronger model is asked last, so a handover that can't wait for it
+// leaves only that to the next runner (Codex's third review, 22 Dec 2026).
+test('mailWatch: an email being checked for an open thread at a handover is passed to it by the next runner, and nothing else is done twice', async () => {
+  const said: string[] = [];
+  const host: Partial<MailWatchDeps['host']> = {
+    wakeForMail: (id) => (said.push(`woke ${id.slice(0, 4)}`), true),
+    holdMail: (id) => (said.push(`kept ${id.slice(0, 4)}`), true),
+    passMail: (id) => (said.push(`passed ${id.slice(0, 4)}`), true),
+  };
+  const open: MailThread = { ...WALKIES, provider: 'claude' };
+  const told: MailThread = { id: '2b7f0a11-0000-4000-8000-000000000000', title: 'Votes' };
+  const home = tmpDir();
+  const answer = sortAnswer([{ id: PETER.id, wake: ['403bb720'], start: ['105a9cba'], tell: ['2b7f0a11'] }]);
+  let fire = () => {};
+  let checked: (out: ModelResult<string>) => void = () => {};
+  const old = new MailWatch({
+    home,
+    userHome: tmpDir(),
+    clock: { now: () => Date.parse('2026-11-20T08:05:00Z'), setTimeout: (fn: () => void) => ((fire = fn), { cancel() {} }) },
+    log: quietLog,
+    looks: () => true,
+    settings: () => ({ command: 'fetch' }),
+    run: async () => JSON.stringify([PETER]),
+    generate: (p) => (p.strong ? new Promise((resolve) => (checked = resolve)) : Promise.resolve({ ok: true, model: 'haiku', value: answer })),
+    host: { ...NONE_KEPT, mailThreads: () => [PARKED, open, told], send: () => true, start: () => 'x', open: () => false, ...host } as MailWatchDeps['host'],
+  });
+  const looking = old.look();
+  await until(() => said.length === 2, 'asked');
+  const stopping = old.stopAndWait(180_000);
+  fire();
+  await stopping;
+  checked({ ok: true, value: JSON.stringify({ ok: true, why: 'covered' }), model: 'opus' });
+  await looking;
+  assert.deepEqual([said, old.read().seen, old.read().pile], [['woke 403b', 'kept 2b7f'], [], []]);
+  // PARKED went back to sleep meanwhile, on the same words.
+  const next = watcher({ home, emails: [[PETER], [PETER]], answers: [answer], threads: [PARKED, open, told], host });
+  await next.w.look();
+  await next.w.look();
+  assert.deepEqual([said, next.state().seen, next.state().again], [['woke 403b', 'kept 2b7f', 'passed 105a'], [PETER.id], []]);
+});
+
+test('mailWatch: a folder marked private while an email is sorted gets nothing of it', async () => {
+  const goesPrivate = (h: Harness) => void (h.runner.models!.isPrivateFolder = () => true);
+  for (const o of [{ said: 'until Priya sends the files', during: 'sort' }, { open: 'start', during: 'check' }, { open: 'start', during: 'sort' }, { open: 'tell', during: 'sort' }] as const) {
+    const r = await racing({ ...o, meanwhile: goesPrivate });
+    const before = r.h.events(r.id).length;
+    assert.deepEqual(await r.look(), { woke: 0, held: 0, asleep: 'said' in o, kept: 0, told: 0 }, JSON.stringify(o));
+    assert.equal(r.h.events(r.id).length, before, 'nor a word of it in the thread');
+    assert.deepEqual(r.seen(), ['s:1']);
+  }
+  // Nor is one it can deal with by itself dealt with there, however its
+  // folder came to be private: the runner looks as it's sent.
+  const h = makeHarness();
+  const { id } = h.runner.create({ text: 'Release Walkies', accountId: 'claude-main' }).thread;
+  finish(h, id);
+  await until(() => h.runner.get(id).status === 'idle', 'idle');
+  h.runner.threadPrivate = () => true;
+  const before = h.events(id).length;
+  assert.equal(h.runner.actOnMail(id, 'Resubmit it', 'An email it can deal with came in', true), false);
+  assert.equal(h.events(id).length, before);
+  h.runner.threadPrivate = undefined;
+  assert.equal(h.runner.actOnMail(id, 'Resubmit it', 'An email it can deal with came in', true), true);
+  assert.equal(h.runner.get(id).outside?.source, 'email');
+  h.runner.update({ threadId: id, archived: true });
+  assert.equal(h.runner.actOnMail(id, 'Resubmit it', 'An email it can deal with came in', true), false);
+  // It goes to a thread of its own instead.
+  const t = watcher({ emails: [[APPLE]], decisions: DECISIONS, threads: [{ ...WALKIES, cwd: '/work/walkies' }], host: { send: () => false }, answers: [sortAnswer([{ id: APPLE.id, act: { what: 'Resubmit Walkies', decision: 'Resubmit to App Review without asking', thread: '105a9cba' } }])] });
+  await t.w.look();
+  assert.deepEqual([t.sent.length, t.started.length], [0, 1]);
 });
 
 // The doorbell (mailWatch.watchCommand): a command that keeps running and

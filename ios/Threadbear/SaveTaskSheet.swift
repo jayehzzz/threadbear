@@ -4,7 +4,7 @@ import ThreadbearKit
 // Save as task on a Done card's follow-up row, as the Mac's
 // (desktop/gpui/src/task_capture.rs capture_follow_up): a sheet filled in
 // from the row, and Save adds it to that runner's Backlog with
-// phone:createTask (backend API 147, with the whole row and its why as its details and
+// phone:createTask (backend API 147, with the whole row as its details and
 // this thread on its created activity). Nothing is sent to the thread.
 // docs/protocol/task-workspace.md, "Follow-up suggestions".
 
@@ -23,8 +23,6 @@ struct FollowUpToSave: Identifiable {
     /// The reply the card is under, so a newer card's rows aren't marked.
     let seq: Int?
     let text: String
-    /// Why the agent suggested it (`nextNotes`), for the task's details.
-    var why: String? = nil
     var id: String { "\(seq ?? -1)/\(index)" }
 }
 
@@ -47,7 +45,7 @@ struct SaveTaskSheet: View {
         self.followUp = followUp
         self.saved = saved
         _title = State(initialValue: FollowUpTask.title(followUp.text))
-        _details = State(initialValue: FollowUpTask.details(followUp.text, why: followUp.why))
+        _details = State(initialValue: FollowUpTask.details(followUp.text))
         // The thread's project when it's one of the runner's, else none.
         let first = thread.projects?.first?.id
         _project = State(initialValue: projects.contains { $0.id == first } ? first ?? "" : "")

@@ -8,7 +8,7 @@ import Foundation
 /// One change to a task. A nil clears the field.
 public enum TaskEdit: Equatable, Sendable {
     case state(PhoneTask.State)
-    /// "Up next", "Backlog" and the like; nil is plain To do.
+    /// Backlog and Up next go here too, with their status (`TaskStatus.listEdits`).
     case list(String?)
     /// "urgent", "high", "medium" or "low".
     case priority(String?)
@@ -27,43 +27,28 @@ public enum TaskEdit: Equatable, Sendable {
     }
 }
 
-/// Where the Status menu can move a task. "Up next" and "Backlog" are To do
-/// tasks on that list, as on the Mac.
-public enum TaskStatusPick: String, CaseIterable, Sendable {
-    case upNext, todo, backlog, inProgress, waiting, dropped
-
-    public var title: String {
+extension TaskStatus {
+    /// What picking this status for the task writes. Backlog and Up next are
+    /// To do on that list, so an open status takes it off either; any other
+    /// list stays, and Done and Dropped leave the list alone.
+    public func listEdits(for task: PhoneTask) -> [TaskEdit] {
         switch self {
-        case .upNext: "Up next"
-        case .todo: "To do"
-        case .backlog: "Backlog"
-        case .inProgress: "In progress"
-        case .waiting: "Waiting"
-        case .dropped: "Dropped"
-        }
-    }
-
-    public var edits: [TaskEdit] {
-        switch self {
-        case .upNext: [.state(.todo), .list("Up next")]
-        case .todo: [.state(.todo), .list(nil)]
-        case .backlog: [.state(.todo), .list("Backlog")]
-        case .inProgress: [.state(.doing)]
-        case .waiting: [.state(.waiting)]
+        case .upNext, .backlog: [.state(.todo), .list(title)]
+        case .todo: [.state(.todo)] + clearedList(task)
+        case .doing: [.state(.doing)] + clearedList(task)
+        case .waiting: [.state(.waiting)] + clearedList(task)
+        case .done: [.state(.done)]
         case .dropped: [.state(.dropped)]
         }
     }
 
+    private func clearedList(_ task: PhoneTask) -> [TaskEdit] {
+        TaskStatus(list: task.list) == nil ? [] : [.list(nil)]
+    }
+
     /// Whether the task is there now (by its own state and list, not its thread).
     public func isCurrent(for task: PhoneTask) -> Bool {
-        switch self {
-        case .upNext: task.state == .todo && task.list == "Up next"
-        case .todo: task.state == .todo && task.list != "Up next" && task.list != "Backlog"
-        case .backlog: task.state == .todo && task.list == "Backlog"
-        case .inProgress: task.state == .doing
-        case .waiting: task.state == .waiting
-        case .dropped: task.state == .dropped
-        }
+        ProjectTasks.status(task) { _ in nil } == self
     }
 }
 

@@ -256,6 +256,8 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     public var unread: Bool
     public var preview: String
     @FlexibleDate public var lastActivityAt: Date
+    /// When the turn under way started (backend API 170).
+    @OptionalFlexibleDate public var turnStartedAt: Date?
     @OptionalFlexibleDate public var snoozedUntil: Date?
     public var snoozedUntilRestart: Bool?
     /// What it waits for while hibernating, when that's more than a time
@@ -307,17 +309,6 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
               next.indices.contains(idx) else { return nil }
         return idx
     }
-    /// Why the agent suggests each of `next` (backend API 163): one per row,
-    /// "" for a row without one, drawn muted under it. Absent from older
-    /// backends; read it through `nextNote(_:)`.
-    public var nextNotes: [String]?
-    /// The reason under follow-up row `index`, nil when there's none. A list
-    /// shorter than `next` leaves the rest without, and extras are ignored.
-    public func nextNote(_ index: Int) -> String? {
-        guard let next, next.indices.contains(index), let notes = nextNotes, notes.indices.contains(index) else { return nil }
-        let note = notes[index].trimmingCharacters(in: .whitespacesAndNewlines)
-        return note.isEmpty ? nil : note
-    }
     /// What the runner found still open on a thread whose last turn needs
     /// nothing (docs/protocol/threads.md, "Loose ends"; backend API 73), for the
     /// done card's "Still open" list. Nil when it hasn't checked, and from
@@ -363,10 +354,11 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         costUsd: Double? = nil, projects: [ProjectRef]? = nil, working: String? = nil,
         pendingApproval: PendingApproval? = nil, earliestSeq: Double? = nil,
         asks: [PhoneAsk]? = nil, asksSeq: Double? = nil, next: [String]? = nil,
-        nextPick: String? = nil, nextSuggested: Double? = nil, nextNotes: [String]? = nil,
+        nextPick: String? = nil, nextSuggested: Double? = nil,
         needs: String? = nil, pendingReviews: Double? = nil, waitingForRoom: PhoneWaitingForRoom? = nil,
-        links: [PhoneLink]? = nil, asked: String? = nil, looseEnds: [PhoneLooseEnd]? = nil, doneTasks: PhoneDoneTasks? = nil, waitState: String? = nil, coordinatorProjectId: String? = nil
+        links: [PhoneLink]? = nil, asked: String? = nil, looseEnds: [PhoneLooseEnd]? = nil, doneTasks: PhoneDoneTasks? = nil, waitState: String? = nil, coordinatorProjectId: String? = nil, turnStartedAt: Date? = nil
     ) {
+        self._turnStartedAt = OptionalFlexibleDate(wrappedValue: turnStartedAt)
         self._coordinatorProjectId = OptionalCoordinatorProject(wrappedValue: coordinatorProjectId)
         self.doneTasks = doneTasks
         self.waitState = waitState
@@ -403,7 +395,6 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
         self.next = next
         self.nextPick = nextPick
         self.nextSuggested = nextSuggested
-        self.nextNotes = nextNotes
         self.needs = needs
         self.pendingReviews = pendingReviews
         self.waitingForRoom = waitingForRoom
@@ -411,6 +402,18 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     }
 
     public var isBusy: Bool { status == .running || status == .starting }
+
+    /// When the turn under way started, as its runner says: what its row and
+    /// its "Bear with me" line both count from. Nil from a runner that
+    /// doesn't say, or for a time that can't be right (as Turns.liveStart).
+    public func turnStart(now: Date = .now) -> Date? {
+        guard let start = turnStartedAt, start <= now, start >= now.addingTimeInterval(-7 * 24 * 3600) else { return nil }
+        return start
+    }
+
+    /// What a working row's timer counts from. The last activity, which a
+    /// message sent into the turn moves, only when there's no start.
+    public func workingSince(now: Date = .now) -> Date { turnStart(now: now) ?? lastActivityAt }
 
     /// A design review is waiting on Mike and the thread has finished
     /// working, as the Mac's ThreadSummary.reviewWaiting.
@@ -703,9 +706,15 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
     /// (NotePill, backend API 149). Absent from an older runner or backend,
     /// when the phone reads the sentence itself.
     public var noteCard: NoteCard?
+    /// On a `note` row: the thread its follow-up was started in (backend
+    /// API 167), which its pill opens.
+    public var startedThreadId: String?
+    /// The email or message that woke the thread, on the runner's own message
+    /// or note about it (backend API 174): drawn as its sender's (WokenBy).
+    public var reply: MailReply?
     @FlexibleDate public var at: Date
 
-    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, planDecision: String? = nil, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, wakeReason: String? = nil, noteCard: NoteCard? = nil, at: Date) {
+    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, planDecision: String? = nil, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, wakeReason: String? = nil, noteCard: NoteCard? = nil, startedThreadId: String? = nil, reply: MailReply? = nil, at: Date) {
         self.seq = seq
         self.role = role
         self.text = text
@@ -720,10 +729,12 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         self.answers = answers
         self.wakeReason = wakeReason
         self.noteCard = noteCard
+        self.startedThreadId = startedThreadId
+        self.reply = reply
         self._at = FlexibleDate(wrappedValue: at)
     }
 
-    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, planDecision, turn, wokeBy, buttons, answers, wakeReason, noteCard, at }
+    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, planDecision, turn, wokeBy, buttons, answers, wakeReason, noteCard, startedThreadId, reply, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -745,6 +756,8 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         answers = (try? c.decodeIfPresent([AskAnswer].self, forKey: .answers)).flatMap { $0 }
         wakeReason = (try? c.decodeIfPresent(String.self, forKey: .wakeReason)).flatMap { $0 }
         noteCard = (try? c.decodeIfPresent(NoteCard.self, forKey: .noteCard)).flatMap { $0 }
+        startedThreadId = (try? c.decodeIfPresent(String.self, forKey: .startedThreadId)).flatMap { $0 }
+        reply = (try? c.decodeIfPresent(MailReply.self, forKey: .reply)).flatMap { $0 }
         _at = try c.decode(FlexibleDate.self, forKey: .at)
     }
 
@@ -764,6 +777,8 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(answers, forKey: .answers)
         try c.encodeIfPresent(wakeReason, forKey: .wakeReason)
         try c.encodeIfPresent(noteCard, forKey: .noteCard)
+        try c.encodeIfPresent(startedThreadId, forKey: .startedThreadId)
+        try c.encodeIfPresent(reply, forKey: .reply)
         try c.encode(_at, forKey: .at)
     }
 }
@@ -948,11 +963,14 @@ public enum ThreadItem: Identifiable, Hashable, Sendable {
     /// "Moved to alex@example.org: mike@example.net hit its 5-hour limit":
     /// the runner's line when a thread's login ran out (Turns.fold).
     case note(PhoneMessage)
+    /// The email or message that woke the thread, in place of the runner's
+    /// message or note that brought it (Turns.fold).
+    case reply(PhoneMessage)
 
     public var id: Int {
         switch self {
         case let .message(m): m.seq
-        case let .note(m): m.seq
+        case let .note(m), let .reply(m): m.seq
         case let .tools(items): items.first?.seq ?? 0
         // Negative, so it never meets the seq of the message it folds.
         case let .worked(w): -(w.items.first?.id ?? 0) - 1
@@ -963,7 +981,8 @@ public enum ThreadItem: Identifiable, Hashable, Sendable {
 
     public static func group(_ messages: [PhoneMessage]) -> [ThreadItem] {
         var out: [ThreadItem] = []
-        for m in messages {
+        // One drawn as its sender's goes where it came in (Turns.fold).
+        for m in messages where !Turns.bringsReply(m) {
             if m.role == .note {
                 out.append(.note(m))
             } else if m.role == .tool {
@@ -1101,6 +1120,9 @@ public struct PhoneRunner: Codable, Sendable, Hashable, Identifiable {
     /// Runner's default pool, login, models and efforts (backend API 107).
     public var defaults: PhoneRunnerDefaults?
     public var taskWorkspace: Bool?
+    /// It answers a task's Ask librarian box (`phone:askTask`, backend API
+    /// 177). Nil from a runner before, which would never answer.
+    public var askTask: Bool?
     /// Open tasks overdue, due today or urgent (backend API 148,
     /// runner/src/task-badge.ts), for the Tasks button. Nil when none is.
     public var taskBadge: PhoneTaskBadge?
@@ -1250,6 +1272,10 @@ public enum BackendCompatibility {
     /// commands, for the palette over the reply box. Older backends get no
     /// palette; what's typed still runs as a command.
     public static let slashCommandsAPIVersion = 62
+    /// From 175 phone:prStates asks a thread's runner for the title and state
+    /// of the PRs its replies link to. Older backends leave their pills with
+    /// what the link says.
+    public static let prStatesAPIVersion = 175
     /// From 69 phone:interrupt stops a thread's running turn, so Send turns
     /// into Stop while one runs with nothing typed. Older backends have no Stop.
     public static let stopAPIVersion = 69
@@ -1306,6 +1332,9 @@ public enum BackendCompatibility {
     /// of its own (Start it in a new thread in the row's menu). Older
     /// backends don't know it, so the phone doesn't offer it.
     public static let carryOnAPIVersion = 166
+    /// From 177 `phone:askTask` and `phone:applyTaskChanges` ask a task's
+    /// librarian (LibrarianReach). Older backends don't know them.
+    public static let askTaskAPIVersion = 177
 
     /// Whether a done card row offers Start it in a new thread: from 166,
     /// and not on a thread's box on a virtual runner, which starts nothing
@@ -1570,6 +1599,10 @@ public struct CommandStatus: Codable, Sendable, Hashable {
     /// Anything that isn't a list of commands reads as none.
     public var commands: [SlashCommand]?
     public var designReviews: DesignReviewResult?
+    /// A prStates command's answer (API 175).
+    public var prs: [PRFact]?
+    /// An askTask command's answer (API 177).
+    public var librarian: LibrarianReply?
     public init(state: CommandState, note: String? = nil, threadId: String? = nil, commands: [SlashCommand]? = nil) {
         self.state = state
         self.note = note
@@ -1595,6 +1628,8 @@ public struct CommandStatus: Codable, Sendable, Hashable {
         note = try c.decodeIfPresent(String.self, forKey: .note)
         threadId = try c.decodeIfPresent(String.self, forKey: .threadId)
         commands = try? c.decodeIfPresent([SlashCommand].self, forKey: .commands)
+        prs = try? c.decodeIfPresent([PRFact].self, forKey: .commands)
+        librarian = try? c.decodeIfPresent(LibrarianReply.self, forKey: .commands)
         // A design review comes as JSON text (phone:command, API 86), as its
         // notes' keys are option ids Convex can't take as object keys.
         if let text = try? c.decodeIfPresent(String.self, forKey: .commands) {

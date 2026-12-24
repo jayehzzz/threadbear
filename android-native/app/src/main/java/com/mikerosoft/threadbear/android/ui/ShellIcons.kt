@@ -57,6 +57,16 @@ private val starOff by lazy {
 private val inboxUp by lazy {
     icon("inboxUp", "M22 12h-6l-2 3h-4l-2-3H2", "M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89", "M12 2v8", "m9 5 3-3 3 3")
 }
+private val listChecks by lazy { icon("listChecks", "m3 17 2 2 4-4", "m3 7 2 2 4-4", "M13 6h8", "M13 12h8", "M13 18h8") }
+
+private val flag by lazy { icon("flag", "M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z", "M4 22v-7") }
+private val filter by lazy { icon("filter", "M3 6h18", "M7 12h10", "M10 18h4") }
+private val list by lazy { icon("list", "M8 6h13", "M8 12h13", "M8 18h13", "M3 6h.01", "M3 12h.01", "M3 18h.01") }
+private val columns by lazy { icon("columns", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M9 3v18", "M15 3v18") }
+private val arrowDown by lazy { icon("arrowDown", "M12 5v14", "m19 12-7 7-7-7") }
+private val linkChain by lazy {
+    icon("linkChain", "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71", "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71")
+}
 
 val Line.Menu: ImageVector get() = menu
 val Line.SquarePen: ImageVector get() = squarePen
@@ -67,3 +77,10 @@ val Line.Grip: ImageVector get() = grip
 val Line.BellOff: ImageVector get() = bellOff
 val Line.StarOff: ImageVector get() = starOff
 val Line.InboxUp: ImageVector get() = inboxUp
+val Line.ListChecks: ImageVector get() = listChecks
+val Line.Flag: ImageVector get() = flag
+val Line.Filter: ImageVector get() = filter
+val Line.List: ImageVector get() = list
+val Line.Columns: ImageVector get() = columns
+val Line.ArrowDown: ImageVector get() = arrowDown
+val Line.LinkChain: ImageVector get() = linkChain

@@ -2,71 +2,29 @@
 // bots folded" from three mockups (21 Dec 2026): a rail down the left in
 // time order, a person's comment as a card in full, a bot's folded to one
 // line that opens on a click, and a bot's run of the same kind of entry
-// folded to one row. Which rows those are, and the one-line summaries, are
+// folded to one row. A comment on a line of code folds too, once it's resolved
+// (code.rs). Which rows those are, and the one-line summaries, are
 // threadbear_core::pr_activity's; whether an author is a bot is GitHub's.
-//
-// Words (the description's too) are split into blocks so `<details>` folds
-// shut, `<sub>` small print draws small and faint, and a GitHub alert has
-// its coloured bar, as github.com draws them.
+// How their words are drawn is body.rs.
 
-use super::{PrUi, MERGED};
-use crate::highlights::{icon, tipped, tipped_as, Palette, SidePane};
+use super::entry::{age, entry_group, new_line};
+use super::parts::{avatar, rail_row, Place, RAIL};
+use super::reply::drawn_rows;
+use super::PrUi;
+use crate::highlights::{icon, tipped, SidePane};
 use crate::style::{self, px};
-use gpui_kit::base::TextViewStyle;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
-use threadbear_core::chrono::Local;
-use threadbear_core::inbox::parse_ms;
-use threadbear_core::pr_activity::{self as act, activity_key, ActivityRow, AlertKind, BodyBlock};
+use threadbear_core::pr_activity::{self as act, activity_key, ActivityRow};
+use threadbear_core::pr_code::{count_new_replies, short_place};
+use threadbear_core::pr_reply::ActivitySort;
 use threadbear_core::pull_requests::{PrActivity, PrView};
 
-/// The description's key among the views and blocks kept for a PR.
-pub(super) const DESCRIPTION: &str = "description";
-/// How deep `<details>` inside `<details>` still fold; deeper ones are drawn
-/// as their markdown.
-const DEEPEST: usize = 3;
-/// The rail's width, and a person's picture's size on it.
-const RAIL: f32 = 22.;
 /// A bot's picture, smaller, and the height of its one line.
 const BOT_PICTURE: f32 = 16.;
 const LINE: f32 = 24.;
-
-/// What every part of Activity draws against: the folder links open from,
-/// the PR, the pane's colours and the time now.
-#[derive(Clone, Copy)]
-pub(super) struct Place<'a> {
-    pub cwd: &'a str,
-    pub url: &'a str,
-    pub p: Palette,
-    pub now: i64,
-}
-
-/// The styles PR words draw in: a reply's, with a bar on quotes, and small
-/// print's, faint.
-#[derive(Clone)]
-pub(super) struct TextStyles {
-    text: TextViewStyle,
-    small: TextViewStyle,
-}
-
-fn build_text_styles(cx: &App) -> TextStyles {
-    // A reply's quotes have no bar (rows/markdown.rs); a PR's do, as on
-    // GitHub, where a quoted line is how one comment answers another.
-    let quote = StyleRefinement::default()
-        .border_l(px(3.))
-        .border_color(style::card_border(cx))
-        .pl(px(12.))
-        .text_color(style::secondary_label(cx));
-    let text = crate::rows::reading_style(cx).with_blockquote_style(quote);
-    let faint = style::faint_text(cx);
-    let small = text
-        .clone()
-        .with_foreground(faint)
-        .with_muted_foreground(faint);
-    TextStyles { text, small }
-}
 
 /// One line of a folded bot entry, a run of them, or an entry in a run.
 struct Line {
@@ -74,56 +32,17 @@ struct Line {
     name: Option<String>,
     count: Option<String>,
     summary: SharedString,
+    /// How it stands, at the end: "Unresolved", say.
+    tag: Option<(SharedString, Hsla)>,
     age: Option<AnyElement>,
     open: bool,
     tip: String,
 }
 
 impl SidePane {
-    fn pr_text_styles(&mut self, cx: &App) -> TextStyles {
-        let key = style::reading_style_key(cx);
-        match &self.prs.text_styles {
-            Some((k, styles)) if *k == key => styles.clone(),
-            _ => {
-                let built = build_text_styles(cx);
-                self.prs.text_styles = Some((key, built.clone()));
-                built
-            }
-        }
-    }
-
-    fn is_flipped(&self, url: &str, key: &str) -> bool {
-        self.prs
-            .ui
-            .get(url)
-            .is_some_and(|u| u.flipped.contains(key))
-    }
-
-    /// A bot's row is shut until clicked, or open while "Show bots in
-    /// full" is on.
+    /// A folded row is shut until clicked.
     fn is_bot_open(&self, url: &str, key: &str) -> bool {
         is_bot_open(self.prs.ui.get(url), key)
-    }
-
-    fn flip_pr_open(&mut self, url: &str, key: &str) {
-        let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        if !ui.flipped.remove(key) {
-            ui.flipped.insert(key.to_owned());
-        }
-    }
-
-    /// `text` split into blocks, kept under `key` until it changes.
-    fn body_blocks(&mut self, url: &str, key: &str, text: &str) -> Arc<Vec<BodyBlock>> {
-        let ui = self.prs.ui.entry(url.to_owned()).or_default();
-        if let Some((was, blocks)) = ui.blocks.get(key) {
-            if was == text {
-                return blocks.clone();
-            }
-        }
-        let blocks = Arc::new(act::split_body_blocks(text));
-        ui.blocks
-            .insert(key.to_owned(), (text.to_owned(), blocks.clone()));
-        blocks
     }
 
     /// A bot's entry in one line, kept until its words change.
@@ -135,124 +54,9 @@ impl SidePane {
                 return summary.clone();
             }
         }
-        let summary = SharedString::from(act::summarise_activity_body(a));
+        let summary = SharedString::from(folded_words(a));
         ui.summaries.insert(key, (a.body.clone(), summary.clone()));
         summary
-    }
-
-    /// PR words as blocks: markdown, `<details>` folded shut, small print
-    /// and alerts. `key` names what they are (the description, an entry,
-    /// a details block inside one) for the views kept for them.
-    pub(super) fn pr_body(
-        &mut self,
-        place: Place<'_>,
-        key: &str,
-        text: &str,
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let blocks = self.body_blocks(place.url, key, text);
-        let styles = self.pr_text_styles(cx);
-        let mut col = v_flex()
-            .gap(px(8.))
-            .text_size(px(style::size::LABEL))
-            .line_height(px(20.));
-        for (n, block) in blocks.iter().enumerate() {
-            let k = format!("{key}#{n}");
-            let el = match block {
-                BodyBlock::Markdown(m) => {
-                    let doc = self.pr_markdown(place.url, &k, m, cx);
-                    self.pr_text(&doc, place.cwd, styles.text.clone(), cx)
-                        .into_any_element()
-                }
-                BodyBlock::SmallPrint(m) => {
-                    let doc = self.pr_markdown(place.url, &k, m, cx);
-                    div()
-                        .text_size(px(style::size::SMALL))
-                        .line_height(px(16.))
-                        .child(self.pr_text(&doc, place.cwd, styles.small.clone(), cx))
-                        .into_any_element()
-                }
-                BodyBlock::Alert { kind, body } => {
-                    let colour = alert_colour(*kind, cx);
-                    let words = (!body.trim().is_empty()).then(|| {
-                        let doc = self.pr_markdown(place.url, &k, body, cx);
-                        self.pr_text(&doc, place.cwd, styles.text.clone(), cx)
-                    });
-                    h_flex()
-                        .items_stretch()
-                        .gap(px(10.))
-                        .child(div().flex_none().w(px(3.)).rounded(px(1.5)).bg(colour))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.))
-                                .child(div().font_semibold().text_color(colour).child(kind.title()))
-                                .children(words),
-                        )
-                        .into_any_element()
-                }
-                BodyBlock::Details { summary, body } => {
-                    self.pr_details(place, &k, summary, body, depth, cx)
-                }
-            };
-            col = col.child(el);
-        }
-        col.into_any_element()
-    }
-
-    /// A `<details>` block: its summary with a chevron, shut until clicked.
-    fn pr_details(
-        &mut self,
-        place: Place<'_>,
-        key: &str,
-        summary: &str,
-        body: &str,
-        depth: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = place.p;
-        let open = self.is_flipped(place.url, key);
-        let (url, k) = (place.url.to_owned(), key.to_owned());
-        let head = tipped(
-            h_flex()
-                .id(SharedString::from(format!("pr-fold-{}-{key}", place.url)))
-                .gap(px(6.))
-                .py(px(1.))
-                .items_center()
-                .cursor_pointer()
-                .text_color(p.secondary)
-                .hover(move |s| s.text_color(p.fg))
-                .child(icon(
-                    if open {
-                        "chevron.down"
-                    } else {
-                        "chevron.right"
-                    },
-                    10.,
-                    p.faint,
-                ))
-                .child(div().min_w_0().child(summary.to_owned())),
-            format!("{} {summary}", if open { "Fold" } else { "Show" }),
-        )
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.flip_pr_open(&url, &k);
-            cx.notify();
-        }));
-        let mut col = v_flex().child(head);
-        if open && !body.trim().is_empty() {
-            let inner = if depth < DEEPEST {
-                self.pr_body(place, key, body, depth + 1, cx)
-            } else {
-                let styles = self.pr_text_styles(cx);
-                let doc = self.pr_markdown(place.url, &format!("{key}#all"), body, cx);
-                self.pr_text(&doc, place.cwd, styles.text, cx)
-                    .into_any_element()
-            };
-            col = col.child(div().pl(px(16.)).pt(px(6.)).child(inner));
-        }
-        col.into_any_element()
     }
 
     /// Activity: its heading, then each person's entry in full and each
@@ -263,95 +67,48 @@ impl SidePane {
         pr: &Arc<PrView>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rows = act::list_activity_rows(&pr.activity);
-        let mut col = v_flex().child(self.activity_heading(place, pr, cx));
-        let n = rows.len();
+        let sort = self.prs.sort();
+        let filter = self.activity_filter(place.url);
+        let seen = self.reply(place.url).seen;
+        let (rows, line) = drawn_rows(pr, sort, filter, seen);
+        let mut col = v_flex()
+            .child(self.activity_heading(place, pr, cx))
+            .children(self.activity_notes(place, pr, rows.is_empty(), cx));
+        // Comments GitHub hasn't given back yet show where they'll be.
+        let sent = self.sent_entries(place, rows.is_empty(), cx);
+        let newest = sort == ActivitySort::Newest;
+        let (above, below) = if newest {
+            (sent, Vec::new())
+        } else {
+            (Vec::new(), sent)
+        };
+        let (n, more_above, more_below) = (rows.len(), !above.is_empty(), !below.is_empty());
+        col = col.children(above);
         for (r, row) in rows.iter().enumerate() {
-            let ends = (r == 0, r + 1 == n);
+            if line == Some(r) {
+                col = col.child(new_line(sort, cx));
+            }
+            let ends = (r == 0 && !more_above, r + 1 == n && !more_below);
             let el = match row {
-                ActivityRow::Person(i) => match pr.activity.get(*i) {
+                ActivityRow::Full(i) => match pr.activity.get(*i) {
                     Some(a) => self.person_entry(place, a, ends, cx),
                     None => continue,
                 },
-                ActivityRow::Bot(run) => {
+                ActivityRow::Folded(run) => {
                     let entries: Vec<PrActivity> = run
                         .iter()
                         .filter_map(|i| pr.activity.get(*i).cloned())
                         .collect();
-                    self.bot_entry(place, row.key(&pr.activity), &entries, ends, cx)
+                    self.folded_entry(place, row.key(&pr.activity), &entries, ends, cx)
                 }
             };
             col = col.child(el);
         }
-        col.into_any_element()
+        col.children(below).into_any_element()
     }
 
-    fn activity_heading(
-        &mut self,
-        place: Place<'_>,
-        pr: &PrView,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = place.p;
-        let full = self.prs.ui.get(place.url).is_some_and(|u| u.bots_full);
-        let url = place.url.to_owned();
-        let toggle = act::has_bots(&pr.activity).then(|| {
-            tipped(
-                div()
-                    .id("pr-bots-full")
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_size(px(style::size::DETAIL))
-                    .text_color(p.secondary)
-                    .hover(move |s| s.text_color(p.fg))
-                    .child(if full {
-                        "Fold bots"
-                    } else {
-                        "Show bots in full"
-                    }),
-                if full {
-                    "Fold every bot's comments and reviews to a line"
-                } else {
-                    "Open every bot's comments and reviews"
-                },
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let ui = this.prs.ui.entry(url.clone()).or_default();
-                ui.bots_full = !ui.bots_full;
-                // Rows clicked open or shut go with it; details stay as
-                // they were.
-                ui.flipped.retain(|k| k.contains('#'));
-                cx.notify();
-            }))
-        });
-        h_flex()
-            .mt(px(18.))
-            .mb(px(8.))
-            .gap(px(7.))
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(style::size::LABEL))
-                    .font_semibold()
-                    .text_color(p.fg)
-                    .child("Activity"),
-            )
-            .child(
-                div()
-                    .px(px(6.))
-                    .rounded_full()
-                    .bg(style::chip_fill(cx))
-                    .text_size(px(style::size::SMALL))
-                    .line_height(px(16.))
-                    .text_color(p.secondary)
-                    .child(pr.activity.len().to_string()),
-            )
-            .child(div().flex_1())
-            .children(toggle)
-    }
-
-    /// A person's entry: a card with who, what they did and when, and all
-    /// they said.
+    /// An entry in full: a card with who, what they did and when, the lines
+    /// of code it's on, all they said, and what's been said under it.
     fn person_entry(
         &mut self,
         place: Place<'_>,
@@ -361,50 +118,79 @@ impl SidePane {
     ) -> AnyElement {
         let p = place.p;
         let key = activity_key(a);
-        let verdict = act::verdict_words(a);
-        let verdict_colour = match a.review.as_deref() {
-            Some("approved") => style::added_text(cx),
-            Some("changes") => style::failed_text(cx),
-            _ => p.secondary,
-        };
-        let header = h_flex()
-            .gap(px(6.))
-            .items_center()
-            .text_size(px(style::size::LABEL))
-            .child(
-                div()
-                    .font_semibold()
-                    .text_color(p.fg)
-                    .child(a.author.clone()),
-            )
-            .child(div().text_color(verdict_colour).child(verdict))
-            .children(age(place, &key, &a.at, &a.at).map(|t| {
-                h_flex()
-                    .gap(px(6.))
-                    .child(div().text_color(p.faint).child("·"))
-                    .child(t)
-            }));
+        let header = self.entry_head(place, a, cx);
+        // Its buttons over the heading's end as they come on hover, so they
+        // take no room from the words.
+        let tools = div()
+            .absolute()
+            .top(px(-1.))
+            .right(px(-6.))
+            .child(self.entry_tools(place, a, cx));
+        let code = a.code.as_ref().map(|c| self.code_box(place, c, cx));
         let body = (!a.body.trim().is_empty()).then(|| {
-            div()
-                .mt(px(6.))
-                .child(self.pr_body(place, &key, &a.body, 0, cx))
+            let words = self.pr_body(place, &key, &a.body, 0, cx);
+            self.selectable(place.url, Some(&key), words, cx)
+                .mt(px(if a.code.is_some() { 9. } else { 6. }))
         });
+        let reactions = self.reaction_chips(place, a, cx);
+        let foot = a.code.as_ref().map(|c| self.thread_foot(place, a, c, cx));
+        // The one being answered, or changed, is outlined.
+        let reply = self.reply(place.url);
+        let picked = match &reply.editing {
+            Some(e) => e.comment.key == key,
+            None => reply.to.as_ref().is_some_and(|to| match &a.code {
+                Some(code) => to.thread.as_ref() == Some(&code.thread),
+                None => to.key == key,
+            }),
+        };
         let card = v_flex()
             .rounded(px(10.))
             .border_1()
-            .border_color(p.card_border)
+            .border_color(if picked {
+                style::link_text(cx)
+            } else {
+                p.card_border
+            })
             .bg(p.card)
             .px(px(14.))
             .pt(px(9.))
             .pb(px(12.))
-            .child(header)
-            .children(body);
-        rail_row(avatar(a, RAIL, true), 9., ends, card, 10., cx)
+            // What's under it has buttons of its own.
+            .child(
+                v_flex()
+                    .relative()
+                    .group(entry_group(&key))
+                    .child(header)
+                    .children(code)
+                    .children(body)
+                    .children(reactions)
+                    .child(tools),
+            )
+            .children(foot);
+        rail_row(avatar(a, RAIL, !a.bot), 9., ends, card, 10., cx)
     }
 
-    /// A bot's entry, or its run of entries, folded to a line; open, the
+    /// How a comment on code stands, at the end of its line.
+    fn code_tag(
+        &mut self,
+        url: &str,
+        entries: &[PrActivity],
+        cx: &App,
+    ) -> Option<(SharedString, Hsla)> {
+        let seen = self.reply(url).seen;
+        let code = entries.first()?.code.as_ref()?;
+        let new: usize = entries.iter().map(|a| count_new_replies(a, seen)).sum();
+        Some(match new {
+            0 if code.resolved => ("Resolved".into(), style::faint_text(cx)),
+            0 => ("Unresolved".into(), style::status_warning(cx)),
+            1 => ("1 new reply".into(), style::link_text(cx)),
+            n => (format!("{n} new replies").into(), style::link_text(cx)),
+        })
+    }
+
+    /// An entry, or a bot's run of them, folded to a line; open, the
     /// entry in full, or the run's entries a line each.
-    fn bot_entry(
+    fn folded_entry(
         &mut self,
         place: Place<'_>,
         key: String,
@@ -415,13 +201,10 @@ impl SidePane {
         let (Some(head), Some(latest)) = (entries.first(), entries.last()) else {
             return div().into_any_element();
         };
-        let noun = if head.kind == "review" {
-            "review"
-        } else {
-            "comment"
-        };
+        let noun = act::entry_noun(head, 1);
         let open = self.is_bot_open(place.url, &key);
         let summary = self.bot_summary(place.url, latest);
+        let tag = self.code_tag(place.url, entries, cx);
         let shown = if open { "Fold" } else { "Show" };
         let line = if entries.len() == 1 {
             Line {
@@ -429,16 +212,22 @@ impl SidePane {
                 name: Some(head.author.clone()),
                 count: None,
                 summary,
+                tag,
                 age: age(place, &key, &head.at, &head.at),
                 open,
                 key,
             }
         } else {
             Line {
-                tip: format!("{shown} {}'s {} {noun}s", head.author, entries.len()),
+                tip: format!(
+                    "{shown} {}'s {}",
+                    head.author,
+                    act::describe_run(head, entries.len())
+                ),
                 name: Some(head.author.clone()),
                 count: Some(act::describe_run(head, entries.len())),
                 summary,
+                tag,
                 age: age(place, &key, &head.at, &latest.at),
                 open,
                 key,
@@ -456,7 +245,13 @@ impl SidePane {
                 .rounded(px(9.))
                 .border_1()
                 .border_color(place.p.card_border);
-            for e in entries {
+            let newest = self.prs.sort() == ActivitySort::Newest;
+            let order: Vec<&PrActivity> = if newest {
+                entries.iter().rev().collect()
+            } else {
+                entries.iter().collect()
+            };
+            for e in order {
                 let k = activity_key(e);
                 let open = self.is_bot_open(place.url, &k);
                 let line = Line {
@@ -464,6 +259,7 @@ impl SidePane {
                     name: None,
                     count: None,
                     summary: self.bot_summary(place.url, e),
+                    tag: self.code_tag(place.url, std::slice::from_ref(e), cx),
                     age: age(place, &k, &e.at, &e.at),
                     open,
                     key: k,
@@ -476,7 +272,7 @@ impl SidePane {
             content = content.child(list);
         }
         rail_row(
-            avatar(head, BOT_PICTURE, false),
+            avatar(head, BOT_PICTURE, !head.bot),
             (LINE - RAIL) / 2.,
             ends,
             content,
@@ -495,6 +291,8 @@ impl SidePane {
         in_run: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let code = a.code.as_ref().map(|c| self.code_box(place, c, cx));
+        let foot = a.code.as_ref().map(|c| self.thread_foot(place, a, c, cx));
         let body = if a.body.trim().is_empty() {
             div()
                 .text_size(px(style::size::LABEL))
@@ -502,14 +300,35 @@ impl SidePane {
                 .child(act::summarise_activity_body(a))
                 .into_any_element()
         } else {
-            self.pr_body(place, &activity_key(a), &a.body, 0, cx)
+            let key = activity_key(a);
+            let words = self.pr_body(place, &key, &a.body, 0, cx);
+            self.selectable(place.url, Some(&key), words, cx)
+                .into_any_element()
         };
+        // Its buttons over the words' top right, as they come on hover.
+        let tools = self.entry_tools(place, a, cx);
+        let reactions = self.reaction_chips(place, a, cx);
+        let group = entry_group(&activity_key(a));
+        let on_code = code.is_some();
+        let body = v_flex()
+            .relative()
+            .group(group)
+            .when(on_code, |s| s.pt(px(9.)))
+            .child(body)
+            .children(reactions)
+            .child(div().absolute().top(px(-4.)).right(px(-4.)).child(tools));
+        let body = v_flex()
+            // The box's own padding is above the code already.
+            .when(on_code, |s| s.mt(px(-6.)))
+            .children(code)
+            .child(body)
+            .children(foot);
         if in_run {
             // Under its summary's words, past the chevron.
             return div()
                 .pl(px(20.))
                 .pr(px(4.))
-                .pt(px(2.))
+                .pt(px(if on_code { 8. } else { 2. }))
                 .pb(px(8.))
                 .child(body);
         }
@@ -570,6 +389,13 @@ impl SidePane {
                         None => line.summary,
                     }),
             )
+            .children(line.tag.map(|(words, colour)| {
+                div()
+                    .flex_none()
+                    .text_size(px(style::size::DETAIL))
+                    .text_color(colour)
+                    .child(words)
+            }))
             .children(line.age);
         tipped(row, line.tip)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -580,186 +406,17 @@ impl SidePane {
     }
 }
 
-fn is_bot_open(ui: Option<&PrUi>, key: &str) -> bool {
-    let full = ui.is_some_and(|u| u.bots_full);
-    full != ui.is_some_and(|u| u.flipped.contains(key))
+pub(super) fn is_bot_open(ui: Option<&PrUi>, key: &str) -> bool {
+    ui.is_some_and(|u| u.flipped.contains(key))
 }
 
-/// A row on the rail: its picture as the node on a hairline running from
-/// the row above to the one below, and what it says beside it.
-fn rail_row(
-    node: AnyElement,
-    above: f32,
-    (first, last): (bool, bool),
-    content: impl IntoElement,
-    below: f32,
-    cx: &App,
-) -> AnyElement {
-    let hairline = style::hairline(cx);
-    let rail = v_flex()
-        .flex_none()
-        .w(px(RAIL))
-        .items_center()
-        .child(
-            div()
-                .flex_none()
-                .w(px(1.))
-                .h(px(above))
-                .when(!first, |d| d.bg(hairline)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .size(px(RAIL))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(node),
-        )
-        .when(!last, |s| s.child(div().flex_1().w(px(1.)).bg(hairline)));
-    h_flex()
-        .items_stretch()
-        .gap(px(10.))
-        .w_full()
-        .child(rail)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .when(!last, |s| s.pb(px(below)))
-                .child(content),
-        )
-        .into_any_element()
-}
-
-/// How long ago, from `first` to `last` for a run, with the full time on
-/// hover.
-fn age(place: Place<'_>, key: &str, first: &str, last: &str) -> Option<AnyElement> {
-    let words = act::describe_age_range(first, last, place.now);
-    if words.is_empty() {
-        return None;
+/// A folded entry's words: where on the code it is first, if it's on any.
+pub(super) fn folded_words(a: &PrActivity) -> String {
+    let words = act::summarise_activity_body(a);
+    match &a.code {
+        Some(code) => format!("{} · {words}", short_place(code)),
+        None => words,
     }
-    let full = |at: &str| parse_ms(at).map(|ms| threadbear_core::schedules::full_time(ms, &Local));
-    let tip = match (full(first), full(last)) {
-        (Some(a), Some(b)) if a != b => format!("{a} – {b}"),
-        (Some(a), _) | (None, Some(a)) => a,
-        (None, None) => words.clone(),
-    };
-    Some(
-        tipped_as(
-            div()
-                .id(SharedString::from(format!(
-                    "pr-act-time-{}-{key}",
-                    place.url
-                )))
-                .flex_none()
-                .text_size(px(style::size::DETAIL))
-                .text_color(place.p.faint)
-                .child(words),
-            tip,
-            Role::GenericContainer,
-        )
-        .into_any_element(),
-    )
-}
-
-/// An author's picture: GitHub's, where it may be fetched
-/// (`pr_pictures::picture_url`), round for a person and a rounded square
-/// for a bot, as GitHub draws them. Their first letter on a colour of their
-/// own while it loads, if it can't be, and from an older runner that sends
-/// none.
-fn avatar(a: &PrActivity, size: f32, round: bool) -> AnyElement {
-    let letter: SharedString = a
-        .author
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .unwrap_or_default()
-        .into();
-    let fill = initial_colour(&a.author);
-    let radius = if round { size / 2. } else { size * 0.25 };
-    let tile = move || {
-        div()
-            .size(px(size))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(radius))
-            .bg(fill)
-            .text_size(px(size * 0.55))
-            .line_height(px(size))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(style::text_on_fill(fill))
-            .child(letter.clone())
-            .into_any_element()
-    };
-    match a
-        .avatar
-        .as_deref()
-        .and_then(threadbear_core::pr_pictures::picture_url)
-    {
-        Some(url) => img(crate::fit_picture::web_source(url))
-            .size(px(size))
-            .flex_none()
-            .rounded(px(radius))
-            .with_loading(tile.clone())
-            .with_fallback(tile)
-            .into_any_element(),
-        None => tile(),
-    }
-}
-
-/// A colour of the author's own for their letter, the same each time.
-fn initial_colour(login: &str) -> Hsla {
-    let hash = login.bytes().fold(2_166_136_261_u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(16_777_619)
-    });
-    hsla((hash % 360) as f32 / 360., 0.42, 0.44, 1.)
-}
-
-/// An alert's colour, as github.com's: blue, green, purple, yellow, red.
-fn alert_colour(kind: AlertKind, cx: &App) -> Hsla {
-    match kind {
-        AlertKind::Note => style::link_text(cx),
-        AlertKind::Tip => style::tick_green(cx),
-        AlertKind::Important => rgb(MERGED).into(),
-        AlertKind::Warning => style::status_warning(cx),
-        AlertKind::Caution => style::failed_text(cx),
-    }
-}
-
-/// For the specs: each Activity row as drawn, who, folded or open, and a
-/// bot's one-line summary.
-#[cfg(feature = "automation")]
-pub(super) fn describe_rows(pr: &PrView, ui: Option<&PrUi>) -> serde_json::Value {
-    use serde_json::json;
-    let rows = act::list_activity_rows(&pr.activity);
-    let list: Vec<serde_json::Value> = rows
-        .iter()
-        .filter_map(|row| match row {
-            ActivityRow::Person(i) => {
-                let a = pr.activity.get(*i)?;
-                Some(json!({ "author": a.author, "bot": false, "full": true, "did": act::verdict_words(a) }))
-            }
-            ActivityRow::Bot(run) => {
-                let entries: Vec<&PrActivity> =
-                    run.iter().filter_map(|i| pr.activity.get(*i)).collect();
-                let (head, latest) = (entries.first()?, entries.last()?);
-                let open = is_bot_open(ui, &row.key(&pr.activity));
-                let inner: Vec<serde_json::Value> = if open && entries.len() > 1 {
-                    entries
-                        .iter()
-                        .map(|e| json!({ "summary": act::summarise_activity_body(e), "open": is_bot_open(ui, &activity_key(e)) }))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                Some(json!({ "author": head.author, "bot": true, "full": false, "count": entries.len(), "summary": act::summarise_activity_body(latest), "open": open, "entries": inner }))
-            }
-        })
-        .collect();
-    json!(list)
 }
 
 /// For the specs: each `<details>` block showing (the description's, and
@@ -767,7 +424,9 @@ pub(super) fn describe_rows(pr: &PrView, ui: Option<&PrUi>) -> serde_json::Value
 /// open.
 #[cfg(feature = "automation")]
 pub(super) fn describe_folds(pr: &PrView, ui: Option<&PrUi>) -> serde_json::Value {
+    use super::body::DESCRIPTION;
     use serde_json::json;
+    use threadbear_core::pr_activity::BodyBlock;
     let mut out = Vec::new();
     let mut add = |key: &str, text: &str| {
         for (n, block) in act::split_body_blocks(text).iter().enumerate() {
@@ -778,14 +437,16 @@ pub(super) fn describe_folds(pr: &PrView, ui: Option<&PrUi>) -> serde_json::Valu
         }
     };
     add(DESCRIPTION, &pr.body);
-    for row in act::list_activity_rows(&pr.activity) {
+    let filter = ui.map(|u| u.filter).unwrap_or_default();
+    let seen = ui.and_then(|u| u.reply.seen);
+    for row in act::list_activity_rows(&pr.activity, filter, seen) {
         match &row {
-            ActivityRow::Person(i) => {
+            ActivityRow::Full(i) => {
                 if let Some(a) = pr.activity.get(*i) {
                     add(&activity_key(a), &a.body);
                 }
             }
-            ActivityRow::Bot(run) => {
+            ActivityRow::Folded(run) => {
                 let run_open = is_bot_open(ui, &row.key(&pr.activity));
                 for a in run.iter().filter_map(|i| pr.activity.get(*i)) {
                     let open = if run.len() == 1 {

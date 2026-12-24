@@ -15,29 +15,60 @@ struct ProjectTasksTests {
 
     @Test func groupsAsTheMacDoesWithSubtasksUnderTheirParent() {
         let groups = ProjectTasks.grouped(FakeBackend.sampleTasks)
-        #expect(groups.map(\.0) == [.needsYou, .doing, .waiting, .todo, .done])
-        // The watering rota is To do itself but sits under its Doing parent.
-        let doing = groups.first { $0.0 == .doing }!.1
-        #expect(doing.map(\.task.number) == [1, 4])
-        #expect(doing.map(\.depth) == [0, 1])
-        #expect(groups.first { $0.0 == .needsYou }!.1.map(\.task.type) == [.question])
-        #expect(TaskStatus.todo.folded && TaskStatus.done.folded && !TaskStatus.needsYou.folded)
+        #expect(groups.map(\.0) == [.inProgress, .toDo, .complete])
+        // The watering rota is To do itself but sits under its In progress
+        // parent, and the timber, waiting, comes after what's under way.
+        #expect(groups[0].1.map(\.task.number) == [1, 4, 3])
+        #expect(groups[0].1.map(\.depth) == [0, 1, 0])
+        #expect(groups[0].1.map(\.status) == [.doing, .todo, .waiting])
+        #expect(groups.flatMap(\.1).filter(\.needsYou).map(\.task.type) == [.question])
+        #expect(TaskStatusGroup.toDo.folded && TaskStatusGroup.complete.folded && !TaskStatusGroup.inProgress.folded)
     }
 
-    @Test func aThreadWaitingOnYouOrRunningMovesItsTask() {
-        let t = PhoneTask(id: "t_aaaaaa1", number: 1, projectId: "p", title: "x", threadIds: ["th"])
-        #expect(ProjectTasks.status(t) { _ in nil } == .todo)
-        #expect(ProjectTasks.status(t) { _ in .running } == .doing)
-        #expect(ProjectTasks.status(t) { _ in .needsYou } == .needsYou)
+    @Test func aGroupsRowsGoByStatusThenTheirOwnOrder() {
+        func task(_ n: Int, _ list: String?) -> PhoneTask {
+            var t = PhoneTask(id: "t\(n)", number: n, projectId: "p", title: "x")
+            t.list = list
+            return t
+        }
+        let groups = ProjectTasks.grouped([task(1, "Backlog"), task(2, nil), task(3, "Up next"), task(4, "Ideas")])
+        #expect(groups.map(\.0) == [.toDo])
+        #expect(groups[0].1.map(\.task.number) == [3, 2, 4, 1])
     }
 
-    @Test func aQuestionOrTaskOnYouIsDoingWhileItsThreadRuns() {
-        let question = PhoneTask(id: "t_aaaaaa1", number: 1, projectId: "p", type: .question, title: "q", threadIds: ["th", "th2"])
-        let mine = PhoneTask(id: "t_aaaaaa2", number: 2, projectId: "p", title: "x", owner: .init(kind: "you"), threadIds: ["th", "th2"])
-        for t in [question, mine] {
-            #expect(ProjectTasks.status(t) { _ in .running } == .doing)
-            #expect(ProjectTasks.status(t) { _ in nil } == .needsYou)
-            #expect(ProjectTasks.status(t) { $0 == "th" ? .running : .needsYou } == .needsYou)
+    @Test func theGroupsAndTheirStatuses() {
+        #expect(TaskStatusGroup.allCases.map(\.title) == ["To do", "In progress", "Complete"])
+        #expect(TaskStatusGroup.allCases.map { $0.statuses.map(\.title) }
+            == [["Up next", "To do", "Backlog"], ["In progress", "Waiting"], ["Done", "Dropped"]])
+    }
+
+    struct StatusCase: Decodable {
+        struct Expect: Decodable, Equatable { var status: String; var needsYou: Bool }
+        var name: String
+        var task: PhoneTask
+        var threads: [String: String]
+        var expect: Expect
+    }
+
+    /// The cases every copy of the rule runs.
+    @Test func statusAndNeedsYouAsTheSharedCases() throws {
+        struct Cases: Decodable { var cases: [StatusCase] }
+        // ios/ThreadbearKit/Tests/ThreadbearKitTests/ -> the repo.
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let url = repo.appendingPathComponent("shared/cases/task-status.json")
+        let cases = try JSONDecoder().decode(Cases.self, from: Data(contentsOf: url)).cases
+        #expect(cases.count >= 30)
+        for c in cases {
+            let thread: (String) -> TaskThreadLive? = { id in
+                switch c.threads[id] {
+                case "running": .running
+                case "needsYou": .needsYou
+                default: nil
+                }
+            }
+            let got = StatusCase.Expect(status: ProjectTasks.status(c.task, thread: thread).rawValue, needsYou: ProjectTasks.needsYou(c.task, thread: thread))
+            #expect(got == c.expect, "\(c.name)")
         }
     }
 

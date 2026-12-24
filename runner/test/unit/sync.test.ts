@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
-import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, NEXT_NOTES_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, forBackend, APPROVAL_REASON_API_VERSION, RELAY_CARDS_API_VERSION, ASKED_API_VERSION, LINKS_API_VERSION, PROJECTS_DIFF_API_VERSION, STARS_API_VERSION, NETWORK_WAIT_API_VERSION, OPTION_NOTES_API_VERSION, NEXT_PICK_API_VERSION, MOBILE_PICKER_API_VERSION, BACKEND_API_VERSION, MAC_RUNNER_STATS_API_VERSION, TURNS_API_VERSION, ICONS_API_VERSION, RUNNER_ICON_API_VERSION, SCHEDULES_API_VERSION, SHARE_API_VERSION, WOKE_API_VERSION, STARTED_BY_API_VERSION, SECTIONS_API_VERSION, MODELS_API_VERSION, REPLY_IMAGES_API_VERSION, REPLY_IMAGES_LOOKBACK_MS, REPLY_IMAGES_SCANS_PER_FLUSH, toAccountDoc, PRESENCE_MS, SYNC_COALESCE_MS, HEARTBEAT_MS, ARRIVING_RETRY_MS, SHARED_USAGE_POLL_MS, SYNC_BATCH, ensureRunnerId, toThreadDoc, ruleAskSent, ASK_RULE_API_VERSION, convexPoster, convexUploader, indexPartTimeoutMs, pictureName, type ThreadDoc } from '../../src/sync.ts';
+import { CloudArrivals } from '../../src/cloud-arrivals.ts';
 import type { ModelChoice, Project, ThreadSummary } from '../../src/protocol.ts';
 import { phoneCommands } from '../../src/handover.ts';
 import { Scheduler, type ScheduleBackend } from '../../src/schedules.ts';
@@ -17,7 +18,7 @@ import { scrubText } from '../../src/redaction.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { MemoryVault, memoryToolControl, memoryVaultMethods } from '../../src/memory-vault.ts';
 import { ruleProposalHost } from '../../src/rule-cards.ts';
-import { COUNCIL_BAR_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, sendFrom } from '../../src/sync.ts';
+import { COUNCIL_BAR_API_VERSION, KEEP_WAITING_API_VERSION, SCRUB_API_VERSION, isConvexCloud, MESSAGE_PICTURES_API_VERSION, MESSAGE_WAKE_REASON_API_VERSION, LOGIN_STATE_API_VERSION, NOTE_CARD_API_VERSION, NOTE_CARD_FULL_API_VERSION, STARTED_THREAD_API_VERSION, sendFrom } from '../../src/sync.ts';
 import { noteCard } from '../../src/note-card.ts';
 import { makePng } from '../helpers/png.ts';
 import { ConvexUseTally } from '../../src/convex-use.ts';
@@ -251,6 +252,21 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.ok(!('council' in toThreadDoc({ ...base, council: bar, archivedAt: '2026-11-03T03:59:00.000Z' }, 'r', now)));
   assert.ok(!('council' in forBackend(councilDoc, COUNCIL_BAR_API_VERSION - 1, now)));
   assert.equal(forBackend(councilDoc, COUNCIL_BAR_API_VERSION, now), councilDoc);
+  // Whose reply woke it, while another Mac may put its wait back (API 173).
+  const woken = toThreadDoc({ ...base, keepWaiting: { id: 'm1', from: 'Priya', app: 'Slack' } }, 'r', now);
+  assert.deepEqual(woken.keepWaiting, { id: 'm1', from: 'Priya', app: 'Slack' });
+  assert.ok(!('keepWaiting' in inbox));
+  assert.ok(!('keepWaiting' in forBackend(woken, KEEP_WAITING_API_VERSION - 1, now)));
+  assert.equal(forBackend(woken, KEEP_WAITING_API_VERSION, now), woken);
+  // And whom one hibernates for, for the waiting card there: a person only,
+  // once the words have been read.
+  const wait = { said: 'until Priya sends the files', topic: 'Priya has sent the files', person: 'Priya to send the files', agent: true as const, watched: true as const };
+  const until = '2026-11-04T03:59:00.000Z';
+  const waits = toThreadDoc({ ...base, snoozedUntil: until, wakeWhen: wait }, 'r', now);
+  assert.deepEqual(waits.wakeWhen, wait);
+  assert.ok(!('wakeWhen' in forBackend(waits, KEEP_WAITING_API_VERSION - 1, now)));
+  assert.equal(forBackend(waits, KEEP_WAITING_API_VERSION, now), waits);
+  for (const t of [{ ...base, wakeWhen: wait }, { ...base, snoozedUntil: until, wakeWhen: { ...wait, person: undefined } }, { ...base, snoozedUntil: until, wakeWhen: { ...wait, pending: true as const } }, { ...base, snoozedUntil: until, archivedAt: until, wakeWhen: wait }]) assert.ok(!('wakeWhen' in toThreadDoc(t, 'r', now)));
   // What each answer does goes up with the card, so a Mac reading this
   // thread through the relay draws rows, not plain buttons (8 Nov).
   const card = toThreadDoc({ ...base, needs: 'you', asksSeq: 50, asks: [
@@ -272,16 +288,6 @@ test('view follows hibernate and den; cost is to the cent; working comes from ba
   assert.deepEqual(olderNext.next, ['Option A', 'Option B']);
   assert.ok(!('nextPick' in olderNext) && !('nextSuggested' in olderNext));
   assert.equal(forBackend(pickNext, NEXT_PICK_API_VERSION, now), pickNext);
-  // Why each follow-up is suggested goes up from NEXT_NOTES_API_VERSION, one
-  // per row: a note past the rows or not a string goes, and none at all
-  // leaves the field off.
-  const why = (notes: unknown[]) => toThreadDoc({ ...base, needs: 'nothing', asksSeq: 52 }, 'r', now, undefined, undefined, ['A', 'B'], undefined, undefined, undefined, undefined, undefined, undefined, notes as string[]);
-  const withWhy = why(['Only the Mac has it', 7, 'Past the rows']);
-  assert.deepEqual(withWhy.nextNotes, ['Only the Mac has it', '']);
-  assert.ok(!('nextNotes' in why(['', '', 'Past the rows'])));
-  assert.ok(!('nextNotes' in forBackend(withWhy, NEXT_NOTES_API_VERSION - 1, now)));
-  assert.deepEqual(forBackend(withWhy, NEXT_NOTES_API_VERSION - 1, now).next, ['A', 'B']);
-  assert.equal(forBackend(withWhy, NEXT_NOTES_API_VERSION, now), withWhy);
   // Nothing the phone doesn't need.
   assert.ok(!('lastSeq' in inbox) && !('contextTokens' in inbox) && !('panels' in inbox));
 });
@@ -770,6 +776,29 @@ test('the uploader never follows a redirect with the bytes, nor posts them in th
   assert.equal(fetched, 0);
 });
 
+test("the uploader's statuses as the archive's put reads them (403 and 413 a refusal, 429 later, anything else no answer), and its time limit as given", async () => {
+  const answering = (status: number) => (async () => new Response(status === 200 ? '{"storageId":"st_1"}' : '{}', { status })) as unknown as typeof fetch;
+  const kindOf = async (status: number) => convexUploader(answering(status))('https://x.convex.site/archive/upload?ticket=t', new Uint8Array([1]), 'application/octet-stream').then(
+    (id) => id,
+    (e: { data?: { kind?: string } }) => e.data?.kind ?? 'none',
+  );
+  assert.deepEqual(await Promise.all([200, 403, 413, 429, 400, 500, 502].map(kindOf)), ['st_1', 'tooMany', 'tooMany', 'retryLater', 'none', 'none', 'none']);
+  // A body slower than the limit given is cut off; the same under a longer one goes.
+  const slow = (async (_u: unknown, init: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const t = setTimeout(() => resolve(new Response('{"storageId":"st_2"}')), 300);
+      init.signal?.addEventListener('abort', () => (clearTimeout(t), reject(init.signal!.reason)));
+    })) as unknown as typeof fetch;
+  await assert.rejects(convexUploader(slow)('https://x.convex.site/u', new Uint8Array([1]), 'application/octet-stream', 50));
+  assert.equal(await convexUploader(slow)('https://x.convex.site/u', new Uint8Array([1]), 'application/octet-stream', 5_000), 'st_2');
+});
+
+test("an index part's time limit scales with its size at 1 Mbit/s, never under the 15 s of any POST", () => {
+  assert.equal(indexPartTimeoutMs(1), 15_000);
+  assert.equal(indexPartTimeoutMs(8 * 1024 * 1024), Math.ceil(8 * 1024 * 1024 * 8 / 1000));
+  assert.ok(indexPartTimeoutMs(8 * 1024 * 1024) > 60_000);
+});
+
 // ------------------------------------------------------------ step 2 and 3
 
 import { BUTTONS_API_VERSION, COMMAND_ATTEMPT_API_VERSION, LOGIN_NOTES_API_VERSION, MESSAGE_CHARS, PLAN_API_VERSION, PLAN_CHARS, toMessageDoc, toolLine, inputSummary, WokeRows, WOKE_BY_API_VERSION, type Command, type MessageDoc } from '../../src/sync.ts';
@@ -785,7 +814,7 @@ type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]
 // What the fake deployment's photos were fetched from, across setupFull calls in a test.
 const downloads: string[] = [];
 
-function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
+function setupFull(opts: { cloudMachineId?: string; threadIsPrivate?: (threadId: string) => boolean; elsewhereThread?: (threadId: string) => ThreadSummary | undefined; arrivingSoon?: (threadId: string) => boolean; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
   const calls: Call[] = [];
   // In the order they finish, with hold() keeping some back.
   const landed: Call[] = [];
@@ -834,6 +863,7 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
       list: (i) => h.runner.list(i),
       get: (id) => h.runner.get(id),
       events: (id, o) => h.runner.events(id, o),
+      ...(opts.threadIsPrivate ? { threadIsPrivate: opts.threadIsPrivate } : {}),
       listProjects: () => [{ id: 'p1', title: 'Threadbear', folders: ['/w'], goals: 'g', state: 's', notes: 'n', links: [], createdBy: 'mike', createdAt: '2026-10-27T00:00:00.000Z', updatedAt: '2026-10-27T00:00:00.000Z', threadCount: 1 }],
       listSchedules: () => [{ id: 's1', title: 'Nightly', text: 'go', cron: '0 3 * * *', whenText: 'every day at 3 am', paused: false, createdAt: '2026-10-27T00:00:00.000Z', updatedAt: '2026-10-27T00:00:00.000Z', runs: 2, lastRun: { at: '2026-10-27T03:00:00.000Z', outcome: 'sent', threadId: 't9' } }],
       listAccounts: () => [{ id: 'claude-3', provider: 'claude', title: 'three@example.com', configDir: '/tmp/three', models: [{ id: 'x', title: 'X' }] as never, usage: { windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 80.5 }], readAt: '2026-10-27T00:00:00.000Z', source: 'live' } }],
@@ -852,6 +882,14 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
         applied.push(`useReset ${accountId}`);
         return { outcome: 'reset' };
       },
+      ...(opts.cloudMachineId ? {
+        cloud: {
+          prepare: async (p) => (applied.push(`prepare ${JSON.stringify(p)}`), { state: 'working' }),
+          gitHub: async (action) => (applied.push(`github ${action}`), { state: 'idle' }),
+          ...((a) => ({ take: a.take.bind(a), thread: a.thread.bind(a) }))(new CloudArrivals({ file: path.join(h.home, 'refused.json'), has: (id) => h.runner.has(id), had: (id, m) => h.runner.hadFromMac(id, m), now: () => 1 })),
+          send: (id, text, images, m) => h.runner.sendFromMac(id, text, images, m),
+        },
+      } : {}),
       loginsSealKey: () => {
         applied.push('sealKey');
         return 'AAAA';
@@ -899,6 +937,10 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
         applied.push(`hibernateWhen ${p.threadId} ${p.said}`);
         return h.runner.update({ threadId: p.threadId, snoozedUntil: '2026-11-08T00:00:00.000Z' });
       },
+      keepWaiting: (id, wake) => {
+        applied.push(`keepWaiting ${id} ${wake}`);
+        return h.runner.keepWaiting(id, wake);
+      },
       markSeen: (id) => {
         applied.push(`markSeen ${id}`);
         return h.runner.markSeen(id, h.runner.get(id).lastSeq);
@@ -921,6 +963,7 @@ function setupFull(opts: { cloudMachineId?: string; elsewhereThread?: (threadId:
     clock: h.clock,
     log: opts.log ?? nullLogger,
     ...(opts.elsewhereThread ? { elsewhereThread: opts.elsewhereThread } : {}),
+    ...(opts.arrivingSoon ? { arrivingSoon: opts.arrivingSoon } : {}),
     post,
     subscriber,
     secretBox: h.runner.secrets,
@@ -1430,6 +1473,41 @@ test('commands: a create from the phone can name its model and effort; an effort
   ]);
   await tick(10);
   assert.deepEqual(applied, ['create one phone haiku high', 'create two phone']);
+});
+
+// A thread the main Mac starts on the cloud runner (docs/protocol/cloud-start.md).
+test('commands: a create under an id the main Mac chose makes one thread however often it is asked, and only on the cloud runner', async () => {
+  const id = '3b241101-e2bb-4255-8caf-4136c566a962';
+  const cloud = setupFull({ cloudMachineId: 'm1' });
+  cloud.sync.start();
+  await cloud.sync.flushNow();
+  const create = (commandId: string, over = {}, cloudOver = {}) => ({ commandId, kind: 'create', args: { text: 'one', cwd: cloud.h.cfg.defaults.cwd, accountId: 'claude-3', from: 'mac', ...over, cloud: { id, messageId: 'q1', note: 'Started on main.', ...cloudOver } }, createdAt: 1 });
+  cloud.push([create('a1'), create('a2')]);
+  await tick(10);
+  cloud.push([create('a3', { text: 'two', cwd: undefined, accountId: undefined }, { messageId: 'q2', notOwner: true }), create('a3b', { text: 'two' }, { messageId: 'q2', notOwner: true })]);
+  await tick(10);
+  assert.equal(cloud.h.runner.list().length, 1);
+  assert.ok(cloud.h.runner.has(id));
+  assert.ok(cloud.h.runner.events(id).events.some((e) => e.type === 'system.note' && e.text === 'Started on main.'));
+  const { rec } = cloud.h.runner.threads.get(id)!;
+  assert.deepEqual(rec.fromMac, ['q1', 'q2']);
+  assert.equal([...cloud.h.runner.events(id).events.filter((e) => e.type === 'user.message'), ...rec.queue].filter((m) => m.text === 'two').length, 1);
+  const ends = cloud.calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => [c.args.ok, c.args.resultThreadId]);
+  assert.deepEqual(ends, [[true, id], [true, id], [true, id], [true, id]]);
+  cloud.push([create('a4', { from: undefined }, { id: '3b241101-e2bb-4255-8caf-4136c566a963' }), create('a5', {}, { id: '3b241101-e2bb-4255-8caf-4136c566a964', ceiling: 'new' }),
+    { commandId: 'c1', kind: 'call', args: { method: 'cloud.prepare', params: { logins: [] }, from: 'mac' }, createdAt: 2 },
+    { commandId: 'c2', kind: 'call', args: { method: 'github.signIn', params: { action: 'start' }, from: 'mac' }, createdAt: 3 },
+    { commandId: 'c3', kind: 'call', args: { method: 'github.signIn', params: { action: 'start' } }, createdAt: 4 }]);
+  await tick(10);
+  assert.equal(cloud.h.runner.list().length, 1, "a phone can't choose an id, and nothing it can't read is run");
+  assert.deepEqual(cloud.applied.filter((a) => /^(prepare|github)/.test(a)), ['prepare {"logins":[]}', 'github start']);
+
+  const plain = setupFull();
+  plain.sync.start();
+  await plain.sync.flushNow();
+  plain.push([create('b1')]);
+  await tick(10);
+  assert.equal(plain.h.runner.list().length, 0);
 });
 
 // The Done card's "Start it in a new thread" from the phone, the website or
@@ -4683,6 +4761,34 @@ test('commands: an update with snooze.said hibernates the thread in those words 
   assert.equal(finished[0]!.ok, true);
 });
 
+test('commands: "Not it, keep waiting" from another Mac puts the thread back, or says why it can\'t', async () => {
+  const { h, sync, calls, push, applied } = setupFull();
+  sync.start();
+  await sync.flushNow();
+  const t = h.runner.create({ text: 'hello', cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const s = session(h, t.id);
+  s.init();
+  s.result('completed');
+  await tick();
+  const until = new Date(h.clock.now() + 86_400_000).toISOString();
+  const said = 'until Priya sends the test files';
+  h.runner.update({ threadId: t.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'wordsAsked', said }, { kind: 'wordsAnswered', said, until, person: 'Priya to send the test files' }] });
+  assert.ok(h.runner.wakeForMail(t.id, 'Lunch?', 'Slack', { from: 'Priya', app: 'Slack', text: 'Lunch?' }));
+  const wake = h.runner.get(t.id).keepWaiting!.id;
+  const press = (commandId: string) => push([{ commandId, kind: 'update', threadId: t.id, args: { keepWaiting: wake, from: 'mac' }, createdAt: 1 }]);
+  press('k1');
+  await tick(10);
+  assert.deepEqual(applied, [`keepWaiting ${t.id} ${wake}`]);
+  assert.equal(h.runner.get(t.id).snoozedUntil, until);
+  assert.equal(h.runner.get(t.id).wakeWhen?.person, 'Priya to send the test files');
+  press('k2');
+  await tick(10);
+  const finished = calls.filter((c) => c.fn === 'sync:finishCommand').map((c) => c.args);
+  assert.deepEqual(finished.map((f) => f.ok), [true, false]);
+  assert.match(String(finished[1]!.note), /That message isn't the one that woke this thread any more/);
+  await sync.stop();
+});
+
 test('the phone asks for a thread\'s slash commands: the list goes back as the command\'s result', async () => {
   const { h, sync, calls, push, applied } = setupFull({ apiVersion: BACKEND_API_VERSION });
   h.adapter.commands = async () => [{ name: 'compact', source: 'cli' }, { name: 'deslop', source: 'skill', description: 'Clean up' }];
@@ -4805,6 +4911,13 @@ test("loose ends go up on a done thread's row for the phone's done card, and not
   ]);
   // Nothing left still goes, so the phone knows it checked.
   assert.deepEqual(toThreadDoc({ ...base, looseEnds: { ...base.looseEnds, ends: [] } }, 'r', now).looseEnds, []);
+  // The check on the work it's waiting for goes only while its line says that:
+  // a job of the CLI's own has the line, and one with no words yet has none.
+  const uploading = { ...base, waitState: 'job' as const, waitingForWork: { what: 'the upload', line: 'Checked every 5 minutes.' },
+    looseEnds: { ...base.looseEnds, ends: [{ kind: 'scheduled' as const, text: 'Upload over', at: '2026-11-13T01:30:00Z', work: true as const }] } };
+  const job = (description: string) => toThreadDoc({ ...uploading, background: [{ id: 'a', kind: 'agent' as const, description, startedAt: base.updatedAt }] } as never, 'r', now);
+  assert.deepEqual([toThreadDoc(uploading, 'r', now)].map((d) => [d.working, d.looseEnds?.length]), [['Waiting for the upload', 0]]);
+  assert.deepEqual([job('Mine the repo'), job('')].map((d) => [d.working, d.looseEnds?.length]), [['Mine the repo', 1], ['Waiting for the upload', 0]]);
   // Only on the done card it was checked for.
   assert.equal(toThreadDoc({ ...base, status: 'running' }, 'r', now).looseEnds, undefined);
   assert.equal(toThreadDoc({ ...base, archivedAt: '2026-11-11T09:40:00.000Z' }, 'r', now).looseEnds, undefined);
@@ -4937,6 +5050,34 @@ test("commands: a thread's command whose take failed still goes before the threa
   h.clock.advance(HEARTBEAT_MS);
   await tick(20);
   assert.deepEqual(applied.filter((a) => a.startsWith(`send ${t.id}`)).map((a) => a.split(' ')[2]), ['one', 'two']);
+  await sync.stop();
+});
+
+// Finished as failed ("Thread not found"), a message sent from the phone
+// while its thread was on neither runner was lost (the review of S7b).
+test('commands: one for a thread between two runners is left untaken till the thread is here, in order, and nothing else waits', async () => {
+  const moving = new Set<string>();
+  const { h, sync, push, applied, calls } = setupFull({ apiVersion: BACKEND_API_VERSION, arrivingSoon: (id) => moving.has(id) });
+  sync.start();
+  await sync.flushNow();
+  const create = (text: string) => h.runner.create({ text, cwd: h.cfg.defaults.cwd, accountId: 'claude-3' }).thread.id;
+  const [a, b] = [create('hello'), create('other')];
+  await tick();
+  moving.add(a);
+  const send = (commandId: string, threadId: string, createdAt: number) => ({ commandId, kind: 'send', threadId, args: { text: commandId }, createdAt });
+  push([send('one', a, 1), send('two', a, 2), send('three', b, 3)]);
+  await tick(10);
+  const said = () => applied.filter((x) => x.startsWith('send')).map((x) => x.split(' ')[2]);
+  const taken = () => calls.filter((c) => c.fn === 'sync:takeCommand').map((c) => c.args.commandId);
+  assert.deepEqual([said(), taken()], [['three'], ['three']]);
+  h.clock.advance(ARRIVING_RETRY_MS);
+  await tick(10);
+  assert.deepEqual(taken(), ['three'], 'looked at again, still moving');
+  moving.clear();
+  h.clock.advance(ARRIVING_RETRY_MS);
+  await tick(20);
+  assert.deepEqual(said(), ['three', 'one', 'two'], 'soon after, not at the next heartbeat');
+  assert.deepEqual(taken(), ['three', 'one', 'two']);
   await sync.stop();
 });
 
@@ -5127,6 +5268,71 @@ test("a note row goes with its card only from API 149, read from the words as th
     assert.ok(note, `backend ${backend}: the note went`);
     assert.deepEqual(note.noteCard, says ? noteCard(note.text) : undefined, `backend ${backend}`);
     if (says) assert.equal(note.noteCard!.kind, 'login');
+    await f.sync.stop();
+  }
+});
+
+test("a follow-up's note names the thread it was started in only from API 167", async () => {
+  for (const [backend, says] of [[STARTED_THREAD_API_VERSION, true], [STARTED_THREAD_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.emit(f.h.runner.threads.get(t.id)!, { type: 'system.note', text: 'Started a new thread from a follow-up: "Run it".', startedThreadId: 'th_new' });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.equal(note.startedThreadId, says ? 'th_new' : undefined, `backend ${backend}`);
+    await f.sync.stop();
+  }
+});
+
+test("whom a thread waits for isn't in its row for another Mac when its folder is private", async () => {
+  for (const isPrivate of [false, true]) {
+    const f = setupFull({ apiVersion: KEEP_WAITING_API_VERSION, threadIsPrivate: () => isPrivate });
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    await tick();
+    const until = new Date(f.h.clock.now() + 86_400_000).toISOString();
+    const said = 'until Priya sends the test files';
+    f.h.runner.update({ threadId: t.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'wordsAsked', said }, { kind: 'wordsAnswered', said, until, person: 'Priya to send the test files' }] });
+    await f.sync.flushNow();
+    const row = f.calls.filter((c) => c.fn === 'sync:upsertThreads').flatMap((c) => c.args.threads as { threadId: string; snoozedUntil?: string; wakeWhen?: unknown }[]).filter((r) => r.threadId === t.id).at(-1)!;
+    assert.equal(row.snoozedUntil, until);
+    assert.deepEqual(row.wakeWhen, isPrivate ? undefined : { said, person: 'Priya to send the test files' });
+    await f.sync.stop();
+  }
+});
+
+test('the reply that woke a thread goes on its message, or a Codex thread\'s note, only from API 173, and scrubbed', async () => {
+  const reply = { id: 'm1', from: 'Priya', app: 'Slack', text: 'The key is sk-ant-api03-notreal', url: 'https://example.slack.com/archives/C1/p1' };
+  const scrub = (t: string) => t.replace(/sk-ant-\S+/g, '[hidden]');
+  const at = '2026-11-03T03:59:00.000Z';
+  const message = { type: 'user.message', seq: 5, ts: at, turnId: 't1', text: 'Threadbear woke it.', images: [], origin: 'runner', reply } as never;
+  assert.deepEqual(toMessageDoc('A', message, scrub)?.reply, { ...reply, text: 'The key is [hidden]' });
+  // Only the runner's own message has one, whatever an event says.
+  assert.equal(toMessageDoc('A', { ...(message as object), origin: 'phone' } as never)?.reply, undefined);
+  for (const [backend, says] of [[KEEP_WAITING_API_VERSION, true], [KEEP_WAITING_API_VERSION - 1, false]] as const) {
+    const f = setupFull({ apiVersion: backend });
+    const rows = () => f.calls.filter((c) => c.fn === 'sync:appendMessages').flatMap((c) => c.args.messages as MessageDoc[]);
+    f.sync.start();
+    await f.sync.flushNow();
+    const t = f.h.runner.create({ text: 'go', cwd: f.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+    f.h.adapter.last.init();
+    f.h.adapter.last.result();
+    f.h.runner.emit(f.h.runner.threads.get(t.id)!, { type: 'system.note', text: 'A Slack message came in that looks like what this thread was waiting for.', reply: { id: 'm1', from: 'Priya', app: 'Slack' } });
+    f.h.clock.advance(SYNC_COALESCE_MS);
+    await tick();
+    const note = rows().find((m) => m.threadId === t.id && m.role === 'note')!;
+    assert.ok(note, `backend ${backend}: the note went`);
+    assert.deepEqual(note.reply, says ? { id: 'm1', from: 'Priya', app: 'Slack' } : undefined, `backend ${backend}`);
     await f.sync.stop();
   }
 });

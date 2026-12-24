@@ -263,16 +263,20 @@ test('CallerGate: allows plugins.list from threads, refuses all mutating plugins
     },
   });
   assert.doesNotThrow(() => gate.check('t1', 'plugins.list', {}));
-  for (const method of ['plugins.add', 'plugins.remove', 'plugins.setEnabled', 'plugins.trust', 'plugins.reload']) {
+  for (const method of ['plugins.add', 'plugins.addSuggested', 'plugins.goBack', 'plugins.later', 'plugins.remove', 'plugins.setEnabled', 'plugins.setProjects', 'plugins.trust', 'plugins.reload']) {
     assert.throws(() => gate.check('t1', method, {}), `${method} must be refused to thread callers`);
   }
   const store = new AgentPluginsStore({ dataDir: tmpDir(), log: quietLog() });
   assert.deepEqual(Object.keys(agentPluginMethods(store)).sort(), [
     'plugins.add',
+    'plugins.addSuggested',
+    'plugins.goBack',
+    'plugins.later',
     'plugins.list',
     'plugins.reload',
     'plugins.remove',
     'plugins.setEnabled',
+    'plugins.setProjects',
     'plugins.trust',
   ]);
 });

@@ -9,7 +9,7 @@
 // amber, the desktop's old default rules.
 import type { ProjectTask } from './project-tasks-store.ts';
 import type { WaitState } from './wait-state.ts';
-import { getViewClock, matchesView, readMatchView, type ShownStatus } from './task-view-match.ts';
+import { getViewClock, matchesView, readMatchView, type Shown, type ShownStatus } from './task-view-match.ts';
 
 export type TaskBadge = { count: number; tone: 'amber' | 'red' };
 
@@ -61,19 +61,29 @@ export function threadLive(state: WaitState | undefined): ThreadLive | undefined
   return 'idle';
 }
 
-// The status the Tasks list shows, as the Mac's ProjectTask::status and the
-// website's statusOf: its stored state, raised by what its threads are doing.
-// A question, a task on the user, or one whose thread waits on him, needs
-// him; one on him whose thread is running is in progress till it stops.
+// The status the Tasks list shows (docs/protocol/task-workspace.md, "Status,
+// and whether it needs you"), as the Mac's ProjectTask::status and the
+// website's statusOf: its stored state, in progress while a thread of its
+// runs, and a to do in the Backlog or Up next list named after it.
 export function statusOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): ShownStatus {
-  if (t.state === 'done' || t.state === 'dropped') return t.state;
-  const lives = t.threadIds.map(live);
-  if (lives.includes('needsYou')) return 'needsYou';
-  const onMike = t.type === 'question' || t.owner?.kind === 'you';
-  if (onMike) return lives.includes('running') ? 'doing' : 'needsYou';
-  if (t.state === 'doing' || lives.includes('running')) return 'doing';
+  if (closed(t)) return t.state;
+  if (t.state === 'doing' || t.threadIds.some((id) => live(id) === 'running')) return 'doing';
   if (t.state === 'waiting') return 'waiting';
-  return 'todo';
+  const list = t.list?.trim().toLowerCase();
+  return list === 'backlog' ? 'backlog' : list === 'up next' ? 'upNext' : 'todo';
+}
+
+// Whether it's the user's turn, whatever its status: a thread of its waits on
+// him, or, with none running, it's a question or a job somebody else left him
+// that isn't started or put in the Backlog.
+export function needsYouOf(t: ProjectTask, live: (threadId: string) => ThreadLive | undefined): boolean {
+  if (closed(t)) return false;
+  const lives = t.threadIds.map(live);
+  if (lives.includes('needsYou')) return true;
+  if (lives.includes('running')) return false;
+  if (t.type === 'question') return true;
+  const leftHim = t.owner?.kind === 'you' && (t.by ?? 'you') !== 'you';
+  return leftHim && ['upNext', 'todo', 'waiting'].includes(statusOf(t, live));
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -106,8 +116,8 @@ export function taskBadges(
   const counts = new Map<BadgeColor, number>();
   for (const t of tasks) {
     if (closed(t)) continue;
-    const status = statusOf(t, live);
-    for (const [color, { view }] of held) if (matchesView(view, t, status, clock)) counts.set(color, (counts.get(color) ?? 0) + 1);
+    const shown: Shown = { status: statusOf(t, live), needsYou: needsYouOf(t, live) };
+    for (const [color, { view }] of held) if (matchesView(view, t, shown, clock)) counts.set(color, (counts.get(color) ?? 0) + 1);
   }
   return BADGE_COLORS.flatMap((color) => {
     const count = counts.get(color) ?? 0;

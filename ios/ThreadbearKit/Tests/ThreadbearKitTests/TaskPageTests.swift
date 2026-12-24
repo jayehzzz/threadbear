@@ -19,7 +19,7 @@ struct TaskPageTests {
     }
 
     func pairs(_ tasks: [PhoneTask]) -> [TaskView.Pair] {
-        tasks.map { ($0, ProjectTasks.status($0) { _ in nil }) }
+        tasks.map { ($0, ProjectTasks.status($0) { _ in nil }, ProjectTasks.needsYou($0) { _ in nil }) }
     }
 
     func lines(_ tasks: [PhoneTask], subtaskRows: Bool = false) -> [TaskLine] {
@@ -164,9 +164,9 @@ struct TaskPageTests {
         #expect(counts[.view("v_high")] == 2)
         #expect(counts[.view("v_done")] == 0, "open tasks only, as every chip counts")
         #expect(counts[.view("v_agents")] == 1)
-        let done = pairs(tasks).filter { TaskFilter.view("v_done").matches($0.task, status: $0.status, today: today, timeZone: utc, views: views, now: now) }
+        let done = pairs(tasks).filter { TaskFilter.view("v_done").matches($0.task, status: $0.status, needsYou: $0.needsYou, today: today, timeZone: utc, views: views, now: now) }
         #expect(done.map(\.task.number) == [4])
-        #expect(!TaskFilter.view("v_gone").matches(tasks[0], status: .todo, today: today, views: views, now: now))
+        #expect(!TaskFilter.view("v_gone").matches(tasks[0], status: .todo, needsYou: false, today: today, views: views, now: now))
     }
 
     @Test func aRememberedChipFallsBackWhenTheListChanges() throws {
@@ -227,11 +227,12 @@ struct TaskPageTests {
     // MARK: Board
 
     @Test func boardColumnsGoInTheMacsOrderAndSkipEmptyOnes() {
-        let tasks = [task(1, state: .waiting), task(2, list: "Backlog"), task(3, state: .doing), task(4), task(5, state: .done)]
-        #expect(TaskFilters.listBoardColumns(lines(tasks)).map(\.title) == ["Backlog", "To do", "In progress", "Waiting"])
+        let tasks = [task(1, state: .waiting), task(2, list: "Backlog"), task(3, state: .doing), task(4), task(5, state: .done),
+                     task(6, type: .question, list: "Up next")]
+        #expect(TaskFilters.listBoardColumns(lines(tasks)).map(\.status) == [.backlog, .todo, .upNext, .doing, .waiting])
         let all = pairs(tasks)
         let withClosed = TaskView.lines(all, all: all, show: TaskShow(closed: true), sort: .added)
-        #expect(TaskFilters.listBoardColumns(withClosed).map(\.title).last == "Done")
+        #expect(TaskFilters.listBoardColumns(withClosed).last?.status == .done)
     }
 
     // MARK: Month
@@ -301,15 +302,43 @@ struct TaskPageTests {
     @Test func editsApplyAtOnceAndClosingStampsIt() {
         let t = task(1, priority: "low", due: "2026-12-20", list: "Backlog")
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let moved = t.applyingEdits(TaskStatusPick.upNext.edits + [.priority(nil), .due("2026-12-24"), .projects(["p2"]), .tags(["a"])], at: now)
+        let moved = t.applyingEdits(TaskStatus.upNext.listEdits(for: t) + [.priority(nil), .due("2026-12-24"), .projects(["p2"]), .tags(["a"])], at: now)
         #expect(moved.list == "Up next" && moved.state == .todo && moved.priority == nil && moved.due == "2026-12-24")
         #expect(moved.projectIds == ["p2"] && moved.projectId == "p1" && moved.tags == ["a"])
-        #expect(TaskStatusPick.upNext.isCurrent(for: moved) && !TaskStatusPick.todo.isCurrent(for: moved))
+        #expect(TaskStatus.upNext.isCurrent(for: moved) && !TaskStatus.todo.isCurrent(for: moved))
         let done = t.applyingEdits(TaskEdits.listTickEdits(t), at: now)
         #expect(done.state == .done && done.closedAt != nil)
         let reopened = done.applyingEdits(TaskEdits.listTickEdits(done), at: now)
         #expect(reopened.state == .todo && reopened.closedAt == nil)
         #expect(TaskEdits.listTickEdits(t).allSatisfy(\.isTick) && !TaskEdit.state(.doing).isTick)
+    }
+
+    @Test func pickingAStatusWritesItsStateAndItsList() {
+        let backlog = task(1, list: " backlog ")
+        let ideas = task(2, state: .doing, list: "Ideas")
+        #expect(TaskStatus.backlog.listEdits(for: ideas) == [.state(.todo), .list("Backlog")])
+        #expect(TaskStatus.upNext.listEdits(for: backlog) == [.state(.todo), .list("Up next")])
+        for (status, state) in [(TaskStatus.todo, PhoneTask.State.todo), (.doing, .doing), (.waiting, .waiting)] {
+            #expect(status.listEdits(for: backlog) == [.state(state), .list(nil)], "off the Backlog")
+            #expect(status.listEdits(for: ideas) == [.state(state)], "a list of the user's own stays")
+        }
+        for (status, state) in [(TaskStatus.done, PhoneTask.State.done), (.dropped, .dropped)] {
+            #expect(status.listEdits(for: backlog) == [.state(state)])
+        }
+        // Each lands on the status picked.
+        for status in TaskStatus.allCases {
+            #expect(status.isCurrent(for: backlog.applyingEdits(status.listEdits(for: backlog))))
+        }
+    }
+
+    @Test func aNewTasksListIsItsStatusWhenItIsOne() {
+        var picks = TaskPicks()
+        #expect(picks.status == nil && picks.ownList == nil)
+        picks.list = .chosen("Up next")
+        #expect(picks.status == .upNext && picks.ownList == nil)
+        picks.list = .chosen("Ideas")
+        #expect(picks.status == .todo && picks.ownList == "Ideas")
+        #expect(TaskCapture.lists.allSatisfy { TaskStatus(list: $0) == nil })
     }
 
     @Test func thePatchHasEachFieldOnceWithNullForCleared() {

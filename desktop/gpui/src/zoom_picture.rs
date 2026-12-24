@@ -39,6 +39,13 @@ pub(crate) struct ZoomPicture {
     takes_keys: bool,
 }
 
+fn in_window(p: Placed, space: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(
+        space.origin + point(px(p.left), px(p.top)),
+        size(px(p.width), px(p.height)),
+    )
+}
+
 impl ZoomPicture {
     pub(crate) fn new(upscale: bool, takes_keys: bool, cx: &mut Context<Self>) -> Self {
         Self {
@@ -90,6 +97,25 @@ impl ZoomPicture {
             upscale: self.upscale,
         };
         Some((space, bounds))
+    }
+
+    /// Where a picture of this size rests in the window when it's fitted, for
+    /// the viewer to grow one to. None until its space has been laid out.
+    pub(crate) fn resting_place(&self, natural: (f32, f32)) -> Option<Bounds<Pixels>> {
+        let bounds = self.bounds.get()?;
+        let space = Space {
+            natural,
+            view: (f32::from(bounds.size.width), f32::from(bounds.size.height)),
+            upscale: self.upscale,
+        };
+        Some(in_window(PictureZoom::default().place(space), bounds))
+    }
+
+    /// Where the picture is drawn in the window now, zoomed or not.
+    pub(crate) fn drawn_at(&self) -> Option<Bounds<Pixels>> {
+        self.image.as_ref()?;
+        let (placed, _, bounds) = self.placed()?;
+        Some(in_window(placed, bounds))
     }
 
     /// For scripts: "zoom <percent of fitted>% at <x> <y>", the middle of

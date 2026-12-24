@@ -2,8 +2,8 @@
 // may use the admin and OAuth callback pages depends on the mode:
 //   tailscale  requests that came through `tailscale serve`, which adds
 //              Tailscale-User-Login, from a login in adminLogins. They
-//              come from loopback with publicUrl's Host, so a DNS-rebinding
-//              page can't borrow the login.
+//              need the public Host and the OS must identify the proxy
+//              on the other end of the loopback connection.
 //   local      requests to this Mac's loopback address, with the expected
 //              Host header (so a DNS-rebinding page can't pose as us), from
 //              a browser holding the sign-in cookie that `connectors open`
@@ -64,6 +64,7 @@ export type AppDeps = {
   // Tailscale mode: logins that may use the admin pages.
   // Anyone else on the tailnet (a shared node, another user) gets a 403.
   adminLogins: readonly string[];
+  isServePeer?: (socket: IncomingMessage["socket"]) => Promise<boolean>;
   // Local mode: the port the pages answer on, and the sign-in cookie.
   port?: number;
   sessions?: AdminSessions;
@@ -337,7 +338,8 @@ export function createApp(deps: AppDeps): Hono<Env> {
   const tailnetOnly = async (c: Context<Env>, next: () => Promise<void>) => {
     const login = c.req.header(LOGIN_HEADER)?.trim();
     const host = c.req.header("host")?.toLowerCase();
-    if (!login || host !== publicHost || !loopbackAddress(c.env?.incoming?.socket.remoteAddress)) {
+    const socket = c.env?.incoming?.socket;
+    if (!login || host !== publicHost || !socket || !loopbackAddress(socket.remoteAddress) || !(await deps.isServePeer?.(socket))) {
       return c.text(
         `Open this page through Tailscale: ${new URL("/admin", deps.publicUrl).toString()}\n`,
         403,

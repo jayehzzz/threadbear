@@ -551,9 +551,13 @@ test('the backfill gives moves from before moveState their state and deadlines, 
 // moveFailed go through then, the way they did before the machine; the rest
 // say the backend is being updated.
 test('during the stepping stone, done and failed go through as before, and keep a backfilled row’s moveState in step', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
   try {
     const convex = path.join(import.meta.dirname, '../../../convex');
+    // Beside runner/ as in the repo, as the backend shares some of its files.
+    const root = path.join(top, 'convex');
+    fs.mkdirSync(root);
+    fs.symlinkSync(path.join(convex, '../runner'), path.join(top, 'runner'));
     for (const f of fs.readdirSync(convex)) if (f.endsWith('.ts')) fs.copyFileSync(path.join(convex, f), path.join(root, f));
     const stepping = path.join(root, 'stepping.ts');
     fs.writeFileSync(stepping, fs.readFileSync(stepping, 'utf8').replace('export const STEPPING: readonly string[] = [];', "export const STEPPING: readonly string[] = ['moveState'];"));
@@ -583,7 +587,7 @@ test('during the stepping stone, done and failed go through as before, and keep 
     // The rest wait for the machine.
     await assert.rejects(fn(m.cancelMove, { moveId: g }), /The backend is being updated/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(top, { recursive: true, force: true });
   }
 });
 

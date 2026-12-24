@@ -24,12 +24,6 @@ const next = [
   "Make Threadbear's Android Done card show link titles, not [raw markdown links](https://github.com/mikecann/threadbear/pull/1)",
   'Write the popup pages for the next release and check every one on a narrow phone screen, then the wide one, and the tablet',
 ];
-// Why each is suggested, the muted line under it: a long one, none, a short one.
-const notes = [
-  'The fix only shows on a real phone, and it has been on your desk since this morning, charged and on the same network',
-  '',
-  'So the release notes are ready before Friday',
-];
 const strip: DoneTasks = {
   closes: [
     { taskId: 't5', number: 5, title: 'Relay keys', on: true },
@@ -123,7 +117,6 @@ function Card() {
               }}
               row={{
                 words: words(n),
-                note: notes[i] || undefined,
                 saved: saved[i] ? savedLine(saved[i]) : undefined,
                 suggested: pickOne && i === 0,
                 pickOne,
@@ -151,7 +144,6 @@ function Card() {
         {saving !== undefined ? (
           <SaveTaskDialog
             text={next[saving]!}
-            why={notes[saving]}
             projects={projects}
             project="p1"
             save={async () => {

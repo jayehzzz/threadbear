@@ -394,12 +394,16 @@ export function childLooseEnds(children: ChildThread[]): LooseEnd[] {
 // A schedule that will message this thread again (a check-in it booked).
 // Not a reason to keep it: an archived thread comes back when one runs.
 // It's on the card so Mike knows archiving it doesn't lose the check-in.
+// `work` only on the soonest it watches its own work with, the one its
+// waiting line names (Runner.workWatched): a second one stays listed.
 export function scheduleLooseEnds(threadId: string, schedules: Schedule[]): LooseEnd[] {
-  return schedules
+  const booked = schedules
     .filter((s) => s.threadId === threadId && !s.paused && s.nextRunAt)
-    .sort((a, b) => (a.nextRunAt! < b.nextRunAt! ? -1 : 1))
+    .sort((a, b) => (a.nextRunAt! < b.nextRunAt! ? -1 : 1));
+  const named = booked.find((s) => s.waitingFor);
+  return booked
     .slice(0, 3)
-    .map((s) => ({ kind: 'scheduled' as const, text: s.title, at: s.nextRunAt }));
+    .map((s) => ({ kind: 'scheduled' as const, text: s.title, at: s.nextRunAt, ...(s === named ? { work: true as const } : {}) }));
 }
 
 // Whether any of them should stop a plain Archive: a booked check-in doesn't.

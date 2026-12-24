@@ -1600,6 +1600,9 @@ impl Threadbear {
             crate::shell::SidebarMode::LivePages if !self.live_pages.on => {
                 crate::shell::SidebarMode::Inbox
             }
+            crate::shell::SidebarMode::Plugins if !self.plugins_page.on => {
+                crate::shell::SidebarMode::Inbox
+            }
             mode => mode,
         };
         if self.mode != mode {

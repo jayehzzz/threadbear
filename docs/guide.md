@@ -65,7 +65,10 @@ it, or shift-click (or ⌘- or ⌥-click) to open or fold them all. A thread in 
 project go last, unless one of them needs you. ⌥⌘↓ (Go > Next Inbox Thread)
 opens the thread below the open one in the Inbox, or the Inbox's first if
 the open one is somewhere else; past the last one, a note says you're
-caught up. Once you've clicked the list, the up and down arrows move through
+caught up. ⌥⇧⌘↓ (Go > Next Thread That Needs You) goes to the next thread
+waiting on your answer instead, in Starred or the Inbox, and back to the top
+after the last; it sends nothing, and a note says when no other thread is
+waiting. Once you've clicked the list, the up and down arrows move through
 the threads, and Esc in the Scheduled, Projects or Librarian view goes back
 to the Inbox. The list scrolls to keep the open thread's row in sight,
 whether you got there by the arrows, ⌥⌘↓ or a thread named in a reply. When your threads pass 100, and each thousand after (archived ones
@@ -90,9 +93,11 @@ showing only how many; click a heading to open or fold it. A thread whose agent
 is waiting on its own work stays under Running too, with a grey spinner and
 what it's waiting for: on other threads to finish (a fix it needs, a review of
 its change), for something it's watching for while its commits aren't on
-main yet ("Waiting to land"), or for your app to restart onto what it landed.
-Its card says
-that rather than Done, as the job isn't over until it is. Hibernating also
+main yet ("Waiting to land"), for your app to restart onto what it landed, or
+for something else it started, such as an upload or a render ("Waiting for the
+YouTube upload"). Its card says that rather than Done, as the job isn't over
+until it is, and for an upload or a render how often it's checked. A thread
+waiting on someone else, such as a PR review, is under Hibernating. Hibernating also
 has the threads that have booked a message to themselves for later (an
 agent saying "I'll check again in 20 minutes") and have nothing for you
 until then. Each row says when it wakes, soonest first. When the time comes
@@ -112,12 +117,33 @@ hibernating ones too, in the order you starred them, so they don't jump around.
 Archiving one moves it to Archived; bring it back and it's starred again.
 You can drag any section heading up or down to rearrange the sidebar's
 sections; open sections fold while you drag and reopen in the new order when
-you drop, and Threadbear remembers your order. While scrolling through a long
+you drop, and Threadbear remembers your order. To leave a section out of the
+list altogether, right-click the list's background or any section heading and
+untick it; a heading's menu starts with **Hide** and its name. The number by
+each section is how much it holds, and **Show All Sections** brings
+them all back. Search still finds threads in a hidden section, the number on
+the Threads icon still counts a hidden Inbox, and Show Hibernating or Show
+Archived in the Go menu brings that one back until you fold it. While scrolling through a long
 section, its heading pins to the top of the list (click it to fold the section
 and snap back to the top, or press the up arrow on the right to scroll to the
 top without folding), alongside a fading overlay scrollbar; clicking the
 Threads icon in the left rail while already on Threads also jumps back to the
 top. Folding Archived resets its list back to the newest 20 rows.
+
+With Tasks on, the Inbox can list tasks too, above its threads.
+On desktop, right-click the list, open **Tasks in the Inbox** and tick the views whose
+open tasks you want there, or right-click a view in Tasks and choose **Show in
+Inbox**. None are ticked to begin with. A task in several of those views is
+listed once, and one that a thread in the Inbox is already working on isn't
+listed again when it's that thread's most pressing task. The most pressing
+come first, past the first few there's a line to show the rest, and they
+count in the Inbox's number. Click a task to open it beside the thread, click
+its circle to mark it done, or right-click it for its menu.
+
+The iPhone app and the website list the same tasks in their Inboxes, from the
+views you ticked on desktop. On the iPhone, tap one to open it, tap its circle or
+swipe it left to mark it done, or hold it for its menu. On the website, click one
+to open it on the Tasks page, or its circle to mark it done.
 
 The search box at the top, beside the New thread button, looks through
 every thread, the put-away ones too. Type part of a title, or of a thread's
@@ -338,9 +364,7 @@ job or sub-agent it started is still going in the background, the card
 says Still running instead, with no Archive, and turns into Done when the
 work is over. When something it talked about is
 still worth doing (a piece it didn't get to, a check that's due), the
-card lists them under "Or carry on", each with a short grey line under it
-saying why it's worth doing (what's still unchecked, what's broken, or
-what it found). Click any of them to tick them
+card lists them under "Or carry on". Click any of them to tick them
 (click again to untick), add anything you like in the message box, and
 send: the ticked ones go to the agent together, with your words. When
 the follow-ups are mutually exclusive directions rather than independent
@@ -354,7 +378,7 @@ new thread hands that follow-up to a fresh thread of its own, in the same
 folder (a fresh worktree, if the repo uses them), login, model and
 projects, with a line pointing back at this thread so the agent can read
 it for context. You stay where you are, so you can start two or three,
-and this thread gets a note for each. On the Mac that runs the thread, clicking the note opens the new one; on the phone, the website or another Mac it just says so. Asking again for the same follow-up opens the thread it already started. Not sure what one means?
+and this thread gets a note for each. Click or tap the note to open the new one, on any Mac, the phone or the website. The follow-up itself says "Started in a new thread" from then on, and that opens it too. Asking again for the same follow-up opens the thread it already started. Not sure what one means?
 Ask what this means toggles the same way as ticking, so you can ask about
 several, tick others, and send them all together. A PR, thread or task a follow-up
 names is a chip in its words, as in your own messages: click the chip to
@@ -477,8 +501,7 @@ picture, and how far into a clip: your next message tells the agent, so it knows
 which one you mean, and × leaves it out. A message sent with nothing ticked is
 an ordinary message, as before.
 
-With **Tabbed comparisons** on, an agent can ask several visual questions
-in one review. On desktop, a review with two questions or more has an answer
+An agent can also ask several visual questions in one review. On desktop, a review with two questions or more has an answer
 tray along the bottom of the pane (one with a single question shows as an
 ordinary review), with a row for each question: the question and its answer so far on the left, then a
 small picture of each of its options. Click a picture to look at that option
@@ -520,7 +543,8 @@ into your Chrome window rather than opening a second one. When Chrome is
 your browser, you have BrowserBear, and Chrome has more than one window
 open, a web link's right-click menu has **Open in Chrome**. It lists every
 window by its profile's name, with the icons of the tabs open in it, so the
-page opens as a new tab in the one you pick. A link to a file
+page opens as a new tab in the one you pick. The windows stay in the same
+order whichever you used last. A link to a file
 without its whole path (`shorts-plan/candidates.md`) is looked for from the
 thread's folder, as a path in a reply's code is. On the phone and the web,
 links to files on the Mac only say so. A link that isn't a web page (one
@@ -734,13 +758,13 @@ To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
 in the side pane, or the picture showing there. It drops as the file itself, so you can
 drag a clip straight into a post on X, or onto the Finder.
-To paste a picture instead, right-click it in the transcript and choose
-Copy image, or in the side pane and choose Copy Image. Reveal in Finder is
+To paste a picture instead, right-click it in the transcript, or once it's
+open over the window, and choose Copy image, or in the side pane and choose Copy Image. Reveal in Finder is
 in the panel's bar.
 
 On the desktop, a picture on its own line in a reply (or several, one per
-line) shows full size, with a thin frame that lights up under the pointer. Click it to see it over the
-window and press Escape to close. When you open a picture from a grid,
+line) shows full size, with a thin frame that lights up under the pointer. Click it and it
+grows to fill the window; press Escape and it goes back to its place. When you open a picture from a grid,
 use the arrows or the left and right keys to see the others in the grid.
 
 In the viewer or the side pane, pinch
@@ -752,6 +776,33 @@ back to fitting while the picture has the keys (click the side pane's
 picture first; everywhere else they zoom the app's text). A new picture
 starts fitted. Fitted, dragging the side pane's picture still drags out the
 file.
+
+#### The quilt
+
+An experiment (Settings > Advanced > Experiments), in the desktop app. You have a quilt
+with 16 felt squares to earn: your 100th, 1,000th, 5,000th and 10,000th thread, a
+thread every day for 30 or 100 days, one started at 3 am, and so on. Ones you
+managed before it was switched on are already there.
+
+1,000 threads and up takes the window over: the new square drops in and is sewn
+on, with confetti. Click to skip to the end, and Esc or a click beside it closes
+it. It waits until you're at the app and have stopped typing. Any other square is
+a small note at the top.
+
+**Quilt** shows in the left bar, with a blue dot, only while there's a square you
+haven't looked at. Right-click it and pick **Always Show** to keep it there. The
+rest of the time it's in ⌘K as **Quilt and achievements**. Point at a square for
+what it is and how far along you are.
+
+**Share** plays your squares going on one by one, with the ones you haven't earned
+greyed out. **Copy video** copies it as a video to paste into X, Slack or a
+message. **Copy picture** copies the finished picture, **Save video** puts the
+video in Downloads, and **Post on X** copies the video and opens a post for you to
+paste it into. On Windows and Linux you can't copy the video yet: save it, or copy
+the picture. Nothing leaves your computer until you paste it somewhere.
+
+Deleting threads or missing a day never takes a square away. The iPhone app, the
+Android app and the website don't have the quilt.
 
 #### Live pages
 
@@ -1026,10 +1077,12 @@ for it, and the agent gets each picture right there in your words.
 + > Attach images or Markdown… also takes `.md` files: each
 goes in as its path, as a dropped file does, and the agent reads it from
 there.
-With [SVG previews](#experiments) on, choosing, dropping or pasting an SVG
-file adds both the path and a PNG picture. The SVG file itself stays on your computer.
-An agent on another computer needs access to the original to edit it.
-If the preview fails, you can still send the path.
+Choosing, dropping or pasting an SVG file adds both its path and a PNG
+picture of it, so the agent can see the design and edit the file. The SVG
+itself stays on your computer: an agent on another computer needs access to
+the original to edit it. If the picture can't be drawn, you can still send the
+path. This can happen with SVGs over 4 MB or ones containing text or embedded
+pictures.
 Let go of a file over the box's words and it goes in right there. You can
 also let go of it anywhere else over the thread: the thread's outlined while
 it'll take it, and the file goes in where the cursor is. A picture or file
@@ -1071,8 +1124,9 @@ thread. An id that isn't one of your threads pastes as plain text.
 
 Or type `#` at the start of a word and a list of your other threads opens
 above the message box, the latest first. What you type after the `#`
-narrows it by title or folder, or by the start of a thread's id, and
-archived threads show once you've typed something, after the rest. Up and
+narrows it by title or folder, or by the start of a thread's id (a number
+is only looked for in titles until it's six digits long), and archived
+threads show once you've typed something, after the rest. Up and
 Down move, Return, Tab or a click puts the thread in as its chip, and Esc
 closes the list. A Markdown heading or a search with no matches leaves it shut.
 
@@ -1080,15 +1134,30 @@ With **Tasks** on, the same list includes tasks. Type `#27` or part of a
 title like `#upload`, then press Return or Tab, or click a result. An exact
 number comes first. Check the project beside the status if two tasks have the
 same number. The pill keeps the ID of the task you chose. To send a plain
-`#27` instead, press Esc to close the list, then Return. `PR #27` and
-`issue #27` stay plain text. On desktop, a blue ring turns beside the task
-number while the task is in progress.
+`#27` instead, press Esc to close the list, then Return. `issue #27` stays
+plain text. On desktop, a blue ring turns beside the task number while the
+task is in progress.
+
+Pull requests are in the list too, by the start of their number or part of
+their title or repo: the ones this thread links to first, then any others
+the app has come across since it opened. Type `PR #638` to see only pull
+requests, or `PR #` for this thread's latest. The one you pick goes in as its chip, a link the agent can open. A
+bare `#` leaves them out. Desktop app only.
+
+On the desktop app, type `:` and the start of an emoji's name, like `:hea`,
+and a list of the emoji it could be opens above the message box. Up and Down
+move, Return, Tab or a click puts one in, and Esc leaves what you typed as it
+is. If you know the whole name, close it with a second colon (`:tada:`) and it
+turns into the emoji by itself; undo turns it back. The names are the ones
+Slack and GitHub use, and the emoji you pick most come first. It stays out of
+the way inside backticks and code blocks.
 
 When an agent's reply links another of your threads (one it started, say, or
 one it's waiting on), a small copy of that thread's tile sits just before the
 link and shows how it's getting on, changing as it does: a turning ring while
 it works, an orange dot when it needs you, a red one if it failed, and a tick
-once it's done. Rest the pointer on it for the words. The Mac app shows these;
+once it's done. Rest the pointer on it for the words, or drag the link into the
+message box to put that thread in as a chip. The Mac app shows these;
 the phone and the website show the link alone.
 Stop (⌘.) ends a turn that's running.
 If you stop before the agent starts reading your message, Threadbear saves
@@ -1237,28 +1306,28 @@ Thinking… for a few seconds) and the thread says what it settled on. A
 topic waits for you to bring it up: when the librarian sees you talking
 about it in another thread, it wakes this one and says where. Give it a
 limit as well ("or Saturday at the latest") and, if you haven't brought it
-up by then, it comes back saying so.
+up by then, it comes back saying so. Waiting on a person works too ("until
+Sam replies about the fence, or Friday"): with the
+[Email watcher](#email-watcher) on, their email or message wakes it, and
+Friday is only the latest it waits (a week if you give no limit and none
+fits). An agent that ends a turn waiting on someone hibernates its thread
+the same way, and at the latest time it checks for itself. A thread in a
+private folder isn't listened out for at all, so it comes back at the limit,
+or in a week.
 
-With **Event watches** enabled under Settings > Advanced > Experiments, ask a
-thread to wait for the first of several events. For example, “Wake me when Alex
-replies on this Slack thread or by email, or when this build finishes. Check back
-tomorrow at the latest.” Include the conversations and the GitHub Actions run
-link. You can also wait for another thread on this computer to report something.
-Click a name or source to see the details. Right-click to keep just that source
-or remove it. **Scheduled** lists all your watches on this computer. You can undo
-the last change. The first match, the deadline or a new message ends the watch.
-
-To watch for a new Slack message, give the thread the link to a direct message
-conversation and say whose messages count. This also works for messages you
-send yourself. A link to an individual Slack message watches its replies.
-
-A thread can also wait for a new message in one chat (Messenger, WhatsApp and so
-on) when your email watcher's command hands those on with a `source`, as a
-MessageBear feed does: give it the chat and say whose messages count.
-
-Slack checks run about every five minutes through slack-read. Email and chats need the
-email watcher running. Incoming replies have the same restrictions as incoming
-mail, so the thread may wait for your next message before its agent continues.
+A thread waiting on a person ends in a card that says so: "Waiting for Sam
+to say what the fence costs", with what wakes it and the latest it waits.
+Edit changes the words and Wake now brings it back. If nothing is watching
+for the reply (the email watcher is off, or the thread is in a private
+folder), the card says that too. In the list its row says the same, with
+"by Fri" where the time goes. When Sam writes, the card gives way to what
+they said, with the app it came from and a link to it, the thread moves to
+the Inbox saying "Sam replied", and its agent gets on with it. If it's the
+wrong message, press "Not it, keep waiting" under it: the agent stops and
+the thread goes back to waiting for the same thing. A Codex thread shows
+the message, but its agent doesn't start on it until you write. The phone
+and the website show the message and its link the same way; "Not it, keep
+waiting" is only on the Mac.
 
 Whenever a thread is hibernated, woken, archived or brought back, a grey
 line in it says who did it (you, an agent or Threadbear), when, and why
@@ -1326,7 +1395,8 @@ stays in the inbox, with a note saying why.
 With Quiet inbox on, one of your own threads that finishes with nothing for
 you is archived too when a strong model (Opus, or Codex when your pool's
 Claude logins are out of room) judges you didn't need to read the reply, with
-a note in the thread giving its reason. Not one with anything left
+a note in the thread giving its reason. One that asked you something is judged
+the same way once you've settled everything it asked in another thread. Not one with anything left
 open, a design review waiting for you, a pinned preview or visuals made in the
 turn (diagrams, HTML previews, generated or embedded images), one you've starred, one you had open
 as it finished, one holding an earlier reply to your last message you haven't read yet
@@ -1668,9 +1738,15 @@ or a row under Pull requests in Highlights, opens as a panel beside Highlights i
 browser, as does Open in Panel in its right-click menu (⌘-click still goes to
 the browser). In the desktop app only, and it needs the `gh` command line
 tool installed and signed in (`gh auth login`); it acts on GitHub as
-whoever that is. A PR link in a reply has GitHub's pull request mark before
-it: green while it's open, grey as a draft, purple once merged and red if
-closed.
+whoever that is. A PR a reply names (`#72`) is a pill with its number and the
+first words of its title. The tab at its front is green while it's open, grey as
+a draft, purple once merged and red if closed, and it's what tells a PR from a
+task with the same number. Click it to open the PR, or drag it into the message
+box to talk about it. A PR link that's part of a sentence ("fixed in this one")
+stays a link, with a small mark in the same colours before it, and drags too.
+The iPhone app and the website draw the same pills, and a tap opens the PR on
+GitHub. They ask the thread's Mac for its title and colour, so while that's
+offline, and on a page you've shared, a pill has only its number.
 
 The panel has the PR's title, who opened it and when, its branch with lines
 added and removed, its status (approved, changes asked for, conflicts,
@@ -1680,8 +1756,7 @@ down a line in time order, each entry with its author's GitHub picture. A
 person's comment or review shows in full. A bot's is one line saying what
 it's about: click it for the rest. A bot's run of the same kind (four
 reviews in a row, say) is one row with how many, which opens to a line for
-each. Show bots in full, at the right of the heading, opens them all, and
-Fold bots shuts them again. As on GitHub, a `<details>` block shows only
+each. As on GitHub, a `<details>` block shows only
 its summary until clicked, small print is small and an alert (`> [!NOTE]`)
 has a coloured bar. Diff
 shows every changed file, each folding open or shut, with the code coloured
@@ -1689,6 +1764,45 @@ and the changed words marked (as are the diffs in a thread's edits and
 approval cards); Checks lists each
 check with its time, and clicking one opens its log. Refresh and Open on
 GitHub sit at the right end of the panel's bar.
+
+A comment someone left on a line of code sits among the rest in time order,
+with the file, the lines it's about, the replies under it, and Reply and
+Resolve. Resolving it marks it resolved on GitHub and folds it to a line, which
+you can open again (Unresolve is in there too). A bot's comment on code is a
+line from the start, saying where it is and whether it's unresolved.
+
+At the right of the Activity heading are Filter and Sort. Filter shows only
+what people said, only what's new since you last looked, or only the comments
+on code still unresolved, with how many there are of each. It goes when you
+leave the PR, or press Show all. Sort is oldest or newest first, kept for every
+PR. A line marks what's new since you last had the PR open, and a new reply on
+an older line of code says New. Rest the pointer on a comment for Quote, a
+reaction, and a menu with Copy link, Copy as Markdown, Start a thread about
+this, Open on GitHub and, on your own, Edit. Select some of a comment's words
+to quote or copy only those.
+
+The comment box stays at the bottom of the panel, one line until you use it.
+Reply on a line of code uses it too: it says which line you're replying on, and
+the × there sends it as an ordinary comment instead. It takes GitHub's
+Markdown, with buttons and shortcuts for the common marks (⌘B, ⌘I, ⌘E for code,
+⌘K for a link), and Preview shows it as it will read. Drop, paste or pick
+pictures and they're uploaded when you comment, which needs `gh` 2.99.0 or
+newer (`brew upgrade gh`). They go with a comment, not with a review or a reply
+on a line of code. ⌘↩ posts. A comment waits five seconds before it goes, with
+Undo, and one you haven't posted is still there after a restart. If one comes
+back while you're typing another for somewhere else (you pressed Undo, or
+GitHub refused it), they're kept apart, and Put it in the box swaps them.
+
+Draft reply writes a comment for you to edit. It never posts one. It answers
+the comment you quoted, or the last one by someone else, and if you've typed
+a few rough words it says those better. Where it needs something only you
+know it leaves a [gap], and Comment asks before posting with one still in.
+Undo draft puts your own words back. The switch beside it says what a draft
+reads: the PR and the thread it's open beside, or the PR only. The thread is
+private and the comment isn't, so read a draft before you post it. A thread
+in a private folder is never read. To have drafts sound like you, say how
+you write in `~/.threadbear/pr-reply.md`. A line in it that is only
+`@path/to/file` brings that file in.
 
 Review approves it or asks for changes, with what you typed in the comment
 box. Merge merges it the way its menu's Default says (rebase, squash or a
@@ -1741,6 +1855,20 @@ across projects in one list, the task added last at the top. Under **All
 tasks** on the left are your views, then your projects; the numbers at the
 top count what the one you picked shows.
 
+Every task has a status, in one of three groups: **To do** (Up next, To do,
+Backlog), **In progress** (In progress, Waiting) and **Complete** (Done,
+Dropped). The small mark beside it says which: a blue ring that keeps turning
+while it's in progress (it holds still with Reduce Motion on), two bars
+while it's waiting, a dot in the ring for up next and a dotted ring for the
+backlog. **Needs you** is separate, an amber badge a task can have whatever
+its status: a thread on it is waiting on you, it has a question for you, or
+an agent left you a job that isn't started yet. A to-do you wrote for
+yourself doesn't get one.
+
+A thread counts as on a task when you start or pick it, or when its agent
+starts the work. One that only wrote the task down for you, or commented on
+it, is in the task's history and doesn't put its own questions there.
+
 A view is a list you make by saying what it shows. Click **New view** and
 a box comes up: say or type, in your own words, something like "high
 priority with no due date" and press Return (or click one of the examples
@@ -1751,9 +1879,15 @@ view for you to name. At the top of an open view are its name, its counts
 and its conditions as chips, as in a Notion database: click the word after
 the field (**is ▾**) to pick **is**, **is not**, **is empty** or **is not
 empty** (tags and projects say **contains** and **does not contain**), click
-the values to pick others, and × to take one away. **＋** and a field adds a
+the values to pick others, and × to take one away. **Status** lists its three
+groups: tick a group to take everything in it, or the statuses under it one
+by one. **Needs you** is a condition of its own, **yes** or **no**. **＋** and a field adds a
 dashed chip with its values open: pick the word first if you like, then
-tick a value and it's kept (close the menu without one and it goes). The
+tick a value and it's kept (close the menu without one and it goes). For
+**Due date** you can also pick days of your own: **is on**, **is before**,
+**is after**, **is on or before**, **is on or after** or **is between**, then
+a day from the calendar (for **is between**, the first and then the last).
+Those days stay put, where **Today** or **This week** move on with the date. The
 word between chips, **and ▾**, switches the whole line to **or**, so a task
 shows if any chip holds. "Due today or urgent" makes two chips in one
 outline joined the other way to the line: a task shows if either holds.
@@ -1764,7 +1898,11 @@ last one. **Edit** opens the box again to say what to change ("also
 anything urgent", "not in the backlog"), and a line in amber says anything
 that couldn't be used. Click the view's name to rename it. Right-click a
 view to rename, edit, duplicate or delete it, and drag views up or down to
-reorder them. While a view is open, the sort, grouping and layout you pick
+reorder them. **Change icon…** in that menu opens a card of icons under the
+view: click one, or type what you're after ("work", "trip", "calendar") and
+press Return for the first. Until you pick one a view's icon comes from what
+it shows, and **Back to automatic** on the card goes back to that. The icon is
+only in the desktop app, as the website and iPhone list views by name. While a view is open, the sort, grouping and layout you pick
 are its own. You start with **Needs you**, **Pressing**, **Up next**,
 **Backlog**, **No project** and one view for each tag; change or delete them
 as you like. **Pressing** shows tasks overdue, due today or urgent. With Threadbear
@@ -1794,10 +1932,14 @@ beside the numbers it moves to the button's lower left corner as a star.
 If you'd picked what the old single number counted, your **Pressing** view
 now shows the same tasks, in amber.
 
+The website and the phone apps show the same numbers. On the website,
+right-click its **Tasks** button to pick the view each colour counts. In the
+Android app the **Tasks** button is at the top of the Inbox.
+
 On desktop, **Sort**, **Group** and **Show** above the list
 change it, and the app remembers what you pick: sort by newest or
-oldest added, recently changed, priority or due date; group by status,
-project or priority; and choose what shows. Done and dropped tasks stay
+oldest added, recently changed, priority or due date; group by status (In
+progress, then To do), project or priority; and choose what shows. Done and dropped tasks stay
 out until you ask for them, there or with the count under the list.
 A subtask is counted on its parent's row (1 of 3 is one of three done) unless
 it needs you or you ask for subtasks as rows of their own, and tasks agents
@@ -1806,7 +1948,7 @@ it, and again on any of those to go a level deeper: open ones first, then
 finished ones. A subtask an agent added that nobody has touched for two
 weeks sinks into one dim line at the bottom of its parent, **N quiet for
 over two weeks**. Click it to see them. Nothing asks you about those. **List**, **Columns** and **Calendar** lay the tasks out as the list,
-a board of status columns, or a calendar (grouping is the list's own). The
+a board with a column for each status under its group, or a calendar (grouping is the list's own). The
 calendar shows a month, Monday first, each task on the day it's due, subtasks
 included: red once it's late, struck through once done. Use the arrows to
 change month and Today to come back. A day with more than four tasks shows
@@ -1838,8 +1980,8 @@ already given each tag, so a tag like "weekend" goes on new tasks like
 the ones you put it on. Until it answers, the task's row shows a small
 spinner and a grey title, and each field it's still filling is a pulsing
 grey bar. It never changes one you've set, or one you
-change before it's done. Filled-in fields say "auto" on the task until you
-change them. To set one yourself, click it, or press Shift-Command with B
+change before it's done. Filled-in fields are blue in the task's panel until
+you change them. To set one yourself, click it, or press Shift-Command with B
 (list), P (priority), O (project), L (tags), D (due) or K (kind), then type
 to search. Picking "No priority" (or no project, tags, due date or kind)
 keeps it empty, and Automatic at the top of each menu hands it back. In
@@ -1848,9 +1990,28 @@ The project starts filled in when Threadbear can tell: the open thread's
 project, the project the Tasks list is filtered to, or one whose name and
 tasks share a word with what you typed; the model can still change it if
 your words clearly name another. Command-Return saves from anywhere in the
-box. A task can also have subtasks. Starting work opens a draft holding the
-task's chip, for you to add to; the agent reads the task itself. Only sending
-the draft starts a thread, and it's linked to the task if the chip is still in it.
+box. A task can also have subtasks.
+
+Click a task to open its panel. **Start**, under the title, puts an agent on
+it in the background and leaves you where you are. Beside it are the folder
+and model it will use; click them to choose another folder. The card then
+follows the agent: what it's doing, with Stop and Open; its question, with a
+button for each answer that sends as you click it; and, when it says the task
+is finished, a button to close it. A question that needs more than one click
+says so, and Open takes you to the thread. The card's ⋯ lists every thread on
+the task, to open, unlink or start another. A task still in To do or Backlog
+shows Start even when it has threads, because a thread that only added or
+edited the task is linked to it too. **Draft…** opens a message holding
+the task's chip instead, for you to add to; only sending it starts a thread,
+and it's linked to the task if the chip is still in it. Either way the agent
+reads the task itself. Start is in a task's right-click menu too, as Start
+work on it.
+
+Below the description, the task's fields are a row of chips. The + adds one
+that's empty, such as a priority, an owner or a link. Its status is there too,
+unless the card already says it or it's a plain To do, and so is the Needs you
+badge, unless the card is already asking you. Everything else, such as Status
+and Delete, is in the ⋯ at the top.
 
 To add tasks from an iPhone Shortcut or a script, give it a key that can
 only add tasks: pick a long random key, set `TASK_CAPTURE_KEY_SHA256` (its
@@ -1881,6 +2042,17 @@ the message box to reference it where you drop it. A task the reply changed
 without naming has its pill on a line under the reply. The thread header
 shows outstanding work.
 
+For a question about a task that isn't worth a thread, open it on the Mac,
+the iPhone or the website and press **Ask librarian** at its top. Ask "isn't this a
+duplicate?" or "have I done this already?", or say what to change: "move
+this back until the video is out", "put this in Ideas". What you tell it to
+do to that task it does straight away, with **Undo**. Merging tasks,
+dropping one or changing a different one waits for you to press a button.
+It only changes tasks, and starts no thread. The box closes when you press
+its ✕ or Esc, or by itself after a quiet minute. It waits if there's a button
+you haven't pressed. Your Mac does the answering, so it has to be awake when
+you ask from the website.
+
 The top level of the list is yours. An agent adds a task there only when
 you ask it to in that message ("track this", "add a task for..."). If you
 have a schedule that listens for your voice (a pendant's wake word, say),
@@ -1892,8 +2064,8 @@ card, under **Or carry on**. Every follow-up has **Save as a task** in its ⋯ m
 on a local desktop thread: edit the title, priority, projects and tags,
 then save to Backlog without sending a reply. The iPhone app and the
 website have it too, in the same ⋯ menu, when that Mac has Tasks on: it opens a short form with the
-title (the follow-up's words, cut to fit), its why line as its details
-and the thread's project, which you can change or clear. Save adds
+title (the follow-up's words, cut to fit), the whole follow-up as its
+details and the thread's project, which you can change or clear. Save adds
 it to Backlog, its history links back to the thread, and the row then says
 **Saved as #N** while the card is open. It works while the Mac sleeps. Under a task you already have, agents add milestones and
 research as subtasks, each with a line on why. When an agent
@@ -1904,9 +2076,9 @@ untick it to open it again. Archiving the thread closes nothing, so a task
 you didn't tick stays open, and on the Mac its row in Tasks (and the Status
 column of its project's task table) says **Agent finished** until you mark
 it done or pick a status (pick the one it has to say it isn't finished).
-The iPhone's and the website's Tasks pages say **Agent finished** on it too;
-on the iPhone, picking its status again (or **It isn't finished** in the
-row's More) clears it. Ask the agent to close a task ("tick those
+The phone apps' and the website's Tasks pages say **Agent finished** on it
+too; on a phone, picking its status again (or **It isn't finished** in the
+row's menu) clears it. Ask the agent to close a task ("tick those
 off") and it closes it straight away. An agent can't drop one of your tasks
 either, unless you ask it to. The iPhone
 app and the website show the same **Tasks** strip on a Done card and their
@@ -1971,8 +2143,9 @@ button looks through titles, details and tags. The bar
 at the bottom switches between three layouts, and the phone remembers the
 one you last used and the chip you picked:
 
-- **List**: every task full width, with its priority, projects, Needs you or
-  Waiting, its due date (red when late, blue today) and how many of its
+- **List**: every task full width, with its priority, projects, the amber
+  Needs you badge, a status its mark alone may not say (Waiting, Up next,
+  Backlog), its due date (red when late, blue today) and how many of its
   subtasks are done on one line. Tap the arrow on a task with subtasks to
   unfold them.
 - **Board**: one status column at a time, in the Mac's order. Swipe sideways
@@ -1996,6 +2169,11 @@ Changes show at once; if your Mac turns one down, or the task changed
 somewhere else meanwhile, it goes back as it was with a note saying why.
 With an older Threadbear on the Mac, the phone can only tick tasks off and
 open them again.
+
+The Android app's Tasks page works the same way, with the same chips, filter
+menu, three layouts and open task. In its List, swipe a task right to tick it
+off or left to set its due date, and hold it for the rest. On its Month, hold
+a task and drag it onto a day, or let go without moving for its menu.
 
 On the iPhone, **New** › **New task** (or the round **New** at the bottom of Tasks)
 opens the same box as the Mac's: type or dictate as much as you like, and
@@ -2049,7 +2227,7 @@ at the top (a live Board or List view across every project showing Running,
 Needs you and Waiting items, with a toggle back to the project Cards grid), and
 expanding any project reveals its **Threads**, **Pull Requests** (read from its
 GitHub repos via `gh`, clicking one opens the normal PR tab), its task **Lists**
-(such as Backlog, Milestone 1, Ideas). Clicking
+(such as Milestone 1 or Ideas). Clicking
 the project row itself opens its page. Every project keeps its own list of tasks and open
 questions. Its Tasks view shows a Linear-style **List** table and **Board**
 columns, list filter pills and search. Each row shows its status circle, kind,
@@ -2112,9 +2290,15 @@ sent to the librarian.
 The librarian also passes news between threads working on the same thing,
 without waking a snoozed or archived one:
 
-- A new thread's first message gets a short list of up to three related
-  recent threads, so its agent can read one instead of redoing its work.
-  This needs no model call.
+- When you start a thread, its agent hears of up to three threads you
+  started in the last month, archived or not, that look to be about the same
+  thing. If one really was, the first reply names it and says what it did,
+  and asks whether to carry on there if it's still open on the same job.
+  If none was, it says nothing. Matching is by the rarer words in your
+  message, so a very short message, or one that's mostly a picture, often
+  finds none. This needs no model call.
+- A thread an agent or a schedule starts gets up to three related recent
+  threads as background instead, so it can read one rather than redo its work.
 - When that first message has a GitHub PR or issue, Slack or Notion link
   another thread worked on in the last month (you sent it there, or its
   agent wrote it in two replies), that thread comes first, archived or not,
@@ -2200,9 +2384,10 @@ with what would change), Open folder, and Update memory now.
 
 Your other machines get your memory only if you choose them: switch on Get
 this Mac's memory on a machine's card in Settings > Runners.
-A machine switched on gets your global `CLAUDE.md`, Claude Code's memory
-folders for folders in your home folder (under its own home folder there)
-and the memory files. Nothing goes up to your backend until you switch a
+A machine switched on gets your global `CLAUDE.md` and your memory notes.
+Claude Code's own older memory folders go too only until your main Mac has
+brought them into those notes; after that, the copies on your other machines
+are removed, except files changed there. Nothing goes up to your backend until you switch a
 machine on. From then your main Mac puts them up once a minute, with known
 secrets masked. Switching the last machine off stops that, but your backend
 keeps the copy it already has; switch one on again and your main Mac sends
@@ -2388,17 +2573,45 @@ runner that's online in it. Adding or renaming a runner is done on its own machi
 so ask an agent to do it for you. Schedules need your
 Convex backend: with no internet, they wait.
 
-In the [personal cloud runner trial](https://github.com/mikecann/threadbear/blob/main/docs/cloud-runner.md), several threads share
-a private Fly machine. Once you've set up automatic wake, a message you
-send to that runner through Convex can start it even when your Mac is off.
+With the `cloudRunner` experiment on, several threads can share a private
+machine in your own Fly account, the
+[cloud runner](https://github.com/mikecann/threadbear/blob/main/docs/cloud-runner.md).
+A message you send to that runner starts it even when your Mac is off.
 It stops when the last thread finishes and the runner has been idle for
-five minutes. An active schedule can keep it running. Fly charges for
-storage while it's stopped.
+five minutes. An active schedule can keep it running. Fly charges about
+2 cents an hour while it works and about US$1.50 a month for its disk.
+
+To set it up, start a new thread, pick Cloud under Runs on (it says "Set
+up…" until it's ready) and send. The thread waits, with a card on its
+message box that takes you through it:
+
+1. Connect Fly opens fly.io in your browser, to sign in or make an account.
+2. Pick which of your Fly organizations pays. One with no card on file
+   can't be picked.
+3. Say whether Cloud may use this Mac's Claude logins. Without them, add a
+   login for it in Settings > Runners.
+
+Making the machine takes a few minutes. You can leave the thread, and your
+message goes by itself when Cloud's ready. After that a thread for Cloud
+says "Starting on Cloud" for a moment, then opens there. Cloud works on its
+own copy of the folder's repo, so work you haven't pushed stays on your Mac.
+The first time it needs a private repo, the card shows a code: Copy code and
+open GitHub takes you to the page to type it on. Run on this Mac, on the
+first card and wherever something needs you or went wrong, starts the thread
+here instead: Back and Cancel take you to it.
+
+Settings > Runners says how Cloud is, who pays for it and where it is.
+Delete Cloud… there deletes the machine and everything on its disk, so push
+work you want to keep first. If Fly stops taking Threadbear's key, it names
+the app to delete on fly.io yourself.
 
 With the `virtualRunners` experiment on and a virtual runner set up in your
 backend (docs/virtual-runners.md), Runs on also lists it after the Macs,
 for example "Cloud (Fly)": the thread gets a machine of its own in the
 cloud, made from the folder's git repo on this Mac and your Claude login.
+The machine starts in its own clone. It doesn't inherit your Mac's trust
+in the repo's patches, so it skips their worktree setup. You may need
+to install packages again when a saved thread starts on a new machine.
 Its row says "Starting a machine" while it boots, "Asleep" once it's been
 idle a while, and "Waking" when a message brings it back. The first time a
 login runs there, the thread asks for a cloud token in a card on its
@@ -2693,7 +2906,13 @@ you for a decision still use the usual cards. Codex threads get the same follow-
 or `/review`). An agent that doesn't take MCP servers over HTTP never gets `end_turn`, so
 its card is still read from the reply. Cursor can't be told to always ask, so its Ask, Auto
 and Plan first threads run in its read-only modes and can't change
-anything; to let Cursor change files, use Full access. Grok's own settings
+anything; to let Cursor change files, use Full access. Cursor also won't
+open a folder you haven't trusted in it. A Full access thread trusts its
+folder for you, as answering Cursor's own question would, and the folder
+stays trusted. An Ask, Auto or Plan first thread in a folder Cursor doesn't
+trust stops before Cursor starts and says so, as a trusted folder's own
+Cursor settings take effect before anything asks you: use Full access, or
+run `agent` in the folder in Terminal and pick Trust this workspace. Grok's own settings
 (including your `~/.claude/settings.json`, which it reads) can tell it to
 go ahead by itself, so Threadbear starts it with a hook of its own that
 sends every write, command, web search and MCP tool call to you first,
@@ -2741,7 +2960,19 @@ Logins are grouped into pools, one for Claude and one for Codex to begin
 with (Settings > Pools). Picking a model starts the thread on a login
 that offers it. A pool kept for certain folders is where new threads in
 them start; picked for a thread anywhere else, it's for that thread only,
-and the next one goes back to your usual pool. A new thread in a pool starts on the login with room whose
+and the next one goes back to your usual pool.
+
+To keep a folder's work on certain logins, such as a client's on local
+models only, switch on **Keep their threads on this pool** under that pool's
+folders. Those threads then only ever run on that pool's logins: when it runs
+out they wait, and neither you nor an agent can move them to another pool or
+another machine. A thread there that's on another login goes to the pool at
+its next turn, and one that later moves to another folder stays kept. It's
+about which logins do the work, not privacy: the threads still sync to your
+phone and other threads can still read them, so mark the folder private in
+Settings > Models too if the librarian and small jobs should stay out.
+
+A new thread in a pool starts on the login with room whose
 weekly limit resets soonest, so a week's leftover gets spent before it's
 lost rather than draining the login with the most room. A login is used
 until it's all but out (under 1% left), so none of a week goes to waste. When
@@ -2754,7 +2985,10 @@ out partway through, it's one amber note where that turn stopped, naming
 what ran out and what the thread is on now: "Out of Claude · now on Gemini
 Neon", say, when a Google login's Claude allowance runs out (Google keeps it
 apart from Gemini's) and the pool carries on with Gemini on the same login,
-or "Out of room · now on claude-3" when a whole login is used up. Open it
+or "Out of room · now on claude-3" when a whole login is used up. Before it
+turns to Gemini, the thread tries the pool's other Google logins with Claude
+left, then its Claude logins with room for the same model, where it stays
+("Out of Claude on Google · now on claude-3"). Open it
 for what happened in a sentence, the model or login before and after, and
 when what ran out is back. **Move to…** in it opens the model picker, to put
 the thread on another login, pool or model, and on the Mac and the website
@@ -3438,6 +3672,7 @@ key:
 - Back: `back`, ⌘[
 - Forward: `forward`, ⌘]
 - Next Inbox Thread: `nextInboxThread`, ⌥⌘↓
+- Next Thread That Needs You: `nextNeedingYou`, ⌥⇧⌘↓, skips threads that aren't waiting on you, and looks in Starred too
 - Open Anything: `openAnything`, ⌘K, `openAnythingAlso`, ⌘P, and `openAnythingPalette`, ⇧⌘P
 - Go to Message Box: `focusMessageBox`, ⌘L, puts the cursor in the open thread's message box
 - Show Inbox: `showInbox`, ⌘1
@@ -3446,6 +3681,7 @@ key:
 - Show Librarian: `showLibrarian`, ⌘4
 - Show Recipes: `showRecipes`, ⌘5
 - Show Live Pages: `showLivePages`, ⌘6
+- Show Plugins: `showPlugins`, ⌘7 (while the Plugins experiment is on)
 - Show Hibernating: `showHibernating`, no key
 - Show Archived: `showArchived`, no key
 - Settings: `settings`, ⌘,
@@ -3585,9 +3821,20 @@ my-plugin/
 1. Open **Settings > Plugins** (⌘,) and click **Add folder…** to pick a local plugin directory.
 2. Expand the plugin's row to inspect its skills, MCP servers, ignored client extensions and any validation warnings.
 3. A plugin with skills or MCP servers starts off until you click **Trust & turn on**, which shows the skills and the exact commands or URLs you are approving. A skill is instructions your agents follow with the thread's access, so it's trusted like a server.
-4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. Trusting covers every file in the plugin folder, not just the ones `mcp.json` names, and the program each command finds on PATH (so after upgrading node or Python with Homebrew, trust the plugin again). If any of them changes after you trusted it, Threadbear unlinks its skills and stops injecting its MCP servers (checked again as each thread's session starts) until you review and click **Trust changes**.
+4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. Trusting covers every file in the plugin folder, not just the ones `mcp.json` names, and the program each command finds on PATH (so after upgrading node or Python with Homebrew, trust the plugin again). If any of them changes after you trusted it, Threadbear unlinks its skills and stops injecting its MCP servers (checked again as each thread's session starts) until you review and click **Trust changes** (**Review…** for one that also adds buttons or panels, which opens it on the Plugins page).
 
 Skills and MCP servers both come from a read-only copy of the folder Threadbear makes when you trust it, so a later edit to the folder (yours, a contributor's, or an agent's) reaches no thread until you trust it again, and put anything a server writes in `${PLUGIN_DATA}`. Outside Full access, an agent's edit of any file in an added plugin's folder always asks you first. A server started through a package runner that downloads code as it starts (`npx`, `pnpm dlx`, `bunx`, `uvx` and the like) is skipped, even with a pinned version: install the package into the plugin folder and run it from there (for example `./node_modules/.bin/<tool>`). A folder bigger than 10,000 files or 100 MB, or with a link pointing outside it (a Python venv made without `--copies`, say), can't be trusted to run servers, and a server whose arguments or environment name a file outside the folder (other than in `${PLUGIN_DATA}`) is skipped.
+
+### The Plugins page
+
+While the **Plugins** experiment is on (Settings > Advanced > Experiments), plugins can also add buttons, side panels and checks that run after a turn to your threads, and **Plugins** in the left bar (⌘7) has a page for them:
+
+- The list has the ones you've added, then under **Suggested** the ones suggested by the repos in your projects or that you have a thread in, and any of your own listed in `~/.threadbear/plugins.json` with the projects each is for. Pick one to see what it's for, how you use it, and a picture of it in a thread with made-up rows.
+- **Turn on** asks once: it lists everything the plugin will be able to do, with each command in full, and what it can't. Nothing runs before you say yes, and a list too long to fit is read to its end first. A suggested one is then on for the repo that suggested it, or where your own list says. **Open a thread with it** takes you to one that has it. With more than one suggested, **Turn on all** beside Suggested lists what each can do and turns them on together, each only where it says (not one with Full access, which has a page of its own).
+- **Add a folder** adds one of your own. Each has a switch, where it's on (**Every project**, or the ones you pick), its earlier versions with **Go back**, and **Remove** at the foot. Saying yes once is enough: turning on **Every project** asks nothing again. Only one that runs commands to fill its panel or buttons, or after every turn, has to have its projects picked, so a project you've just downloaded can't have its code run by opening it.
+- A check runs a command by itself after a turn that changed the files it's about, and tells the agent if it fails. In a thread without Full access it waits as a button above the message box instead, and a panel that runs a command to fill itself is only filled when you open it.
+- One with no skills or MCP servers updates itself, and only asks when a new version wants to do more. The left bar's button gets a dot, **Review** shows what's new, and until you say yes you keep the version you have. **Stay on** that version and it stops asking until there's another.
+- A plugin with skills or MCP servers is **Full access**: it can do anything you can do on this computer, and it waits for you to trust it again whenever its files change. A suggested one is only added, turned off, and turning it on warns you and lists what it starts.
 
 ### How plugins bridge across harnesses
 
@@ -3600,7 +3847,7 @@ Skills and MCP servers both come from a read-only copy of the folder Threadbear 
 
 Threadbear can watch your inbox for emails your threads care about. Every few minutes (or within seconds, with a doorbell, below) the main Mac's runner runs a command of yours that prints your new emails, drops automated CI/build alerts (GitHub Actions and GitLab pipelines), and lets a small model sort the rest against your threads:
 
-- **Wake a hibernating thread:** an email a thread was waiting on (a reply, an approval, a delivery) wakes that thread with the email, and its agent checks it really is what it waited for.
+- **Wake a hibernating thread:** an email a thread was waiting on (a reply, an approval, a delivery) wakes that thread with the email, and its agent checks it really is what it waited for. If it isn't, **Not it, keep waiting** on the reply stops the agent and puts the thread back to the same wait; it's there until you write in the thread or its agent does something else.
 - **Straight to an open thread:** an email that answers an open thread's work (a reply from the person it wrote to, the result or approval it's waiting for) goes to its agent at once, in a turn of its own or straight after the one running, when a stronger model agrees. A thread waiting on your answer only gets one that answers what it asked you. At most three a day for each thread, and only Claude threads (a Codex thread keeps it for later, as below).
 - **Kept for an open thread:** an email about an open thread's work, less directly, or one that couldn't go straight to it, is kept for it without starting a turn. A note in the thread says so, and its agent reads the email with your next message, or on its next turn if something else starts one (that turn is then held back, below). A Codex thread's agent reads it only with your message.
 - **Act on standing decisions (optional):** when one of the standing decision files you list clearly says what to do with an email and a stronger model agrees, it is handled straight away in the thread it belongs to or a new one that archives itself when done (at most four a day; never sending, posting, paying or deleting unless the decision says exactly that).
@@ -3682,6 +3929,8 @@ The runner also keeps a fingerprint of the scripts and the decisions, and takes 
 The Threadbear iPhone app is for when you're away from the Mac: ask a
 thread a question, steer it, answer the ones that need you, start new
 ones, and see how they're all getting on.
+
+While writing a reply, tap a message in the thread to dismiss the keyboard.
 
 The bar at the bottom of the iPhone Inbox opens **Settings**, **Tasks**
 (when enabled) and **Projects**, with a round **New** beside it. With Tasks
@@ -4039,6 +4288,10 @@ A patch may import only files inside its own `.threadbear` folder and
 Node's built-ins (`node:fs`), as anything else is a file any agent may
 edit: one that imports a package or a file elsewhere in the repo never
 runs, and Patches says why. Put shared helpers in `.threadbear/patches/`.
+A repo can also have a script that sets up each new thread's own copy of its
+code, named in `.threadbear/worktree.json`. It's asked about the same way, as
+"Setup script to trust" above the message box.
+
 A command a patch runs by itself, a worktree's setup or teardown, or a
 hook, has to be one script in the repo with plain words after it, like
 `./scripts/setup.sh --fast`. One like `cd scripts && ./setup.sh` or `npm
@@ -4308,6 +4561,11 @@ nothing from the release before you answer. There's only ever one; if you leave 
 a newer release goes into the same thread. A release Mike marks important
 (a security or data fix) starts one straight away. Change how often, or
 turn it off, in Settings (⌘,) > General > Updates from Mike.
+
+On a Mac, the runner starts at login and can open an update thread even
+after you quit the app. To stop the runner altogether, follow the
+[Mac uninstall guide](https://github.com/mikecann/threadbear/blob/main/docs/uninstall-mac.md).
+You can keep your threads and working folders.
 
 ### Moving off the old Mac app
 

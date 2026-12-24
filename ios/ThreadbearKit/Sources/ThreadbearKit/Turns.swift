@@ -86,13 +86,63 @@ public enum Turns {
     /// visible rather than folding into `Worked for …`.
     public static func fold(_ messages: [PhoneMessage], busy: Bool, keepTurn: String? = nil) -> [ThreadItem] {
         let foldedNotes = foldedReviewNoteSeqs(messages, busy: busy)
-        let notes = messages.filter { $0.role == .note && !foldedNotes.contains($0.seq) }
+        // The "Woke up" note just before the message that woke it goes, as on
+        // the Mac: the message says it better.
+        let said = Set(zip(messages, messages.dropFirst()).filter { $0.role == .note && $0.text.hasPrefix("Woke up") && bringsReply($1) }.map(\.0.seq))
+        let notes = messages.filter { bringsReply($0) || ($0.role == .note && !foldedNotes.contains($0.seq) && !said.contains($0.seq)) }
         let body = messages.filter { $0.role != .note || foldedNotes.contains($0.seq) }
         guard !notes.isEmpty else { return foldTurns(body, busy: busy, keepTurn: keepTurn) }
         var out = foldTurns(body, busy: busy, keepTurn: keepTurn)
         for note in notes {
             let at = out.firstIndex { ($0.placedSeq ?? .min) > note.seq } ?? out.count
-            out.insert(.note(note), at: at)
+            if bringsReply(note) {
+                // The message that started the work goes over it, with the
+                // notes from before it, when the work is all from after.
+                let above = out[..<at].lastIndex { if case .note = $0 { false } else if case .reply = $0 { false } else { true } }
+                if let above, case let .worked(w) = out[above], let first = w.items.first?.placedSeq, first > note.seq {
+                    let work = out.remove(at: above)
+                    out.insert(contentsOf: [.reply(note), work], at: at - 1)
+                    continue
+                }
+            }
+            out.insert(bringsReply(note) ? .reply(note) : .note(note), at: at)
+        }
+        return out
+    }
+
+    /// Whether a row is drawn as the message that woke the thread. Only the
+    /// runner says who that was, never a message anyone sent.
+    public static func bringsReply(_ m: PhoneMessage) -> Bool {
+        (m.role == .note || (m.role == .user && m.origin == "runner")) && WokenBy(m.reply) != nil
+    }
+
+    /// Whether the agent hasn't read the message that woke the thread: it
+    /// came as a note (Codex), and nothing has been sent since.
+    public static func replyUnread(_ m: PhoneMessage, in messages: [PhoneMessage]) -> Bool {
+        m.role == .note && !messages.contains { $0.seq > m.seq && ($0.role == .user || bringsReply($0)) }
+    }
+
+    /// Which of a done card's rows were started in a new thread, and which
+    /// thread each is in, from the notes since the card
+    /// (runner/src/runner/new-threads.ts). The Mac's started_note_row: the
+    /// runner cuts a long row short with "...", and words that could be
+    /// either of two rows name neither.
+    public static func startedRows(_ next: [String], messages: [PhoneMessage], card: Int?) -> [Int: String] {
+        let opening = "Started a new thread from a follow-up: \"", closing = "\"."
+        var out: [Int: String] = [:]
+        guard let card else { return out }
+        for m in messages where m.role == .note && m.seq > card {
+            guard let id = m.startedThreadId, !id.isEmpty, m.text.hasPrefix(opening), m.text.hasSuffix(closing),
+                  m.text.count >= opening.count + closing.count else { continue }
+            let quoted = String(m.text.dropFirst(opening.count).dropLast(closing.count))
+            // One ending in "..." may have been cut, or be a row's own words.
+            if quoted.hasSuffix("..."), quoted.count > 3 {
+                let start = quoted.dropLast(3)
+                let could = next.indices.filter { next[$0].hasPrefix(start) }
+                if could.count == 1 { out[could[0]] = id }
+            } else if let row = next.firstIndex(of: quoted) {
+                out[row] = id
+            }
         }
         return out
     }
@@ -134,12 +184,13 @@ public enum Turns {
             }
             let folded = body.enumerated().filter { !reply.contains($0.offset) }.map(\.element)
             // Nothing to fold (a quick answer, no tools): just the reply.
-            if !folded.isEmpty, folded.contains(where: { $0.role == .tool || $0.role == .assistant || isReviewMessage($0) }) {
+            let work = ThreadItem.group(folded)
+            if !work.isEmpty, folded.contains(where: { $0.role == .tool || $0.role == .assistant || isReviewMessage($0) }) {
                 let end = body[(reply + picked.foldedReviewEnds).max()!].at
                 let start = starter?.at
-                out.append(.worked(WorkedTurn(items: ThreadItem.group(folded), duration: start.map { end.timeIntervalSince($0) })))
+                out.append(.worked(WorkedTurn(items: work, duration: start.map { end.timeIntervalSince($0) })))
             } else {
-                out += ThreadItem.group(folded)
+                out += work
             }
             // A wait between two of the replies gets its divider before
             // the reply after it.
@@ -514,7 +565,7 @@ extension ThreadItem {
     /// the messages instead. A divider goes with the row after it.
     var placedSeq: Int? {
         switch self {
-        case let .message(m), let .note(m): m.seq
+        case let .message(m), let .note(m), let .reply(m): m.seq
         case let .tools(items): items.first?.seq
         case .worked: nil
         case let .gap(g): g.seq

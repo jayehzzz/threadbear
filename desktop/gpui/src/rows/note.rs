@@ -106,7 +106,7 @@ fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
 
 /// The note's time on its pill: "9:02 am" today, "Thu 9:02 am" this week,
 /// "12 Dec" before that.
-fn note_time(at: Option<&str>) -> Option<String> {
+pub(super) fn note_time(at: Option<&str>) -> Option<String> {
     pill_time(threadbear_core::inbox::parse_ms(at?)?)
 }
 
@@ -562,9 +562,14 @@ fn note_pill(view: &NoteView, parts: &PillParts, paint: &Paint, settled: f32) ->
                 .transform(turn),
         )
         .child(
+            // A detail gives way first. With none the headline shortens
+            // itself, or a long one pushed the time and arrow off the pill.
             div()
                 .relative()
-                .flex_none()
+                .map(|d| match view.detail {
+                    Some(_) => d.flex_none(),
+                    None => d.min_w_0().truncate(),
+                })
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if warning { tint } else { paint.label })
                 .child(view.headline.clone())

@@ -130,7 +130,7 @@ private fun noteIcon(view: NoteView): ImageVector = if (view.warning && view.kin
 
 /** The phone's "Remove animations" (animator duration scale 0). */
 @Composable
-private fun animationsOff(): Boolean {
+fun animationsOff(): Boolean {
     val resolver = LocalContext.current.contentResolver
     return remember(resolver) { Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }
 }
@@ -156,8 +156,10 @@ object NotesStartOpen {
 fun NoteLine(
     view: NoteView, at: Instant?, key: String, body: (@Composable () -> Unit)? = null,
     buttons: List<NoteButton> = emptyList(), press: (NoteButton) -> Unit = {},
+    // A follow-up's note opens the thread it was started in, in place of a box.
+    link: (() -> Unit)? = null,
 ) {
-    val boxes = view.opens
+    val boxes = view.opens && link == null
     var open by rememberSaveable(key) { mutableStateOf(NotesStartOpen.on) }
     val expanded = boxes && open
     val still = animationsOff()
@@ -172,8 +174,9 @@ fun NoteLine(
     val fill = tint.copy(alpha = 0.045f * settled)
     val context = LocalContext.current
     val time = at?.let { NoteTime.label(it, Instant.now(), clock24 = DateFormat.is24HourFormat(context)) }
-    val toggle: (() -> Unit)? = if (boxes) ({ open = !open }) else null
+    val toggle: (() -> Unit)? = link ?: if (boxes) ({ open = !open }) else null
     val tap = when {
+        link != null -> "Open the new thread"
         !boxes -> null
         body != null -> if (expanded) "Hide the message" else "Show the message"
         else -> if (expanded) "Hide the details" else "Show the details"
@@ -190,7 +193,7 @@ fun NoteLine(
         // Nearly the column's width, so a long note keeps more of its words
         // (Mike's pick, 20 Dec 2026): just a stub of line shows at each end.
         BoxWithConstraints(Modifier.fillMaxWidth().height(PILL_HEIGHT), contentAlignment = Alignment.Center) {
-            NotePill(view, time, tint, settled, toggle != null, tap, if (boxes) expanded else null, toggle, Modifier.widthIn(max = maxWidth - 8.dp))
+            NotePill(view, time, tint, settled, boxes, link != null, tap, if (boxes) expanded else null, toggle, Modifier.widthIn(max = maxWidth - 8.dp))
         }
     }
 }
@@ -238,7 +241,7 @@ private fun DrawScope.drawFrame(edge: Color, fill: Color, settled: Float, radius
  */
 @Composable
 private fun NotePill(
-    view: NoteView, time: String?, tint: Color, settled: Float, opens: Boolean, tap: String?, expanded: Boolean?,
+    view: NoteView, time: String?, tint: Color, settled: Float, opens: Boolean, links: Boolean, tap: String?, expanded: Boolean?,
     toggle: (() -> Unit)?, modifier: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -279,6 +282,7 @@ private fun NotePill(
         )
         if (time != null && !opens) Text("· $time", fontSize = 12.sp, lineHeight = 16.sp, color = faint, maxLines = 1, softWrap = false)
         if (opens) Icon(Line.ChevronRight, null, Modifier.size(11.dp).rotate(90f * settled), tint = faint)
+        if (links) Icon(Line.ArrowUpRight, null, Modifier.size(11.dp), tint = faint)
     }
 }
 

@@ -59,8 +59,8 @@ MAIN="$(git -C "$ROOT" worktree list --porcelain | awk '
 [ -n "$MAIN" ] || { echo "No checkout of this repo has main checked out." >&2; exit 1; }
 THREADS="$(dirname "$MAIN")/$(basename "$MAIN")-threads"
 SPARE="threadbear spare"
-# The patch's worktree.keep (.threadbear/patches/checks.ts).
-KEEP=(-e /app/.build -e /dock/.build)
+# The build caches a spare keeps, the same as .threadbear/worktree.json's `keep`.
+KEEP=(-e /ios/ThreadbearKit/.build -e /desktop/target)
 
 if [ "${1:-}" = "--give-back" ]; then
   dir="${2:?--give-back needs the folder to give back}"

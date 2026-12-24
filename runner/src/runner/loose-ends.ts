@@ -19,6 +19,10 @@ const RECHECK_ON_OPEN_MS = 5_000;
 // nothing wakes it (a detached tb land tells nobody).
 export const WAITING_TO_LAND_RECHECK_MS = 5 * 60_000;
 
+// Hibernating until something its own agent watches for, so landing its
+// commits may be what it waits on (wait-state.ts, waitingToLand).
+const waitsToLand = (rec: ThreadState['rec']): boolean => Boolean(rec.snoozedUntil && rec.wakeWhen?.by === 'agent' && rec.wakeWhen.topic && !rec.wakeWhen.person);
+
 export const looseEndsPart = {
   // Whether the thread's last turn left a done card the check is for.
   looseEndsCard(this: Runner, st: ThreadState): number | undefined {
@@ -111,7 +115,7 @@ export const looseEndsPart = {
     this.markDirty(st);
     // Its starter's card counts it as working while it waits to land, so
     // it hears when that starts or ends.
-    if (landedNow && rec.snoozedUntil && rec.wakeWhen?.by === 'agent' && rec.wakeWhen.topic) this.recheckStarter(st);
+    if (landedNow && waitsToLand(rec)) this.recheckStarter(st);
   },
 
   // Again, if the thread already has a check for its card (so it's on and
@@ -129,7 +133,7 @@ export const looseEndsPart = {
   recheckWaitingToLand(this: Runner): void {
     for (const st of this.threads.values()) {
       const { rec } = st;
-      if (rec.snoozedUntil && rec.wakeWhen?.by === 'agent' && rec.wakeWhen.topic && rec.looseEnds?.ends.some((e) => e.kind === 'unlanded')) this.recheckLooseEnds(st, true);
+      if (waitsToLand(rec) && rec.looseEnds?.ends.some((e) => e.kind === 'unlanded')) this.recheckLooseEnds(st, true);
     }
   },
 

@@ -1,5 +1,6 @@
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
+import { stat } from 'node:fs/promises';
 import { sleep } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
@@ -105,4 +106,55 @@ Then("the viewer's picture is fitted", async function (this: ThreadbearWorld) {
     if (Date.now() > deadline) assert.fail(`zoomed to ${percent}% of fitted, not fitted`);
     await sleep(120);
   }
+});
+
+When("I right-click the viewer's picture and choose {string}", async function (this: ThreadbearWorld, item: string) {
+  const { x, y } = await viewerZoom(this);
+  await this.app.do({ cmd: 'click-at', x, y, right: true });
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const out = String(await this.app.do({ cmd: 'context-menus' }));
+    // Only the viewer's own menu, not a row's or a panel's under it.
+    if (out === `ok ${JSON.stringify([[item]])}`) break;
+    if (Date.now() > deadline) assert.fail(`the menus open are ${out}`);
+    await sleep(120);
+  }
+  await this.app.do({ cmd: 'click', title: item });
+});
+
+Then('the clipboard holds the picture {string}', async function (this: ThreadbearWorld, file: string) {
+  const { size } = await stat(new URL(`../../mock-runner/fixtures/demo-upload-resume/media/${file}`, import.meta.url));
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const out = String(await this.app.do({ cmd: 'clipboard', type: 'image' }));
+    if (out === `ok ${size}`) return;
+    if (Date.now() > deadline) assert.fail(`the clipboard says ${out}, not ${file}'s ${size} bytes of picture`);
+    await sleep(120);
+  }
+});
+
+// Where the last picture grew from and shrank back to, each said once it's done.
+async function flew(world: ThreadbearWorld, pattern: RegExp): Promise<number[]> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const out = String(await world.app.do({ cmd: 'viewer', flew: true }));
+    const m = pattern.exec(out);
+    if (m) return m.slice(1).map(Number);
+    if (Date.now() > deadline) assert.fail(`viewer says "${out}", not ${pattern}`);
+    await sleep(60);
+  }
+}
+
+Then('the picture grew out of its place in the reply', async function (this: ThreadbearWorld) {
+  const [x, y] = await flew(this, /grew from (-?\d+) (-?\d+),/);
+  // The middle of the picture's own tile, which is what was clicked.
+  const point = String(await this.app.do({ cmd: 'label-point', label: 'Enlarge upload-times.png' }));
+  const at = /^ok (-?[\d.]+) (-?[\d.]+)$/.exec(point);
+  assert.ok(at, `the picture's tile isn't drawn: ${point}`);
+  assert.ok(Math.abs(Number(at[1]) - x!) < 4, `it grew from ${x} ${y}, not its tile at ${point}`);
+});
+
+Then('the picture shrank back into its place', async function (this: ThreadbearWorld) {
+  const [fromX, fromY, toX, toY] = await flew(this, /grew from (-?\d+) (-?\d+), shrank to (-?\d+) (-?\d+)/);
+  assert.deepEqual([toX, toY], [fromX, fromY]);
 });

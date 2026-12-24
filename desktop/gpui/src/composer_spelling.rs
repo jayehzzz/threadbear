@@ -51,7 +51,7 @@ pub(crate) struct UseGuess {
 }
 
 /// The red and green of AppKit's marks.
-fn mark_style(grammar: bool) -> HighlightStyle {
+pub(crate) fn mark_style(grammar: bool) -> HighlightStyle {
     let color = if grammar {
         hsla(122. / 360., 0.55, 0.42, 1.)
     } else {

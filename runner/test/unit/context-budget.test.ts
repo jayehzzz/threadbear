@@ -13,11 +13,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { buildThreadbearTools, guidePath, serverInstructions, type ThreadControl } from '../../src/threadbear-mcp.ts';
+import { buildThreadbearTools, guidePath, serverInstructions, settlingNames, type ThreadControl } from '../../src/threadbear-mcp.ts';
 import { z } from 'zod';
 import { NAMESPACE_DESCRIPTION, toolGuidance, type ToolDefinition } from '../../src/adapters/codex/tools.ts';
 import { worktreeInstructions } from '../../src/worktrees.ts';
 import { USER_NAME } from '../../src/user-name.ts';
+import { END_TURN_TOOL } from '../../src/needs.ts';
 
 const BUDGET_FILE = path.resolve(import.meta.dirname, '..', '..', 'context-budget.json');
 const REPO = path.resolve(import.meta.dirname, '..', '..', '..');
@@ -35,20 +36,26 @@ function norm(s: string): string {
 }
 const bytes = (s: string) => Buffer.byteLength(norm(s), 'utf8');
 
-// Every optional tool on (schedules, projects, app restarts, secrets): the most
-// a thread gets. Nothing is called while building. The memory vault's
-// remember and propose_rule go to every thread (main.ts, vaultTools).
+// Every optional tool on (schedules, projects, app restarts, secrets, tasks
+// with the Tasks page's own fields, the archive's search, the
+// council): the most a thread gets. Nothing is called while building. The memory vault's remember and
+// propose_rule go to every thread (main.ts, vaultTools).
 function stub<T extends object>(): T {
   return new Proxy({}, { get: () => () => undefined }) as T;
 }
+const control = stub<ThreadControl>();
 function tools(provider: 'claude' | 'codex', oneReply: boolean): ToolDefinition[] {
-  return buildThreadbearTools(stub<ThreadControl>(), SELF, () => 0, stub(), stub(), stub(), {
+  const built = buildThreadbearTools(control, SELF, () => 0, stub(), stub(), stub(), {
     provider,
-    multiReview:true,
     oneReply: () => oneReply,
     bulletReplies: () => true,
     memory: () => stub(),
-  }) as unknown as ToolDefinition[];
+    tasks: () => ({ on: () => true, workspace: () => true }) as never,
+    archive: () => stub(),
+    council: true,
+  });
+  // As threadbearMcpServer hands them to the SDK.
+  return (provider === 'claude' ? built.map(settlingNames) : built) as unknown as ToolDefinition[];
 }
 
 // A tool as the model sees it: name, description and JSON Schema. Most
@@ -72,7 +79,7 @@ export function measure() {
   const claudeTools = toolBytes(tools('claude', true));
   const codexDefs = tools('codex', true);
   const codexTools = toolBytes(codexDefs);
-  const claudeInstructions = bytes(serverInstructions(SELF, { one: true, bulletReplies: true, projects: true }));
+  const claudeInstructions = bytes(serverInstructions(SELF, { one: true, bulletReplies: true, projects: true, council: true }));
   // The namespace's own description goes with the tools (dynamicToolSpecs).
   const codexInstructions = bytes(toolGuidance(codexDefs)) + bytes(NAMESPACE_DESCRIPTION);
   const worktree = bytes(worktreeInstructions({ repo: 'repo', path: '/repo-threads/slot-1', branch: 'thread/00000000', mainCheckout: '/repo', base: '0000000' }));
@@ -102,4 +109,14 @@ test('the context budget: what agents are handed every turn matches context-budg
   };
   walk(now, saved, '');
   assert.deepEqual(changes, [], `What every agent is handed changed size:\n  ${changes.join('\n  ')}\nIf that's meant, run \`npm run context-budget\` in runner/ and commit context-budget.json with the change.`);
+});
+
+// Five tools behind a switch (update_tasks alone is 5 KB) went uncounted
+// until 22 Dec 2026, as nothing here turned them on.
+test('the context budget counts every threadbear tool there is', () => {
+  const source = fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'threadbear-mcp.ts'), 'utf8');
+  const written = [...source.matchAll(/\btool\(\s*(?:'([a-z_]+)'|(END_TURN_TOOL)\b)/g)].map((m) => m[1] ?? END_TURN_TOOL);
+  assert.ok(written.length > 30, `only found ${written.length} tools in threadbear-mcp.ts: has how they're written changed?`);
+  const counted = new Set(Object.keys(measure().perTool));
+  assert.deepEqual([...new Set(written)].filter((name) => !counted.has(name)), [], 'not counted: turn them on in tools() above');
 });

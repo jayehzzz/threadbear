@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { dismissedProjectStep, EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -43,22 +43,22 @@ test('end_turn input: next steps go with needs nothing only', () => {
   });
   assert.deepEqual(needsFromTool({ summary: ['Done.'], next: ['Do the next bit'] }), { needs: 'nothing', next: ['Do the next bit'] });
   assert.equal(needsFromTool({ needs: 'nothing', next: ['a', 'b', 'c', 'd'] })!.next!.length, 3);
-  assert.equal(needsFromTool({ needs: 'nothing', next: ['x'.repeat(500)] })!.next![0].length, 120);
+  // A row is the whole message ticking it sends, so real ones (up to 310 characters
+  // in Dec 2026) are never cut; only a runaway one is.
+  const whole = `Change Threadbear so that ${'an email wakes the thread and '.repeat(20)}ask another lab to check it.`;
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [whole] }), { needs: 'nothing', next: [whole] });
+  assert.equal(needsFromTool({ needs: 'nothing', next: ['x'.repeat(3000)] })!.next![0].length, 1000);
   assert.deepEqual(needsFromTool({ needs: 'nothing', next: 'not a list' }), { needs: 'nothing' });
   // A card of asks has its own buttons.
   assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: ['Later'], nextPick: 'one', nextSuggested: 0 }), { needs: 'you', asks: [{ action: 'Pick one' }] });
-  // Rows as { text, why }: the why rides beside next as nextNotes, "" for a
-  // bare string row from a session on the older schema; none when no row has one.
-  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ text: 'Ship it to the phone', why: 'Only the Mac has the fix' }, 'Look at the website'] }), {
+  // A session that loaded end_turn between 21 and 23 Dec 2026 sends rows as
+  // { text, why }: its rows are its texts, and nothing keeps the why.
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ text: 'Ship it to the phone', why: 'Only the Mac has the fix' }, 'Look at the website', { text: 'Tidy up' }] }), {
     needs: 'nothing',
-    next: ['Ship it to the phone', 'Look at the website'],
-    nextNotes: ['Only the Mac has the fix', ''],
+    next: ['Ship it to the phone', 'Look at the website', 'Tidy up'],
   });
-  assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ text: 'A', why: '  ' }, { text: 'B' }] }), { needs: 'nothing', next: ['A', 'B'] });
+  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', { text: 'A', why: 'Late why' }] }), { needs: 'nothing', next: ['A'] });
   assert.deepEqual(needsFromTool({ needs: 'nothing', next: [{ why: 'no text' }, { text: '' , why: 'x' }] }), { needs: 'nothing' });
-  // A duplicate row lends its why to the kept one if that had none; the why is clipped.
-  assert.deepEqual(needsFromTool({ needs: 'nothing', next: ['A', { text: 'A', why: 'Late why' }] }), { needs: 'nothing', next: ['A'], nextNotes: ['Late why'] });
-  assert.ok(needsFromTool({ needs: 'nothing', next: [{ text: 'A', why: 'word '.repeat(80) }] })!.nextNotes![0].length <= 200);
   // A card of asks drops them with next.
   assert.deepEqual(needsFromTool({ needs: 'you', asks: [{ action: 'Pick one' }], next: [{ text: 'Later', why: 'x' }] }), { needs: 'you', asks: [{ action: 'Pick one' }] });
   // Pick-one mode and recommendation: only with 2+ items, remapped through dedup.
@@ -249,7 +249,9 @@ test('the section: follow-ups listed after "nothing needed" are the done card\'s
   const many = ['Nothing needed from you right now.', '', 'Worth doing next:', '', '1. One', '2. Two', '3. Three', '4. Four'].join('\n');
   assert.deepEqual(needsFromText(many), { needs: 'nothing', next: ['One', 'Two', 'Three'] });
   const long = needsFromText(`Nothing needed from you right now.\n- ${'word '.repeat(40)}`)!;
-  assert.ok(long.next![0].length <= 120 && long.next![0].endsWith('word'));
+  assert.equal(long.next![0], 'word '.repeat(40).trim());
+  const runaway = needsFromText(`Nothing needed from you right now.\n- ${'word '.repeat(400)}`)!;
+  assert.ok(runaway.next![0].length <= 1000 && runaway.next![0].endsWith('word'));
   // Prose after it, or a list before it, is no follow-up.
   assert.deepEqual(needsFromText('Nothing needed from you right now. If you want, I can compare them.'), { needs: 'nothing' });
   assert.deepEqual(needsFromText('Done:\n- a\n- b\n\nNothing needed from you right now.'), { needs: 'nothing' });
@@ -543,7 +545,7 @@ test('one reply: a "Nothing needed from you" line comes off only as a closing se
   // An indented list reads as one item (as it always has), so its other items aren't rows.
   whole('Fixed.\n\nNothing needed from you right now.\n  - Check one.\n  - Check two.\n  - Check three.\n  - Check four.', { needs: 'nothing', next: ['Check one'] });
   // One the card cut for length.
-  const long = 'Before restarting the service, inspect the release notes and compare all environment settings against the current production deployment and never reset the production database';
+  const long = `Before restarting the service, ${'inspect the release notes and '.repeat(40)}never reset the production database`;
   const cut = splitReplySection(`Updated.\n\nNothing needed from you.\n- ${long}`);
   assert.ok(cut.reply.endsWith(long) && cut.needs?.next?.[0] && cut.needs.next[0].length < long.length);
   // A list after an opening line is the answer, not a closing section.
@@ -589,10 +591,8 @@ test('every form of end_turn says how to write a follow-up row', () => {
       const d = endTurnDescription(provider, bullets, oneReply);
       assert.match(d, /with this thread forgotten/);
       assert.match(d, /No names from the code or your working/);
-      // The reason went from the row to its own why (21 Dec 2026).
-      assert.match(d, /Its why \(about 90 characters, a muted line under it\)/);
-      assert.match(d, /Never the row reworded/);
-      assert.doesNotMatch(d, /with the reason in the same line/);
+      // The reason goes in the row: its own grey line went on 23 Dec 2026.
+      assert.match(d, /with the reason in the same line/);
       assert.doesNotMatch(d, /about 8 words/);
     }
   }
@@ -623,7 +623,7 @@ test('a card with answers to pick from gets the plain-card note, unless it opens
   assert.ok(nextNote.startsWith(PLAIN_CARD_NUDGE));
   assert.match(nextNote, /follow-up rows/);
   assert.match(nextNote, /reply doesn't explain/);
-  assert.match(nextNote, /drop a row whose why only rewords it/);
+  assert.match(nextNote, /drop filler rows/);
   assert.match(nextNote, /call end_turn again as it was/);
   assert.match(nextNote, /once a turn/);
   for (const provider of ['claude', 'codex'] as const)
@@ -803,6 +803,29 @@ test('replyAsksNudge quotes the sentence, clipped, and says the reply stands', (
   // a thread sent ask and options as end_turn's own keys (19 Nov).
   assert.match(n, /asks: \[\{ question, options: \[\{ label, does \}\] \}\]/);
   assert.ok(replyAsksNudge(`Should I ${'really '.repeat(60)}do it?`).length < 800);
+});
+
+// Codex's and Gemini's reviews, 22 Dec 2026: what else silenced the note.
+test('dismissedProjectStep: only a plain Done straight after the note, about the same projects', () => {
+  let seq = 0;
+  const ev = (e: Record<string, unknown>) => ({ seq: ++seq, ts: '', threadId: 't', ...e }) as unknown as PersistedEvent;
+  const note = projectStepNudge([{ title: 'Website', state: 'Coordinate with "Shop"' }, { title: 'Blog', state: '' }], []);
+  const call = (id: string, name = 'end_turn', input: Record<string, unknown> = { needs: 'nothing' }) => ev({ type: 'tool.call', itemId: id, name: `mcp__threadbear__${name}`, input });
+  const result = (id: string, ok: boolean, text: string) => ev({ type: 'tool.result', itemId: id, ok, text });
+  const turn = (between: PersistedEvent[], last: Record<string, unknown> = { needs: 'nothing' }, told = note, ok = false) => [ev({ type: 'turn.started' }), call('a'), result('a', ok, told), ...between, call('b', 'end_turn', last), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: last.needs })];
+  assert.equal(dismissedProjectStep(turn([]), ['Website']), true);
+  assert.equal(dismissedProjectStep(turn([]), ['Website', 'Blog']), true);
+  assert.equal(dismissedProjectStep(turn([], undefined, `Encountered error in step execution: ${note}`, true), ['Website']), true, 'as an ACP agent reports it');
+  assert.equal(dismissedProjectStep(turn([]), ['Shop']), false, "named in another's state only");
+  assert.equal(dismissedProjectStep(turn([]), ['Website', 'Shop']), false);
+  assert.equal(dismissedProjectStep(turn([call('w', 'watch_for_event', {}), result('w', true, 'Watching.')]), ['Website']), false, 'set a watch');
+  assert.equal(dismissedProjectStep(turn([], { needs: 'nothing', snooze: '2h' }), ['Website']), false, 'snoozed');
+  // A Codex sub-agent told and done, then the thread itself, never told.
+  const child = [ev({ type: 'turn.started' }), call('sub/a'), result('sub/a', false, note), call('sub/b'), result('sub/b', true, 'Noted: done.'), call('b'), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: 'nothing' })];
+  assert.equal(dismissedProjectStep(child, ['Website']), false);
+  // A command that prints the words isn't the note.
+  const printed = [ev({ type: 'turn.started' }), ev({ type: 'tool.call', itemId: 'c', name: 'Bash', input: {} }), result('c', false, note), call('b'), result('b', true, 'Noted: done.'), ev({ type: 'turn.completed', needs: 'nothing' })];
+  assert.equal(dismissedProjectStep(printed, ['Website']), false);
 });
 
 // The Done-in-a-project note's list of earlier items (needs.ts, unansweredItems).

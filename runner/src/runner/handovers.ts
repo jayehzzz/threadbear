@@ -2,6 +2,7 @@
 // Part of the Runner (runner.ts), split out on 4 Nov 2026 as a plain move so a
 // fork's change to one area doesn't clash with another's. Each method's `this`
 // is the Runner; runner.ts puts them on its prototype.
+import fs from 'node:fs';
 import { neutraliseCopied, realCopy } from '../real-copy.ts';
 import { openCardEvents } from '../open-cards.ts';
 import { movingFreezes } from '../moves.ts';
@@ -9,7 +10,7 @@ import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PersistedEvent, ThreadSummary } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
-import { retiredHelper, type ThreadRecord } from '../store.ts';
+import { retiredHelper } from '../store.ts';
 import type { Drain, ThreadState } from '../runner.ts';
 import { DRAIN_AGENT_MS, DRAIN_BACKGROUND_MS, DRAIN_CARD_WAIT_MS, DRAIN_CHECK_MS, DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from './timings.ts';
 import { newRuntime } from './runtime.ts';
@@ -98,7 +99,6 @@ export const handoversPart = {
     this.netTimer?.cancel();
     this.netTimer = undefined;
     for (const st of this.threads.values()) {
-      st.rt.eventTimer?.cancel();
       st.rt.ciTimer?.cancel();
       st.rt.ciTimer = undefined;
     }
@@ -353,16 +353,20 @@ export const handoversPart = {
     // be read, is rebuilt without its worktree (Muse's review, 11 Nov 2026).
     if (!this.unvouchedSettled) {
       const all = this.store.loadAll();
-      this.settleUnvouched(all.records, all.broken);
+      this.settleUnvouched(all.records, [...all.broken, ...all.unread]);
     }
     this.store.forget(threadId);
-    let rec: ThreadRecord | undefined;
+    const there = fs.existsSync(this.store.threadDir(threadId));
+    // Can't be read now: thrown (Peers keeps it as arriving), not rebuilt.
+    let rec = this.store.loadSure(threadId);
     try {
-      rec = this.store.load(threadId) ?? this.rebuild(threadId);
+      rec ??= this.rebuild(threadId);
     } catch (e) {
       this.log.error("couldn't rebuild a handed-over thread's record", { threadId, error: String(e) });
     }
     if (!rec) {
+      // Its folder there but nothing to be read of it now: not gone, so Peers keeps it as arriving.
+      if (there) throw new Error("its record can't be read or rebuilt");
       this.log.warn('a handed-over thread is gone', { threadId });
       return undefined;
     }
@@ -378,6 +382,7 @@ export const handoversPart = {
     rec.lastSeq = this.store.log(rec.id).lastSeq;
     const st: ThreadState = { rec, rt: newRuntime(Date.parse(rec.lastActivityAt) || 0) };
     if (movingFreezes(rec.moving)) st.rt.moving = { ...rec.moving! };
+    if (rec.cloudStart) st.rt.holds = new Set(['cloud']);
     this.threads.set(rec.id, st);
     this.promoteLegacyReview(st);
     // Held on the old runner, with holds switched off here (runner/outside.ts).
@@ -413,12 +418,12 @@ export const handoversPart = {
     } catch (e) {
       this.recoveryFailed(st, e);
     }
+    if (rec.cloudStart) this.onCloudStart?.();
     this.tellOneStoppedWork(st);
     this.markDirty(st);
     this.armSnoozeTimer();
     this.armRoomTimer();
     this.armNetTimer(true);
-    this.resumeEventWatch(st);
     this.resumeRunsWait(st);
     // Waiting on a thread here for something in particular: that thread's
     // look since may have come while this wait was over there, unseen.

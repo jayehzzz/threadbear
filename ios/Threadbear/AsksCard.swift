@@ -201,8 +201,7 @@ enum CarryOnState: Equatable {
 
 /// Under a finished turn that needs nothing, as the Mac's Done card:
 /// Done and Archive on one line, then the agent's suggested follow-ups
-/// (end_turn's `next`) under "Or carry on", each with why the agent
-/// suggests it muted under it (`nextNotes`). A tap ticks one (again
+/// (end_turn's `next`) under "Or carry on". A tap ticks one (again
 /// unticks it), so he can pick several, as on the Mac (30 Oct); the rest
 /// is in each row's ⋯ menu (Add to my next message, Start it in a new
 /// thread, Save as a task, Ask what this means: A of Mike's mockups,
@@ -213,9 +212,6 @@ enum CarryOnState: Equatable {
 /// as on the Mac: plain lines, and a thread one opens that thread.
 struct DoneCard: View {
     let next: [String]
-    /// Why the agent suggests each row (`nextNotes`), drawn muted under it
-    /// as an ask option's note; nil or missing for none.
-    var nextNotes: [String?] = []
     var nextPick: String? = nil
     var nextSuggested: Int? = nil
     var looseEnds: [PhoneLooseEnd] = []
@@ -327,10 +323,6 @@ struct DoneCard: View {
                         tickMark(ticked)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(AskAnswer.linkWords(step)).multilineTextAlignment(.leading)
-                            if nextNotes.indices.contains(index), let note = nextNotes[index] {
-                                Text(AskAnswer.linkWords(note)).font(.footnote).foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.leading)
-                            }
                             if suggested {
                                 HStack(spacing: 3) {
                                     Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(AsksCard.recommendedStar)
@@ -375,15 +367,20 @@ struct DoneCard: View {
             case let .started(threadId):
                 HStack(spacing: 10) {
                     tickMark(false).hidden()
-                    HStack(spacing: 4) {
-                        Text("Started a new thread").font(.caption).foregroundStyle(.secondary)
-                        if let threadId {
-                            Button("Open") { openThread(threadId) }
-                                .font(.caption.weight(.semibold))
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Color.accentColor)
-                                .accessibilityHint("Opens the thread it started in")
+                    if let threadId {
+                        Button { openThread(threadId) } label: {
+                            HStack(spacing: 4) {
+                                Text("Started in a new thread")
+                                Image(systemName: "arrow.up.forward").font(.system(size: 9, weight: .semibold))
+                            }
+                            .contentShape(Rectangle())
                         }
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHint("Opens the new thread")
+                    } else {
+                        Text("Started a new thread").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -571,6 +568,7 @@ struct WorkedItems: View {
                 case let .worked(inner): WorkedView(worked: inner)
                 case let .gap(gap): NoteRow(gap: gap)
                 case let .note(note): NoteRow(note: note)
+                case let .reply(message): WokenByRow(message: message, unread: false)
                 }
             }
         }

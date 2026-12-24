@@ -30,7 +30,7 @@ test('tb land outside a thread goes by git: the thread/ branch, main\'s checkout
   assert.equal(elsewhere.out, `${main} is on main, not a thread/ branch. tb land runs in a thread's own worktree.\n`);
   const wrongFlag = await runTb(['land', '--json'], t.path, env);
   assert.equal(wrongFlag.code, 2);
-  assert.match(wrongFlag.out, /tb land doesn't take --json\. It takes --dry-run, --allow-format, --full\./);
+  assert.match(wrongFlag.out, /tb land doesn't take --json\. It takes --dry-run, --again, --allow-format, --full\./);
   // Taken, though it does nothing since red stopped holding landings (24 Nov).
   const despite = await runTb(['land', '--dry-run', '--despite-red'], t.path, env);
   assert.equal(despite.code, 0, despite.out);

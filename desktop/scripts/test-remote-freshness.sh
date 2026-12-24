@@ -24,7 +24,7 @@ cp "$repo/desktop/scripts/remote.sh" "$repo/desktop/scripts/trim-remote-cache.sh
 cp "$repo/scripts/remote-guard-lib.sh" "$repo/scripts/hangup-guard.sh" "$work/scripts/"
 cp -R "$repo/desktop/scripts/shared-cargo" "$work/desktop/scripts/"
 cp "$repo/runner/scripts/find-node.sh" "$work/runner/scripts/"
-for helper in perf-lock.pl perf-children.pl hangup-guard.sh remote-guard-lib.sh build-priority.sh perf-build.sh; do
+for helper in perf-lock.pl perf-children.pl hangup-guard.sh remote-guard-lib.sh build-priority.sh perf-build.sh own-folders.sh fix-link-kinds.sh; do
   cp "$repo/scripts/$helper" "$work/scripts/"
 done
 cat >"$work/desktop/Cargo.toml" <<'EOF'

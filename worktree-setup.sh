@@ -3,7 +3,7 @@
 # node_modules for the repo root (the Convex functions), the runner and
 # the mock runner. The runner runs it in
 # the new worktree before the thread's first turn
-# (.threadbear/patches/checks.ts); it's safe to run again.
+# (.threadbear/worktree.json); it's safe to run again.
 #
 # Where the main checkout has the same package-lock.json and has installed
 # it, node_modules is a symlink to the main checkout's: a moment, rather

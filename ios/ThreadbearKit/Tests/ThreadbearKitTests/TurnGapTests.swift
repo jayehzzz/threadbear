@@ -33,6 +33,7 @@ import Testing
             case .worked: "worked"
             case let .gap(gap): gap.label
             case let .note(note): "note\(note.seq)"
+            case let .reply(message): "reply\(message.seq)"
             }
         }
     }

@@ -69,3 +69,30 @@ Feature: Looking at a picture in the transcript
     And I step the viewer forward
     Then the viewer shows picture 2 of 2 "upload-times.png"
     And the viewer's picture is fitted
+
+  # Mike, 22 Dec 2026: the picture could be copied from the reply, but not
+  # once it was open over the window.
+  @transcript.images
+  Scenario: Right-clicking the open picture copies it
+    When I open the thread "Make uploads resume after a crash"
+    And I open the line saying "Worked for 21s"
+    And I click picture 2 of the row of 2 pictures
+    Then the viewer shows picture 2 of 2 "upload-times.png"
+    When I right-click the viewer's picture and choose "Copy image"
+    Then the clipboard holds the picture "upload-times.png"
+    And the viewer shows picture 2 of 2 "upload-times.png"
+    When I press Escape in the viewer
+    Then the viewer is closed
+
+  # Mike, 22 Dec 2026: "it doesn't animate up into this lightbox mode and it
+  # should." He picked growing from its place over a bounce and a fade.
+  @transcript.images
+  Scenario: A picture grows out of its place in the reply and shrinks back into it
+    When I open the thread "Make uploads resume after a crash"
+    And a reply with two separate screenshots streams in
+    And I click the second screenshot in the reply
+    Then the viewer shows picture 1 of 1 "upload-times.png"
+    And the picture grew out of its place in the reply
+    When I press Escape in the viewer
+    Then the viewer is closed
+    And the picture shrank back into its place

@@ -111,9 +111,19 @@ export const Down = () => (
     <path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" />
   </svg>
 );
+export const Books = () => (
+  <svg {...base}>
+    <path d="M2.7 2.7v10.6M5.3 4v9.3M8 4v9.3M10.7 4l2.6 9.3" />
+  </svg>
+);
 export const ArrowUp = () => (
   <svg {...base}>
     <path d="M8 13.5v-11M3.5 7 8 2.5 12.5 7" />
+  </svg>
+);
+export const ArrowUpRight = () => (
+  <svg {...base}>
+    <path d="M4 12 12 4M5.5 4H12v6.5" />
   </svg>
 );
 export const Hand = () => (
@@ -145,6 +155,13 @@ export const Photo = () => (
   <svg {...base}>
     <path d="M2 3h12v10H2zM2 11l3.5-3.5L8 10l2.5-2.5L14 11" />
     <circle cx="5.5" cy="5.8" r=".8" />
+  </svg>
+);
+export const PullRequest = () => (
+  <svg {...base}>
+    <circle cx="12" cy="12" r="2" />
+    <circle cx="4" cy="4" r="2" />
+    <path d="M8.7 4h2A1.3 1.3 0 0 1 12 5.3V10M4 6v8" />
   </svg>
 );
 export const Card = () => (
@@ -475,5 +492,15 @@ export const Bug = () => (
 export const Trash = () => (
   <svg {...base}>
     <path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.6 6.5v4.5M9.4 6.5v4.5" />
+  </svg>
+);
+
+// Slack's four pairs of strokes in its own colours, as the Mac draws them.
+export const Slack = () => (
+  <svg viewBox="0 0 20 20" aria-hidden="true" stroke="none">
+    <g fill="#36c5f0"><rect x="0.5" y="5.5" width="9" height="4" rx="2" /><rect x="5.5" y="0.5" width="4" height="4" rx="2" /></g>
+    <g fill="#2eb67d"><rect x="10.5" y="0.5" width="4" height="9" rx="2" /><rect x="15.5" y="5.5" width="4" height="4" rx="2" /></g>
+    <g fill="#ecb22e"><rect x="10.5" y="10.5" width="9" height="4" rx="2" /><rect x="10.5" y="15.5" width="4" height="4" rx="2" /></g>
+    <g fill="#e01e5a"><rect x="5.5" y="10.5" width="4" height="9" rx="2" /><rect x="0.5" y="10.5" width="4" height="4" rx="2" /></g>
   </svg>
 );

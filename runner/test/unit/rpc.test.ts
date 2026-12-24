@@ -740,6 +740,29 @@ test('threads.panelShown clears the thread\'s panel request, and goes to a drain
   }
 });
 
+test('a request about a thread on neither runner yet says so, not "Thread not found"', async () => {
+  let owns = false;
+  const remote = {
+    owns: () => owns, call: async () => ({ turnId: 'over there' }), summaries: () => [], search: async () => [],
+    notHereYet: (id: string) => (id === 'away-1' ? new RpcError(ErrorCode.busy, 'That thread is still moving') : undefined),
+  };
+  const { h, server, url } = await serve({ remote });
+  const local = h.runner.create({ text: 'here', accountId: 'claude-3' }).thread;
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const refused = (e: { code: number; message: string }) => e.code === ErrorCode.busy && e.message === 'That thread is still moving';
+    await assert.rejects(c.call('threads.send', { threadId: 'away-1', text: 'hi' }), refused);
+    await assert.rejects(c.call('approvals.respond', { threadId: 'away-1', approvalId: 'a', decision: 'allow' }), refused);
+    await assert.rejects(c.call('threads.interrupt', { threadId: 'nowhere' }), (e: { code: number }) => e.code === ErrorCode.threadNotFound);
+    await c.call('threads.markSeen', { threadId: local.id, seq: 1 });
+    owns = true;
+    assert.deepEqual(await c.call('threads.send', { threadId: 'away-1', text: 'hi' }), { turnId: 'over there' });
+  } finally {
+    c.close();
+    await server.close();
+  }
+});
+
 // Every request that names a thread goes to the draining runner holding it.
 // patches.trust wasn't on the list, so pressing Trust on a thread that was
 // finishing its turn on the old runner during an update said "Thread not

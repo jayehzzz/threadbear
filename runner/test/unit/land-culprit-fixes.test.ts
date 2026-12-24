@@ -207,7 +207,7 @@ test('setAside: one left out of a passing check is set aside, fixes too, and the
   assert.equal(readEntry(common, landed.id)?.alone, undefined);
   assert.deepEqual(out.out, ['Set aside to be checked by itself, as the group failed with it and passed without: thread/one.']);
   // It says so while it waits, and nobody stacks it.
-  assert.match(waitingLine(common, path.join(common, 'none'), readEntry(common, one.id)), /set aside to be checked by itself/);
+  assert.match(waitingLine(common, path.join(common, 'none'), readEntry(common, one.id)!), /set aside to be checked by itself/);
 
   const [x, y, fix] = ['x', 'y', 'fix'].map((n) => joinQueue(common, { ...base, branch: `thread/${n}`, limit: 2, limitAt: 'old', ...(n === 'fix' ? { fix: true } : {}) }));
   const out2 = capture();

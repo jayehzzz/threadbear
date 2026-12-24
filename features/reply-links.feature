@@ -16,7 +16,8 @@ Feature: Links in a reply
 
   # Chrome's windows come from the stand-in BrowserBear: a scripted app
   # never asks the real one. Each row is named for scripts by the window's
-  # profile and what it's showing; a profile's windows sit together.
+  # profile and what it's showing. They go by profile name, a profile's
+  # windows together, though Work's was used last.
   @rich.webmenu @browserbear @chrome-windows @windows-pending
   Scenario: With several Chrome windows open, a web link opens in the one I pick
     When I open the thread "Morning brief"

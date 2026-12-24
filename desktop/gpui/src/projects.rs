@@ -1601,6 +1601,15 @@ pub(crate) fn automation(
     };
     match cmd["cmd"].as_str().unwrap_or("") {
         "project" => {
+            // The librarian's box on a task, a quiet minute later.
+            if cmd["passLibrarianQuietTime"].as_bool() == Some(true) {
+                app.update(cx, |t, cx| t.pass_librarian_quiet_time(window, cx));
+                return Ok(json!("ok"));
+            }
+            // What the librarian last said there.
+            if cmd["librarianSaid"].as_bool() == Some(true) {
+                return Ok(json!(app.read(cx).tasks.librarian.last_said()));
+            }
             if cmd["scrollTaskToEnd"].as_bool() == Some(true) {
                 app.update(cx, |t, cx| {
                     t.tasks.drawer_scroll.scroll_to_bottom();

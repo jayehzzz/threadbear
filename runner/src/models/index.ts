@@ -29,7 +29,8 @@ export type ModelJob = 'classify' | 'extract' | 'summarize' | 'generate' | 'deci
 // more than speed (a generate with `strong`: Mike's words for when to wake
 // a thread).
 export const HAIKU = 'claude-haiku-5-5';
-export const OPUS = 'claude-opus-5-5';
+// The CLI's own name for the newest Opus, so a new one needs no edit here.
+export const OPUS = 'opus';
 const CODEX_SMALL_JOB_MODEL = 'gpt-6-luna';
 
 const ROUTES: Record<ModelJob, string> = {
@@ -119,12 +120,13 @@ const DEFAULT_POOL = 'claude';
 // (docs/protocol/threads.md, "Asking for a thread").
 export const WARM_IDLE_MS = 90_000;
 
-// A folder in the list, or anywhere under one.
+// A folder in the list, or anywhere under one. A repo's worktrees sit beside
+// it (`<repo>-threads`, worktrees.ts), so a private repo's are private too.
 export function isPrivate(cwd: string, folders: string[]): boolean {
   const at = path.resolve(expandHome(cwd));
   return folders.some((f) => {
     const p = path.resolve(expandHome(f));
-    return at === p || at.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
+    return at === p || [p, `${p}-threads`].some((dir) => at.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep));
   });
 }
 

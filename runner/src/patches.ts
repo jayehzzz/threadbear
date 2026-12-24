@@ -61,7 +61,9 @@ import { imageRefFor } from './media.ts';
 import { FolderCache } from './folder-cache.ts';
 import { hasLineBreak, stripEnvComment } from './linear-text.ts';
 import { automaticCommand, liveCommandProblem, patchFolderOf, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
-import { repoTop } from './module-scan.ts';
+import { folderHolding, isWorktreeJson, parseWorktreeJson, readWorktreeJsonBytes, WORKTREE_JSON_ID, worktreeJsonIn } from './worktree-json.ts';
+import { realpath, repoTop } from './module-scan.ts';
+import { digestOf } from './trusted-fs.ts';
 import { patchUrl } from './patch-imports.ts';
 import { sealStartupEnv } from './startup-env.ts';
 import { inBackground } from './background.ts';
@@ -138,6 +140,7 @@ export async function loadPatchSet(
     seen.add(dir);
     for (const file of patchFiles(dir, dirs)) add(await loadPatchFile(file, source, cache, dirs, gate));
   }
+  for (const file of worktreeJsons(cwd, home, dirs)) add(await loadPatchFile(file, 'project', cache, dirs, gate));
   for (const root of roots) {
     for (const { dir, source } of patchDirs(root.folder, home, dirs)) {
       if (seen.has(dir) || source === 'home') continue;
@@ -180,7 +183,7 @@ async function warmPatchReads(dirs: FolderCache, cwd: string, home: string, root
   const patchFolders = dotDirs.map((d) => path.join(d, path.basename(PATCH_DIR))).filter((d) => dirs.isDir(d));
   await dirs.warmFolders(patchFolders);
   await Promise.all([
-    dirs.warmMtimes(patchFolders.flatMap((d) => patchFiles(d, dirs))),
+    dirs.warmMtimes([...patchFolders.flatMap((d) => patchFiles(d, dirs)), ...worktreeJsons(cwd, home, dirs)]),
     dirs.warmTexts([...chain].filter((d) => isConvexProject(d, dirs)).flatMap((d) => ENV_FILES.map((f) => path.join(d, f)))),
   ]);
 }
@@ -297,7 +300,7 @@ function inFolder(loaded: LoadedPatch, root: ProjectFolder | undefined, infoFold
 function addPatch(set: PatchSet, loaded: LoadedPatch): void {
   let patch = loaded;
   if (set.patches.some((p) => p.id === loaded.info.id)) {
-    const folder = loaded.info.folder ?? (loaded.info.file ? path.dirname(path.dirname(path.dirname(loaded.info.file))) : undefined);
+    const folder = loaded.info.folder ?? (loaded.info.file ? folderHolding(loaded.info.file) : undefined);
     const prefix = folder ? path.basename(folder) : 'other';
     let id = `${prefix}:${loaded.info.id}`;
     for (let n = 2; set.patches.some((p) => p.id === id); n++) id = `${prefix}:${loaded.info.id}-${n}`;
@@ -316,7 +319,7 @@ function addPatch(set: PatchSet, loaded: LoadedPatch): void {
 function nameClashingPanels(set: PatchSet, cwd: string): void {
   const folderOf = (panel: Panel): string => {
     const info = set.patches.find((p) => p.id === panel.patch);
-    return info?.folder ?? (info?.file ? path.dirname(path.dirname(path.dirname(info.file))) : cwd);
+    return info?.folder ?? (info?.file ? folderHolding(info.file) : cwd);
   };
   const byTitle = new Map<string, Panel[]>();
   for (const panel of set.panels) byTitle.set(panel.title, [...(byTitle.get(panel.title) ?? []), panel]);
@@ -374,11 +377,24 @@ export function patchDirs(cwd: string, home: string, dirs: FolderCache = new Fol
 
 // Every project patch file a thread in `cwd` would read from its own
 // folder chain (not home's): what a first start trusts as already running.
+// Not a worktree.json, which no runner from before trust ever read.
 export function projectPatchFiles(cwd: string, home: string = os.homedir()): string[] {
   const dirs = new FolderCache();
   return patchDirs(cwd, home, dirs)
     .filter((d) => d.source === 'project')
     .flatMap((d) => patchFiles(d.dir, dirs));
+}
+
+// The `.threadbear/worktree.json` of each folder from `cwd` up, the nearest
+// last as patchDirs has it. Not home's: worktrees are a repo's own choice.
+function worktreeJsons(cwd: string, home: string, dirs: FolderCache): string[] {
+  const out: string[] = [];
+  findUp(cwd, home, (dir) => {
+    const file = worktreeJsonIn(dir);
+    if (dirs.exists(file) && realpath(dir) !== realpath(home)) out.unshift(file);
+    return false;
+  });
+  return out;
 }
 
 function patchFiles(dir: string, dirs: FolderCache): string[] {
@@ -498,7 +514,8 @@ export function staticPatch(loaded: LoadedPatch): LoadedPatch & { keptActionIndi
 }
 
 async function loadPatchFile(file: string, source: 'home' | 'project', cache: PatchCache, dirs: FolderCache = new FolderCache(), gate: PatchGate = TRUST_ALL): Promise<LoadedPatch> {
-  const id = path.basename(file, path.extname(file));
+  const json = isWorktreeJson(file);
+  const id = json ? WORKTREE_JSON_ID : path.basename(file, path.extname(file));
   const mtimeMs = dirs.mtimeMs(file);
   if (mtimeMs === undefined) return { info: { id, source, file, error: `can't read ${file}` }, panels: [], actions: [], hooks: [] };
   // Before the cache: a file imported once whose repo isn't trusted now
@@ -548,7 +565,8 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   try {
     // The query makes Node load the file again after an edit: a module URL
     // is loaded once per process.
-    if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
+    if (json) loaded = readWorktreeJson(id, source, file, guarded?.digests);
+    else if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
       const url = guarded ? patchUrl(file, guarded.dir, guarded.hash, guarded.digests) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
       // What automatic commands start from is the environment as it was
@@ -562,6 +580,16 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   }
   cache.set(file, { key, loaded });
   return files ? bindAutomatic(loaded, file, files, blocked, guarded?.hash) : loaded;
+}
+
+// A repo's worktree.json as a patch with only a `worktree`: read, never run,
+// and as the bytes trust looked at.
+function readWorktreeJson(id: string, source: 'home' | 'project', file: string, digests?: Record<string, string>): LoadedPatch {
+  const failed = (error: string): LoadedPatch => ({ info: { id, source, file, error }, panels: [], actions: [], hooks: [] });
+  const bytes = readWorktreeJsonBytes(file);
+  if (digests && digests[realPathSync(file)] !== digestOf('sha256', bytes)) return failed('Not run: it changed as it was being read.');
+  const parsed = parseWorktreeJson(bytes);
+  return 'problem' in parsed ? failed(parsed.problem) : readPatchModule(id, source, file, { worktree: parsed.value });
 }
 
 // The patch version each bound automatic command (a hook's `exec`, a
@@ -599,7 +627,7 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     if (hash) boundBy.set(run, { file, hash });
     return run;
   };
-  const folder = path.dirname(path.dirname(path.dirname(file)));
+  const folder = folderHolding(file);
   const refuse = (what: string, problem: string): LoadedPatch => ({ info: { ...loaded.info, error: `Not run: its ${what} ${problem}` }, panels: [], actions: [], hooks: [] });
   // Windows, for now (platform.ts, clicksOnly): nothing of a trusted repo's
   // patch runs by itself. Its hooks, setup and teardown go, not just their
@@ -869,8 +897,9 @@ export function webPage(value: unknown): string | null {
   }
 }
 
-// The patch that gives a thread in `cwd` its own worktree: the first patch
-// file with a `worktree`, from `cwd` up (the nearest folder first). Home's
+// What gives a thread in `cwd` its own worktree: the first
+// `.threadbear/worktree.json`, or patch file with a `worktree`, from `cwd` up
+// (the nearest folder first, and in one its worktree.json). Home's
 // ~/.threadbear/patches never counts, and nor do project folders:
 // worktrees are a repo's own choice. `folder` holds the `.threadbear/`.
 export type WorktreePatch = WorktreeConfig & { patch: string; file: string; folder: string };
@@ -903,16 +932,19 @@ export async function readWorktreePatch(
   if (loaded.info.error) return { error: loaded.info.error };
   if (loaded.info.untrusted) return { error: "it isn't a version you've trusted." };
   if (!loaded.worktree) return undefined;
-  return { ...loaded.worktree, patch: loaded.info.id, file, folder: path.dirname(path.dirname(path.dirname(file))) };
+  return { ...loaded.worktree, patch: loaded.info.id, file, folder: folderHolding(file) };
 }
 
 // The patch files findWorktreePatch would read, nearest folder first.
 // Synchronous, so a thread with none can start without waiting.
 export function worktreePatchFiles(cwd: string, home: string = os.homedir(), dirs: FolderCache = new FolderCache()): string[] {
-  return patchDirs(cwd, home, dirs)
+  const jsons = worktreeJsons(cwd, home, dirs);
+  const patches = patchDirs(cwd, home, dirs)
     .filter((d) => d.source === 'project')
-    .reverse()
     .flatMap((d) => patchFiles(d.dir, dirs));
+  const depth = (file: string) => folderHolding(file).length;
+  // Folders up one path, so the longer is the nearer. Sorting keeps the rest in order.
+  return [...jsons, ...patches].sort((a, b) => depth(b) - depth(a));
 }
 
 // Whether a turn's edits make a hook run: no filter, or one of the edited
@@ -1512,7 +1544,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
 // A summary function's answer as the card's text: a string, or a list of
 // lines (empty ones dropped), at most SUMMARY_LINES lines of 120 characters.
 const SUMMARY_LINES = 4;
-function summaryText(v: unknown): string | undefined {
+export function summaryText(v: unknown): string | undefined {
   const lines = (Array.isArray(v) ? v : typeof v === 'string' ? v.split('\n') : [])
     .filter((l): l is string => typeof l === 'string')
     .map((l) => l.trim().slice(0, 120))
@@ -1531,7 +1563,7 @@ function labelText(v: unknown): string | undefined {
 
 // A badge function's answer as a count: a number, a numeric string or a
 // list (its length), rounded down; nothing for zero or less.
-function badgeCount(v: unknown): number | undefined {
+export function badgeCount(v: unknown): number | undefined {
   const n = Array.isArray(v) ? v.length : typeof v === 'string' && v.trim() ? Number(v) : typeof v === 'number' ? v : NaN;
   if (!Number.isFinite(n) || n < 1) return undefined;
   return Math.min(Math.floor(n), 9999);

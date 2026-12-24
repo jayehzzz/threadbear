@@ -222,6 +222,7 @@ impl Threadbear {
         // Straight away, as the Swift view's `.task`s start when it shows,
         // even if the timer from an earlier showing is still waiting.
         self.load_runners_list(false, cx);
+        self.load_cloud(cx);
         if !self.runners_open().is_empty() {
             self.load_runner_stats(cx);
             self.load_open_runners_logins(cx);

@@ -11,6 +11,10 @@
 // doesn't allow isn't refused: the runner logs it (at info, as summaries
 // are made a batch at a time and a quick turn can skip a step).
 
+// How the words of a thread's own work outside its CLI start (`waitingForWork`):
+// the working line sync writes, and the relay reads back.
+export const WAITING_FOR = 'Waiting for ';
+
 export type WaitState =
   | 'working'
   | 'job'
@@ -33,7 +37,7 @@ type StateInfo = { section: Section; description: string };
 
 export const WAIT_STATES: Record<WaitState, StateInfo> = {
   working: { section: 'running', description: 'A turn is running or starting, or a message from the user waits in the runner\'s queue to start one.' },
-  job: { section: 'running', description: 'No turn, but a background job (a shell job, sub-agent or workflow) is still going, and the last turn asks nothing of the user that it is not still waiting on.' },
+  job: { section: 'running', description: 'No turn, but a background job (a shell job, sub-agent or workflow) is still going, or work it started outside its CLI that a schedule it booked watches (Schedule.waitingFor), and the last turn asks nothing of the user that it is not still waiting on.' },
   onThreads: { section: 'running', description: "Its own agent put it away to hear back from other threads (end_turn's waitFor) that haven't finished yet." },
   landing: { section: 'running', description: "Its own agent put it away until something it watches for (a landing, CI going green) while its commits aren't on main yet." },
   appRestart: { section: 'running', description: "Its own agent put it away until the user's app restarts onto what it landed (wait_for_app_restart)." },
@@ -64,6 +68,8 @@ export const WAIT_MOVES: Move[] = [
   { from: ['working'], to: 'review', on: 'the turn ends with a design review waiting' },
   { from: ['working', 'card'], to: 'job', on: 'the turn ends (or is stopped at its card) with a background job still going' },
   { from: ['done', 'scheduled', 'needsYou', 'review'], to: 'job', on: 'the user reads it or answers its review while a background job works' },
+  { from: ['done', 'scheduled', 'hibernating', 'archived'], to: 'job', on: "a schedule says it watches the thread's own work, or its snooze or the archive ends with one booked" },
+  { from: ['job'], to: 'scheduled', on: "its schedule no longer says it watches the thread's own work" },
   { from: ['working', 'job'], to: 'limit', on: 'the turn hits its login\'s usage limit' },
   { from: ['working', 'job', 'done', 'scheduled'], to: 'onThreads', on: 'end_turn waits for other threads, or a lab review starts' },
   { from: ['working', 'job'], to: 'landing', on: 'end_turn hibernates until something it watches for, with commits not on main' },
@@ -112,10 +118,11 @@ export type WaitInputs = {
   background?: { kind: string }[];
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean;
-  wakeWhen?: { topic?: string; agent?: true };
+  wakeWhen?: { topic?: string; person?: string; agent?: true };
   waitingOn?: { done?: true }[];
   awaitingAppRestart?: true;
   awaitingRuns?: true;
+  waitingForWork?: { what: string };
   looseEnds?: { ends: { kind: string }[] };
   waitingForRoom?: unknown;
   archivedAt?: string;
@@ -125,16 +132,20 @@ export type WaitInputs = {
 // `section_of` (desktop/core/src/inbox.rs) as of 23 Nov, moved here.
 // `queued`: a message from the user or another thread (not a schedule's or
 // the runner's) waits in the runner's queue and will start a turn by itself
-// (Runner.queueStarts). The thread is starting, so it's
-// under Running, not back in the Inbox with the last turn's "needs you" while
-// a busy Mac takes its time (Mike, 1 Dec 2026). Out of usage it stays `limit`.
-export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; queued?: boolean }): WaitState {
+// (Runner.queueStarts). The thread is starting, so it's under Running, not
+// back in the Inbox with the last turn's "needs you" while a busy Mac takes
+// its time (Mike, 1 Dec 2026). Out of usage it stays `limit`.
+// `agentSnooze`: its agent put it away, not the user.
+export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boolean; queued?: boolean; agentSnooze?: boolean }): WaitState {
   if (t.archivedAt) return 'archived';
   const snoozed = Boolean(t.snoozedUntilRestart) || (t.snoozedUntil !== undefined && Date.parse(t.snoozedUntil) > opts.now);
   if (snoozed) {
     if (t.waitingOn?.some((w) => !w.done)) return 'onThreads';
     if (t.awaitingAppRestart) return 'appRestart';
     if (t.awaitingRuns || waitingToLand(t)) return 'landing';
+    // Agents often snooze beside the check they booked; the user's own
+    // Hibernate still puts it away.
+    if (t.waitingForWork && opts.agentSnooze) return 'job';
     return 'hibernating';
   }
   const turn = t.status === 'running' || t.status === 'starting';
@@ -149,7 +160,7 @@ export function waitStateOf(t: WaitInputs, opts: { now: number; scheduled: boole
   if (waitingOnMike(t, busy) || (t.needsYou && !busy && !background)) return 'needsYou';
   if (turn) return 'working';
   if (background) return 'job';
-  if (t.status === 'idle' && t.needs !== 'you' && !t.waitingForRoom && opts.scheduled) return 'scheduled';
+  if (t.status === 'idle' && t.needs !== 'you' && !t.waitingForRoom && opts.scheduled) return t.waitingForWork ? 'job' : 'scheduled';
   if (t.waitingForRoom) return 'limit';
   return 'done';
 }
@@ -166,9 +177,11 @@ function waitingOnMike(t: WaitInputs, busy: boolean): boolean {
 }
 
 // Hibernating until something its own agent watches for, while its commits
-// aren't on main yet. One Mike hibernated himself isn't.
+// aren't on main yet. One Mike hibernated himself isn't, nor one waiting on
+// a person.
 function waitingToLand(t: WaitInputs): boolean {
-  return Boolean(t.wakeWhen?.agent && t.wakeWhen.topic && t.looseEnds?.ends.some((e) => e.kind === 'unlanded'));
+  const w = t.wakeWhen;
+  return Boolean(w?.agent && w.topic && !w.person && t.looseEnds?.ends.some((e) => e.kind === 'unlanded'));
 }
 
 // The section a thread is drawn under: Starred above the rest for a starred

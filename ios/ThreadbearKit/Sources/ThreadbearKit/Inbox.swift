@@ -425,8 +425,7 @@ public enum RowStatus {
     }
 
     /// How long a running turn has been going, where the time would be:
-    /// "53s", "4m", "1h 2m". The runner sets lastActivityAt when a turn
-    /// starts, so for a running thread it's the turn's start (the Mac's
+    /// "53s", "4m", "1h 2m", from the thread's `workingSince` (the Mac's
     /// ThreadRowLook.workingLabel).
     public static func workingLabel(since start: Date, now: Date) -> String {
         let seconds = max(0, Int(saturating: now.timeIntervalSince(start)))

@@ -1,6 +1,6 @@
 {
   "about": "Task activity entries grouped into the timeline's rows: a change and the comment written with it (one tasks.update: the next item, a comment, with the same time, author and thread) are one row; everything else is a row of its own. input is the items oldest first, as [kind, by, createdAt, threadId or null]; expect each row as [has a change, has a comment]. Copies: desktop/core/src/task_activity.rs (turns), ios/ThreadbearKit/Sources/ThreadbearKit/TaskActivityWords.swift, web/src/task-activity.ts.",
-  "platforms": ["desktop", "ios", "web"],
+  "platforms": ["desktop", "ios", "android", "web"],
   "cases": [
     {"name":"a change and its comment, a lone change, a lone comment, a different author, a comment of your own","input":[["updated","agent","t1","a"],["comment","agent","t1","a"],["updated","agent","t2","a"],["comment","agent","t3","a"],["updated","you","t4",null],["comment","agent","t4",null],["comment","you","t5",null]],"expect":[[true,true],[true,false],[false,true],[true,false],[false,true],[false,true]]},
     {"name":"a different thread is its own row","input":[["updated","agent","t1","a"],["comment","agent","t1","b"]],"expect":[[true,false],[false,true]]},

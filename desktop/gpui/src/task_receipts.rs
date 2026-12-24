@@ -2,6 +2,7 @@
 //! over the transcript, never another saved copy of a message. A task the
 //! reply names is a pill in its words (task_pills.rs); one it changed without
 //! naming gets a pill on a line under it.
+use crate::app::Threadbear;
 use crate::rows::row_wrap;
 use crate::style::{self, px};
 use crate::task_activity::{Change, Page};
@@ -14,13 +15,21 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use threadbear_core::inbox::parse_ms;
-use threadbear_core::reducer::{Event, Row, RowContent};
+use threadbear_core::project_tasks::ProjectTask;
+use threadbear_core::reducer::{Event, EventPayload, Row, RowContent};
 
 #[derive(Default)]
 pub(crate) struct Receipts {
     generation: Option<u64>,
     request: u64,
-    linked: HashMap<String, u64>,
+    /// The tasks this thread shows, each with its rev: those it works on, and
+    /// those it only wrote down or commented on (its activity names them).
+    shown: HashMap<String, u64>,
+    edits: Edits,
+    /// `edits.finished` when the activity was last asked for: once as the
+    /// thread opens (an edit may be further back than what's loaded), and
+    /// after each edit since.
+    asked: Option<Option<i64>>,
     loading: bool,
     retry: bool,
     page: Page,
@@ -95,6 +104,74 @@ fn capitalised(word: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a thread shows a task: it works on it, or its agent's activity names
+/// it. A follow-up the user saved as a task carries the thread's id too, but
+/// at the time they saved it, which is no reply of its.
+/// One the user took off the thread never does.
+fn shows_task(task: &ProjectTask, thread_id: &str, page: &Page) -> bool {
+    let named = |ids: &[String]| ids.iter().any(|id| id == thread_id);
+    !named(&task.unlinked_thread_ids)
+        && (named(&task.thread_ids)
+            || page
+                .items
+                .iter()
+                .any(|item| item.task_id == task.id && item.by != "you"))
+}
+
+fn shown_tasks(app: &Threadbear, thread_id: &str, page: &Page) -> HashMap<String, u64> {
+    app.tasks
+        .by_project
+        .values()
+        .flatten()
+        .filter(|task| shows_task(task, thread_id, page))
+        .map(|task| (task.id.clone(), task.rev))
+        .collect()
+}
+
+/// The thread's finished calls to update_tasks. A task it only wrote down
+/// isn't linked to it, so these are what say there's new activity to read.
+#[derive(Default)]
+struct Edits {
+    /// The first and last events read so far, and how many.
+    span: Option<(i64, i64, usize)>,
+    calls: HashSet<String>,
+    /// The latest one's result.
+    finished: Option<i64>,
+}
+
+impl Edits {
+    /// Reads the events that came since, or all of them once older ones load.
+    fn read(&mut self, events: &[Event]) {
+        let span = events
+            .first()
+            .zip(events.last())
+            .map(|(first, last)| (first.seq, last.seq, events.len()));
+        if span == self.span {
+            return;
+        }
+        // Only what came after, unless one turned up among those read.
+        let from = self
+            .span
+            .filter(|(first, last, count)| {
+                events.first().is_some_and(|e| e.seq == *first)
+                    && events.partition_point(|e| e.seq <= *last) == *count
+            })
+            .map_or(0, |(_, _, count)| count);
+        self.span = span;
+        for event in &events[from..] {
+            match &event.payload {
+                EventPayload::ToolCall(call) if call.name.ends_with("update_tasks") => {
+                    self.calls.insert(call.item_id.clone());
+                }
+                EventPayload::ToolResult(result) if self.calls.contains(&result.item_id) => {
+                    self.finished = self.finished.max(Some(event.seq));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl ThreadPane {
     pub(crate) fn reveal_task_change(
         &mut self,
@@ -152,6 +229,11 @@ impl ThreadPane {
                     }
                 }
                 state.shape = None;
+                // What the page names is shown from now on, so losing one of
+                // them counts as a change.
+                if let Some(app) = this.app.upgrade().filter(|_| !state.retry) {
+                    state.shown = shown_tasks(app.read(cx), &this.summary.id, &state.page);
+                }
                 cx.notify();
             })
             .ok();
@@ -173,25 +255,29 @@ impl ThreadPane {
         };
         let app = app.read(cx);
         let state = &mut self.rows.task_receipts;
-        let generation = app.task_workspace_on().then_some(app.tasks.generation);
-        if generation != state.generation {
+        let events = self.feed.model().events();
+        let on = app.task_workspace_on() && !events.is_empty();
+        let generation = on.then_some(app.tasks.generation);
+        state.edits.read(events);
+        let finished = state.edits.finished;
+        if generation != state.generation || (on && state.asked != Some(finished)) {
+            let edited = state.asked != Some(finished);
             state.generation = generation;
-            let linked = app
-                .tasks
-                .by_project
-                .values()
-                .flatten()
-                .filter(|task| generation.is_some() && task.thread_ids.contains(&self.summary.id))
-                .map(|task| (task.id.clone(), task.rev))
-                .collect::<HashMap<_, _>>();
-            if !app.task_workspace_on() || linked.is_empty() {
-                state.linked.clear();
+            let shown = if on {
+                shown_tasks(app, &self.summary.id, &state.page)
+            } else {
+                HashMap::new()
+            };
+            if !on {
+                state.shown.clear();
+                state.asked = None;
                 state.request += 1;
                 state.page = Page::default();
                 state.shape = None;
                 state.loading = false;
-            } else if state.retry || state.linked != linked {
-                state.linked = linked;
+            } else if state.retry || state.shown != shown || edited {
+                state.shown = shown;
+                state.asked = Some(finished);
                 self.load_receipts(false, cx);
             }
         }
@@ -258,7 +344,7 @@ impl ThreadPane {
         let Some(app) = app
             .as_ref()
             .map(|app| app.read(cx))
-            .filter(|app| !state.linked.is_empty() && app.task_workspace_on())
+            .filter(|app| app.task_workspace_on())
         else {
             return Arc::new(pills);
         };
@@ -271,13 +357,16 @@ impl ThreadPane {
             .collect();
         // An explicit unlink hides this task here, but its own timeline
         // retains the original events and comments.
-        for task in app
+        let mut tasks: Vec<_> = app
             .tasks
             .by_project
             .values()
             .flatten()
-            .filter(|task| state.linked.contains_key(&task.id))
-        {
+            .filter(|task| shows_task(task, &self.summary.id, &state.page))
+            .collect();
+        // Numbers are per project: of two the same, the one this reply changed.
+        tasks.sort_by_key(|task| changed.iter().any(|item| item.task_id == task.id));
+        for task in tasks {
             let changes = changed
                 .iter()
                 .filter(|item| item.task_id == task.id)
@@ -290,7 +379,7 @@ impl ThreadPane {
                     id: task.id.clone(),
                     number: u64::from(task.number),
                     title: task.title.clone(),
-                    status: app.task_status(task),
+                    status: app.task_standing(task).status,
                     changes,
                 },
             );
@@ -353,10 +442,13 @@ impl ThreadPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{capitalised, find_source_row, index_replies, verb};
-    use crate::task_activity::Change;
+    use super::{capitalised, find_source_row, index_replies, shows_task, verb, Edits};
+    use crate::task_activity::{Change, Page};
     use serde_json::json;
-    use threadbear_core::reducer::{Event, EventPayload, Row, RowContent, WorkGroup};
+    use threadbear_core::project_tasks::ProjectTask;
+    use threadbear_core::reducer::{
+        Event, EventPayload, Row, RowContent, ToolCall, ToolKind, ToolResult, WorkGroup,
+    };
 
     #[test]
     fn activity_follows_the_reply_even_when_the_work_is_expanded() {
@@ -398,6 +490,93 @@ mod tests {
         assert_eq!(find(12), Some(0));
         assert_eq!(find(24), Some(2));
         assert_eq!(find(21), Some(2));
+    }
+
+    #[test]
+    fn a_task_the_thread_only_wrote_down_shows_until_the_user_takes_it_off() {
+        let task = |extra: serde_json::Value| {
+            let mut v = json!({"id":"t1","number":26,"projectId":"unfiled","title":"Pocket money","state":"todo"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<ProjectTask>(v).unwrap()
+        };
+        let page = |id: &str| {
+            Page {
+            items: vec![serde_json::from_value(json!({"id":"a","taskId":id,"kind":"created","body":"Created","by":"agent","createdAt":"2026-01-01T00:00:22Z"})).unwrap()],
+            before: None,
+        }
+        };
+        assert!(shows_task(&task(json!({})), "noter", &page("t1")));
+        assert!(!shows_task(&task(json!({})), "noter", &page("t2")));
+        let mut saved = page("t1");
+        saved.items[0].by = "you".into();
+        assert!(!shows_task(&task(json!({})), "noter", &saved));
+        assert!(shows_task(
+            &task(json!({"threadIds":["noter"]})),
+            "noter",
+            &Page::default()
+        ));
+        assert!(!shows_task(
+            &task(json!({"unlinkedThreadIds":["noter"]})),
+            "noter",
+            &page("t1")
+        ));
+    }
+
+    #[test]
+    fn the_activity_is_read_once_a_task_edit_finishes() {
+        let event = |seq, payload| {
+            Event::new(
+                seq,
+                "2026-01-01T00:00:10Z",
+                "test",
+                Some("turn"),
+                "tool",
+                payload,
+            )
+        };
+        let call = |seq, id: &str, name: &str| {
+            event(
+                seq,
+                EventPayload::ToolCall(ToolCall::new(
+                    id,
+                    name,
+                    ToolKind::from_raw("mcp"),
+                    name,
+                    json!({}),
+                )),
+            )
+        };
+        let result = |seq, id: &str| {
+            event(
+                seq,
+                EventPayload::ToolResult(ToolResult::new(id, true, "Added #26")),
+            )
+        };
+        let mut edits = Edits::default();
+        edits.read(&[]);
+        let mut events = vec![
+            call(5, "a", "Bash"),
+            result(6, "a"),
+            call(7, "b", "mcp__threadbear__update_tasks"),
+        ];
+        edits.read(&events);
+        assert_eq!(edits.finished, None);
+        events.push(result(8, "b"));
+        edits.read(&events);
+        assert_eq!(edits.finished, Some(8));
+        // A call that turns up late, after its result, still counts.
+        events.push(result(12, "d"));
+        edits.read(&events);
+        assert_eq!(edits.finished, Some(8));
+        events.insert(4, call(10, "d", "mcp__threadbear__update_tasks"));
+        edits.read(&events);
+        assert_eq!(edits.finished, Some(12));
+        // Older ones loading above don't lose it.
+        events.insert(0, call(1, "c", "Bash"));
+        edits.read(&events);
+        assert_eq!(edits.finished, Some(12));
     }
 
     #[test]

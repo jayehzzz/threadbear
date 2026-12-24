@@ -1,0 +1,30 @@
+# Runner unit tests `tb land` runs in the worktree before the branch joins the
+# landing queue (quickGuardsProblem, runner/src/worktrees.ts), so a change that
+# breaks one hears in seconds rather than at the front of the queue.
+#
+# What belongs here: a file that takes 2 seconds or less and has failed a
+# landing. Of the 75 landings the unit tests failed from 4 to 22 Dec 2026 these
+# would have caught 51 (all but system-tools, added when this list's own landing
+# failed it). Picking the tests near a change (those importing what it
+# touched) caught 21 and ran dozens of files: what breaks is mostly tests that
+# read the whole repo, which import nothing. The full check still runs them all.
+test/unit/cli-session.test.ts
+test/unit/command-lifecycle-backend.test.ts
+test/unit/context-budget.test.ts
+test/unit/contracts.test.ts
+test/unit/desktop-ci-paths.test.ts
+test/unit/draw-parity.test.ts
+test/unit/find-node.test.ts
+test/unit/gpui-focus-keyboard.test.ts
+test/unit/mock-runner-imports.test.ts
+test/unit/needs.test.ts
+test/unit/parity.test.ts
+test/unit/protocol-citations.test.ts
+test/unit/protocol-split.test.ts
+test/unit/recipes.test.ts
+test/unit/runner-access.test.ts
+test/unit/sentry.test.ts
+test/unit/shared-cases.test.ts
+test/unit/site-build-check.test.ts
+test/unit/spawn-gate.test.ts
+test/unit/system-tools.test.ts

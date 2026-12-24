@@ -12,7 +12,7 @@
 // threads opening (opening.feature): switch, arrows, new-thread, the small
 // motions: select, finish, archive-row, inbox-zero, send, bear-hover, woke,
 // background, activity, librarian, milestone, and year-token, pick-answer,
-// paste-picture, reply-flow. `--busy` blocks the app's main thread for that
+// paste-picture, picture, reply-flow. `--busy` blocks the app's main thread for that
 // long straight after the click (the automation's `stall`), as opening a
 // heavy next thread would. Writes <scene>.mp4 at full speed and
 // <scene>-slow.mp4 at a quarter of it, in dark mode; `--keep-mov` keeps the
@@ -195,6 +195,24 @@ const scenes: Record<string, Scene> = {
     seconds: 3.5,
   },
   // A reply streaming in: each piece fades in as it lands.
+  // A picture in a reply growing out of its place into the viewer, and going
+  // back into it on Escape (viewer.rs).
+  picture: {
+    setup: async (app) => {
+      await scenes.archive.setup(app);
+      const media = new URL('../../mock-runner/fixtures/demo-upload-resume/media/upload-times.png', import.meta.url);
+      const threadId = (await app.dump()).selection!.id;
+      await app.do({ cmd: 'mock', method: 'stream', params: { threadId, text: `Here are the timings.\n\n![Timings](${media})`, hz: 60 } });
+      await until(app, 'the finished reply', (d) => d.transcript.rows.some((r) => r.kind === 'footer' && r.turn === 'turn_stream'));
+      await sleep(1000);
+    },
+    act: async (app) => {
+      await clickLabel(app, 'Enlarge upload-times.png');
+      await sleep(1100);
+      await app.do({ cmd: 'menu-key', key: 'escape' });
+    },
+    seconds: 4,
+  },
   'reply-flow': {
     setup: async (app) => scenes.archive.setup(app),
     act: async (app) => {

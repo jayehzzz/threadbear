@@ -54,6 +54,17 @@ const ask = (method, params) =>
     send({ id, method, params });
   });
 
+// Cursor 2026.12.14's --trust marks its folder trusted for good. The folder
+// name is as cursorProjectName makes it.
+if (AGENT === 'Cursor') {
+  log({ argv: process.argv.slice(2) });
+  if (process.argv.includes('--trust') && env.CURSOR_DATA_DIR) {
+    const folder = path.join(env.CURSOR_DATA_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, ''));
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, '.workspace-trusted'), '{}');
+  }
+}
+
 const GROK = AGENT === 'Grok';
 const AGY = AGENT === 'Antigravity';
 const OPENCODE_EFFORTS = !GROK && !AGY && Boolean(env.FAKE_ACP_OPENCODE_EFFORTS);

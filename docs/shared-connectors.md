@@ -213,6 +213,13 @@ version supports an existing private Tailscale network. Keep the host online.
 [{"name":"Laptop","publicKey":"PASTE_PUBLIC_VALUE_HERE","services":["gmail","gcal"]}]
 ```
 
+For the admin and sign-in pages the host checks which process forwarded
+the request. On a Mac it expects the Tailscale network extension or the
+system tailscaled daemon. Linux hosts need systemd's `tailscaled.service`
+with cgroup v2 and an `ss` version that shows the service name. Windows hosts need the Tailscale service.
+If the host can't identify Serve, those pages return 403. The runner can
+still make signed service calls.
+
 Open a new thread on the client and ask which connectors are available.
 The host checks each session grant for up to 12 hours. Start a new session
 to renew it. Settings lists the services this runner can use. **Connect**

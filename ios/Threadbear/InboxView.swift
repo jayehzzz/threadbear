@@ -31,11 +31,17 @@ struct InboxView: View {
     /// How far the list's pulled down, for the bear peeking over it. Only the
     /// bear reads it, so a pull redraws the bear and not the whole list.
     @State private var pull = PullState()
+    /// The tasks over the Inbox's threads (InboxTaskRows.swift), and whether
+    /// all of them show.
+    @State private var tasks = TasksStore()
+    @State private var taskSheets = InboxTaskSheets()
+    @State private var allTasks = false
 
     var body: some View {
         NavigationStack(path: $path) {
             inbox
                 .toolbar(.hidden, for: .navigationBar)
+                .modifier(InboxTasksHost(store: tasks, sheets: taskSheets))
         }
         .overlay(alignment: .bottom) { BottomToasts() }
         // Reserve space for the last row and keep Undo above the bar.
@@ -336,8 +342,11 @@ struct InboxView: View {
         let count = model.count(section)
         if section == .inbox {
             let threads = model.threads(section)
-            if !threads.isEmpty {
-                Section { rows(threads) } header: { heading(section) }
+            if !threads.isEmpty || !tasks.inboxTasks.isEmpty {
+                Section {
+                    InboxTaskRows(store: tasks, sheets: taskSheets, all: $allTasks)
+                    rows(threads)
+                } header: { heading(section) }
             } else if model.sections.isInboxZero {
                 // In the Inbox's place, so anything still running sits under it.
                 InboxZeroView(celebrating: model.inboxJustCleared)
@@ -715,7 +724,7 @@ struct ThreadRow: View {
                     .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
                 // How long the turn has run, ticking once a second.
                 TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let elapsed = RowStatus.workingLabel(since: thread.lastActivityAt, now: context.date)
+                    let elapsed = RowStatus.workingLabel(since: thread.workingSince(now: context.date), now: context.date)
                     Text(underRunning ? elapsed : "Working " + elapsed)
                         .monospacedDigit()
                         .contentTransition(.numericText(countsDown: false))

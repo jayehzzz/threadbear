@@ -21,6 +21,7 @@ class LoginNoteTest {
         when (item) {
             is ThreadItem.Message -> "${item.message.role.name.lowercase()}:${item.message.text}"
             is ThreadItem.Note -> "note:${item.message.text}"
+            is ThreadItem.Reply -> "reply:${item.message.text}"
             is ThreadItem.Tools -> "tools"
             is ThreadItem.Worked -> "worked"
             is ThreadItem.Gap -> "gap"

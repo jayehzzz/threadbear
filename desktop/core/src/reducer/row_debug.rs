@@ -134,11 +134,7 @@ impl RowDebug {
                                 } else {
                                     ""
                                 };
-                                let why = card
-                                    .next_note(i)
-                                    .map(|w| format!(" (why: {w})"))
-                                    .unwrap_or_default();
-                                format!("{mark}{n}{star}{why}")
+                                format!("{mark}{n}{star}")
                             })
                             .collect();
                         let label = if pick_one { "next (pick one)" } else { "next" };

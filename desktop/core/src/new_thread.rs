@@ -459,6 +459,21 @@ pub fn pool_for_folder(pools: &[Pool], cwd: &str, home: &str) -> Option<String> 
     best.map(|(id, _)| id)
 }
 
+/// The pool a thread's folder keeps it on (`Pool.keepThreads`): the one the
+/// runner last saw it kept on (`keptPoolId`, which knows a worktree's repo and
+/// a folder it has left), else its folder's.
+pub fn kept_pool<'a>(
+    pools: &'a [Pool],
+    kept_id: Option<&str>,
+    cwd: &str,
+    home: &str,
+) -> Option<&'a Pool> {
+    let keeps = |id: &str| pools.iter().find(|p| p.id == id && p.keep_threads);
+    pool_for_folder(pools, cwd, home)
+        .and_then(|id| keeps(&id))
+        .or_else(|| kept_id.and_then(keeps))
+}
+
 fn normalised(path: &str, home: &str) -> String {
     let mut text = path.trim().to_owned();
     if text == "~" {
@@ -472,7 +487,8 @@ fn normalised(path: &str, home: &str) -> String {
     text
 }
 
-/// `Pools.newThreadPool`: the one Mike picked for this draft, else its
+/// `Pools.newThreadPool`: the one its folder keeps its threads on, else the
+/// one Mike picked for this draft, else its
 /// folder's, else the one he last picked, else the runner's default, else the
 /// first. A pool that's gone is skipped, and so is one kept for certain
 /// folders past the folder step: picked once elsewhere, it mustn't follow
@@ -485,6 +501,9 @@ pub fn new_thread_pool(
     last: Option<&str>,
     runner_default: Option<&str>,
 ) -> Option<String> {
+    if let Some(kept) = kept_pool(pools, None, cwd, home) {
+        return Some(kept.id.clone());
+    }
     let has = |id: &str| pools.iter().any(|p| p.id == id);
     if let Some(picked) = picked.filter(|p| has(p)) {
         return Some(picked.to_owned());
@@ -1078,9 +1097,24 @@ impl Draft<'_> {
             .or(self.logins.defaults.pool_id.as_deref())
     }
 
+    /// The pool its folder keeps its threads on, if one does.
+    fn kept(&self) -> Option<&Pool> {
+        kept_pool(&self.logins.pools, None, &self.cwd(), self.home)
+    }
+
+    /// The login it's pinned to. Not one picked before a folder that keeps
+    /// its threads on a pool without it: the runner wouldn't use it.
+    fn pinned(&self) -> Option<&str> {
+        let kept = self.kept();
+        self.picks
+            .account
+            .as_deref()
+            .filter(|a| kept.is_none_or(|p| p.account_ids.iter().any(|id| id == a)))
+    }
+
     /// `AppModel.newThreadPoolId`: None when it's pinned to a login.
     pub fn pool_id(&self) -> Option<String> {
-        if !self.uses_pools() || self.picks.account.is_some() {
+        if !self.uses_pools() || self.pinned().is_some() {
             return None;
         }
         new_thread_pool(
@@ -1135,9 +1169,7 @@ impl Draft<'_> {
     /// `AppModel.newThreadAccountId`.
     pub fn account_id(&self) -> String {
         if let Some(account) = self
-            .picks
-            .account
-            .as_deref()
+            .pinned()
             .filter(|a| self.picks.runner.is_none() || self.logins.account(a).is_some())
         {
             return account.to_owned();
@@ -1355,8 +1387,10 @@ impl Draft<'_> {
         if let Some(active) = active_pool {
             ordered.push(active);
         }
+        let kept = self.kept();
         for p in &self.logins.pools {
-            if active_pool.is_none_or(|a| a.id != p.id) {
+            let offered = kept.is_none_or(|k| k.id == p.id);
+            if offered && active_pool.is_none_or(|a| a.id != p.id) {
                 ordered.push(p);
             }
         }
@@ -2097,6 +2131,50 @@ mod tests {
         let picks = NewThreadPicks::default();
         mem.last_pool = Some("work".into());
         assert_eq!(draft(&l, &picks, &mem).pool_id().as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn a_folder_kept_on_a_pool_beats_the_one_picked() {
+        let pool = |id: &str, folders: &[&str], keep_threads| Pool {
+            id: id.into(),
+            folders: folders.iter().map(|f| (*f).to_owned()).collect(),
+            keep_threads,
+            ..Default::default()
+        };
+        let pools = [
+            pool("main", &[], false),
+            pool("client", &["~/clients"], true),
+        ];
+        let picked = |cwd| new_thread_pool(&pools, Some("main"), cwd, "/h", None, None);
+        assert_eq!(picked("/h/clients/acme").as_deref(), Some("client"));
+        assert_eq!(picked("/h/dev").as_deref(), Some("main"));
+        let kept = |id, cwd| kept_pool(&pools, id, cwd, "/h").map(|p| p.id.as_str());
+        assert_eq!(kept(None, "/h/clients"), Some("client"));
+        assert_eq!(kept(Some("client"), "/h/dev"), Some("client"), "it left");
+        assert_eq!(kept(Some("main"), "/h/dev"), None, "switched off since");
+    }
+
+    #[test]
+    fn a_kept_folder_drops_a_login_pinned_outside_its_pool() {
+        let mut l = with_pools();
+        let kept = l.pools.iter_mut().find(|p| p.id == "claude").unwrap();
+        kept.folders = vec!["/h/clients".into()];
+        kept.keep_threads = true;
+        let inside = kept.account_ids[0].clone();
+        let mem = Remembered::default();
+        let at = |cwd: &str, account: &str| {
+            let picks = NewThreadPicks {
+                cwd: Some(cwd.into()),
+                account: Some(account.into()),
+                ..Default::default()
+            };
+            draft(&l, &picks, &mem).create_params("hello", vec![], false)
+        };
+        let params = at("/h/clients/acme", "codex-main");
+        assert_eq!(params["poolId"], "claude");
+        assert!(params.get("accountId").is_none());
+        assert_eq!(at("/h/clients/acme", &inside)["accountId"], inside);
+        assert_eq!(at("/h/dev", "codex-main")["accountId"], "codex-main");
     }
 
     #[test]

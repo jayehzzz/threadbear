@@ -58,10 +58,10 @@ pub fn group(command: ShortcutCommand) -> Group {
         NewThread | NewTask | NewTab | Archive | Hibernate | Stop | CopyTranscript
         | AttachFiles => Group::Threads,
         FindInThread => Group::Edit,
-        Back | Forward | NextInboxThread | OpenAnything | OpenAnythingAlso
+        Back | Forward | NextInboxThread | NextNeedingYou | OpenAnything | OpenAnythingAlso
         | OpenAnythingPalette | FocusMessageBox | ShowInbox | ShowScheduled | ShowProjects
-        | ShowLibrarian | ShowRecipes | ShowLivePages | ShowHibernating | ShowArchived
-        | Settings => Group::Go,
+        | ShowLibrarian | ShowRecipes | ShowLivePages | ShowPlugins | ShowHibernating
+        | ShowArchived | Settings => Group::Go,
         ZoomIn | ZoomOut | ActualSize | ToggleThreads | TogglePanels | ToggleTerminal
         | ToggleTerminalAlso | ToggleThreadsAlso | ResetPanelLayout | CollapseThreads
         | ToggleSidebarPanels => Group::View,
@@ -544,8 +544,13 @@ mod tests {
         );
         assert_eq!(titles(Group::Edit), ["Find in Thread"]);
         assert_eq!(
-            titles(Group::Go)[..3],
-            ["Back", "Forward", "Next Inbox Thread"]
+            titles(Group::Go)[..4],
+            [
+                "Back",
+                "Forward",
+                "Next Inbox Thread",
+                "Next Thread That Needs You"
+            ]
         );
         assert_eq!(titles(Group::Go).last(), Some(&"Settings…"));
         assert_eq!(titles(Group::View).first(), Some(&"Zoom In"));

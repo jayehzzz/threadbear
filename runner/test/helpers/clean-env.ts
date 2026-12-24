@@ -1,4 +1,19 @@
 import './private-home.ts';
+import v8 from 'node:v8';
+
+// Node can hang for good in process.exit(), which --test-force-exit calls at
+// the end of every test file: it waits for V8's worker threads, while one
+// compiling in the background waits for the main thread to collect garbage
+// (nodejs/node#67596). The file's tests have all passed by then, and no
+// --test-timeout fires, so the box image's tests sat on
+// threadbear-tools.test.ts until their 30 minutes ran out (22 Dec 2026).
+// So nothing the usual two compile in the background: baseline code goes on
+// the main thread, and Maglev is off. With only the first, that file still
+// hung in 3 of 298 runs on GitHub's Ubuntu, each on a Maglev worker; with
+// both, in none of 278, and no slower (22 Dec 2026).
+// Fixed in Node 26.15.1; these can go once Node 24 has it (nodejs/node#66171).
+v8.setFlagsFromString('--no-concurrent-sparkplug');
+v8.setFlagsFromString('--no-maglev');
 
 // Loaded before every unit test file (`--import`, in package.json's test
 // script and deploy-steps.mjs's rerun). Setup and deploys are often started

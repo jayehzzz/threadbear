@@ -62,7 +62,8 @@ type ReviewItem =
   | { kind: 'worked'; items: ReviewItem[] }
   | { kind: 'tools'; items: { seq: number; turn?: string }[] }
   | { kind: 'gap' }
-  | { kind: 'note' };
+  | { kind: 'note' }
+  | { kind: 'reply' };
 
 function maxTurnSeq(item: ReviewItem, cardTurn: string): number | undefined {
   if (item.kind === 'message') return item.m.turn === cardTurn ? item.m.seq : undefined;

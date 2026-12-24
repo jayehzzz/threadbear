@@ -132,7 +132,7 @@ import Testing
             "accountId": .string(t.accountId), "provider": .string(t.provider), "poolId": s(t.poolId),
             "model": s(t.model), "modelInUse": s(t.modelInUse), "effort": s(t.effort), "effortInUse": s(t.effortInUse),
             "status": .string(t.status.rawValue),
-            "needsYou": .bool(t.needsYou), "unread": .bool(t.unread), "preview": .string(t.preview), "lastActivityAt": ms(t.lastActivityAt),
+            "needsYou": .bool(t.needsYou), "unread": .bool(t.unread), "preview": .string(t.preview), "lastActivityAt": ms(t.lastActivityAt), "turnStartedAt": ms(t.turnStartedAt),
             "snoozedUntil": ms(t.snoozedUntil), "snoozedUntilRestart": b(t.snoozedUntilRestart), "wakeNote": s(t.wakeNote),
         ]
         f["woke.at"] = ms(t.woke?.at)

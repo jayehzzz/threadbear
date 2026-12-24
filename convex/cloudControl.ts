@@ -1,29 +1,31 @@
-// Personal Fly runner, independent of the single-thread boxes. Shared with
-// the provisioning CLI. Only the deployment secret contains the grant.
+// Personal Fly runner, independent of the single-thread boxes: what its
+// machine must look like, and waking it. Its Fly key is sealed on its
+// cloudHosts row, and only an action opens it (cloudHost.ts).
+import type { QueryCtx } from './_generated/server';
 
-export type CloudTarget = { app: string; runnerId: string; url: string; machineId: string; volumeId: string; disk: string; keyId: string };
-export type CloudGrant = CloudTarget & { token: string; expiresAt: number; revision?: string };
+export type CloudTarget = { app: string; runnerId: string; url: string; machineId: string; disk: string; keyId: string };
+/** `expiresAt`: when its Fly key does. */
+export type CloudPlace = CloudTarget & { expiresAt: number };
+export type CloudGrant = CloudPlace & { token: string };
 
-export function readGrant(raw = process.env.CLOUD_RUNNER_FLY, url = process.env.CONVEX_CLOUD_URL): CloudGrant | null {
-  if (!raw || !url) return null;
-  let g: CloudGrant;
-  try {
-    g = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  const name = (s: string) => typeof s === 'string' && /^[a-z][a-z0-9-]{1,61}[a-z0-9]$/.test(s);
-  return g && g.url === url && name(g.app) && name(g.runnerId) && g.runnerId !== 'any'
-    && typeof g.machineId === 'string' && /^[0-9a-f]{12,20}$/.test(g.machineId)
-    && typeof g.volumeId === 'string' && /^vol_[a-z0-9]+$/.test(g.volumeId)
-    && typeof g.disk === 'string' && /^tb_[0-9a-f]{20}$/.test(g.disk)
-    && typeof g.keyId === 'string' && g.keyId.length > 0 && Number.isSafeInteger(g.expiresAt)
-    && (g.revision === undefined || (typeof g.revision === 'string' && /^[0-9a-f-]{36}$/.test(g.revision)))
-    && typeof g.token === 'string' && /^FlyV1 fm2_\S+$/.test(g.token) ? g : null;
+/** The cloud runner messages can wake, once it has checked in. There's one at most. */
+export async function cloudPlace(ctx: QueryCtx): Promise<CloudPlace | null> {
+  const row = await ctx.db.query('cloudHosts').first();
+  // Its own deployment only: a copy of the data restored elsewhere has no say over the machine.
+  if (!row || row.hostState.kind !== 'ready' || row.url !== process.env.CONVEX_CLOUD_URL) return null;
+  return {
+    app: row.app, runnerId: row.runnerId, url: row.url, disk: row.disk, keyId: row.keyId, expiresAt: row.keyExpiresAt,
+    machineId: row.hostState.machineId,
+  };
 }
 
+// The calls that set a thread up there (docs/protocol/cloud-start.md). A
+// check of the GitHub sign-in isn't one: it keeps the runner up while it waits.
+const WAKING_CALLS = new Set(['cloud.prepare', 'cloud.thread', 'logins.sealKey', 'logins.share']);
+
 export function requestsCompute(kind: string, args: unknown): boolean {
-  const by = (args as { by?: unknown } | null)?.by;
+  const { by, method, params } = (args ?? {}) as { by?: unknown; method?: unknown; params?: { action?: unknown } };
+  if (kind === 'call') return WAKING_CALLS.has(String(method)) || (method === 'github.signIn' && params?.action === 'start');
   return ['create', 'send', 'respond', 'press', 'respondReview'].includes(kind) && by !== 'runner' && by !== 'agent';
 }
 
@@ -38,12 +40,13 @@ type Machine = {
   config?: { metadata?: Record<string, string>; env?: Record<string, string>; mounts?: { volume: string; path: string }[]; services?: unknown[]; restart?: { policy: string; max_retries?: number } };
 };
 
+// Not its volume's id: Fly gives the disk a new one when it moves the machine to another host.
 export function matchesMachine(g: CloudTarget, raw: unknown): boolean {
   const m = raw as Machine | null;
   const config = m?.config;
   return m?.id === g.machineId && m.name === g.runnerId && config?.metadata?.tb_runner === g.disk
     && config?.env?.RUNNER_ID === g.runnerId && config.env.SYNC_URL === g.url && !config.services?.length && restartsAfterCrash(config.restart)
-    && config.mounts?.length === 1 && config.mounts[0]?.volume === g.volumeId && config.mounts[0].path === '/data';
+    && config.mounts?.length === 1 && config.mounts[0]?.path === '/data';
 }
 
 export function machineUrl(g: CloudTarget): string {

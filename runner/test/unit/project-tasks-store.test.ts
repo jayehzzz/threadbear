@@ -11,8 +11,9 @@ import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 import { fillTask, tagExamples, weekendDue } from '../../src/task-autofill.ts';
-import { taskBadge, taskBadges, dueDay, statusOf, threadLive, type ThreadLive } from '../../src/task-badge.ts';
-import { matchesView, readMatchView, type ShownStatus, type ViewClock } from '../../src/task-view-match.ts';
+import { askAboutTask, buildTaskAskPrompt, mergeChanges, TASK_ASK_SYSTEM, type TaskAskDeps } from '../../src/task-ask.ts';
+import { taskBadge, taskBadges, dueDay, needsYouOf, statusOf, threadLive, type ThreadLive } from '../../src/task-badge.ts';
+import { matchesView, readMatchView, type Shown, type ShownStatus, type ViewClock } from '../../src/task-view-match.ts';
 import { buildViewSystem, listViewLists, parseView, readCurrentView, readViewAnswer, viewContext, type ViewParseDeps } from '../../src/task-views.ts';
 
 // docs/protocol/projects.md, "Tasks".
@@ -1572,15 +1573,73 @@ test('task references use current project membership and refuse ambiguous number
 
 test('unlinking a mistaken task match sticks across restarts and automatic edits', async () => {
   const { store, home } = make({ workspace: true });
-  const task = store.create({ projectId: 'p1', title: 'Offline capture', by: 'agent', threadId: 'wrong' });
+  const task = store.create({ projectId: 'p1', title: 'Offline capture', by: 'agent', state: 'doing', threadId: 'wrong' });
   taskMethods(store)['tasks.update']({ taskId: task.id, removeThread: 'wrong' });
   const copy = make({ workspace: true, home }).store;
   assert.deepEqual(copy.get(task.id)?.threadIds, []);
   assert.match((await copy.activity({ taskId: task.id })).items.at(-1)!.body, /Unlinked/);
   assert.throws(() => copy.update(task.id, { by: 'librarian', addThread: 'wrong' }), /unlinked/);
   assert.throws(() => copy.update(task.id, { by: 'agent', addThread: 'wrong', state: 'done' }), /unlinked/);
-  assert.equal(copy.get(task.id)?.state, 'todo');
+  assert.equal(copy.get(task.id)?.state, 'doing');
+  // It can still say something on it, without linking.
+  assert.deepEqual(copy.update(task.id, { by: 'agent', addThread: 'wrong', comment: 'Seen' }).threadIds, []);
   assert.deepEqual(copy.update(task.id, { addThread: 'wrong' }).threadIds, ['wrong']);
+});
+
+// 23 Dec 2026: a thread about Earshot noted "Give Josh his pocket money" for
+// Mike, was linked for it, and its own question about a phone buzz showed on
+// that task as if it were about the pocket money.
+test('a thread that only writes a task down or comments is in its history, not linked; one that takes it up is', async () => {
+  const { store } = make({ workspace: true });
+  const errand = store.create({ projectId: 'p1', title: 'Pocket money', by: 'agent', threadId: 'noter', owner: { kind: 'you' } });
+  assert.deepEqual(errand.threadIds, []);
+  for (const edit of [{ comment: 'For Sunday' }, { due: '2026-12-27' }, { state: 'todo' as const }]) store.update(errand.id, { ...edit, by: 'agent', addThread: 'noter' });
+  assert.deepEqual(store.get(errand.id)!.threadIds, []);
+  const log = await store.activity({ threadId: 'noter' });
+  assert.deepEqual(log.items.map((i) => i.kind), ['created', 'comment', 'updated']);
+  assert.ok(!log.items.some((i) => /[Ll]inked/.test(i.body)));
+
+  for (const state of ['doing', 'waiting', 'done'] as const) {
+    const t = store.create({ projectId: 'p1', title: `Work ${state}`, by: 'agent', threadId: 'noter' });
+    assert.deepEqual(store.update(t.id, { state, by: 'agent', addThread: 'worker' }).threadIds, ['worker'], state);
+  }
+  assert.deepEqual(store.create({ projectId: 'p1', title: 'Started now', state: 'doing', by: 'agent', threadId: 'worker' }).threadIds, ['worker']);
+  // A subtask is a piece of what the thread is on.
+  assert.deepEqual(store.create({ projectId: 'p1', title: 'Step', parentId: errand.id, by: 'agent', threadId: 'worker' }).threadIds, ['worker']);
+  // Dropping isn't work on it.
+  assert.deepEqual(store.update(store.create({ projectId: 'p1', title: 'Drop me', by: 'agent' }).id, { state: 'dropped', by: 'agent', addThread: 'noter' }).threadIds, []);
+  // The user's and the librarian's links are links whatever the state.
+  assert.deepEqual(store.update(errand.id, { addThread: 'picked' }).threadIds, ['picked']);
+  assert.deepEqual(store.update(errand.id, { by: 'librarian', addThread: 'matched' }).threadIds, ['picked', 'matched']);
+  // One already linked stays linked through a later comment.
+  assert.deepEqual(store.update(errand.id, { by: 'agent', addThread: 'picked', comment: 'Paid' }).threadIds, ['picked', 'matched']);
+});
+
+test('a start unlinks the threads that only wrote a task down before 23 Dec 2026, once, and leaves the rest', () => {
+  const { store, home } = make({ workspace: true });
+  const noted = store.create({ projectId: 'p1', title: 'Pocket money', by: 'agent' });
+  const errand = store.create({ projectId: 'p1', title: 'Offline errand', by: 'agent' });
+  const mine = store.create({ projectId: 'p1', title: 'Mine', by: 'you', threadId: 'th1' });
+  const started = store.create({ projectId: 'p1', title: 'Started', by: 'agent', state: 'doing', threadId: 'th1' });
+  const edited = store.create({ projectId: 'p1', title: 'Edited', by: 'agent' });
+  store.update(edited.id, { addThread: 'th1' });
+  const step = store.create({ projectId: 'p1', title: 'Step', parentId: mine.id, by: 'agent', threadId: 'th1' });
+  const file = path.join(home, 'tasks.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as { tasks: ProjectTask[]; pending: unknown[] };
+  saved.tasks.find((t) => t.id === noted.id)!.threadIds = ['th1'];
+  // One not up yet (made offline, or with no sync) counts too.
+  const offline = saved.tasks.find((t) => t.title === 'Offline errand')!;
+  offline.threadIds = ['th1'];
+  saved.pending = [[offline.id, null]];
+  fs.writeFileSync(file, JSON.stringify(saved));
+  const links = (s: ProjectTaskStore) => [noted, errand, mine, started, edited, step].map((t) => s.get(t.id)!.threadIds);
+  for (let n = 0; n < 2; n++) {
+    const again = make({ workspace: true, home }).store;
+    again.start();
+    again.stop();
+    assert.deepEqual(links(again), [[], [], ['th1'], ['th1'], ['th1'], ['th1']]);
+    assert.equal(again.get(noted.id)!.rev, 2);
+  }
 });
 
 // docs/protocol/task-workspace.md, "Closing on the done card".
@@ -1937,16 +1996,19 @@ test('the Tasks badges count the open tasks each badge view matches, a task in t
   assert.deepEqual(taskBadge(tasks, today), { count: 2, tone: 'red' }, 'the old badge goes on as it was');
 });
 
-test("a task's status is raised by its threads, as the Mac's list shows it", () => {
-  const t = (extra: Partial<ProjectTask>) => ({ id: 't1', type: 'task', state: 'todo', threadIds: ['th1'], ...extra }) as ProjectTask;
-  const with_ = (live: ThreadLive | undefined) => () => live;
-  assert.equal(statusOf(t({}), with_('needsYou')), 'needsYou');
-  assert.equal(statusOf(t({}), with_('running')), 'doing');
-  assert.equal(statusOf(t({ state: 'waiting' }), with_('idle')), 'waiting');
-  assert.equal(statusOf(t({}), with_(undefined)), 'todo');
-  assert.equal(statusOf(t({ owner: { kind: 'you' } }), with_('idle')), 'needsYou');
-  assert.equal(statusOf(t({ type: 'question' }), with_('running')), 'doing');
-  assert.equal(statusOf(t({ state: 'done' }), with_('needsYou')), 'done');
+// The Mac's, the website's and the iPhone's too (docs/protocol/task-workspace.md, "Status, and whether it needs you").
+test('the shared task status cases', () => {
+  type Case = { name: string; task: ProjectTask; threads: Record<string, ThreadLive>; expect: Shown };
+  const file = path.join(import.meta.dirname, '../../..', 'shared/cases/task-status.json');
+  const { cases } = JSON.parse(fs.readFileSync(file, 'utf8')) as { cases: Case[] };
+  for (const c of cases) {
+    const live = (id: string) => c.threads[id];
+    assert.deepEqual({ status: statusOf(c.task, live), needsYou: needsYouOf(c.task, live) }, c.expect, c.name);
+  }
+  assert.ok(cases.length >= 30);
+});
+
+test("a thread's wait state says whether it runs or needs the user", () => {
   assert.deepEqual(
     (['card', 'review', 'needsYou', 'working', 'job', 'landing', 'done', 'hibernating', 'archived', undefined] as const).map(threadLive),
     ['needsYou', 'needsYou', 'needsYou', 'running', 'running', 'running', 'idle', 'idle', 'idle', undefined],
@@ -1956,7 +2018,7 @@ test("a task's status is raised by its threads, as the Mac's list shows it", () 
 // The website's and the Mac's saved view cases, through the runner's copy of
 // the matcher (task-view-match.ts), which the badges count with.
 test('the shared saved view cases', () => {
-  type Case = { name: string; view: unknown; task?: ProjectTask; status?: ShownStatus; now?: string; expect: unknown };
+  type Case = { name: string; view: unknown; task?: ProjectTask; status?: ShownStatus; needsYou?: boolean; now?: string; expect: unknown };
   const file = path.join(import.meta.dirname, '../../..', 'shared/cases/task-views.json');
   const { cases } = JSON.parse(fs.readFileSync(file, 'utf8')) as { cases: Case[] };
   const clockAt = (now: string): ViewClock => {
@@ -1968,11 +2030,15 @@ test('the shared saved view cases', () => {
     if (!c.task) continue;
     const view = readMatchView(c.view);
     assert.ok(view, `${c.name}: the view reads`);
-    assert.equal(matchesView(view, c.task, c.status!, clockAt(c.now!)), c.expect, c.name);
+    assert.equal(matchesView(view, c.task, { status: c.status!, needsYou: c.needsYou === true }, clockAt(c.now!)), c.expect, c.name);
     ran++;
   }
   assert.ok(ran >= 200);
 });
+
+// What the model is told today is, when it reads a view's sentence.
+const TUESDAY = { iso: '2026-12-22', weekday: 'Tuesday' };
+const tuesday = () => new Date(2026, 11, 22, 9).getTime();
 
 // docs/protocol/task-workspace.md, "Saved views (desktop)": tasks.parseView.
 test("a saved view's sentence becomes a filter the model can't stretch past the contract", async () => {
@@ -1988,6 +2054,7 @@ test("a saved view's sentence becomes a filter the model can't stretch past the 
   const deps: ViewParseDeps = {
     generate: async (p) => (calls.push(p), answer === undefined ? { ok: false as const, reason: 'no-room' as const, message: 'out' } : { ok: true as const, value: answer, model: 'opus' }),
     log: nullLogger,
+    now: tuesday,
     context: () => ctx,
   };
 
@@ -2003,7 +2070,7 @@ test("a saved view's sentence becomes a filter the model can't stretch past the 
   assert.match(calls[0].system ?? '', /^Lists: Backlog, Up next, Ideas, errands$/m);
   assert.match(calls[0].system ?? '', /- weekend: "Put up the pegboard wall"/);
   assert.match(calls[0].system ?? '', /- video$/m);
-  assert.equal(buildViewSystem(ctx), calls[0].system);
+  assert.equal(buildViewSystem(ctx, TUESDAY), calls[0].system);
 
   // Unknown fields and ops, bad values and unknown ids are dropped; a
   // clause left with nothing goes; names and lists are matched without case.
@@ -2060,6 +2127,9 @@ test("a saved view's sentence becomes a filter the model can't stretch past the 
   // Nothing usable: no view, a reason, and what it couldn't use.
   answer = '{"name":"Cats","filter":{"all":[{"field":"tag","op":"is","values":["cats"]}]},"unused":["about cats"]}';
   assert.deepEqual(await parseView(deps, 'about cats'), { unused: ['about cats'], reason: 'Nothing in that could be made into a filter.' });
+  // A day that isn't real takes its condition out, and is said to have been.
+  answer = JSON.stringify({ name: 'Urgent', filter: { all: [{ field: 'priority', op: 'is', values: ['urgent'] }, { any: [{ field: 'due', op: 'on', values: ['2027-02-29'] }, { field: 'due', op: 'between', values: ['2027-01-01'] }, { field: 'due', op: 'on', values: [' '] }] }] }, unused: [] });
+  assert.deepEqual((await parseView(deps, 'urgent, on 29 feb')).unused, ['2027-02-29', '2027-01-01', 'the due date']);
 
   // An unreadable reply, a model out of room, and no model at all.
   answer = 'Sure! Here is your view: high priority';
@@ -2080,7 +2150,7 @@ test('"or" between fields reads as a group inside all, checked like any clause, 
   const urgent = { field: 'priority', op: 'is', values: ['urgent'] };
   const weekend = { field: 'tag', op: 'is', values: ['weekend'] };
   const said = 'urgent tasks, so things due today or overdue or with the urgent priority flag';
-  assert.match(buildViewSystem(ctx), /"or" between conditions on different fields makes one group/);
+  assert.match(buildViewSystem(ctx, TUESDAY), /"or" between conditions on different fields makes one group/);
   assert.deepEqual(readViewAnswer({ name: 'Urgent', filter: { all: [{ any: [due, urgent] }] }, unused: [] }, said, ctx), {
     view: { name: 'Urgent', filter: { all: [{ any: [due, urgent] }] } },
     unused: [],
@@ -2107,11 +2177,11 @@ test('a mostly-"or" sentence reads as an any filter of and-groups; groups joinin
   const ctx = { projects: [{ id: 'p1', title: 'Threadbear' }], lists: listViewLists([]), tags: ['weekday', 'weekend'] };
   const weekday = { field: 'tag', op: 'is', values: ['weekday'] };
   const urgent = { field: 'priority', op: 'is', values: ['urgent'] };
-  const upNext = { field: 'list', op: 'is', values: ['Up next'] };
+  const upNext = { field: 'status', op: 'is', values: ['upNext'] };
   const bug = { field: 'kind', op: 'is', values: ['bug'] };
-  const said = 'tagged weekday, or urgent and on Up next';
-  const system = buildViewSystem(ctx);
-  assert.ok(system.includes('"tagged weekday, or urgent and on Up next" is any: [tag is [weekday], {"all": [priority is [urgent], list is [Up next]]}]'), 'the prompt shows an or filter of and-groups');
+  const said = 'tagged weekday, or urgent and up next';
+  const system = buildViewSystem(ctx, TUESDAY);
+  assert.ok(system.includes('"tagged weekday, or urgent and up next" is any: [tag is [weekday], {"all": [priority is [urgent], status is [upNext]]}]'), 'the prompt shows an or filter of and-groups');
   assert.match(system, /"has a due date" is due is \[any\]/, 'and how to say "has one"');
   assert.match(system, /isNot \[none\]/);
   // An "or" filter with an and-group, written with no `all` key.
@@ -2146,7 +2216,7 @@ test('with `current` a change can switch the open view to "or", and a view that 
   const ctx = { projects: [], lists: listViewLists([]), tags: ['weekday'] };
   let answer = '';
   const calls: { system?: string; prompt: string }[] = [];
-  const deps: ViewParseDeps = { generate: async (p) => (calls.push(p), { ok: true as const, value: answer, model: 'opus' }), log: nullLogger, context: () => ctx };
+  const deps: ViewParseDeps = { generate: async (p) => (calls.push(p), { ok: true as const, value: answer, model: 'opus' }), log: nullLogger, now: tuesday, context: () => ctx };
   const weekday = { field: 'tag', op: 'is' as const, values: ['weekday'] };
   const urgent = { field: 'priority', op: 'is' as const, values: ['urgent'] };
   const upNext = { field: 'list', op: 'is' as const, values: ['Up next'] };
@@ -2161,7 +2231,7 @@ test('with `current` a change can switch the open view to "or", and a view that 
   answer = JSON.stringify({ name: 'Either', filter: { any: [weekday, { all: [urgent, someday] }, upNext] } });
   assert.deepEqual(await parseView(deps, 'or on up next', orLine), { view: { name: 'Either', filter: { any: [weekday, { all: [urgent, someday] }, upNext] } }, unused: [], changed: true });
   assert.ok(calls[1].prompt.includes(JSON.stringify(orLine)));
-  assert.equal(calls[1].system, buildViewSystem({ ...ctx, lists: [...ctx.lists, 'Someday'] }, true));
+  assert.equal(calls[1].system, buildViewSystem({ ...ctx, lists: [...ctx.lists, 'Someday'] }, TUESDAY, true));
   // Back as it was, written either way round, is no change.
   answer = JSON.stringify({ name: 'Either', filter: { all: [], any: [weekday, { all: [urgent, someday] }] } });
   assert.deepEqual(await parseView(deps, 'hmm', orLine), { unused: [], reason: "That didn't change anything in this view.", changed: true });
@@ -2177,6 +2247,7 @@ test('with `current` the model changes the open view: it sees the view, keeps th
   const deps: ViewParseDeps = {
     generate: async (p) => (calls.push(p), answer === undefined ? { ok: false as const, reason: 'no-room' as const, message: 'out' } : { ok: true as const, value: answer, model: 'opus' }),
     log: nullLogger,
+    now: tuesday,
     context: () => ctx,
   };
   const due = { field: 'due', op: 'is' as const, values: ['overdue', 'today'] };
@@ -2195,7 +2266,7 @@ test('with `current` the model changes the open view: it sees the view, keeps th
   assert.match(calls[0].prompt, /also anything urgent/);
   assert.ok(calls[0].prompt.includes(JSON.stringify(current)), 'the view goes to the model as JSON in its own shape');
   assert.match(calls[0].system ?? '', /"also X"/);
-  assert.equal(calls[0].system, buildViewSystem({ ...ctx, tags: ['weekend', 'someday'] }, true));
+  assert.equal(calls[0].system, buildViewSystem({ ...ctx, tags: ['weekend', 'someday'] }, TUESDAY, true));
 
   // No name, or one it can't use, keeps the view's; asking for one renames it.
   answer = JSON.stringify({ filter: { all: [due] } });
@@ -2225,7 +2296,7 @@ test('with `current` the model changes the open view: it sees the view, keeps th
   const before = calls.length;
   assert.deepEqual(await parseView(deps, 'urgent'), { view: { name: 'Urgent', filter: { all: [urgent] } }, unused: [] });
   assert.equal(calls[before].prompt, 'They said: urgent');
-  assert.equal(calls[before].system, buildViewSystem(ctx));
+  assert.equal(calls[before].system, buildViewSystem(ctx, TUESDAY));
   assert.doesNotMatch(calls[before].system ?? '', /"also X"/);
 });
 
@@ -2299,6 +2370,53 @@ test('`current` is read as strictly as a view the model writes: anything off is 
   assert.deepEqual(await taskMethods(store)['tasks.parseView']({ text: 'x', current: { name: 'A', filter: { all: [] } } }), { unused: [], reason: 'No model is set up on this runner to read that.', changed: true });
 });
 
+test('a due clause takes days with a date op, exactly as the contract has them, and between is written earliest first', async () => {
+  const ctx = { projects: [], lists: listViewLists([]), tags: ['weekday'] };
+  const urgent = { field: 'priority', op: 'is' as const, values: ['urgent'] };
+  const dueOn = (op: string, ...values: unknown[]) => ({ field: 'due', op, values });
+  const january = dueOn('between', '2027-01-01', '2027-01-31');
+  const flipped = dueOn('between', '2027-01-31', '2027-01-01');
+  const oneDay = dueOn('between', '2026-12-25', '2026-12-25');
+  const answered = (filter: unknown) => readViewAnswer({ name: 'V', filter }, 'v', ctx).view?.filter;
+
+  const kept = [...['on', 'before', 'after', 'onOrBefore', 'onOrAfter'].map((op) => dueOn(op, '2026-12-25')), january, oneDay];
+  assert.deepEqual(answered({ all: kept }), { all: kept });
+  assert.deepEqual(answered({ all: [flipped, { any: [flipped, urgent] }] }), { all: [january, { any: [january, urgent] }] });
+  assert.deepEqual(answered({ any: [{ all: [flipped, urgent] }, oneDay] }), { any: [{ all: [january, urgent] }, oneDay] });
+
+  // Anything else is dropped from an answer, and refused in the open view.
+  for (const bad of [
+    dueOn('before'), dueOn('before', '2026-12-25', '2026-12-26'), dueOn('before', 'today'), dueOn('before', '2026-12-25T00:00:00Z'),
+    dueOn('on', '2026-02-31'), dueOn('on', ' 2026-12-25 '), dueOn('on', 20261225), dueOn('Before', '2026-12-25'),
+    dueOn('between', '2026-12-25'), dueOn('between', '2026-12-25', '2026-13-01'), dueOn('between', '2026-12-25', '2026-12-26', '2026-12-27'),
+    { field: 'due', op: 'on', values: '2026-12-25' }, { field: 'due', op: 'on' }, dueOn('is', '2026-12-25'), dueOn('isNot', '2026-12-25'),
+    { field: 'added', op: 'before', values: ['2026-12-01'] }, { field: 'title', op: 'on', values: ['2026-12-25'] },
+  ]) {
+    assert.deepEqual(answered({ all: [bad, urgent] }), { all: [urgent] }, JSON.stringify(bad));
+    assert.equal(typeof readCurrentView({ name: 'A', filter: { all: [bad] } }), 'string', JSON.stringify(bad));
+    assert.equal(typeof readCurrentView({ name: 'A', filter: { any: [urgent, { all: [bad, urgent] }] } }), 'string', JSON.stringify(bad));
+  }
+
+  // The open view is taken as saved, its days either way round.
+  for (const clause of [...kept, flipped]) {
+    for (const filter of [{ all: [clause] }, { any: [urgent, { all: [clause, urgent] }] }]) assert.deepEqual(readCurrentView({ name: 'A', filter }), { name: 'A', filter });
+  }
+  // The same days the other way round are no change; other days are.
+  let answer = '';
+  const calls: { system?: string }[] = [];
+  const deps: ViewParseDeps = { generate: async (p) => (calls.push(p), { ok: true as const, value: answer, model: 'opus' }), log: nullLogger, now: tuesday, context: () => ctx };
+  const current = readCurrentView({ name: 'A', filter: { all: [flipped] } });
+  assert.ok(typeof current !== 'string');
+  answer = JSON.stringify({ name: 'A', filter: { all: [january] } });
+  assert.deepEqual(await parseView(deps, 'hmm', current), { unused: [], reason: "That didn't change anything in this view.", changed: true });
+  answer = JSON.stringify({ name: 'A', filter: { all: [{ any: [flipped, dueOn('is', 'overdue')] }] } });
+  assert.deepEqual((await parseView(deps, 'also overdue', current)).view?.filter, { all: [{ any: [january, dueOn('is', 'overdue')] }] });
+
+  // The local day and its weekday, so the model can work days out.
+  assert.match(calls[0].system ?? '', /^Today is Tuesday 2026-12-22\.$/m);
+  assert.match(buildViewSystem(ctx, TUESDAY), /onOrBefore/);
+});
+
 test('tasks.parseView refuses empty or overlong text, says when there is no model, and is unknown with Tasks off', async () => {
   const { store } = make({ workspace: true });
   const seen: string[] = [];
@@ -2332,7 +2450,7 @@ test("a view's sentence is read without private projects or their tasks' titles"
   // Through answerParseView, as the command calls it, to the model's prompt.
   const { store } = make({ workspace: true });
   const prompts: string[] = [];
-  const read = (text: string) => parseView({ generate: async (p) => (prompts.push(`${p.system}\n${p.prompt}`), { ok: true as const, value: '{"name":"Garden","filter":{"all":[{"field":"tag","op":"is","values":["garden"]}]}}', model: 'opus' }), log: nullLogger, context: () => ctx }, text);
+  const read = (text: string) => parseView({ generate: async (p) => (prompts.push(`${p.system}\n${p.prompt}`), { ok: true as const, value: '{"name":"Garden","filter":{"all":[{"field":"tag","op":"is","values":["garden"]}]}}', model: 'opus' }), log: nullLogger, now: tuesday, context: () => ctx }, text);
   assert.deepEqual(await answerParseView(store, read, { text: ' garden things ' }), { view: { name: 'Garden', filter: { all: [{ field: 'tag', op: 'is', values: ['garden'] }] } }, unused: [] });
   assert.match(prompts[0]!, /Home/);
   assert.match(prompts[0]!, /Plant the bulbs/);
@@ -2561,4 +2679,177 @@ test('a resumed fill leaves a field the phone set while the Mac was down, and on
   await settle();
   assert.deepEqual(asked, [[2, ['due']], [2, ['due']]]);
   third.store.stop();
+});
+
+// docs/protocol/task-workspace.md, "Asking the librarian about a task".
+function askBox(opts: { private?: string; ready?: boolean; alwaysDue?: boolean } = {}) {
+  const made = make({ workspace: true });
+  const { store } = made;
+  const prompts: string[] = [];
+  let answer: unknown = { say: 'Hello.' };
+  const deps: TaskAskDeps = {
+    generate: async (p) => {
+      prompts.push(p.prompt);
+      const value = typeof answer === 'function' ? (answer as () => unknown)() : answer;
+      return { ok: true as const, value: typeof value === 'string' ? value : JSON.stringify(value), model: 'opus' };
+    },
+    log: nullLogger,
+    now: tuesday,
+    tasks: () => store.list({ all: true }),
+    projects: () => [{ id: 'p1', title: 'Videos' }, { id: 'p2', title: 'Acme acquisition' }],
+    isPrivate: (id) => id === opts.private,
+    comments: async () => ['Waiting on the thumbnail'],
+    apply: (changes) => store.applyChanges(changes, 'librarian'),
+    ready: () => opts.ready === true,
+    alwaysDue: () => opts.alwaysDue === true,
+  };
+  return { ...made, deps, prompts, say: (a: unknown) => (answer = a), rpc: taskMethods(store, { ask: { warm: () => undefined, ask: (id, text, turns) => askAboutTask(deps, id, text, turns) } }) };
+}
+
+test('telling the librarian to change the open task does it at once, says who asked, and undoes only what it changed', async () => {
+  const { store, rpc, say, prompts } = askBox();
+  const video = store.create({ projectId: 'p1', title: 'Publish the launch video', due: '2027-01-08', by: 'you' });
+  const t = store.create({ projectId: 'p1', title: 'Look at the Cascade video', due: '2026-12-23', list: 'Backlog', by: 'you' });
+  say({ say: `Done. {{${video.id}}} is due 8 January, so this is now due on the 9th.`, set: { due: '2027-01-09' } });
+  const got = await rpc['tasks.ask']!({ taskId: t.id, text: ' move this back until the launch video is out ' }) as { say: string; undo: unknown[] };
+  assert.equal(got.say, `Done. [#1 Publish the launch video](task:${video.id}) is due 8 January, so this is now due on the 9th.`);
+  assert.equal(store.get(t.id)?.due, '2027-01-09');
+  assert.match(prompts[0]!, /Publish the launch video/);
+  assert.match(prompts[0]!, /Waiting on the thumbnail/);
+  assert.match(prompts[0]!, /They say now: move this back until the launch video is out/);
+  const { items } = await store.activity({ taskId: t.id });
+  assert.deepEqual([items.at(-1)?.by, items.at(-1)?.body], ['librarian', 'due 2026-12-23 → 2027-01-09 · Asked by you']);
+  // Another field changed since doesn't stop Undo, or go with it.
+  store.update(t.id, { priority: 'high' });
+  await rpc['tasks.apply']!({ changes: JSON.parse(JSON.stringify(got.undo)) as unknown, undo: true });
+  assert.deepEqual([store.get(t.id)?.due, store.get(t.id)?.priority], ['2026-12-23', 'high']);
+  // The same one twice, or after the date itself moved: left alone.
+  await assert.rejects(async () => rpc['tasks.apply']!({ changes: got.undo, undo: true }), /#2 has changed since/);
+});
+
+test('a duplicate is a button: pressing it moves what was on the other task here, and Undo puts both back', async () => {
+  const { store, rpc, say } = askBox();
+  const t = store.create({ projectId: 'p1', title: 'Look at the Cascade video', details: 'My X post is here.', tags: ['video'], by: 'you' });
+  const other = store.create({ projectId: 'p1', title: 'Decide on [Cascade]', details: 'Ask Liz first.', tags: ['Video', 'weekday'], due: '2026-12-25', links: [{ url: 'https://a.co', title: 'Doc' }], threadId: 'th1', by: 'you' });
+  const sub = store.create({ projectId: 'p1', title: 'Find the script', parentId: other.id, by: 'agent' });
+  say({ say: `Yes, it is the same as {{${other.id}}}.`, set: null, offers: [{ label: 'Merge #2 into this', merge: { keep: t.id, drop: other.id } }, { label: 'Merge nothing', merge: { keep: t.id, drop: 't_madeupid00' } }] });
+  const got = await rpc['tasks.ask']!({ taskId: t.id, text: "isn't this a duplicate?" }) as { say: string; undo?: unknown; offers: { label: string; done: string; changes: unknown[] }[] };
+  assert.equal(got.undo, undefined);
+  assert.equal(store.get(other.id)?.state, 'todo', 'nothing happens until it is pressed');
+  assert.deepEqual(got.offers.map((o) => o.label), ['Merge #2 into this']);
+  assert.match(got.say, /\[#2 Decide on \\\[Cascade\\\]\]\(task:t_/, 'brackets in a title keep the chip whole');
+  // Moving the date in the same box meanwhile doesn't spoil the button.
+  store.update(t.id, { priority: 'low' });
+  const before = [t, other, sub].map((x) => { const { rev: _r, updatedAt: _u, closedAt: _c, ...rest } = store.get(x.id)!; return { ...rest, projectIds: rest.projectIds ?? ['p1'] }; });
+  // Keys in another order, as the app's JSON sends them.
+  const flip = (v: unknown): unknown => Array.isArray(v) ? v.map(flip) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, flip(x)])) : v;
+  const done = await rpc['tasks.apply']!({ changes: flip(got.offers[0]!.changes) }) as { undo: unknown[] };
+  const kept = store.get(t.id)!;
+  assert.equal(kept.details, 'My X post is here.\n\nFrom #2 (Decide on [Cascade]): Ask Liz first.');
+  assert.deepEqual([kept.tags, kept.due, kept.links, kept.threadIds], [['video', 'weekday'], '2026-12-25', [{ url: 'https://a.co', title: 'Doc' }], ['th1']]);
+  assert.deepEqual([store.get(other.id)?.state, store.get(sub.id)?.state, store.get(sub.id)?.parentId], ['dropped', 'todo', t.id], 'its subtask came along rather than being dropped');
+  assert.equal((await store.activity({ taskId: other.id })).items.at(-1)?.body, 'Merged into #1: Look at the Cascade video');
+  await rpc['tasks.apply']!({ changes: flip(done.undo), undo: true });
+  const after = [t, other, sub].map((x) => { const { rev: _r, updatedAt: _u, closedAt: _c, ...rest } = store.get(x.id)!; return { ...rest, projectIds: rest.projectIds ?? ['p1'], ...(rest.tags?.length ? {} : { tags: undefined }) }; });
+  assert.deepEqual(after.map((x) => JSON.parse(JSON.stringify(x)) as unknown), before.map((x) => JSON.parse(JSON.stringify(x)) as unknown));
+});
+
+test('tasks that sit under each other, or whose open subtasks could not follow, are not merged', () => {
+  const { store } = make({ workspace: true });
+  const a = store.create({ projectId: 'p1', title: 'A', by: 'you' });
+  const under = store.create({ projectId: 'p1', title: 'Under A', parentId: a.id, by: 'you' });
+  const away = store.create({ projectId: 'p2', title: 'Elsewhere', by: 'you' });
+  store.create({ projectId: 'p2', title: 'Its subtask', parentId: away.id, by: 'you' });
+  const tasks = new Map(store.list().map((t) => [t.id, t]));
+  assert.equal(mergeChanges(under, a, tasks), undefined);
+  assert.equal(mergeChanges(a, away, tasks), undefined);
+  assert.equal(mergeChanges(a, a, tasks), undefined);
+  assert.ok(mergeChanges(a, under, tasks), 'a subtask can go into its parent');
+  // More words than a task holds: cut, saying where the rest is.
+  const long = store.create({ projectId: 'p1', title: 'Long', details: 'word '.repeat(395), by: 'you' });
+  store.update(a.id, { details: 'Mine. '.repeat(50) });
+  const [first] = mergeChanges(store.get(a.id)!, long, new Map(store.list().map((t) => [t.id, t])))!;
+  assert.ok(first!.set.details!.length <= 2000);
+  assert.match(first!.set.details!, /The rest is on #\d+\.$/);
+});
+
+test('dropping always waits for a press, takes open subtasks with it, and Undo brings them back', async () => {
+  const { store, rpc, say } = askBox();
+  const t = store.create({ projectId: 'p1', title: 'Old idea', by: 'you' });
+  const sub = store.create({ projectId: 'p1', title: 'Part of it', state: 'doing', parentId: t.id, by: 'agent' });
+  say({ say: 'Done, dropped it.', set: { state: 'dropped' } });
+  const got = await rpc['tasks.ask']!({ taskId: t.id, text: 'bin this' }) as { say: string; offers: { label: string; changes: unknown[] }[] };
+  assert.equal(store.get(t.id)?.state, 'todo');
+  assert.doesNotMatch(got.say, /dropped it/, "it doesn't claim what hasn't happened");
+  const { undo } = await rpc['tasks.apply']!({ changes: got.offers[0]!.changes }) as { undo: unknown[] };
+  assert.deepEqual([store.get(t.id)?.state, store.get(sub.id)?.state], ['dropped', 'dropped']);
+  await rpc['tasks.apply']!({ changes: undo, undo: true });
+  assert.deepEqual([store.get(t.id)?.state, store.get(sub.id)?.state], ['todo', 'doing']);
+});
+
+test("an answer never claims a change that wasn't made", async () => {
+  const { store, rpc, say, prompts } = askBox();
+  const t = store.create({ projectId: 'p1', title: 'Look at it', due: '2026-12-23', list: 'Backlog', by: 'you' });
+  const ask = async (a: unknown) => (say(a), await rpc['tasks.ask']!({ taskId: t.id, text: 'change it' }) as { say?: string; undo?: unknown; reason?: string; offers?: unknown });
+  assert.deepEqual(await ask({ say: 'Done.', set: { due: '2026-02-30' } }), { say: "I couldn't set the due date, so nothing changed. Try saying it another way." });
+  assert.deepEqual(await ask({ say: 'Done.', set: { list: 'Backlog' } }), { say: "It's already like that, so nothing changed." });
+  assert.deepEqual(await ask({ say: 'Moved.', set: { parent: t.id } }), { say: "I couldn't set the task it sits under, so nothing changed. Try saying it another way." });
+  const half = await ask({ say: 'Done.', set: { priority: 'high', kind: 'epic', projects: ['nope'] } });
+  assert.equal(half.say, "I couldn't set the type or projects, so nothing changed. Try saying it another way.");
+  assert.equal(store.get(t.id)?.priority, undefined, 'all of it or none');
+  // Told what was wrong, it gets one more go. Until then nothing's made: a
+  // task sent to Backlog without its "once ..." would never come back.
+  prompts.length = 0;
+  const long = `Look at it once ${'the launch '.repeat(9)}is out`;
+  const set = { due: null, list: 'Up next' };
+  const again = await ask(() => (prompts.length === 1 ? { say: 'Done.', set: { ...set, title: long } } : { say: 'Done, for once it is out.', set: { ...set, title: "Look at it once it's out" } }));
+  assert.equal(again.say, 'Done, for once it is out.');
+  assert.deepEqual([store.get(t.id)?.title, store.get(t.id)?.due, prompts.length], ["Look at it once it's out", undefined, 2]);
+  assert.match(prompts[1]!, /title \(1 to 80 characters\)/);
+  assert.ok(again.undo);
+  store.update(t.id, { due: '2026-12-23', list: 'Backlog' });
+  // An offer that's only half right isn't one.
+  assert.equal((await ask({ say: 'Maybe.', offers: [{ label: 'Tidy', task: t.id, set: { due: 'soon', priority: 'low' } }] })).offers, undefined);
+  // The date moved while it was thinking: theirs stays.
+  const raced = await ask(() => (store.update(t.id, { due: '2026-12-30' }), { say: 'Done.', set: { due: '2027-01-05' } }));
+  assert.match(raced.reason ?? '', /changed while/);
+  assert.equal(store.get(t.id)?.due, '2026-12-30');
+  assert.match((await ask('no idea')).reason ?? '', /couldn't be read/);
+  // Starting it takes it off Backlog, as picking In progress does.
+  await ask({ say: 'Done.', set: { state: 'doing' } });
+  assert.deepEqual([store.get(t.id)?.state, store.get(t.id)?.list], ['doing', undefined]);
+  await ask({ say: 'Done.', set: { list: 'Up next' } });
+  assert.deepEqual([store.get(t.id)?.state, store.get(t.id)?.list], ['todo', 'Up next']);
+});
+
+test('private projects never reach the librarian box, and it follows the date setting for undated conditions', async () => {
+  const { store, rpc, deps, prompts, say } = askBox({ private: 'p2', alwaysDue: true });
+  const t = store.create({ projectId: 'p1', title: 'Look at the salary video', by: 'you' });
+  const secret = store.create({ projectId: 'p2', title: 'Salary band for Acme', by: 'you' });
+  const both = store.create({ projectId: 'p1', projectIds: ['p1', 'p2'], title: 'Salary offer letter', by: 'you' });
+  say({ say: `Like {{${secret.id}}}.`, offers: [{ label: 'Merge', merge: { keep: t.id, drop: both.id } }, { label: 'Drop', task: secret.id, set: { state: 'dropped' } }] });
+  assert.deepEqual(await rpc['tasks.ask']!({ taskId: t.id, text: 'salary duplicate?' }), { say: 'Like another task.' });
+  for (const hidden of ['Acme', 'offer letter', secret.id, both.id]) assert.doesNotMatch(prompts[0]!, new RegExp(hidden));
+  assert.match((await rpc['tasks.ask']!({ taskId: secret.id, text: 'hi' }) as { reason: string }).reason, /private/);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0]!, /two to four weeks/);
+  assert.match(buildTaskAskPrompt({ ...deps, alwaysDue: () => false }, t, 'x', [{ asked: 'a dup?', said: 'No.' }], []), /Set due to null[\s\S]*They said: a dup\?\nYou said: No\./);
+  assert.doesNotMatch(TASK_ASK_SYSTEM, /undefined|\[object/);
+});
+
+test('tasks.ask and tasks.apply refuse what they should, and all of a group is made or none', async () => {
+  const { store, rpc } = askBox();
+  const a = store.create({ projectId: 'p1', title: 'A', by: 'you' });
+  const b = store.create({ projectId: 'p1', title: 'B', by: 'you' });
+  const refused = (e: unknown) => e instanceof RpcError && e.code === ErrorCode.badParams;
+  for (const text of ['', '  ', 'x'.repeat(1001), 4]) await assert.rejects(async () => rpc['tasks.ask']!({ taskId: a.id, text }), refused);
+  for (const changes of [undefined, [], [{ taskId: a.id, set: {}, was: {} }], [{ taskId: a.id, set: { rev: 9 }, was: { rev: 1 } }], [{ taskId: a.id, set: { title: 'x' }, was: { due: null } }], [{ taskId: 't_gone000000', set: { title: 'x' }, was: { title: 'A' } }]]) {
+    await assert.rejects(async () => rpc['tasks.apply']!({ changes }), refused, JSON.stringify(changes));
+  }
+  // The second is refused by the store itself, after the first went in.
+  await assert.rejects(async () => rpc['tasks.apply']!({ changes: [{ taskId: a.id, set: { title: 'New' }, was: { title: 'A' } }, { taskId: b.id, set: { due: 'whenever' }, was: { due: null } }] }), /ISO date/);
+  assert.deepEqual([store.get(a.id)?.title, store.get(b.id)?.due], ['A', undefined]);
+  assert.deepEqual(await taskMethods(store)['tasks.ask']!({ taskId: a.id, text: 'hi' }), { reason: 'No model is set up on this runner to answer that.' });
+  const off = taskMethods(make({ workspace: false }).store);
+  for (const m of ['tasks.ask', 'tasks.askWarm', 'tasks.apply']) await assert.rejects(async () => off[m]!({ taskId: a.id, text: 'hi' }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.methodNotFound);
 });

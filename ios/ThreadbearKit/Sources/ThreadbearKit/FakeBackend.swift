@@ -17,6 +17,8 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var taskList: [PhoneTask] = FakeBackend.sampleTasks
     private var activityByTask: [String: [PhoneTaskActivity]] = FakeBackend.sampleActivity
     private var commands: [String: CommandStatus] = [:]
+    /// The ones asking a task's librarian, which `cancel` can take back.
+    private var askCommands: Set<String> = []
     /// Messages sent while the runner's offline (`runnerOnline: false`),
     /// by thread, as phone:waiting lists them.
     private var waitingByThread: [String: [WaitingSend]] = [:]
@@ -114,6 +116,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                                   placed: runners ? true : nil, main: true,
                                   usagePools: Self.samplePools, defaults: Self.sampleDefaults)]
         runnerList[0].taskWorkspace = tasks ? true : nil
+        runnerList[0].askTask = tasks ? true : nil
         if tasks {
             // The Tasks page's own samples, due around today, and the badge
             // counting them as the runner would.
@@ -391,12 +394,14 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                          wokeBy: [WokeTask(kind: "agent", description: "Check the store listing"), WokeTask(kind: "agent", description: "Read the release notes")], at: ago(33)),
             PhoneMessage(seq: 9, role: .note, text: "Out of Claude: now on Gemini Neon.\nYour Google login ran out of its Claude allowance (Google keeps it separate from Gemini's). The pool carried on with Gemini Neon on the same login.\nModel: Claude Opus 5.5 → Gemini Neon.\nClaude back: Thu 24 Dec, 2:36 pm.", noteCard: outOf, at: ago(32.5)),
             PhoneMessage(seq: 10, role: .note, text: "Archived by Quiet inbox: it finished with nothing for you, and Opus judged you didn't need to see it.", noteCard: archived, at: ago(32)),
+            PhoneMessage(seq: 11, role: .note, text: "Started a new thread from a follow-up: \"Check the release notes on the store listing\".",
+                         noteCard: NoteCard(kind: "other", headline: "Started a new thread", detail: "Check the release notes on the store listing"), startedThreadId: "nap", at: ago(31)),
         ]
         return (thread, messages)
     }
 
     /// `-ThreadbearDone`: a finished turn with three follow-ups of different
-    /// lengths, each with why the agent suggests it ("thread/done" story,
+    /// lengths ("thread/done" story,
     /// as the seeded `story_dark_mode` on Android and the web).
     private static func doneThread(now: Date) -> (thread: PhoneThread, messages: [PhoneMessage]) {
         let ago = { (minutes: Double) in now.addingTimeInterval(-minutes * 60) }
@@ -407,9 +412,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                                  next: ["Check chart contrast in light and dark mode",
                                         "Add a manual theme toggle in Settings so people can override the system appearance",
                                         "Ship it to the beta testers"],
-                                 nextNotes: ["The line chart greys were picked by eye and never measured against the dark background",
-                                             "Two beta testers asked for it, and the dashboard follows the system setting only",
-                                             "Builds and passes its tests, but nobody has opened it on a real phone yet"],
                                  needs: "nothing")
         let messages = [
             PhoneMessage(seq: 1, role: .user, text: "Add dark mode to the dashboard.", turn: "dm1", at: ago(20)),
@@ -636,18 +638,44 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         mutate { s in s.threadsById = s.threadsById.filter { ids.contains($0.key) } }
     }
 
+    /// `-ThreadbearPRs`: a thread whose reply links pull requests, "prs", in
+    /// each state, in a sentence, in a table and one its runner can't place.
+    public func showPRs() {
+        let pull = Self.samplePull
+        let text = """
+        **It clashes with your open PR [#72](\(pull)/72)**, which starts retiring `ai-files`. Whichever lands second needs a rebase.
+
+        - [#74](\(pull)/74) covers #6, and [PR 73](\(pull)/73) is still a draft. The old one, [app#75](\(pull)/75), was closed.
+        - The timer half was [fixed in this one](\(pull)/74), and [Timer confirmation #74](\(pull)/74) has its own name.
+        - [#76](\(pull)/76) isn't one GitHub gave.
+
+        | PR | Where it is |
+        |---|---|
+        | [#72](\(pull)/72) | Open |
+        """
+        let thread = PhoneThread(threadId: "prs", title: "What's left before the release", cwd: "~/code/garden-planner", preview: "It clashes with your open PR.", lastActivityAt: .now)
+        mutate { s in
+            s.threadsById["prs"] = thread
+            s.messagesById["prs"] = [
+                PhoneMessage(seq: 1, role: .user, text: "What's left before this goes out? And can you rebase [#72 Fewer approvals when a fork brings in a release](\(pull)/72)", turn: "p1", at: .now.addingTimeInterval(-120)),
+                PhoneMessage(seq: 2, role: .assistant, text: text, turn: "p1", at: .now.addingTimeInterval(-60)),
+            ]
+        }
+    }
+
     /// Saved task views synced from the Mac, for the Tasks page's chips.
-    public func showTaskViews() {
+    public func showTaskViews(inInbox: Bool = false) {
         let clause = { (field: String, values: [String]) -> JSONValue in
             .object(["field": .string(field), "op": .string("is"), "values": .array(values.map { .string($0) })])
         }
         let view = { (id: String, name: String, all: [JSONValue], extra: [String: JSONValue]) -> JSONValue in
             .object(["id": .string(id), "name": .string(name), "filter": .object(["all": .array(all)])].merging(extra) { a, _ in a })
         }
+        let ticked: [String: JSONValue] = inInbox ? ["inbox": .bool(true)] : [:]
         let views = SavedTaskView.listViews(.array([
-            view("v_pressing", "Pressing", [], ["builtin": .string("pressing")]),
+            view("v_pressing", "Pressing", [], ["builtin": .string("pressing")].merging(ticked) { a, _ in a }),
             view("v_mine", "Mine", [clause("owner", ["you"])], [:]),
-            view("v_garden", "Garden", [clause("project", ["p_garden"]), clause("status", ["todo", "doing", "waiting"])], ["group": .string("status")]),
+            view("v_garden", "Garden", [clause("project", ["p_garden"]), clause("status", ["todo", "doing", "waiting"])], ["group": .string("status")].merging(ticked) { a, _ in a }),
             view("v_done", "Done lately", [clause("status", ["done"])], ["sort": .string("changed")]),
         ]))
         mutate { s in s.userPrefsSnapshot = UserPrefsSnapshot(taskViews: views, revs: ["taskViews": 1]) }
@@ -824,6 +852,71 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return result
     }
 
+    /// A few answers, each as the Mac's would come: one with a button, one
+    /// that made a change, one it had no room for, and one with only words.
+    public func askTask(runnerId: String, taskId: String, question: LibrarianTalk.Question) async throws -> String {
+        let words = question.text.lowercased()
+        let task = lock.withLock { taskList.first { $0.id == taskId } }
+        func change(_ field: String, _ now: String?, was: String?) -> JSONValue {
+            func value(_ v: String?) -> JSONValue { v.map { .string($0) } ?? .null }
+            return ["taskId": .string(taskId), "set": [field: value(now)], "was": [field: value(was)]]
+        }
+        let reply: LibrarianReply
+        if words.contains("duplicate") {
+            let other: JSONValue = ["taskId": "t_work16", "set": ["parent": .string(taskId)], "was": ["parent": nil]]
+            reply = LibrarianReply(say: "Not quite. [#116 Search box for the docs](task:t_work16) is the closest: that’s the page people type in, and this is what’s behind it. I can put it under this one.",
+                                   offers: [LibrarianOffer(label: "Put #116 under this", done: "Done. #116 is a subtask of this now.", changes: [other])])
+        } else if words.contains("low") {
+            reply = LibrarianReply(say: "Done. This is now low priority.", undo: [change("priority", task?.priority, was: "low")])
+            apply([change("priority", "low", was: task?.priority)])
+        } else if words.contains("no room") {
+            reply = LibrarianReply(reason: "The librarian has no room to answer right now. Try again in a while.")
+        } else {
+            reply = LibrarianReply(say: "Nothing else on your list covers this.")
+        }
+        return fakeAnswer(reply)
+    }
+
+    public func applyTaskChanges(runnerId: String, changes: JSONValue, undo: Bool) async throws -> String {
+        guard case let .array(list) = changes else { throw TransportError.server("changes must be a list") }
+        let back = list.map { c -> JSONValue in ["taskId": c["taskId"] ?? .null, "set": c["was"] ?? .null, "was": c["set"] ?? .null] }
+        if !holdsCommands { apply(list) }
+        return fakeAnswer(LibrarianReply(undo: .array(back)))
+    }
+
+    private func apply(_ changes: [JSONValue]) {
+        mutate { s in
+            for c in changes {
+                guard case let .object(set) = c["set"], let i = s.taskList.firstIndex(where: { $0.id == c["taskId"]?.string }) else { continue }
+                if let priority = set["priority"] { s.taskList[i].priority = priority.string }
+                if let parent = set["parent"] { s.taskList[i].parentId = parent.string }
+                s.taskList[i].rev += 1
+            }
+        }
+    }
+
+    /// The "runner" has started it, so it can't be taken back (for tests).
+    func startAsk(_ id: String) {
+        mutate { s in if s.commands[id]?.state == .pending { s.commands[id] = CommandStatus(state: .taken) } }
+    }
+
+    /// Answered once the "runner" has had `changeDelay`, unless it never takes it.
+    private func fakeAnswer(_ reply: LibrarianReply) -> String {
+        let id = "cmd_" + UUID().uuidString.prefix(8)
+        lock.withLock { commands[id] = CommandStatus(state: .pending); askCommands.insert(id) }
+        guard !holdsCommands else { return id }
+        let delay = changeDelay
+        Task {
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            mutate { s in
+                var status = CommandStatus(state: .done)
+                status.librarian = reply
+                s.commands[id] = status
+            }
+        }
+        return id
+    }
+
     public func taskActivity(runnerId: String, taskId: String) -> AsyncThrowingStream<PhoneActivityPage, Error> {
         watch { [unowned self] in PhoneActivityPage(items: lock.withLock { activityByTask[taskId] ?? [] }, before: nil) }
     }
@@ -959,6 +1052,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     public func cancel(_ commandId: String) async throws -> Bool {
         var cancelled = false
         mutate { s in
+            if s.askCommands.contains(commandId), s.commands[commandId]?.state == .pending {
+                s.commands[commandId] = CommandStatus(state: .failed, note: "Cancelled")
+                cancelled = true
+            }
             for (threadId, list) in s.waitingByThread where list.contains(where: { $0.commandId == commandId && $0.canCancel }) {
                 s.waitingByThread[threadId] = list.filter { $0.commandId != commandId }
                 s.commands[commandId] = CommandStatus(state: .failed, note: "Cancelled")
@@ -980,9 +1077,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         return id
     }
 
-    private func append(_ threadId: String, role: PhoneMessage.Role, text: String, origin: String? = nil, answers: [AskAnswer] = []) {
+    private func append(_ threadId: String, role: PhoneMessage.Role, text: String, origin: String? = nil, answers: [AskAnswer] = [], startedThreadId: String? = nil) {
         var list = messagesById[threadId] ?? []
-        list.append(PhoneMessage(seq: (list.last?.seq ?? 0) + 1, role: role, text: text, origin: origin, answers: answers.isEmpty ? nil : answers, at: .now))
+        list.append(PhoneMessage(seq: (list.last?.seq ?? 0) + 1, role: role, text: text, origin: origin, answers: answers.isEmpty ? nil : answers, startedThreadId: startedThreadId, at: .now))
         messagesById[threadId] = list
     }
 
@@ -1156,6 +1253,22 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         lock.withLock { commands[id] = CommandStatus(state: .done, commands: Self.sampleCommands) }
         return id
     }
+
+    public func prStates(threadId: String, urls: [String]) async throws -> String? {
+        let id = "cmd_" + UUID().uuidString.prefix(8)
+        var status = CommandStatus(state: .done)
+        status.prs = Self.samplePRs.filter { urls.contains($0.url) }
+        lock.withLock { commands[id] = status }
+        return id
+    }
+
+    private static let samplePull = "https://github.com/acme/app/pull"
+    static let samplePRs = [
+        PRFact(url: "\(samplePull)/72", state: .open, title: "Fewer approvals when a fork brings in a release"),
+        PRFact(url: "\(samplePull)/73", state: .draft, title: "Tidy the imports"),
+        PRFact(url: "\(samplePull)/74", state: .merged, title: "Faster search"),
+        PRFact(url: "\(samplePull)/75", state: .closed, title: "Bring back the old sidebar"),
+    ]
 
     public static let sampleCommands: [SlashCommand] = [
         SlashCommand(name: "model", description: "Switch this thread's model", argumentHint: "[model]", source: "threadbear"),
@@ -1463,8 +1576,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             throw TransportError.server("That follow-up isn't on the card any more.")
         }
         let id = UUID().uuidString.lowercased()
-        let why = source.nextNote(index).map { " Why: \($0)." } ?? ""
-        let message = text + "\n\n(Carried on from \"\(source.title)\", thread \(threadId.prefix(8)).\(why) Use read_thread on it for the context.)"
+        let message = text + "\n\n(Carried on from \"\(source.title)\", thread \(threadId.prefix(8)). Use read_thread on it for the context.)"
         let commandId = "cmd_" + UUID().uuidString.prefix(8)
         lock.withLock { commands[commandId] = CommandStatus(state: .pending) }
         Task {
@@ -1486,7 +1598,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 )
                 s.append(id, role: .user, text: message, origin: "phone")
                 // The source keeps its card, with a note under it naming the new one.
-                s.append(threadId, role: .note, text: "Started a new thread from a follow-up: \"\(text)\".")
+                s.append(threadId, role: .note, text: "Started a new thread from a follow-up: \"\(text)\".", startedThreadId: id)
                 s.commands[commandId] = CommandStatus(state: .done, threadId: id)
             }
             runTurn(id, reply: newThreadReply, after: newThreadTurn)
@@ -1547,9 +1659,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         func ago(_ hours: Double) -> String { ISODate.string(now.addingTimeInterval(-hours * 3600)) }
         func task(_ n: Int, _ project: String, _ title: String, state: PhoneTask.State = .todo, priority: String? = nil,
                   due: String? = nil, parent: Int? = nil, list: String? = nil, tags: [String]? = nil, details: String? = nil,
-                  hours: Double) -> PhoneTask {
+                  threads: [String] = [], hours: Double) -> PhoneTask {
             var t = PhoneTask(id: "t_work\(n)", number: 100 + n, projectId: project, title: title, state: state,
-                              parentId: parent.map { "t_work\($0)" }, priority: priority, due: due, by: "you", details: details,
+                              parentId: parent.map { "t_work\($0)" }, threadIds: threads, priority: priority, due: due, by: "you", details: details,
                               createdAt: ago(hours), updatedAt: ago(hours / 2))
             t.list = list
             t.tags = tags
@@ -1571,6 +1683,10 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             task(12, "p_site", "Rename the Settings tabs", priority: "low", list: "Backlog", hours: 80),
             task(13, "p_site", "Tidy the old screenshots", due: due(-30), hours: 900),
             task(14, "unfiled", "Book the dentist", due: due(10), hours: 4),
+            // Under way, one with its thread waiting on you and one with its thread running, and one waiting.
+            task(15, "p_site", "Date picker on small screens", state: .doing, due: due(1), threads: ["a3"], hours: 2),
+            task(16, "p_site", "Search box for the docs", threads: ["a5"], hours: 3),
+            task(17, "p_home", "New door handles to arrive", state: .waiting, hours: 25),
         ]
     }
 
@@ -1640,7 +1756,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                         poolId: "main", modelInUse: "sonnet", effortInUse: "medium",
                         preview: "Removed six flags nothing reads any more.", lastActivityAt: ago(190),
                         next: ["Delete the flags dashboard once nobody opens it", "Remove the flag helpers too"],
-                        nextNotes: ["Two people opened it this week, so it isn't dead yet", "Nothing calls them now, but they're still exported"],
                         looseEnds: [PhoneLooseEnd(kind: "uncommitted", text: "2 files it changed in api aren't committed"),
                                     PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")],
                         doneTasks: PhoneDoneTasks(closes: [.init(taskId: "t_flags", number: 7, title: "Remove the old feature flags", on: false)])),

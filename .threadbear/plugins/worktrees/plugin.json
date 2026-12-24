@@ -1,0 +1,9 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "worktrees",
+  "version": "1.2.0",
+  "description": "See which worktrees still have work that isn't on main",
+  "extensions": {
+    "app.mikecann.threadbear": { "api": 1, "title": "Worktrees", "ui": "app.mikecann.threadbear/ui.json", "page": "app.mikecann.threadbear/page.json" }
+  }
+}

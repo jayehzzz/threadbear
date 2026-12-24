@@ -89,6 +89,9 @@ highlights explicitly marked public in the changelog. Pictures and optional
 clips are absolute URLs on the changelog site. A fork gets an invitation
 only for cards its bring-in thread recorded as new to this copy, once its
 runner and desktop both include the landed update or run the same code.
+If the release landed before its cards were published, the runner starts
+one thread, when they appear, to record which ones this copy kept; until it
+has there is no tour.
 The publisher gets replay only. Missing evidence, an older runner or an
 empty selection leaves the field out. The tour never uses commit messages,
 release notes or the reader’s enabled features as a source of cards.
@@ -615,6 +618,16 @@ restart wait for busy threads. It hands over instead:
   is on) again once it's connected to the new runner, and holds back any
   it makes meanwhile until those have gone, so they land in the order
   they were made.
+- A thread on its way from a runner that has let it go (or has gone) to the
+  primary is on neither for a moment. A request about it answers `-32020`
+  with "The runner is handing over to a new one and this thread is still on
+  its way; try again in a moment." This comes from the new runner, so the
+  Mac app doesn't hold the message: it gives it back with those words. A
+  command from the phone is left untaken and looked at again every 5 seconds
+  till the thread is there. One the primary can't load is tried four more
+  times over about three minutes; after that a request about it answers
+  `-32000` saying it needs the runner restarted, and a phone command for it
+  fails with those words.
 - The threadbear tools in a kept thread's session reach the primary over
   the runner's port for anything about other threads, its schedules and
   its projects. A lookup of one thread there is `threads.list` with `ids`:

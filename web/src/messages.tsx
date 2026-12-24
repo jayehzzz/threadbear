@@ -8,6 +8,7 @@ import remarkGfm from 'remark-gfm';
 import { go } from './route';
 import { escapeDestinations, findStep, readLink } from './thread-links';
 import { isNotionCard, pictureNumber, remarkPictureChips } from './picture-chips';
+import { namesPr, PrPill } from './pr-pill';
 import { hostOf, pictureSrc } from './picture-src';
 import { OutLink } from './link-confirm';
 import * as Icon from './icons';
@@ -237,6 +238,15 @@ export function WorkingLine({ text }: { text?: string }) {
 // message's Markdown, otherwise it goes after its row.
 export type Picture = { seq: number; src?: string; url: string; mediaType?: string; width?: number; height?: number };
 
+// A link's words as text, or undefined with a picture in it, which a pill would lose.
+type LinkNode = { type: string; tagName?: string; value?: string; children?: LinkNode[] };
+function nodeWords(node: LinkNode): string | undefined {
+  if (node.tagName === 'img') return undefined;
+  if (!node.children) return node.value ?? '';
+  const words = node.children.map(nodeWords);
+  return words.includes(undefined) ? undefined : words.join('');
+}
+
 // A message's text as Markdown, its links opening in a new tab. A picture
 // written as a path on Mike's Mac shows from `pictures` (src to URL) when
 // it was uploaded for a shared thread, and as its alt text otherwise,
@@ -302,7 +312,7 @@ export function MessageText({
             }
             return <pre {...p}>{children}</pre>;
           },
-          a: ({ node: _, href, children, ...p }) => {
+          a: ({ node, href, children, ...p }) => {
             const picture = href ? pictureNumber(href) : undefined;
             if (picture !== undefined) {
               const url = pasted?.get(picture);
@@ -330,6 +340,8 @@ export function MessageText({
                 </OutLink>
               );
             }
+            const words = href && node ? nodeWords(node) : undefined;
+            if (href && words !== undefined && namesPr(words, href)) return <PrPill href={href} words={words} />;
             const link = href ? readLink(href) : undefined;
             // A relative link (`[plan](shorts-plan/candidates.md)`) is a
             // file in the thread's folder on the Mac; as an address here

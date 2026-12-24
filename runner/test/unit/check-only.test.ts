@@ -70,6 +70,29 @@ function run(root: string, flags: string[], extra: NodeJS.ProcessEnv = {}, local
 
 const step = (out: string, name: string): string | undefined => out.split('\n').find((l) => new RegExp(`^(ok|FAIL|skip)\\s+${name}\\b`).test(l));
 
+test('the iPhone app check skips Intel Macs but builds on Apple silicon', () => {
+  const c = checkout();
+  try {
+    c.put('bin/uname', '#!/bin/sh\ncase "$1" in -s) echo Darwin;; -m) echo "$TEST_ARCH";; *) exec /usr/bin/uname "$@";; esac\n', 0o755);
+    c.put('bin/xcrun', '#!/bin/sh\nexit 0\n', 0o755);
+    c.put('ios/scripts/private-dir.mjs', 'console.log(process.argv[2]);\n');
+    c.put('scripts/one-build.sh', '#!/bin/sh\nexec "$@"\n', 0o755);
+    c.put('bin/xcodebuild', '#!/bin/sh\ntouch "$HOME/built"\n', 0o755);
+    c.put('changes', 'ios/Threadbear/Composer.swift\n');
+    const built = path.join(c.root, 'built');
+    for (const arch of ['x86_64', 'arm64']) {
+      const result = run(c.root, ['--quick', '--only', 'iphone app build'], {
+        TEST_ARCH: arch, DEVELOPER_DIR: c.root, THREADBEAR_CHECK_CHANGED_FILE: path.join(c.root, 'changes'),
+      });
+      assert.equal(result.status, 0, result.out);
+      assert.match(step(result.out, 'iphone app build') ?? '', arch === 'arm64' ? /^ok / : /^skip .*Apple silicon/, result.out);
+      assert.equal(fs.existsSync(built), arch === 'arm64', result.out);
+    }
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});
+
 test('--only runs the steps it names and says the rest were left out', () => {
   const c = checkout();
   try {

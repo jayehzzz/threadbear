@@ -3,8 +3,8 @@
 // in a tool call, which costs a token per few characters. The gateway
 // writes them; the built-in Gmail server reads them.
 // Each is two files in state/uploads: <id>.bin (the bytes) and <id>.json
-// (what it is). Nothing here is a secret, but the folder is 0700 anyway,
-// and an upload is gone a day after it came in.
+// (what it is and who uploaded it). The folder is private to the host.
+// Only the uploading agent can attach the file.
 
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -157,10 +157,10 @@ export function saveUpload(
 }
 
 /** An upload that's still there, or undefined. Never follows anything but a well-formed id. */
-function uploadInfo(dir: string, id: string, now: number): UploadMeta | undefined {
-  if (!isUploadId(id)) return undefined;
+function uploadInfo(dir: string, id: string, now: number, agentId: string | undefined): UploadMeta | undefined {
+  if (!agentId || !isUploadId(id)) return undefined;
   const meta = readMeta(dir, id);
-  if (!meta || meta.expiresAt <= now) return undefined;
+  if (!meta || meta.agent !== agentId || meta.expiresAt <= now) return undefined;
   try {
     if (statSync(join(dir, `${id}.bin`)).size !== meta.size) return undefined;
   } catch {
@@ -169,8 +169,8 @@ function uploadInfo(dir: string, id: string, now: number): UploadMeta | undefine
   return meta;
 }
 
-export function readUpload(dir: string, id: string, now: number): { meta: UploadMeta; bytes: Buffer } | undefined {
-  const meta = uploadInfo(dir, id, now);
+export function readUpload(dir: string, id: string, now: number, agentId: string | undefined): { meta: UploadMeta; bytes: Buffer } | undefined {
+  const meta = uploadInfo(dir, id, now, agentId);
   if (!meta) return undefined;
   const bytes = readFileSync(join(dir, `${id}.bin`));
   return bytes.length === meta.size ? { meta, bytes } : undefined;

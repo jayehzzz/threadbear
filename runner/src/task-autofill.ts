@@ -73,7 +73,8 @@ export type TaskFillDeps = {
   alwaysDue?(): boolean;
 };
 
-function localDay(ms: number | Date): { iso: string; weekday: string } {
+// The local date and its weekday, as the model is told today's.
+export function localDay(ms: number | Date): { iso: string; weekday: string } {
   const d = new Date(ms);
   const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   return { iso, weekday: d.toLocaleDateString('en-GB', { weekday: 'long' }) };

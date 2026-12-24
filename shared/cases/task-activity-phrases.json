@@ -1,6 +1,6 @@
 {
   "about": "A task activity change in words, for the timeline in the task drawer: the runner writes a change as short parts joined by \" · \" (runner/src/task-activity.ts, listTaskChanges), and each app reads every part back as a phrase: a verb, maybe a highlighted value with its tone, and the rest (\"from To do\"). input is the body, expect the phrases in order. tone is status:<state>, priority:<level>, date or plain. Copies: desktop/core/src/task_activity.rs (phrases), ios/ThreadbearKit/Sources/ThreadbearKit/TaskActivityWords.swift, web/src/task-activity.ts.",
-  "platforms": ["desktop", "ios", "web"],
+  "platforms": ["desktop", "ios", "android", "web"],
   "cases": [
     {"name":"a status move","input":"To do → Waiting","expect":[{"verb":"moved this to","value":"Waiting","tone":"status:waiting","rest":"from To do"}]},
     {"name":"a status move is coloured by where it went","input":"Waiting → Done","expect":[{"verb":"moved this to","value":"Done","tone":"status:done","rest":"from Waiting"}]},
@@ -28,6 +28,7 @@
     {"name":"given to an agent","input":"Owner you → agent","expect":[{"verb":"gave this to","value":"an agent","tone":"plain","rest":"from you"}]},
     {"name":"unassigned","input":"Owner Pat → unassigned","expect":[{"verb":"unassigned this"}]},
     {"name":"an owner named like a state is not a status move","input":"Owner Done → Waiting","expect":[{"verb":"gave this to","value":"Waiting","tone":"plain","rest":"from Done"}]},
+    {"name":"the librarian told to in its box","input":"list Up next → Backlog · Asked by you","expect":[{"verb":"moved this to","value":"Backlog","tone":"plain","rest":"from Up next"},{"verb":"as you asked"}]},
     {"name":"anything else keeps the runner's words","input":"Something new","expect":[{"verb":"something new"}]}
   ]
 }

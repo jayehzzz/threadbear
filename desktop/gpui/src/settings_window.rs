@@ -37,6 +37,7 @@ use threadbear_core::runner_settings::{
     experiment_about, BringIn, RunnerSettings, StandingInstructions,
 };
 
+mod cloud;
 mod connectors;
 pub(crate) mod devices;
 mod keyboard;
@@ -3621,6 +3622,7 @@ impl SettingsWindow {
             "webRuntime": crate::web_runtime::settings_words(cx),
             "pools": self.pools_dump(),
             "runners": self.runners_dump(cx),
+            "cloud": self.cloud_dump(cx),
             "devices": self.devices_dump(cx),
             "keyboard": self.keyboard_dump(cx),
         })

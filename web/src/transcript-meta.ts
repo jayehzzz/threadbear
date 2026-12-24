@@ -4,7 +4,7 @@
 import { startsTurn, type Item, type TurnMessage } from './turns.ts';
 
 function collectSeqs<M extends TurnMessage>(item: Item<M>): number[] {
-  if (item.kind === 'message' || item.kind === 'note') return [item.m.seq];
+  if (item.kind === 'message' || item.kind === 'note' || item.kind === 'reply') return [item.m.seq];
   if (item.kind === 'tools') return item.items.map((m) => m.seq);
   if (item.kind === 'gap') return [];
   return item.items.flatMap(collectSeqs);

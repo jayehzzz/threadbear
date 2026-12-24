@@ -438,6 +438,39 @@ test('a runner key that may not read the other runners’ threads stops watching
   index.stop();
 });
 
+test('a turn that ends while its running row is being written still goes back to idle', async () => {
+  const h = makeHarness();
+  const idle = { ...h.runner.create({ text: 'Short turn', accountId: 'claude-3' }).thread, status: 'idle' as const, turnStartedAt: undefined };
+  let now: typeof idle | (Omit<typeof idle, 'status' | 'turnStartedAt'> & { status: 'running'; turnStartedAt: string }) = idle;
+  let hold: Promise<void> | undefined;
+  const statuses: string[] = [];
+  const index = new ThreadIndex({
+    post: async (_kind, fn, args) => {
+      if (fn !== 'sync:setThreadIndex') return null;
+      statuses.push(...(args as { rows: { status: string }[] }).rows.map((r) => r.status));
+      await hold;
+      return null;
+    },
+    runnerId: 'r-laptop', home: h.home, clock: h.clock, log: nullLogger, appConnected: () => false,
+    host: { list: () => [now], onNotification: () => () => {} },
+  });
+  const flush = async () => { h.clock.advance(1500); await tick(); };
+  index.start();
+  await flush();
+  let land = () => {};
+  hold = new Promise((r) => { land = r; });
+  now = { ...idle, status: 'running', turnStartedAt: '2026-12-22T04:07:41.000Z' };
+  index.refresh();
+  await flush();
+  now = idle;
+  index.refresh();
+  land();
+  await tick();
+  await flush();
+  index.stop();
+  assert.deepEqual(statuses, ['idle', 'running', 'idle']);
+});
+
 test("a runner key's archived rows, which a backend before API 54 dropped, go again once", async () => {
   const h = makeHarness();
   const live = h.runner.create({ text: 'Still going', accountId: 'claude-3' }).thread;
@@ -682,6 +715,14 @@ test('the sidebar keeps pool identity and omits it for older backends', () => {
   assert.equal(toIndexRow(pooled).poolId, 'personal');
   assert.equal(toIndexRow(pooled, true, true, true, true, true, true, false).poolId, undefined);
   assert.equal(toIndexRow({ ...pooled, poolId: undefined }).poolId, undefined);
+});
+
+test("the sidebar keeps the turn's start and omits it for older backends", () => {
+  const { h } = setup();
+  const { thread } = h.runner.create({ text: 'Long turn', accountId: 'claude-3' });
+  const busy = { ...thread, turnStartedAt: '2026-12-22T04:07:41.000Z' };
+  assert.equal(toIndexRow(busy).turnStartedAt, busy.turnStartedAt);
+  assert.equal(toIndexRow(busy, true, true, true, true, true, true, true, false).turnStartedAt, undefined);
 });
 
 test('a sidebar field upgrade updates active rows without rewriting archived rows', async () => {

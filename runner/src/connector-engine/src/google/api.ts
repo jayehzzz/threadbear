@@ -4,6 +4,8 @@
 // the request's _meta, and keeps the refresh token and client secret to
 // itself (see account.ts).
 
+/** The authenticated caller for this request on the shared Google helper. */
+export const AGENT_META_KEY = "connectors/agent-id";
 /** Where the gateway puts the access token in a tools/call's _meta. */
 export const TOKEN_META_KEY = "connectors/google-access-token";
 /** Set in a result's _meta when Google refused the token, so the gateway refreshes and retries once. */
@@ -40,7 +42,7 @@ export class ArgError extends Error {
 }
 
 // uploadsDir: where POST /uploads keeps files, for attachments by uploadId.
-export type ToolContext = { token: string; urls: GoogleUrls; uploadsDir?: string };
+export type ToolContext = { token: string; urls: GoogleUrls; uploadsDir?: string; agentId?: string };
 
 export type ToolDef = {
   name: string;

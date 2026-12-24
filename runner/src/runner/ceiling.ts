@@ -17,7 +17,7 @@
 // runner.ts puts them on its prototype.
 import type { Runner, ThreadState, Turn } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { PermissionMode, TurnOutcome } from '../protocol.ts';
+import type { MailReply, PermissionMode, TurnOutcome } from '../protocol.ts';
 import type { QueuedSend } from '../store.ts';
 import { above, CEILING_REFUSED, ceilingMode, higherMode, lowerMode, raises, type Authority } from '../access.ts';
 export { CEILING_REFUSED, ceilingMode, higherMode, lowerMode };
@@ -172,7 +172,8 @@ export const ceilingPart = {
     // session is told the thread said (a handoff's history), and the rest.
     const seqs = [...(turn.inputs?.values() ?? [])];
     if (seqs.length) st.rec.withheldSeqs = [...new Set([...(st.rec.withheldSeqs ?? []), ...seqs])];
-    this.withholdMessage(st, msg);
+    // That row has the reply it's about, so the note doesn't.
+    this.withholdMessage(st, { ...msg, reply: undefined });
     turn.local = true;
     turn.messages = [];
     turn.precompact = undefined;
@@ -204,16 +205,17 @@ export const ceilingPart = {
   // Shown to Mike instead of its agent: a note saying what wasn't passed on
   // and where to read it, and the thread in Needs you (woken, if it was
   // hibernating). No turn: he reads it, and a message from him carries on.
-  withhold(this: Runner, st: ThreadState, why: string, note: string): void {
+  // `reply`: the message that woke it, for the apps to draw on the note.
+  withhold(this: Runner, st: ThreadState, why: string, note: string, reply?: MailReply): void {
     if (st.rec.snoozedUntil && !st.rec.archivedAt) {
-      this.wake(st, { why });
+      this.wake(st, { why, alone: true });
       this.armSnoozeTimer();
     } else {
       st.rec.forceUnread = true;
       st.rec.updatedAt = this.isoNow();
       this.markDirty(st);
     }
-    this.emit(st, { type: 'system.note', text: note });
+    this.emit(st, { type: 'system.note', text: note, ...(reply ? { reply } : {}) });
     this.log.info('held back words from a thread with less access than this one has now', { threadId: st.rec.id, why });
   },
 
@@ -227,7 +229,7 @@ export const ceilingPart = {
 
   // A message about to be handed to `st`'s agent whose ceiling it's above
   // now: held back, with a note saying what it was.
-  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq'> & { turnId?: string }): void {
+  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq' | 'reply'> & { turnId?: string }): void {
     // The runner's network carry-on, held as it left the queue: the wait
     // carrying it ends (net-wait.ts, withheld).
     if (q.turnId) this.netWait(st, { kind: 'withheld', turnId: q.turnId });
@@ -240,6 +242,7 @@ export const ceilingPart = {
       st,
       'a message came for it from a thread with less access',
       `${what} wasn't passed to this thread's agent: it was written by a thread with less access than this one has now (it was raised since). Read it where it came from, and send a message here to carry on.`,
+      q.reply,
     );
   },
 };

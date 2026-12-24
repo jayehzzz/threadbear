@@ -328,14 +328,31 @@ type PrView = {
   canMerge: boolean;       // gh's account has write access and it's open
   mergeMethods: ('rebase' | 'squash' | 'merge')[];   // what the repo allows
   checks: { name: string; state: 'passed' | 'failed' | 'running' | 'pending' | 'skipped'; url?: string; seconds?: number }[];  // failed first
-  activity: { kind: 'comment' | 'review'; author, body, at: string; review?: 'approved' | 'changes' | 'commented';
+  activity: { kind: 'comment' | 'review' | 'line'; author, body, at: string; review?: 'approved' | 'changes' | 'commented';
               bot?: boolean;     // written by a GitHub App or bot account
               avatar?: string;   // the author's avatars.githubusercontent.com picture
+              id?: string;       // GitHub's node id, for an edit or a reaction
+              url?: string;      // the entry's own address
+              mine?: boolean;    // gh's account wrote it
+              reactions?: { content: 'THUMBS_UP' | 'THUMBS_DOWN' | 'LAUGH' | 'HOORAY' | 'CONFUSED' | 'HEART' | 'ROCKET' | 'EYES'; count: number; mine: boolean }[];
+              code?: PrCode;       // where on the code a 'line' entry is
+              replies?: Activity[]; // said under a 'line' entry, oldest first (no code or replies of their own)
             }[];  // oldest first
   files: { path: string; from?: string; additions, deletions: number; hunks: Hunk[]; binary?: boolean }[];
   filesError?: string;     // the diff couldn't be read
   filesCut?: number;       // lines left out past 20,000
   filesLater?: boolean;    // asked for with files: false
+  attach?: boolean;        // gh is 2.99.0 or later, so a comment can take pictures
+  linesError?: string;     // some or all of the comments on code couldn't be read, or came too late
+  linesCut?: number;       // threads on code left out, past the newest 100
+};
+type PrCode = {
+  thread: string;          // GitHub's node id for the thread, for reply and resolve
+  path: string; line?: number; startLine?: number;  // no line: about the whole file
+  outdated?, resolved?: boolean;
+  canReply, canResolve: boolean;   // canResolve: may resolve it, or open it again
+  hunk?: Hunk;             // the lines it's about, or the 4 up to its one line
+  more?: number;           // replies past the first 100
 };
 ```
 
@@ -346,13 +363,45 @@ neither, draws every entry as a person's, with a letter for the picture.
 The app fetches an `avatar` only where it fetches a PR's own pictures
 (`pr_pictures.rs`).
 
+`url`, `mine` and `reactions` are joined by the entry's `id`. An app reading
+an older runner has none of them, nor `attach`, and leaves out what needs
+them (Copy link, Edit, reactions, pictures).
+
+A comment on a line of code (GitHub's review threads) is one entry of kind
+`line`, from a GraphQL read of its own (`runner/src/pr-line-comments.ts`), at
+the time its first comment was published. Comments in a review nobody's
+submitted are left out. An older app draws one as an ordinary comment, without
+its code or replies.
+
+`github.prAct` does one thing to the PR and answers `{}`:
+
+| `action` | With | Does |
+| --- | --- | --- |
+| `merge` | `method` | Merges it |
+| `close`, `reopen`, `ready` | | As named |
+| `comment` | `body`, `images?` | Comments. `images` are paths `media.import` answered with; any other file is refused. `gh pr comment --attach` uploads them, under plain names. `body` may be empty with pictures |
+| `approve`, `requestChanges` | `body` | Reviews it, without pictures |
+| `reply` | `thread`, `body` | Replies on a line of code, without pictures. Answers `{ pending: true }` when gh's account has a review begun on GitHub, as GitHub puts the reply in that until it's submitted |
+| `resolve` | `thread`, `on` | Resolves a comment on code, or opens it again with `on: false` |
+| `edit` | `id`, `body` | Changes a comment, a review or a comment on code |
+| `react` | `id`, `content`, `on` | Adds a reaction, or takes it off with `on: false` |
+
+`github.prDraft` (`{ url, text?, replyTo?, threadId? }`) writes a comment for
+the user to edit and answers `{ text, read: 'thread' | 'pr', note? }`. It
+posts nothing. `text` is what's in the box, which steers it; `replyTo` is an
+entry's or a reply's `id`, or the last comment by someone else without one; `threadId` is
+the thread it may read as well as the PR. That's the thread's last messages
+and replies, never its tools, and never a thread in a private folder (`note`
+says so). It can take 90 seconds. `~/.threadbear/pr-reply.md`, when it's
+there, says how the user writes (`runner/src/pr-draft.ts`).
+
 A big PR's diff is the slowest read (two seconds for 600 KB), so the app
 asks `github.pr` with `files: false` and `github.prFiles` together, and
 shows the PR while its files are on their way. A runner older than that
 ignores `files` and answers `github.prFiles` with `-32601`, and the app
 keeps the files the first answer brought.
 
-`github.prStates` gives the coloured state of each PR link in a transcript,
+`github.prStates` gives the state and title of each PR link in a transcript, for its pill or mark,
 one `gh pr list` per repo (its latest 300), kept a minute; `github.prAct`
 forgets that repo's states so the icons catch up. `github.repoPrs` lists a
 project's open (or all) pull requests across the GitHub repos resolved from
@@ -536,6 +585,18 @@ Only a catalog entry for the service's own server (Slack's
 `https://mcp.slack.com/mcp`) takes keys. `connectors.serviceStatus` (`id`) returns that
 service's `id`, `state` and `message?`, for any thread. A client that doesn't
 know `setup` shows the row with Add, which then says to set it up first. Local held calls use thread approval cards.
+
+Only the connector agent that uploaded a file through `POST /uploads` can
+attach it in Gmail. The host passes the authenticated agent ID to the built-in
+Google helper on each call. A missing or different owner gives the same
+response as an expired upload. A thread can reuse its own file until expiry.
+
+On a Tailscale host the gateway checks that the client end of the loopback
+connection belongs to Tailscale Serve before accepting its login on
+`/admin`, `/admin/*` and `/oauth/*`. An unknown peer gets a 403.
+The public host, login allowlist and form checks still apply. The local
+mode sign-in code and cookie work as before.
+
 On hosts with provider limits,
 each session gets only services allowed for its provider and its runner.
 Clients with `sendProvider` set include the provider ID in the signed `tb1`

@@ -7,9 +7,17 @@ import {
   addGroup,
   canSetJoin,
   describeClause,
+  describeValues,
+  getChipField,
+  listTicked,
+  PICKABLE,
   getJoin,
+  explainRefusal,
   getOpLabel,
+  keepValues,
+  listOpParts,
   listOps,
+  NEEDS_UPDATE,
   makeClause,
   readOp,
   setJoin,
@@ -37,12 +45,14 @@ import {
   renameView,
   setOrder,
   setBadge,
+  clearBadge,
   findBadgeHolder,
   getBadge,
   takeChange,
   toggleValue,
   updateView,
   VALUES_MAX,
+  type MenuOp,
   type ViewsEdit,
 } from './task-view-edit.ts';
 
@@ -101,7 +111,10 @@ test('each field offers its ops, named as Notion does', () => {
   assert.deepEqual(listOps('status'), ['is', 'isNot']);
   assert.deepEqual(listOps('addedBy'), ['is', 'isNot']);
   assert.deepEqual(listOps('priority'), ['is', 'isNot', 'empty', 'notEmpty']);
-  assert.deepEqual(listOps('due'), ['is', 'isNot', 'empty', 'notEmpty']);
+  assert.deepEqual(listOps('due'), ['is', 'isNot', 'on', 'before', 'after', 'onOrBefore', 'onOrAfter', 'between', 'empty', 'notEmpty']);
+  assert.deepEqual(listOpParts('due').map((p) => p.length), [2, 6, 2], 'in three parts');
+  assert.deepEqual(listOpParts('added'), [['is', 'isNot']], 'only due takes days');
+  assert.deepEqual(listOps('due').slice(2, 8).map((op) => getOpLabel('due', op)), ['Is on', 'Is before', 'Is after', 'Is on or before', 'Is on or after', 'Is between']);
   assert.deepEqual(listOps('tag'), ['is', 'isNot', 'empty', 'notEmpty']);
   assert.deepEqual(listOps('threads'), ['empty', 'notEmpty']);
   assert.deepEqual(listOps('title'), ['is', 'isNot']);
@@ -139,20 +152,139 @@ test('picking an op: is and is not keep the values, the empty ops set them, and 
   assert.deepEqual(entry(setOp(v, { entry: 2 }, 'empty'), 2), { field: 'threads', op: 'is', values: ['none'] });
   const emptied = setOp(v, { entry: 0 }, 'empty');
   assert.equal(setOp(emptied, { entry: 0 }, 'isNot'), emptied, 'the empty op stays until a value is ticked');
-  assert.deepEqual(entry(setOp(emptied, { entry: 0 }, 'isNot', 'low'), 0), { field: 'priority', op: 'isNot', values: ['low'], note: 'kept' });
+  assert.deepEqual(entry(setOp(emptied, { entry: 0 }, 'isNot', ['low']), 0), { field: 'priority', op: 'isNot', values: ['low'], note: 'kept' });
   assert.equal(setOp(v, { entry: 0 }, 'is'), v, 'the same op changes nothing');
-  assert.equal(setOp(v, { entry: 2 }, 'is', 'x'), v, 'threads has only empty ops');
+  assert.equal(setOp(v, { entry: 2 }, 'is', ['x']), v, 'threads has only empty ops');
   assert.equal(setOp(v, { entry: 0 }, 'empty').filter === v.filter, false);
 });
 
 test('a new clause: its op, and its one value unless the op is empty', () => {
-  assert.deepEqual(makeClause('tag', 'is', 'weekday'), { field: 'tag', op: 'is', values: ['weekday'] });
-  assert.deepEqual(makeClause('tag', 'isNot', 'x'.repeat(300))?.values[0].length, 200);
+  assert.deepEqual(makeClause('tag', 'is', ['weekday']), { field: 'tag', op: 'is', values: ['weekday'] });
+  assert.deepEqual(makeClause('tag', 'isNot', ['x'.repeat(300)])?.values[0].length, 200);
   assert.deepEqual(makeClause('due', 'notEmpty'), { field: 'due', op: 'is', values: ['any'] });
   assert.deepEqual(makeClause('owner', 'notEmpty'), { field: 'owner', op: 'isNot', values: ['none'] });
   assert.deepEqual(makeClause('project', 'empty'), { field: 'project', op: 'is', values: ['none'] });
   assert.equal(makeClause('status', 'is'), undefined, 'is needs a value');
   assert.equal(makeClause('status', 'empty'), undefined, 'status has no empty ops');
+});
+
+// docs/protocol/task-workspace.md, "Saved views (desktop)": Needs you isn't a status, though it's written as one.
+test('a status clause of just needsYou is a chip of its own, Yes or No', () => {
+  const c = (op: string, ...values: string[]) => ({ field: 'status', op, values }) as Parameters<typeof getChipField>[0];
+  assert.deepEqual(PICKABLE.slice(0, 2), ['status', 'needsYou']);
+  assert.equal(getChipField(c('is', 'needsYou')), 'needsYou');
+  assert.equal(getChipField(c('is', 'needsYou', 'done')), 'status', 'mixed with a status it stays a Status chip');
+  assert.deepEqual(listOps('needsYou').map((op) => getOpLabel('needsYou', op)), ['Yes', 'No']);
+  assert.deepEqual(makeClause('needsYou', 'is'), c('is', 'needsYou'));
+  assert.deepEqual(makeClause('needsYou', 'isNot'), c('isNot', 'needsYou'));
+  assert.equal(describeClause(c('isNot', 'needsYou')), 'Needs you: No');
+  const v = { id: 'v_n', name: 'N', filter: { all: [c('is', 'needsYou')] } };
+  assert.deepEqual(setOp(v, { entry: 0 }, 'isNot').filter, { all: [c('isNot', 'needsYou')] });
+  const mixed = { id: 'v_m', name: 'M', filter: { all: [c('is', 'needsYou', 'doing')] } };
+  assert.deepEqual(toggleValue(mixed, { entry: 0 }, 'needsYou').filter, { all: [c('is', 'doing')] });
+  assert.deepEqual(toggleValue(mixed, { entry: 0 }, 'doing').filter, { all: [c('is', 'needsYou')] });
+});
+
+test('a status group ticks and unticks as one, all of To do written todo, and a chip names it once', () => {
+  const v = (...values: string[]) => ({ id: 'v_s', name: 'S', filter: { all: [{ field: 'status', op: 'is', values }] } });
+  const values = (x: Record<string, unknown>) => (x.filter as { all: { values: string[] }[] }).all.map((c) => c.values)[0];
+  const todo = ['upNext', 'plainTodo', 'backlog'];
+  assert.deepEqual(listTicked('status', ['todo', 'done']), [...todo, 'done']);
+  assert.deepEqual(values(toggleValue(v('todo', 'done'), { entry: 0 }, 'backlog')), ['upNext', 'plainTodo', 'done']);
+  assert.deepEqual(values(toggleValue(v('upNext', 'doing', 'plainTodo'), { entry: 0 }, 'backlog')), ['todo', 'doing']);
+  assert.deepEqual(values(toggleValue(v('doing', 'backlog'), { entry: 0 }, ...todo)), ['doing', 'todo'], 'a part ticked group is ticked whole');
+  assert.deepEqual(values(toggleValue(v('todo', 'doing'), { entry: 0 }, ...todo)), ['doing']);
+  assert.deepEqual(toggleValue(v('todo'), { entry: 0 }, ...todo).filter, { all: [] });
+  assert.deepEqual(makeClause('status', 'is', todo), { field: 'status', op: 'is', values: ['todo'] });
+  assert.deepEqual(makeClause('status', 'isNot', ['plainTodo']), { field: 'status', op: 'isNot', values: ['plainTodo'] });
+  assert.equal(describeValues('status', ['todo', 'doing', 'waiting', 'done', 'dropped']), 'To do (all), In progress (all), Complete');
+  assert.equal(describeValues('status', ['plainTodo', 'upNext', 'doing', 'done', 'needsYou']), 'To do, Up next, In progress, Done, Needs you');
+});
+
+// docs/protocol/task-workspace.md, "Saved views (desktop)": what an op move does with a date op's days.
+test('moving to and from a date op: a day is kept between one-day ops, and the rest wait for a pick', () => {
+  const make = (op: string, values: string[]) => ({ id: 'v_d', name: 'D', filter: { all: [{ field: 'due', op, values, note: 'kept' }] } });
+  const at = { entry: 0 };
+  const entry = (x: Record<string, unknown>) => (x.filter as { all: unknown[] }).all[0];
+  const clause = (op: string, values: string[]) => ({ field: 'due', op, values, note: 'kept' });
+  const [xmas, third] = ['2026-12-25', '2027-01-03'];
+  const oneDay: MenuOp[] = ['on', 'before', 'after', 'onOrBefore', 'onOrAfter'];
+  for (const from of oneDay) {
+    const v = make(from, [xmas]);
+    for (const to of oneDay.filter((op) => op !== from)) assert.deepEqual(entry(setOp(v, at, to)), clause(to, [xmas]), `${from} to ${to} keeps the day`);
+    for (const to of ['is', 'isNot', 'between'] as const) {
+      assert.equal(keepValues(from, [xmas], to), undefined, `${from} to ${to} is held`);
+      assert.equal(setOp(v, at, to), v, `${from} to ${to} changes nothing yet`);
+    }
+    assert.equal(setOp(v, at, from), v);
+    assert.deepEqual(entry(setOp(v, at, 'between', [third, xmas])), clause('between', [xmas, third]), 'written earliest first');
+    assert.deepEqual(entry(setOp(v, at, 'isNot', ['today'])), clause('isNot', ['today']));
+    assert.deepEqual(entry(setOp(v, at, 'empty')), clause('is', ['none']));
+    assert.deepEqual(entry(setOp(v, at, 'notEmpty')), clause('is', ['any']));
+    const span = make('between', [third, xmas]);
+    assert.deepEqual(entry(setOp(span, at, from)), clause(from, [xmas]), `between to ${from} keeps the first day`);
+    for (const [op, values] of [['is', ['today']], ['isNot', ['today']], ['is', ['none']], ['is', ['any']]] as const) {
+      const w = make(op, [...values]);
+      assert.equal(setOp(w, at, from), w, `${op} ${values[0]} to ${from} is held`);
+      assert.deepEqual(entry(setOp(w, at, from, [xmas])), clause(from, [xmas]));
+    }
+  }
+  const span = make('between', [third, xmas]);
+  assert.equal(setOp(span, at, 'is'), span);
+  assert.equal(setOp(span, at, 'between'), span);
+  assert.equal(setOp(span, at, 'between', [xmas, third]), span, 'the same days change nothing, whichever way round they were saved');
+  assert.deepEqual(entry(setOp(span, at, 'between', [xmas, xmas])), clause('between', [xmas, xmas]), 'one day twice stays two values');
+  assert.deepEqual(entry(setOp(make('before', [xmas]), at, 'before', [third])), clause('before', [third]), 'another day for the same op');
+  const v = make('before', [xmas]);
+  for (const bad of [[], ['today'], ['2026-02-31'], [xmas, third]]) assert.equal(setOp(v, at, 'before', bad), v, 'only what the op takes is written');
+  assert.equal(setOp(v, at, 'between', [xmas]), v, 'half a between is never saved');
+  assert.equal(toggleValue(v, at, xmas), v, 'a day is not ticked off');
+  const grouped = { id: 'v_g', name: 'G', filter: { all: [{ any: [{ field: 'due', op: 'on', values: [xmas] }, urgent] }] } };
+  assert.deepEqual(setOp(grouped, { entry: 0, choice: 0 }, 'after').filter, { all: [{ any: [{ field: 'due', op: 'after', values: [xmas] }, urgent] }] });
+});
+
+test('a new date clause needs its days, and only due takes one', () => {
+  assert.deepEqual(makeClause('due', 'before', ['2026-12-25']), { field: 'due', op: 'before', values: ['2026-12-25'] });
+  assert.deepEqual(makeClause('due', 'between', ['2027-01-03', '2026-12-25']), { field: 'due', op: 'between', values: ['2026-12-25', '2027-01-03'] });
+  assert.deepEqual(makeClause('due', 'between', ['2026-12-25', '2026-12-25'])?.values, ['2026-12-25', '2026-12-25']);
+  assert.equal(makeClause('due', 'before'), undefined);
+  assert.equal(makeClause('due', 'between', ['2026-12-25']), undefined);
+  assert.equal(makeClause('due', 'on', ['2026-02-29']), undefined, 'not a leap year');
+  assert.equal(makeClause('added', 'before', ['2026-12-25']), undefined);
+});
+
+test('date clauses in words, with the year when it is not this one', () => {
+  const said = (op: string, values: string[]) => describeClause({ field: 'due', op, values } as Parameters<typeof describeClause>[0], undefined, '2026-12-22');
+  assert.equal(said('before', ['2026-12-25']), 'Due date is before 25 Dec');
+  assert.equal(said('onOrAfter', ['2027-12-25']), 'Due date is on or after 25 Dec 2027');
+  assert.equal(said('between', ['2026-12-25', '2026-12-31']), 'Due date is between 25 Dec – 31 Dec');
+  assert.equal(said('between', ['2026-12-25', '2026-12-25']), 'Due date is between 25 Dec');
+});
+
+test('a bad date clause has no chip, is not sent to the model and is kept as it came', () => {
+  const bad = [
+    { field: 'due', op: 'before', values: ['soon'], tint: 'x' },
+    { field: 'due', op: 'between', values: ['2026-12-25'] },
+    { field: 'due', op: 'on', values: ['2026-02-31'] },
+    { field: 'added', op: 'before', values: ['2026-12-25'] },
+  ];
+  const v = { id: 'v_b', name: 'B', filter: { all: [...bad, urgent] } };
+  assert.deepEqual(listChipEntries(v).map((e) => e.entry), [4]);
+  assert.equal(setOp(v, { entry: 0 }, 'after'), v);
+  assert.deepEqual(setOp(v, { entry: 4 }, 'isNot').filter, { all: [...bad, { ...urgent, op: 'isNot' }] });
+  assert.deepEqual(getCurrent(v), { name: 'B', filter: { all: [urgent] } });
+  assert.deepEqual(takeChange(v, readParseReply({ view: { filter: { all: [weekend] } }, changed: true }).view!).filter, { all: [weekend, ...bad] });
+  const reversed = { id: 'v_r', name: 'R', filter: { all: [{ any: [{ field: 'due', op: 'between', values: ['2027-01-03', '2026-12-25'] }, urgent] }] } };
+  assert.deepEqual(getCurrent(reversed), { name: 'R', filter: { all: [{ any: [{ field: 'due', op: 'between', values: ['2026-12-25', '2027-01-03'] }, urgent] }] } }, 'sent earliest first');
+});
+
+test("a Mac from before the date ops refuses the view it's given: it needs updating", () => {
+  const refusal = 'current.filter.all[0] is not a clause or group a view can hold.';
+  const dated = { name: 'D', filter: { all: [{ any: [urgent, { field: 'due', op: 'before', values: ['2026-12-25'] }] }] } };
+  assert.equal(explainRefusal(refusal, dated), NEEDS_UPDATE);
+  assert.equal(explainRefusal('text must be 1 to 500 characters.', dated), 'text must be 1 to 500 characters.');
+  assert.equal(explainRefusal(refusal, { name: 'P', filter: { all: [urgent] } }), refusal, 'nothing it could be too old for');
+  assert.equal(explainRefusal(refusal), refusal);
 });
 
 test('unticking the last value takes the condition away, and a group of one is that clause', () => {
@@ -192,9 +324,9 @@ test('a saved group joins the other way to the line, with 2 to 6 clauses', () =>
 });
 
 test("a chip's Or… makes a group the other way to the line, or adds to its group, up to 6", () => {
-  const grouped = addChoice(view(), { entry: 1 }, makeClause('tag', 'is', 'weekday')!);
+  const grouped = addChoice(view(), { entry: 1 }, makeClause('tag', 'is', ['weekday'])!);
   assert.deepEqual((grouped.filter as { all: unknown[] }).all[1], { any: [weekend, { field: 'tag', op: 'is', values: ['weekday'] }] });
-  const more = addChoice(view(), { entry: 0, choice: 1 }, makeClause('status', 'is', 'needsYou')!);
+  const more = addChoice(view(), { entry: 0, choice: 1 }, makeClause('status', 'is', ['needsYou'])!);
   assert.deepEqual((more.filter as { all: unknown[] }).all[0], { any: [due, urgent, { field: 'status', op: 'is', values: ['needsYou'] }], tint: 'x' });
   const or = { id: 'v_or', name: 'O', filter: { any: [weekend, urgent] } };
   assert.deepEqual(addChoice(or, { entry: 1 }, due).filter, { any: [weekend, { all: [urgent, due] }] }, 'And… on an or line');
@@ -293,10 +425,16 @@ test('a Tasks badge colour moves onto one view, off the one that had it, and a c
   assert.equal(setBadge(list, 'v_press1', 'amber'), list);
   assert.equal(setBadge(list, 'v_plain1', undefined), list);
   assert.equal(setBadge(list, 'v_gone01', 'red'), list);
+  // None under a colour takes it off whichever view has it.
+  assert.deepEqual(clearBadge(list, 'amber').map(getBadge), ['blue', undefined, undefined, undefined]);
+  assert.equal(clearBadge(list, 'red'), list);
   // A copy never holds the colour its view does.
   const copied = duplicateView(list, 'v_needs1', 'v_copy01');
   assert.equal(getBadge(copied[0]), 'blue');
   assert.deepEqual(copied[1], { id: 'v_copy01', name: 'Needs you copy', filter: { all: [] } });
+  // Nor is it in the desktop app's Inbox until it's asked to be.
+  const inInbox = [{ ...list[0] as object, inbox: true }];
+  assert.equal('inbox' in (duplicateView(inInbox, 'v_needs1', 'v_copy01')[1] as object), false);
 });
 
 test('names are unique for New view, and ids are fresh', () => {
@@ -391,13 +529,14 @@ test('a list that came back is the one saved, whatever its key order', () => {
 
 test("a chip's menu offers the field's values, or those the tasks use, with no none where Is empty says it", () => {
   const t = (over: Partial<ProjectTask>) => ({ id: 't', number: 1, type: 'task', title: 'x', state: 'todo', projectId: 'unfiled', threadIds: [], order: 1, rev: 1, ...over }) as ProjectTask;
-  const tasks = [t({ tags: ['weekend', 'Garden'], list: 'Up next' }), t({ tags: ['garden'], list: 'Backlog', projectIds: ['p2'] }), t({ projectId: 'p1' })];
+  const tasks = [t({ tags: ['weekend', 'Garden'], list: 'Up next' }), t({ tags: ['garden'], list: 'Backlog', projectIds: ['p2'] }), t({ projectId: 'p1', list: 'Ideas' })];
   const projects = new Map([['p1', 'Uploader'], ['p2', 'Website'], ['p3', 'Unused']]);
   assert.deepEqual(listFieldValues('priority', tasks, projects), ['urgent', 'high', 'medium', 'low']);
   assert.deepEqual(listFieldValues('tag', tasks, projects), ['Garden', 'weekend']);
-  assert.deepEqual(listFieldValues('list', tasks, projects), ['Backlog', 'Up next']);
+  assert.deepEqual(listFieldValues('list', tasks, projects), ['Ideas'], 'Backlog and Up next are statuses');
   assert.deepEqual(listFieldValues('project', tasks, projects), ['p1', 'p2']);
   assert.deepEqual(listFieldValues('due', tasks, projects), ['overdue', 'today', 'tomorrow', 'thisWeek', 'next7Days', 'thisMonth'], 'Is empty and Is not empty cover none and any');
-  assert.deepEqual(listFieldValues('status', tasks, projects), ['needsYou', 'doing', 'waiting', 'todo', 'done', 'dropped']);
+  assert.deepEqual(listFieldValues('status', tasks, projects), ['upNext', 'plainTodo', 'backlog', 'doing', 'waiting', 'done', 'dropped']);
+  assert.deepEqual(listFieldValues('needsYou', tasks, projects), [], 'Needs you is a yes or no');
   assert.deepEqual(listFieldValues('threads', tasks, projects), [], 'threads has only empty ops');
 });

@@ -22,7 +22,17 @@ pub fn task_reference(id: &str, number: u64, title: &str) -> String {
     mention_link("task", id, &format!("#{number} {title}"))
 }
 
+/// A pull request as the link its chip is drawn from, its number among the
+/// words. With no title known, "<repo> #<n>".
+pub fn pr_reference(url: &str, title: &str) -> String {
+    link(url, &crate::chips::pr_chip_label(title, url))
+}
+
 fn mention_link(kind: &str, id: &str, title: &str) -> String {
+    link(&format!("{kind}:{id}"), title)
+}
+
+fn link(target: &str, title: &str) -> String {
     // Swift's `split(whereSeparator: \.isNewline)`, which leaves out empty lines.
     let newline = |c: char| {
         matches!(
@@ -35,10 +45,18 @@ fn mention_link(kind: &str, id: &str, title: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let words = words.trim_matches(|c: char| c == ' ' || c == '\t');
+    // A backslash of the title's own before a bracket, or at the end, would
+    // undo the escape below and leave the link as words, so it goes.
+    let mut words = words;
+    while words.contains("\\[") || words.contains("\\]") {
+        words = words.replace("\\[", "[").replace("\\]", "]");
+    }
+    let words = words
+        .trim_matches(|c: char| c == ' ' || c == '\t')
+        .trim_end_matches(['\\', ' ']);
     let name = if words.is_empty() { "Thread" } else { words };
     format!(
-        "[{}]({kind}:{id})",
+        "[{}]({target})",
         name.replace('[', "\\[").replace(']', "\\]")
     )
 }

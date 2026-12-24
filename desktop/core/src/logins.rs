@@ -146,6 +146,10 @@ pub struct Pool {
     /// Folders whose threads start in this pool (`Pools.forFolder`).
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub folders: Vec<String>,
+    /// Its folders' threads run on its logins only: they wait when it runs
+    /// out, and the runner refuses to move them (`Pool.keepThreads`).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub keep_threads: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -214,6 +218,16 @@ pub struct RunnerLogins {
 }
 
 impl RunnerLogins {
+    /// Only what a thread kept on `pool` can run on: that pool and its
+    /// logins, so the picker offers nothing the runner would refuse.
+    pub fn only_pool(mut self, pool: &str) -> RunnerLogins {
+        self.pools.retain(|p| p.id == pool);
+        if let Some(kept) = self.pools.first() {
+            self.accounts.retain(|a| kept.account_ids.contains(&a.id));
+        }
+        self
+    }
+
     pub fn login_command(&self, provider: &str) -> &str {
         self.login_commands
             .get(provider)

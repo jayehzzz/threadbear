@@ -23,7 +23,7 @@ impl Threadbear {
         task.ready.as_ref().is_some_and(|r| {
             r.expires_at > crate::now_ms() && !self.tasks.page.dismissing.contains(&r.id)
         }) && task.state == State::Todo
-            && self.task_status(task) != Status::Doing
+            && self.task_standing(task).status != Status::Doing
     }
 
     fn ready_tasks(&self) -> impl Iterator<Item = &ProjectTask> {
@@ -156,7 +156,7 @@ impl Threadbear {
                                     }
                                 }
                                 Action::Draft => this.stage_task_thread(&t, window, cx),
-                                Action::Done => this.set_task_state(&t, State::Done, cx),
+                                Action::Done => this.set_task_status(&t, Status::Done, cx),
                                 Action::Dismiss => {
                                     this.dismiss_ready_task(id.clone(), key.clone(), cx)
                                 }

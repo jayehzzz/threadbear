@@ -10,13 +10,10 @@ import { MAX_NAMED_RUNS, namedRun, type NamedRun, type RunsWait } from './ci-run
 
 // afterJobs: the asks wait until the thread's own shell jobs end (askWhen
 // "jobsEnd"; docs/protocol/needs-you.md, "Needs you").
-// nextNotes: why each of next is suggested, parallel to it ("" for none),
-// only when one has a why (docs/protocol/needs-you.md, "Next steps").
-export type Needs = { needs: NeedsWho; asks?: Ask[]; next?: string[]; nextNotes?: string[]; nextPick?: 'one'; nextSuggested?: number; afterJobs?: true };
+export type Needs = { needs: NeedsWho; asks?: Ask[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number; afterJobs?: true };
 
 export const END_TURN_TOOL = 'end_turn';
 export const ANSWER_DESCRIPTION_REQUIRED = 'Give each option a label and a description in { label, does }. Explain what picking it does.';
-export const NEXT_WHY_REQUIRED = 'Give each next row its text and a why in { text, why }: what it adds that the row doesn\'t say (what\'s unverified, still broken or now unblocked, or the evidence).';
 // As the CLIs name it: under threadbear-mcp.ts's SERVER_NAME, which lives
 // here too so the adapters needn't import the server.
 export const END_TURN_FULL_NAME = `mcp__threadbear__${END_TURN_TOOL}`;
@@ -41,11 +38,14 @@ const MAX_OPTIONS = 6;
 // A button or two to go and do the thing; past three it's a reading list.
 const MAX_LINKS = 3;
 const MAX_URL = 2000;
-// Follow-ups on the done card: a few buttons, each a short message.
+// Follow-ups on the done card: a few rows, each the whole message ticking it
+// sends. So these only stop a runaway: at 120, half of them lost their end
+// (real ones ran to 310), and Mike's tick sent the agent the cut words, one
+// without its "It must still ask me before sending anything" (22 Dec 2026).
+// Three rows at the most still fit a runner key's thread row (convex
+// RUNNER_KEY_CAPS.threadDoc).
 const MAX_NEXT = 3;
-const MAX_NEXT_CHARS = 120;
-// Its why, the muted line under the row: about 90 asked for, like an answer's does.
-const MAX_NEXT_WHY = MAX_SHORT;
+const MAX_NEXT_CHARS = 1000;
 // Web pages, paths on this Mac, and review:<id>, which opens one of the
 // thread's show_options reviews (Mike, 30 Oct: "Watch A" opened the video
 // but nothing opened the stills to compare). Anything else (javascript:,
@@ -273,31 +273,27 @@ function optionNotesFromList(text: string, options: string[]): { text: string; n
 function done(v: unknown, pick?: unknown, suggested?: unknown): Needs {
   const seen = new Map<string, number>();
   const next: string[] = [];
-  const notes: string[] = [];
   let mappedSuggested: number | undefined;
   const raw = Array.isArray(v) ? v : [];
   for (let i = 0; i < raw.length; i++) {
-    // A row is { text, why }, or a bare string from a session that loaded
-    // end_turn before rows had a why (it keeps that schema when resumed).
-    const row = raw[i] && typeof raw[i] === 'object' ? (raw[i] as Record<string, unknown>) : undefined;
-    const t = clipText(row ? row.text : raw[i], MAX_NEXT_CHARS);
+    // A session that loaded end_turn between 21 and 23 Dec 2026 goes on
+    // sending { text, why }: its text is the row, and its why isn't shown.
+    const row = raw[i] && typeof raw[i] === 'object' ? (raw[i] as Record<string, unknown>).text : raw[i];
+    const t = clipText(row, MAX_NEXT_CHARS);
     if (!t) continue;
-    const why = row ? (clipText(row.why, MAX_NEXT_WHY) ?? '') : '';
     let idx = seen.get(t);
     if (idx === undefined) {
       if (next.length === MAX_NEXT) continue;
       idx = next.length;
       seen.set(t, idx);
       next.push(t);
-      notes.push(why);
-    } else if (!notes[idx]) notes[idx] = why;
+    }
     if (typeof suggested === 'number' && Number.isInteger(suggested) && suggested === i) {
       mappedSuggested = idx;
     }
   }
   if (!next.length) return { needs: 'nothing' };
   const out: Needs = { needs: 'nothing', next };
-  if (notes.some((n) => n)) out.nextNotes = notes;
   if (pick === 'one' && next.length > 1) {
     out.nextPick = 'one';
     if (mappedSuggested !== undefined) out.nextSuggested = mappedSuggested;
@@ -706,17 +702,14 @@ const END_TURN_SUMMARY_LINKS =
 // was there about twice as often with this (0.31 to 0.58 on Opus), so it asks
 // for the reason in the row instead of adding a field for it
 // (~/dev/me/misc/end-turn-eval/next-rows). The longer rows wrap on the card.
-// That still left 12 Explain presses in the week to 20 Dec 2026, twice the
-// fortnight before: the rows read plainly, but 8 to 15 words had no room for
-// why the agent suggested them, and in about half the answer changed what
-// Mike asked for. So each row got a why of its own after all, drawn under it
-// like an answer's does (weekly step back 9c3f2cf1, option A, 21 Dec).
+// From 21 to 23 Dec 2026 each row had a why of its own, a grey line under it.
+// Mike had it taken out ("unnecessary and a bit confusing"), so don't add one
+// back: the reason goes in the row, and Ask what this means is in its menu.
 const NEXT_ROW =
   'Each is a row on the done card that the user reads hours later, with this thread forgotten and nothing else to go on, and ticking it sends it to you as their own message. ' +
-  'So write it in their voice, as an instruction: which app or thing it\'s about and what they\'d see change or get, in words they\'d use. ' +
+  'So write it in their voice, as an instruction: which app or thing it\'s about and what they\'d see change or get, in words they\'d use, with the reason in the same line if it isn\'t obvious. ' +
   'No names from the code or your working (a class, a file, a tool, a nickname for something); describe what it does instead. ' +
-  '8 to 15 words: "Stop the Threadbear transcript jumping when a long reply arrives", not "Fix the ScrollAnchor drift". ' +
-  'Its why (about 90 characters, a muted line under it) says what the row doesn\'t: what\'s unverified, still broken or now unblocked, or the evidence ("Fixed on Mac; the iPhone still jumps"). Never the row reworded. ';
+  '8 to 15 words: "Stop the Threadbear transcript jumping when a long reply arrives", not "Fix the ScrollAnchor drift". ';
 
 // A queued remote job is still owned by this CLI. A saved continuation
 // preserves the next message, not the process (thread 879afc1e, 14 Nov).
@@ -726,7 +719,7 @@ const END_TURN_BACKGROUND =
 // Hibernating itself, in every form's description (snoozeFromTool).
 const END_TURN_SNOOZE =
   END_TURN_BACKGROUND +
-  'snooze hibernates this thread once the turn is over, with needs "nothing" only, until a time ("2h", "1d", "tomorrow", an ISO time with its offset, "restart", or "release" for a new release) or words saying when ("when the phone arrives"). Use it when the user asks for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it), until it should have come; it only brings the thread back, so a step of your own later is a schedule_message, except words for something to happen ("until X ships"), which wake you with a turn to check. waitFor names threads it waits on, which wake it when they finish. ';
+  'snooze hibernates this thread once the turn is over, with needs "nothing" only, until a time ("2h", "1d", "tomorrow", an ISO time with its offset, "restart", or "release" for a new release) or words saying when ("until Tom replies on Slack, or Friday"). Use it when the user asks for this thread to be snoozed or hibernated, or when the rest waits on a message (one wakes it, as does the email or DM you name), until it should have come; it only brings the thread back, so a step of your own later is a schedule_message, except words for something to happen ("until X ships"), which wake you with a turn to check. waitFor names threads it waits on, which wake it when they finish. ';
 
 // Handing a step over, in every form's description. This used to say to offer
 // "Can you do it?" when the agent could plausibly do the step itself, which told
@@ -848,6 +841,63 @@ export function scheduleHereNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, SCHEDULE_HERE_NUDGE);
 }
 
+// A schedule_message back to its own thread to look whether someone has
+// replied. The email watcher already reads every new email and direct
+// message beside what each hibernating thread waits for, and wakes it within
+// minutes, but in the week to 22 Dec 2026 no agent used it: three threads
+// booked themselves a look at a person's DM or email instead, one of them
+// every few minutes. Asked once a turn, and only while the watcher is on.
+export const REPLY_CHECK_NUDGE = "Not scheduled: this looks like a check for someone's reply by email or direct message, which Threadbear already watches for.";
+export function replyCheckNudge(): string {
+  return `${REPLY_CHECK_NUDGE} End this turn with needs "nothing" and snooze "until <who> replies on <app> about <what>, or <the latest worth waiting>" instead: their message wakes this thread with a turn to read it, and at the latest time you get a turn to check for yourself. If it's for something else (a pull request review, a build, a Slack channel, a job to do at that time), or this turn still needs the user, call schedule_message again as it was: this note comes once a turn.`;
+}
+export function replyCheckNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, REPLY_CHECK_NUDGE);
+}
+// Only a look for a named person's reply: a wrong refusal costs a turn's
+// time and sounds sure of itself, and one it misses is booked as it always
+// was. Read from how it starts, where it says what it's for; what follows
+// is often rules for the job ("don't reply to them", "post the reply too").
+// Only that much is matched, of the title as well: a name's pattern goes
+// back over a long run of capitals and hyphens once for each of them.
+const REPLY_CHECK_TITLE = 200;
+const REPLY_CHECK_HEAD = 500;
+// Where a person writes to the user that the watcher sees. A Slack DM's
+// link has a D id; a channel's has a C.
+const PERSON_INBOX = /\b(?:dms?|direct messages?|e-?mails?|gmail|inbox|messenger|whatsapp|imessage|instagram|telegram|signal)\b|\/archives\/d[a-z0-9]{6,}/i;
+// Things the watcher doesn't see, and going through everyone's messages.
+const NOT_A_REPLY_CHECK = /\bprs?\b|\bpull requests?\b|\bgithub\b|\bmerge queue\b|\bci\b|(?:^|\s)#[a-z0-9]|\bchannels?\b|\/archives\/c[a-z0-9]{6,}|\b(?:tweet|x\.com|youtube)\b|\b(?:triage|digest|summary|summari[sz]e|brief|briefing|round-?up|unanswered)\b/i;
+const A_JOB = /^\W*(?:post|publish|upload|send|tweet|deploy|run|remind(?:er)?)\b/i;
+// A person's name, by its capital: not an app, an agent or a word that
+// starts a sentence.
+const NAME = "(?!(?:The|This|That|Any|Anyone|Someone|Everyone|Nobody|It|They|We|You|If|Slack|Gmail|Google|Messenger|WhatsApp|Telegram|Signal|Instagram|Discord|Notion|Linear|Threadbear|Claude|Codex|Gemini|Grok|Opus|Connectors?|API|CLI)\\b)\\p{Lu}(?:['\u2019]\\p{Lu})?[\\p{L}\\p{M}-]+";
+const NAMES = `${NAME}(?:(?: |, | and | or )${NAME}){0,5}`;
+const A_REPLY = '(?:[Rr]epl(?:y|ies)|[Rr]esponses?|[Aa]nswers?)';
+const NAMED_REPLY = new RegExp(
+  [
+    // "for a reply from Dana Hill"
+    `\\b[Ff]or\\s+(?:(?:a|an|any|new)\\s+)?${A_REPLY}\\s+from\\s+${NAMES}`,
+    // "Check for Elm Beds' reply", "Watch Dana's Slack reply"
+    `\\b(?:[Ff]or|[Cc]heck|[Ww]atch)\\s+${NAMES}['\\u2019]s?\\s+(?:\\p{L}+\\s+)?${A_REPLY}\\b`,
+    // "Has Dana replied", "if Dana or Tom has written back"
+    `\\b(?:[Hh]as|[Hh]ave|[Dd]id|[Ww]hether|[Ii]f|[Oo]nce|[Uu]ntil)\\s+${NAMES}\\s+(?:(?:has|have)\\s+)?(?:replie[sd]|reply|respond(?:s|ed)?|answer(?:s|ed)?|sends|sent|(?:got|gets|written|writes|wrote)\\s+back)\\b`,
+    // "Tom's measurements once he sends the files"
+    `\\b${NAME}['\\u2019]s?\\s[^.\\n]{0,80}\\bonce\\s+(?:he|she|they)\\s+(?:ha(?:s|ve)\\s+)?(?:replie[sd]|reply|sends?|sent|answers?|answered)\\b`,
+    // "the Slack DMs to Dana, Priya Shah and Tom for replies about"
+    `\\b(?:DMs?|[Dd]irect messages?|[Ee]mails?)\\s+(?:to|with|from)\\s+(?:\\p{Ll}+,? (?:and )?)?${NAMES}\\b[^.\\n]{0,80}?\\bfor\\s+(?:(?:a|any)\\s+)?${A_REPLY}\\b`,
+  ].join('|'),
+  'u',
+);
+export function checksForReply(m: { text: string; title?: string }): boolean {
+  // A plain cut: these are only matched, never kept or shown, and cutSafely's
+  // look for secrets took 25 ms each on a run of capitals and hyphens.
+  const title = (m.title ?? '').trim().slice(0, REPLY_CHECK_TITLE);
+  const text = m.text.trim().slice(0, REPLY_CHECK_HEAD);
+  const head = `${title}\n${text}`;
+  if (A_JOB.test(title) || A_JOB.test(text) || NOT_A_REPLY_CHECK.test(head)) return false;
+  return PERSON_INBOX.test(head) && NAMED_REPLY.test(head);
+}
+
 // An answer that hands a step back to the agent. By its label, as the wording
 // asks for these words and agents keep to them: "Can you do it?", "Can you do
 // it in Chrome?", "Connected, you do it", "Do it for me later".
@@ -952,6 +1002,18 @@ export function projectStepNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, PROJECT_STEP_NUDGE);
 }
 
+// Whether an earlier turn in `events` was told about these same projects and
+// ended Done all the same. With nothing of Mike's left unanswered, telling it
+// again only repeats: of 470 such repeats up to 21 Dec 2026, 5 turned into an
+// ask and 429 came straight back unchanged, whether or not the project's state
+// had moved on (threadbear-mcp.ts, projectStepNote). One that asked, waited,
+// did anything else first or was stopped dismissed nothing.
+export function dismissedProjectStep(events: PersistedEvent[], titles: string[]): boolean {
+  // Where projectStepNudge names them: a project's state can quote another's.
+  const names = (note: string, title: string) => note.includes(` It's in "${title}"`) || note.includes(`") and "${title}"`);
+  return readEarlierCards(events).dismissed.some((note) => titles.every((t) => names(note, t)));
+}
+
 function isNudgeText(text: string, note: string): boolean {
   return text.startsWith(note) || text.startsWith(`${ACP_ERROR_PREFIX}${note}`);
 }
@@ -987,38 +1049,59 @@ function listedInEarlier(earlier: string, item: string): boolean {
 // What `now` already lists is left out.
 const plainKey = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim();
 export function unansweredItems(events: PersistedEvent[], now: string[] = []): string[] {
+  const { open } = readEarlierCards(events);
+  for (const t of now) open.delete(plainKey(t));
+  return [...open.values()].map((i) => i.text).slice(-MAX_OPEN_ITEMS);
+}
+
+// Those items, and the project-step notes a turn was given and ended plain
+// Done after.
+function readEarlierCards(events: PersistedEvent[]): { open: Map<string, { text: string; reviews: string[] }>; dismissed: string[] } {
   const cuts = events.flatMap((e) => (e.type === 'thread.rewound' ? [{ from: e.fromSeq, to: e.toSeq }] : []));
   // Each open item's words, and the show_options reviews its ask links to:
   // picking in the review window answers it, with words of its own.
   const open = new Map<string, { text: string; reviews: string[] }>();
+  const dismissed: string[] = [];
+  let toldThisTurn: string[] = [];
   let notedThisTurn: string[] = [];
   const endCalls = new Map<string, Record<string, unknown>>();
   let doneAfterNote = false;
   for (const e of events) {
     if (cuts.some((c) => e.seq >= c.from && e.seq <= c.to)) continue;
+    // A Codex sub-agent's calls carry its prefix: what it was told, this
+    // thread wasn't.
+    if ((e.type === 'tool.call' || e.type === 'tool.result') && e.itemId.includes('/')) continue;
     if (e.type === 'turn.started') {
+      toldThisTurn = [];
       notedThisTurn = [];
       endCalls.clear();
       doneAfterNote = false;
     } else if (e.type === 'tool.call' && (e.name === END_TURN_TOOL || e.name.endsWith(`__${END_TURN_TOOL}`))) {
       endCalls.set(e.itemId, e.input);
+    } else if (e.type === 'tool.call') {
+      // Booked a check, set a watch, did the work: it acted on the note.
+      toldThisTurn = [];
     } else if (e.type === 'tool.result') {
       if (typeof e.text === 'string') {
+        // Only end_turn's own: a command can print the same words.
+        if (endCalls.has(e.itemId) && isNudgeText(e.text, PROJECT_STEP_NUDGE)) toldThisTurn.push(e.text);
         const noted = notedEarlierItems(e.text);
         if (noted) notedThisTurn.push(noted);
       }
       const call = endCalls.get(e.itemId);
-      if (notedThisTurn.length && call && endTurnTaken(e)) {
+      if ((toldThisTurn.length || notedThisTurn.length) && call && endTurnTaken(e)) {
         const deferred = Boolean(archiveFromTool(call) || snoozeFromTool({ ...call, needs: 'nothing' }) || waitForFromTool(call)?.length || runsFromTool(call));
         const parsed = needsFromTool(call);
         if (!deferred && (!parsed || parsed.needs === 'nothing')) doneAfterNote = true;
       }
     } else if (e.type === 'turn.completed') {
       if (e.needs === 'nothing' && doneAfterNote) {
+        dismissed.push(...toldThisTurn);
         for (const [k, item] of [...open]) {
           if (notedThisTurn.some((s) => listedInEarlier(s, item.text))) open.delete(k);
         }
       }
+      toldThisTurn = [];
       notedThisTurn = [];
       endCalls.clear();
       doneAfterNote = false;
@@ -1028,6 +1111,7 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
         open.set(plainKey(item.text), item);
       }
     } else if (e.type === 'user.message') {
+      toldThisTurn = [];
       notedThisTurn = [];
       endCalls.clear();
       doneAfterNote = false;
@@ -1041,8 +1125,7 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
       }
     }
   }
-  for (const t of now) open.delete(plainKey(t));
-  return [...open.values()].map((i) => i.text).slice(-MAX_OPEN_ITEMS);
+  return { open, dismissed };
 }
 
 // Whether this turn has had the note (connectors.ts, nudgedThisTurn, is the same).
@@ -1119,7 +1202,7 @@ export type PlainCardKind = 'asks' | 'next' | 'sketch' | 'pick';
 export const PLAIN_CARD_NUDGE = 'Not ended: read this card as the user will.';
 export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
   if (kind === 'next') {
-    return `${PLAIN_CARD_NUDGE} They read these follow-up rows hours later, with this thread forgotten. Would they know at once what each follow-up does and why it matters? Never use compressed jargon, coined names, or bring up something your reply doesn't explain: explain it briefly in your reply too, or reword the row in plain words. Each row's why must add what the row doesn't say (what's unverified, still broken or now unblocked, or the evidence); give one to a row without, and drop a row whose why only rewords it. Then call end_turn again. If they already read plainly, call end_turn again as it was. This note comes once a turn.`;
+    return `${PLAIN_CARD_NUDGE} They read these follow-up rows hours later, with this thread forgotten. Would they know at once what each follow-up does and why it matters? Never use compressed jargon, coined names, or bring up something your reply doesn't explain: explain it briefly in your reply too, reword the row in plain words, or drop filler rows, then call end_turn again. If they already read plainly, call end_turn again as it was. This note comes once a turn.`;
   }
   if (kind === 'sketch') {
     return `${PLAIN_CARD_NUDGE} It asks them to choose before they have seen anything, and offers the picture afterwards. Show first: make a rough version of each choice now and put them up with show_options (for one thing rather than a choice, sketch it in a \`\`\`html block in your reply), then ask about what they can see. If nothing here is something to look at, call end_turn again as it was. This note comes once a turn.`;
@@ -1379,8 +1462,8 @@ export function strayAskProblem(fields: string[], oneReply: boolean): string {
 
 export function endTurnMisfit(problem: string, oneReply: boolean): string {
   const shape = oneReply
-    ? '{ headline?, needs?, asks?: { question, options?: { label, does }[], suggested?, links? }[], next?: { text, why }[], nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, then write your reply after it, as ordinary text: that reply is the only text the user sees from the turn.'
-    : '{ needs?, summary?: string[], asks?: { action, why, reply?, options?: { label, does }[], suggested?, links? }[], next?: { text, why }[], nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, after writing your reply as ordinary text, with nothing after the call.';
+    ? '{ headline?, needs?, asks?: { question, options?: { label, does }[], suggested?, links? }[], next?: string[], nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, then write your reply after it, as ordinary text: that reply is the only text the user sees from the turn.'
+    : '{ needs?, summary?: string[], asks?: { action, why, reply?, options?: { label, does }[], suggested?, links? }[], next?: string[], nextPick?, nextSuggested?, archive?, snooze?, waitFor?, waitForRuns? }, after writing your reply as ordinary text, with nothing after the call.';
   return `Not ended: those arguments don't fit end_turn.\n${problem}\nCall it with ${shape} Go by this rather than the tool's description, which can be out of date in a session this old, and reloading it won't change that.`;
 }
 

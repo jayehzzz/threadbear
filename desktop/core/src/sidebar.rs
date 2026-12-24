@@ -547,7 +547,7 @@ fn count(n: usize, kind: &str) -> String {
 /// How a thread hibernated in Mike's words says when it wakes (`WakeWords`).
 pub const WAKE_MENU_TITLE: &str = "Wake when…";
 pub const WAKE_PLACEHOLDER: &str =
-    "at the weekend, in a few weeks, next time I talk about woodworking";
+    "Friday, Sam replies about the fence, next time I talk about woodworking";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -571,17 +571,6 @@ struct WaitingOn {
     until: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     done: bool,
-}
-
-/// The time a snoozed thread wakes by, if it has a real one: the runner's
-/// 9999-12-31 for a topic or restart isn't one (`WakeWords.time`).
-fn wake_time(t: &ThreadSummary) -> Option<i64> {
-    // 200 years from 1970: any real time is well before it.
-    const FAR_OFF: i64 = 200 * 365 * 86_400 * 1000;
-    if t.snoozed_until_restart == Some(true) {
-        return None;
-    }
-    t.snoozed_until_ms().filter(|&until| until < FAR_OFF)
 }
 
 /// The most of a waited-on thread's title "Waiting on" shows.
@@ -652,7 +641,7 @@ pub fn wake_row<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Option<(
                 .join("; ")
         };
         let mut tip = format!("Back when {what}");
-        if let Some(time) = wake_time(t) {
+        if let Some(time) = t.wake_time() {
             tip += &format!(", or {} at the latest", until_words(time, now));
         }
         return Some((format!("Waiting on {names}"), format!("{tip}.")));
@@ -671,7 +660,7 @@ pub fn wake_row<Tz: TimeZone>(t: &ThreadSummary, now: &DateTime<Tz>) -> Option<(
     } else {
         format!("Back when you next talk about {topic}")
     };
-    if let Some(time) = wake_time(t) {
+    if let Some(time) = t.wake_time() {
         tip += &format!(", or {} at the latest", until_words(time, now));
     }
     let who = if wake.agent { "The agent" } else { "You" };
@@ -683,7 +672,8 @@ pub const RUNS_WAIT_ROW: &str = "Until its GitHub workflows finish";
 
 /// What a thread waiting on its own work is waiting for, and the tooltip
 /// (`ThreadSummary::waiting_on_work`): threads it waits to hear from, as a
-/// Hibernating row says them, GitHub workflows finishing, or Mike's app
+/// Hibernating row says them, work a schedule watches (an upload), GitHub
+/// workflows finishing, or Mike's app
 /// restarting onto what it landed.
 pub fn work_wait_row<Tz: TimeZone>(
     t: &ThreadSummary,
@@ -696,9 +686,12 @@ pub fn work_wait_row<Tz: TimeZone>(
     {
         return wake_row(t, now);
     }
+    if let Some(work) = t.own_work() {
+        return Some((format!("Waiting for {}", work.what), work.line.clone()));
+    }
     if t.awaiting_runs == Some(true) {
         let mut tip = "Back when the GitHub workflow runs it waits on finish".to_string();
-        if let Some(time) = wake_time(t) {
+        if let Some(time) = t.wake_time() {
             tip += &format!(", or {} at the latest", until_words(time, now));
         }
         return Some((RUNS_WAIT_ROW.to_string(), format!("{tip}.")));
@@ -709,7 +702,7 @@ pub fn work_wait_row<Tz: TimeZone>(
     let unlanded = t.waiting_to_land()?;
     let wake: WakeWhen = crate::wire::read(t.wake_when.clone()?)?;
     let mut tip = format!("{unlanded}. Back when {}", wake.topic?);
-    if let Some(time) = wake_time(t) {
+    if let Some(time) = t.wake_time() {
         tip += &format!(", or {} at the latest", until_words(time, now));
     }
     Some(("Waiting to land".to_string(), format!("{tip}.")))
@@ -858,6 +851,15 @@ pub fn trailing<Tz: TimeZone>(
                 }
             }
             if mode == RowMode::Hibernating {
+                // Whom it waits for is the row's second line (person_wait.rs):
+                // only the latest it waits goes here.
+                if let Some(wait) = t.person_wait(now.timestamp_millis()) {
+                    return Trailing {
+                        text: wait.by(now),
+                        kind: TrailingKind::Quiet,
+                        tip: Some(wait.tip(now)),
+                    };
+                }
                 if let Some((text, tip)) = wake_row(t, now) {
                     return Trailing {
                         text,
@@ -902,7 +904,7 @@ pub fn trailing<Tz: TimeZone>(
             }
         }
         RowStatus::Working => {
-            let elapsed = working_label(t.activity_ms(), now_ms);
+            let elapsed = working_label(t.working_since_ms(now_ms), now_ms);
             let text = if look.labelled {
                 format!("Working {elapsed}")
             } else {
@@ -1651,6 +1653,28 @@ mod tests {
     }
 
     #[test]
+    fn a_message_into_a_turn_leaves_its_timer_alone() {
+        // Another thread's message 56 minutes in: the row said 39m while the
+        // thread itself said 1h 35m (22 Dec 2026).
+        let now = at("2026-12-22T05:42:41Z");
+        let mut t = thread(json!({
+            "status": "running",
+            "turnStartedAt": "2026-12-22T04:07:41Z",
+            "lastActivityAt": "2026-12-22T05:03:41Z",
+        }));
+        let says = |t: &ThreadSummary| {
+            let look = RowLook::of(t, Some("running"));
+            trailing(t, &look, RowMode::Inbox, &now, None).text
+        };
+        assert_eq!(says(&t), "1h 35m");
+        // A runner from before the field, or a time that can't be right.
+        for bad in [None, Some("0001-01-01T00:00:00Z".to_owned())] {
+            t.turn_started_at = bad;
+            assert_eq!(says(&t), "39m");
+        }
+    }
+
+    #[test]
     fn working_timer() {
         assert_eq!(working_label(0, 53_000), "53s");
         assert_eq!(working_label(0, 240_000), "4m");
@@ -1693,6 +1717,7 @@ mod tests {
             text: "Look at the nightly run".into(),
             thread_id: None,
             at: at.map(String::from),
+            work: false,
             pr: None,
         };
         assert_eq!(
@@ -1881,6 +1906,19 @@ mod tests {
         assert!(out.tip.as_deref().is_some_and(
             |t| t.starts_with("Back when the GitHub workflow runs it waits on finish, or ")
         ));
+        let uploading = json!({ "needs": "nothing", "waitState": "job", "waitingForWork": { "what": "the YouTube upload", "line": "Checked every 5 minutes. Carries on by itself once it's over." } });
+        let for_upload = thread(uploading.clone());
+        let look = RowLook::of(&for_upload, Some("running"));
+        assert!(!look.done, "no tick: it's still uploading");
+        let out = trailing(&for_upload, &look, RowMode::Inbox, &now, None);
+        assert_eq!(
+            (out.text.as_str(), out.kind),
+            ("Waiting for the YouTube upload", TrailingKind::Background)
+        );
+        // Put away by hand, it's Hibernating like any other.
+        let mut put_away = uploading;
+        put_away["waitState"] = json!("hibernating");
+        assert!(!thread(put_away).waiting_on_work());
         let landing = thread(
             json!({ "needs": "nothing", "snoozedUntil": "9999-12-31T00:00:00.000Z", "wakeWhen": { "said": "when the landing finishes", "topic": "the landing has finished", "agent": true }, "looseEnds": { "seq": 4, "ends": [{ "kind": "unlanded", "text": "1 commit on thread/x isn't on main" }] } }),
         );

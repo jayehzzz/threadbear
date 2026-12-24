@@ -22,7 +22,7 @@ struct TaskViewTests {
     }
 
     func pairs(_ tasks: [PhoneTask]) -> [TaskView.Pair] {
-        tasks.map { ($0, ProjectTasks.status($0) { _ in nil }) }
+        tasks.map { ($0, ProjectTasks.status($0) { _ in nil }, ProjectTasks.needsYou($0) { _ in nil }) }
     }
 
     func view(_ tasks: [PhoneTask], _ show: TaskShow = TaskShow(), _ sort: TaskSort = .added) -> [TaskLine] {
@@ -71,10 +71,38 @@ struct TaskViewTests {
         #expect(TaskView.when(task(6, "old", hoursAgo: 15 * 24), sort: .added, now: now) == "2w")
     }
 
-    @Test func groupingByStatusFollowsTheMacHeadings() {
-        let tasks = [task(1, "backlog", list: "Backlog"), task(2, "doing", state: .doing), task(3, "question", type: .question)]
-        let s = TaskView.sections(view(tasks), group: .status, projects: [])
-        #expect(s.map(\.title) == ["Needs you", "In progress", "Backlog"])
+    @Test func groupingByStatusIsAHeadingPerGroupInStatusOrderKeepingTheSort() {
+        let tasks = [
+            task(1, "backlog", list: "Backlog"), task(2, "waiting", state: .waiting), task(3, "doing", state: .doing),
+            task(4, "question", type: .question), task(5, "plain"), task(6, "next", list: "Up next"),
+            task(7, "dropped", state: .dropped), task(8, "done", state: .done),
+        ]
+        let s = TaskView.sections(view(tasks, TaskShow(closed: true)), group: .status, projects: [])
+        #expect(s.map(\.title) == ["In progress", "To do", "Complete"])
+        // Added an hour apart, 1 the latest: newest first within a status.
+        #expect(s.map { $0.lines.map(\.task.title) }
+            == [["doing", "waiting"], ["next", "question", "plain", "backlog"], ["done", "dropped"]])
+        let oldest = TaskView.sections(view(tasks, TaskShow(), .oldest), group: .status, projects: [])
+        #expect(oldest[1].lines.map(\.task.title) == ["next", "plain", "question", "backlog"])
+        #expect(s[1].lines.map(\.needsYou) == [false, true, false, false])
+    }
+
+    @Test func aRowNamesItsStatusOnlyWhenItsGroupDoesNot() {
+        #expect(TaskStatus.allCases.compactMap(\.rowTitle) == ["Up next", "Backlog", "Waiting", "Dropped"])
+    }
+
+    @Test func quietCoversTheToDoGroupButNeverOneNeedingYou() {
+        let old = 20.0 * 24
+        let parent = task(1, "parent")
+        let kids = [
+            task(2, "backlog", parent: 1, by: "agent", list: "Backlog", changedHoursAgo: old),
+            task(3, "next", parent: 1, by: "agent", list: "Up next", changedHoursAgo: old),
+            task(4, "waiting", state: .waiting, parent: 1, by: "agent", changedHoursAgo: old),
+            task(5, "doing", state: .doing, parent: 1, by: "agent", changedHoursAgo: old),
+            task(6, "asks", type: .question, parent: 1, by: "agent", changedHoursAgo: old),
+        ]
+        let all = pairs([parent] + kids)
+        #expect(all.filter { TaskView.isQuiet($0, all, now: now) }.map(\.task.title) == ["backlog", "next", "waiting"])
     }
 
     @Test func groupingByProjectShowsATaskInTwoProjectsUnderBoth() {

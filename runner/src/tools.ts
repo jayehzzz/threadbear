@@ -177,7 +177,9 @@ function threadbearTitle(tool: string, input: Record<string, unknown>): string {
       return str(input.query) ? `Search threads: ${firstLine(str(input.query), 80)}` : 'List threads';
     case 'read_thread': {
       const from = typeof input.fromSeq === 'number' ? ` from #${input.fromSeq}` : '';
-      return id ? `Read thread ${id}${from}` : `Read this thread${from}`;
+      // The names read_thread also takes (tool-args.ts).
+      const read = id || (str(input.thread) || str(input.thread_id)).slice(0, 8);
+      return read ? `Read thread ${read}${from}` : `Read this thread${from}`;
     }
     case 'search_threads':
       return `Search every thread for ${firstLine(str(input.query), 80)}`;

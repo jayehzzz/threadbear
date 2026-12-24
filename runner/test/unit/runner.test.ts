@@ -535,6 +535,7 @@ test('snooze releases the CLI, hides the thread, and brings it back unread', asy
   assert.equal(t.needsYou, true);
   // It says it woke, and for how long it was away, until he looks.
   assert.equal(h.events(thread.id).at(-1).text, 'Woke up after hibernating for an hour.');
+  assert.equal(h.events(thread.id).at(-1).woke, true, 'the phone shows it too');
   assert.deepEqual(t.woke, { at: new Date(h.clock.now()).toISOString(), since: new Date(h.clock.now() - 60 * MIN).toISOString() });
   const seen = h.runner.markSeen(thread.id, t.lastSeq).thread;
   assert.equal(seen.needsYou, false);
@@ -3076,7 +3077,7 @@ test("carrying a follow-up on in a new thread is refused when the row isn't on t
   const { thread } = create(h);
   const s = h.adapter.last;
   s.init();
-  endTurnCall(s, 'e1', { needs: 'nothing', next: [{ text: 'Ship the iPhone build', why: 'Only the Mac has the fix' }, 'Check the website'] });
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship the iPhone build', 'Check the website'] });
   s.result('completed');
   const count = h.runner.list().length;
   const gone = (p: { threadId: string; index: number; text: string }) =>
@@ -3109,7 +3110,7 @@ test("carrying a follow-up on: Mike's own thread in the source's main checkout, 
   h.runner.update({ threadId: thread.id, title: 'Fix the jump' });
   const s = h.adapter.last;
   s.init();
-  endTurnCall(s, 'e1', { needs: 'nothing', next: [{ text: 'Ship the iPhone build', why: 'Only the Mac has the fix.' }, 'Check the website'] });
+  endTurnCall(s, 'e1', { needs: 'nothing', next: ['Ship the iPhone build', 'Check the website'] });
   s.result('completed');
   const card = structuredClone(src.rec.needs);
   assert.deepEqual(card?.next, ['Ship the iPhone build', 'Check the website']);
@@ -3125,7 +3126,7 @@ test("carrying a follow-up on: Mike's own thread in the source's main checkout, 
   assert.equal(rec.startedBy, undefined, "Mike's own: it neither nests nor goes in the quiet inbox");
   assert.deepEqual(made.projects?.map((m) => m.title), ['Pantry']);
   const first = h.adapter.last.sent.at(-1)!.text;
-  assert.equal(first, `Ship the iPhone build\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Why: Only the Mac has the fix. Use read_thread on it for the context.)`);
+  assert.equal(first, `Ship the iPhone build\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Use read_thread on it for the context.)`);
 
   // The source keeps its card, and gets a note naming the new thread.
   const note = h.events(thread.id).at(-1);
@@ -3133,11 +3134,11 @@ test("carrying a follow-up on: Mike's own thread in the source's main checkout, 
   assert.equal(note.startedThreadId, made.id);
   assert.equal(note.text, 'Started a new thread from a follow-up: "Ship the iPhone build".');
   assert.equal(note.turnId, undefined);
-  assert.deepEqual([src.rec.needs?.seq, src.rec.needs?.next, src.rec.needs?.nextNotes], [card?.seq, card?.next, card?.nextNotes]);
+  assert.deepEqual([src.rec.needs?.seq, src.rec.needs?.next], [card?.seq, card?.next]);
   assert.deepEqual(src.rec.needs?.carried, [{ index: 0, text: 'Ship the iPhone build', threadId: made.id }]);
   assert.equal(h.runner.get(thread.id).needs, 'nothing');
 
-  // A second, from a row with no why: no "Why" line, and the card still has both rows.
+  // A second, and the card still has both rows.
   await h.runner.startFollowUp({ threadId: thread.id, index: 1, text: 'Check the website' });
   assert.equal(h.adapter.last.sent.at(-1)!.text, `Check the website\n\n(Carried on from "Fix the jump", thread ${thread.id.slice(0, 8)}. Use read_thread on it for the context.)`);
   assert.deepEqual(src.rec.needs?.next, card?.next);

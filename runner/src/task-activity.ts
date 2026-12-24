@@ -25,13 +25,17 @@ export function listMemberships(t: Pick<ProjectTask, 'projectId' | 'projectIds'>
   return t.projectIds ?? (t.projectId === 'unfiled' ? [] : [t.projectId]);
 }
 
-export function createActivity(t: ProjectTask, before: ProjectTask | undefined, edit: Pick<TaskEdit, 'by' | 'addThread' | 'comment' | 'agent'>): TaskActivity[] {
+export function createActivity(t: ProjectTask, before: ProjectTask | undefined, edit: Pick<TaskEdit, 'by' | 'addThread' | 'comment' | 'agent' | 'userAsked'>): TaskActivity[] {
   const threadId = edit.addThread;
   const by = edit.by ?? 'you';
   const agent = by === 'agent' && edit.agent?.provider ? { provider: edit.agent.provider.slice(0, 40), ...(edit.agent.model ? { model: edit.agent.model.slice(0, 100) } : {}) } : {};
   const base = { taskId: t.id, createdAt: t.updatedAt, by, ...(threadId ? { threadId } : {}), ...agent };
   const result: TaskActivity[] = [];
   const changes = listTaskChanges(t, before);
+  // Told to in the task's Ask librarian box (task-ask.ts), so the history
+  // doesn't read as the librarian's own idea. An app that doesn't know the
+  // words shows them as they are.
+  if (changes.length && by === 'librarian' && edit.userAsked) changes.push('Asked by you');
   if (changes.length) result.push({ ...base, id: randomUUID(), kind: before ? 'updated' : 'created', body: describeTaskChanges(changes) });
   if (edit.comment) result.push({ ...base, id: randomUUID(), kind: 'comment', body: edit.comment.trim() });
   return result;

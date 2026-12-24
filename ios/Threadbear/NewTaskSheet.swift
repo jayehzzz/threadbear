@@ -142,6 +142,7 @@ struct NewTaskSheet: View {
                 .accessibilityLabel("Save to \(runner.name)")
             }
             if autoFill {
+                statusChip
                 listChip
                 priorityChip
             }
@@ -155,6 +156,22 @@ struct NewTaskSheet: View {
         .buttonStyle(.plain)
     }
 
+    /// Up next or Backlog, saved as the task's list, so picking one here
+    /// takes it off a list picked in the next chip, and the other way round.
+    private var statusChip: some View {
+        Menu {
+            automatic($picks.list)
+            ForEach(TaskCapture.statuses, id: \.self) { status in
+                Toggle(isOn: Binding(get: { picks.status == status }, set: { _ in picks.list = .chosen(status.title) })) {
+                    TaskStatusLabel(status: status)
+                }
+            }
+        } label: {
+            Chip(symbol: "circle", text: picks.status?.title ?? "Status", auto: picks.list.isAuto)
+        }
+        .accessibilityLabel("Status: \(picks.status?.title ?? "automatic")")
+    }
+
     private var listChip: some View {
         Menu {
             automatic($picks.list)
@@ -162,9 +179,9 @@ struct NewTaskSheet: View {
                 pick(list, symbol: "tray", selected: picks.list == .chosen(list)) { picks.list = .chosen(list) }
             }
         } label: {
-            Chip(symbol: "tray", text: picks.list.value ?? "List", auto: picks.list.isAuto)
+            Chip(symbol: "tray", text: picks.list.isAuto ? "List" : picks.ownList ?? "No list", auto: picks.list.isAuto)
         }
-        .accessibilityLabel("List: \(picks.list.isAuto ? "automatic" : picks.list.value ?? "Backlog")")
+        .accessibilityLabel("List: \(picks.list.isAuto ? "automatic" : picks.ownList ?? "none")")
     }
 
     private var priorityChip: some View {

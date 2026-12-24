@@ -22,7 +22,7 @@ for (const f of features) {
 // Every scenario says which features.md row it covers, so the parity table
 // can be worked out from what passes.
 const ids = new Set([...fs.readFileSync(path.join(here, '../docs/gpui-port/features.md'), 'utf8').matchAll(/^\| `([a-z0-9.\-_]+)` \|/gm)].map((m) => m[1]));
-const notIds = new Set(['manual', 'real-screen', 'picture-loading', 'wip', 'gpui-pending', 'mac-pending', 'windows-pending', 'linux-pending', 'long-thread', 'remote-threads', 'virtual-runners', 'open-anything-off', 'nested-threads', 'nested-threads-off', 'project-tasks-off', 'task-workspace', 'task-ready', 'inbox-guess', 'recipes', 'live-pages', 'live-pages-off', 'slow-pr-files', 'draft-pr', 'pr-row', 'opencode-spend', 'archive', 'slow-archive', 'ask-box', 'slow-ask', 'web-runtime', 'web-runtime-fresh', 'web-prompt', 'browserbear', 'chrome-windows']);
+const notIds = new Set(['manual', 'real-screen', 'picture-loading', 'wip', 'gpui-pending', 'mac-pending', 'windows-pending', 'linux-pending', 'long-thread', 'remote-threads', 'virtual-runners', 'cloud-start', 'open-anything-off', 'nested-threads', 'nested-threads-off', 'project-tasks-off', 'task-workspace', 'task-ready', 'inbox-guess', 'recipes', 'live-pages', 'live-pages-off', 'slow-pr-files', 'draft-pr', 'old-gh', 'pr-row', 'opencode-spend', 'archive', 'slow-archive', 'ask-box', 'slow-ask', 'web-runtime', 'web-runtime-fresh', 'web-prompt', 'browserbear', 'chrome-windows', 'quilt', 'quilt-off', 'plugins', 'plugins-off']);
 for (const f of features) {
   const lines = fs.readFileSync(path.join(here, f), 'utf8').split('\n');
   lines.forEach((line, i) => {

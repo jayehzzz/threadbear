@@ -321,7 +321,7 @@ sub start_anchor {
     open(STDOUT, '>', '/dev/null');
     open(STDERR, '>', '/dev/null');
     # Never hold a command's output pipes, host locks, or an app-looking argv.
-    POSIX::close(198); POSIX::close(199); POSIX::close(200);
+    POSIX::close($_) for 198 .. 201;
     $0 = "threadbear-perf-anchor $group";
     @ARGV = ();
     my $time = started($$);
@@ -450,11 +450,11 @@ $cleanup_started = awake_now();
 my $limit = $ENV{THREADBEAR_PERF_REAP_LIMIT} // '';
 my $give_up_after = $limit =~ /\A\d+\z/ ? 0 + $limit : 600;
 # From here this process starts only ps and lsof, and they mustn't inherit
-# the host locks (fds 198-200, from perf-lock.pl): a probe that was killed
+# the host locks or the copy's (fds 198-201, from perf-lock.pl): a probe that was killed
 # but hasn't exited yet would hold them after this reaper had gone. The
 # handles stay open for the life of the process: closing one would unlock.
 my @lock_handles;
-for my $fd (198 .. 200) {
+for my $fd (198 .. 201) {
     my $handle;
     next unless open($handle, '>>&=', $fd) || open($handle, '<&=', $fd);
     my $flags = fcntl($handle, F_GETFD, 0);

@@ -93,7 +93,8 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   both sides tolerant of unknown fields and event types.
 - Changing a threadbear tool's arguments: keep taking the old ones. A resumed session
   keeps the definition it first loaded and goes on calling the old form
-  (docs/protocol/needs-you.md, "One reply").
+  (docs/protocol/needs-you.md, "One reply"). One taken out goes in `RETIRED`
+  (`runner/src/tool-args.ts`), or those calls are refused.
 - What every agent is handed (the threadbear tools, the standing instructions) has a byte
   budget, `runner/context-budget.json` (`context-budget.test.ts`). Before accepting
   growth, see if it can be shorter or go behind something agents look up.
@@ -136,11 +137,10 @@ tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.m
   busy; try it with a temporary sleep after the click (docs/gpui-port.md, "Animations").
 - Screenshots: the app window only (by window id), deleted when done unless for a PR;
   dark mode for anything others see unless Mike asks (`--appearance dark`, `--dark`).
-- Cross-platform UI snapshot cache: `.stories/` in the main checkout holds dark and light
-  screenshots of core screens across Mac, iPhone, Android, and Web (refreshed nightly when
-  a platform's folder changes). Run `node scripts/stories/capture.mjs --status` (works from
-  worktrees too) to check freshness and get shot paths before editing or comparing UI across
-  platforms (`shared/stories/README.md`).
+- `.stories/` in the main checkout holds screenshots of the core screens on Mac, iPhone,
+  Android and web: `node scripts/stories/capture.mjs --status` says how fresh, and where.
+- Mock up the desktop app with the mock kit (`shared/mock-kit/README.md`: its real font,
+  colours, icons and left bar). `show_options` gets the built `.html`, never a picture of it.
 - A UI idea that moves or is felt (an animation, a drag, a gesture): mock it and show Mike
   a short clip in motion before building it (show_options for several), not words.
 - Building a design Mike picked: before landing, put a shot of the build beside the

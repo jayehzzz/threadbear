@@ -453,24 +453,14 @@ pub const OPEN_IN_CHROME_TITLE: &str = "Open in Chrome";
 pub const WINDOW_ICONS: usize = 10;
 
 /// The "Open in Chrome" submenu: a row per window, its profile's name over
-/// its tabs' icons (Mike's pick, 19 Dec). A profile's windows sit
-/// together, the profiles in the order their latest window was used.
+/// its tabs' icons (Mike's pick, 19 Dec). The order never follows which
+/// window was used last, which kept swapping the rows (Mike, 23 Dec):
+/// profiles go by name, and a profile's windows by Chrome's id for them,
+/// which is the order they were opened in.
 pub fn chrome_window_entries(windows: &ChromeWindows) -> Vec<LinkMenuEntry> {
-    let mut order: Vec<&str> = Vec::new();
-    for w in &windows.windows {
-        if !order.contains(&w.profile_id.as_str()) {
-            order.push(&w.profile_id);
-        }
-    }
-    order
-        .into_iter()
-        .flat_map(|profile| {
-            windows
-                .windows
-                .iter()
-                .enumerate()
-                .filter(move |(_, w)| w.profile_id == profile)
-        })
+    let mut rows: Vec<(usize, &ChromeWindow)> = windows.windows.iter().enumerate().collect();
+    rows.sort_by_cached_key(|(_, w)| (w.profile.to_lowercase(), w.profile_id.clone(), w.window_id));
+    rows.into_iter()
         .map(|(index, w)| LinkMenuEntry::Window {
             title: format!("{}: {}", w.label(), w.showing()),
             profile: w.label(),
@@ -1238,7 +1228,7 @@ mod tests {
         assert_eq!(
             titles(entries.clone()),
             ["Alex: PR #12 · alex/app", "Alex: Tab 12", "Work: Studio"],
-            "a profile's windows together, the profile used last first"
+            "a profile's windows together, the profiles by name"
         );
         let LinkMenuEntry::Window {
             profile,
@@ -1262,6 +1252,41 @@ mod tests {
             &[(Some("yt".to_owned()), true), (None, false)],
             "the tab in front is marked; one with no icon keeps its place"
         );
+    }
+
+    #[test]
+    fn chromes_windows_keep_their_order_whichever_was_used_last() {
+        let personal = window("Michael", 7, vec![tab("GitHub", true, None)]);
+        let older = window("michael (work)", 3, vec![tab("Studio", true, None)]);
+        let newer = window("michael (work)", 9, vec![tab("Calendar", true, None)]);
+        for used in [
+            [&personal, &older, &newer],
+            [&newer, &personal, &older],
+            [&older, &newer, &personal],
+        ] {
+            let list = windows(used.map(Clone::clone).to_vec());
+            let entries = chrome_window_entries(&list);
+            assert_eq!(
+                titles(entries.clone()),
+                [
+                    "Michael: GitHub",
+                    "michael (work): Studio",
+                    "michael (work): Calendar"
+                ]
+            );
+            let picked = entries.iter().map(|e| match e {
+                LinkMenuEntry::Window {
+                    choice: LinkChoice::OpenInWindow(index),
+                    ..
+                } => list.windows[*index].window_id,
+                _ => panic!(),
+            });
+            assert_eq!(
+                picked.collect::<Vec<_>>(),
+                [7, 3, 9],
+                "each row still opens its own window"
+            );
+        }
     }
 
     #[test]

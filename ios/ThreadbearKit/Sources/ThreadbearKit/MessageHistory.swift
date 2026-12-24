@@ -101,6 +101,7 @@ public struct MessageHistory: Sendable, Equatable {
     static func bytes(of m: PhoneMessage) -> Int {
         var n = 64 + m.text.utf8.count + (m.origin?.utf8.count ?? 0) + (m.toolKind?.utf8.count ?? 0) + (m.turn?.utf8.count ?? 0)
         n += (m.buttons?.count ?? 0) * 256 + (m.wokeBy?.count ?? 0) * 256 + (m.noteCard == nil ? 0 : 256)
+        if let r = m.reply { n += 256 + (r.text?.utf8.count ?? 0) + (r.subject?.utf8.count ?? 0) }
         return n
     }
 

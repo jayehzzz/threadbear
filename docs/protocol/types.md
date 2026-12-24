@@ -164,6 +164,7 @@ type Pool = {
   title: string         // "Claude"
   accountIds: string[]  // in order; may mix providers
   folders?: string[]    // ~ allowed; a new thread under one starts on this pool
+  keepThreads?: true    // with folders: their threads run on its logins only (Kept folders)
   icon?: string         // an SF Symbol name Mike picked ("leaf"); absent, the app picks one
   builtIn?: boolean     // from the code default, not runner.json
   backup?: Record<string, boolean> // per login id: true marks it a backup, false a main
@@ -184,11 +185,15 @@ type ThreadSummary = {
   cwd: string
   accountId: string     // the login it runs on now (a pool thread's can change; see Pools)
   poolId?: string       // the pool that picks its login. Absent: pinned to accountId
+  keptPoolId?: string   // the pool its folder keeps its threads on, as last seen (Kept folders)
   waitingForRoom?: { until: string, accountId?: string } // every login in its
                         // pool is out of room; it carries on by itself at
                         // `until`. accountId: the login it's waiting on
   carryOnAtReset?: false // Mike turned off carrying on by itself after a
                         // limit (Pools, "Waiting"). Absent: on
+  cloudStart?: { step: 'setup' | 'starting' | 'github' | 'failed'; message?: string;
+    repo?: string } // held on this Mac until it has started on Cloud
+    // (docs/protocol/cloud-start.md; GitHub's code is in `cloudRunner.state`)
   waitingForNetwork?: { since: string } // its last turn couldn't reach the
                         // API; it carries on by itself once the runner
                         // reaches it again (Pools, "A turn that lost the
@@ -212,7 +217,11 @@ type ThreadSummary = {
   asksAfterJobs?: true  // those asks wait until the thread's own shell jobs end (Needs you)
   createdAt: string
   updatedAt: string
-  lastActivityAt: string
+  lastActivityAt: string // moves as a turn starts and ends, and with each
+                        // message sent into one
+  turnStartedAt?: string // when the turn under way started, only during one:
+                        // what a working row's timer counts from (without
+                        // it, lastActivityAt)
   snoozedUntil?: string
   snoozedUntilRestart?: true // hibernating until the runner next starts;
                         // snoozedUntil is then 9999-12-31T00:00:00.000Z
@@ -220,12 +229,17 @@ type ThreadSummary = {
                         // if that comes first (hibernation.md, "Or if inbox empties")
   snoozedUntilRelease?: true // with snoozedUntilRestart: only a start on
                         // another release than the one it went to sleep on
-  wakeWhen?: { said: string, topic?: string, pending?: true, agent?: true }
+  wakeWhen?: { said: string, topic?: string, person?: string, watched?: true, pending?: true, agent?: true }
                         // hibernated in Mike's words (Hibernate in words);
                         // only while snoozedUntil is set. `agent`: its own
                         // agent set it (end_turn's snooze); with an
                         // "unlanded" loose end it's waiting to land, and
-                        // the sidebar puts it under Running
+                        // the sidebar puts it under Running. `person`: who
+                        // it waits for and to do what, when that's a person,
+                        // worded to follow "Waiting for" ("Priya to send the
+                        // test files"); then never waiting to land.
+                        // `watched`: an email or direct message can wake it
+                        // (hibernation.md, "The reply that woke it")
   waitingOn?: { threadId, title, until?, done?: true }[] // hibernating until these
                         // threads finish (end_turn's waitFor); only
                         // while snoozedUntil is set
@@ -236,6 +250,10 @@ type ThreadSummary = {
   awaitingRuns?: true   // hibernating until GitHub workflow runs finish
                         // (end_turn's waitForRuns); only while snoozedUntil
                         // is set. Under Running as "Until its GitHub workflows finish".
+  waitingForWork?: { what: string, line: string } // its own work a schedule
+                        // it booked watches (Schedule.waitingFor), and a line
+                        // on when that's looked at. Drawn "Waiting for <what>"
+                        // while waitState is job. The phone's row says it as `working`.
   awaitingApp?: { commit?, short? } // waiting to hear the app restarted onto
                         // a build with this commit (wait_for_app_restart),
                         // hibernating or not, and under a day old; {} when
@@ -266,6 +284,11 @@ type ThreadSummary = {
                         // also adds a system.note ("Woke up after
                         // hibernating for a day.") Mirrored to the phone's
                         // row from backend API 13
+  keepWaiting?: { id: string, from: string, app?: string } // someone's
+                        // email or message woke it from a wait in words, and
+                        // threads.keepWaiting can still put it back: its id,
+                        // who sent it and the chat app, as on that message's
+                        // `reply` (hibernation.md, "Not it, keep waiting")
   archivedAt?: string
   archivedBy?: "mike" | "agent" | "threadbear" // who archived it; only
                         // while archivedAt is set (Who archived a thread)
@@ -702,6 +725,9 @@ type Schedule = {
                         // against this; one not known counts as Ask for
                         // raising it and Full for what its runs reach.
                         // Never stored.
+  waitingFor?: string   // only with threadId: the work that thread started
+                        // outside its CLI and is waiting on ("the YouTube
+                        // upload"); puts it under Running (Wait state)
   paused: boolean
   createdAt: string
   updatedAt: string

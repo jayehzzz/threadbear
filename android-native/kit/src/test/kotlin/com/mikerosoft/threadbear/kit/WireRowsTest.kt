@@ -124,7 +124,7 @@ class WireRowsTest {
             "provider" to t.provider, "poolId" to t.poolId,
             "model" to t.model, "modelInUse" to t.modelInUse, "effort" to t.effort, "effortInUse" to t.effortInUse,
             "status" to t.status.name.lowercase(), "needsYou" to t.needsYou,
-            "unread" to t.unread, "preview" to t.preview, "lastActivityAt" to ms(t.lastActivityAt), "snoozedUntil" to ms(t.snoozedUntil),
+            "unread" to t.unread, "preview" to t.preview, "lastActivityAt" to ms(t.lastActivityAt), "turnStartedAt" to ms(t.turnStartedAt), "snoozedUntil" to ms(t.snoozedUntil),
             "snoozedUntilRestart" to t.snoozedUntilRestart, "wakeNote" to t.wakeNote, "woke.at" to ms(t.woke?.at), "woke.since" to ms(t.woke?.since),
             "startedBy.kind" to t.startedBy?.kind, "startedBy.label" to t.startedBy?.label, "startedBy.icon" to t.startedBy?.icon,
             "startedBy.why" to t.startedBy?.why, "asked" to t.asked, "archivedAt" to ms(t.archivedAt), "starredAt" to ms(t.starredAt),
@@ -136,7 +136,6 @@ class WireRowsTest {
         f += under("next", list(t.next) { mapOf("" to it) })
         f["nextPick"] = t.nextPick
         f["nextSuggested"] = t.nextSuggested
-        f += under("nextNotes", list(t.nextNotes) { mapOf("" to it) })
         f += under("links", list(t.links) { mapOf("title" to it.title, "url" to it.url, "icon" to it.icon) })
         f["cardTurn"] = t.cardTurn
         f += under("looseEnds", list(t.looseEnds) { mapOf("kind" to it.kind, "text" to it.text, "threadId" to it.threadId, "at" to it.at) })

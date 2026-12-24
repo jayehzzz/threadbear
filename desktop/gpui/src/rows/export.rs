@@ -5,6 +5,7 @@ use crate::thread::ThreadPane;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
+use threadbear_core::person_wait::WokenBy;
 use threadbear_core::reducer::{
     cost_text, duration, ApprovalDecision, DiffHunk, Event, EventsPage, PlanCardState, PlanStatus,
     Row, RowContent, RowKind, TranscriptModel, TurnOutcome,
@@ -14,6 +15,11 @@ use threadbear_core::reducer::{
 /// copy (the working line, the background line).
 pub(crate) fn message_text(row: &Row) -> Option<String> {
     Some(match &row.content {
+        // Their words, not the runner's note to the agent around them.
+        RowContent::User(message) if message.woken_by().is_some() => {
+            let by = message.woken_by()?;
+            format!("{}:\n\n{}", by.from, by.words())
+        }
         RowContent::User(message) => {
             let mut parts = vec![message.text.clone()];
             parts.extend(
@@ -149,7 +155,9 @@ pub(crate) fn message_text(row: &Row) -> Option<String> {
             }
             format!("{text}_")
         }
-        RowContent::Note(text) => format!("_{text}_"),
+        RowContent::Note(text) => {
+            format!("_{}_", threadbear_core::person_wait::copied_note(text))
+        }
         RowContent::Error { message, .. } => format!("**Error**: {message}"),
         RowContent::Group(group) => format!("_{}_", group.summary),
         RowContent::Working(_) | RowContent::Background(_) => return None,
@@ -251,14 +259,18 @@ fn transcript_text(title: &str, rows: &[Row]) -> String {
     for row in rows {
         let section = match &row.content {
             RowContent::User(message) => {
-                let speaker = if message.is_from_runner() {
+                let theirs = message.woken_by().map(WokenBy::markdown);
+                let speaker = if let Some((from, _)) = &theirs {
+                    from.as_str()
+                } else if message.is_from_runner() {
                     "Runner"
                 } else if message.is_from_schedule() {
                     "Schedule"
                 } else {
                     "You"
                 };
-                let mut text = format!("## {speaker}\n\n{}", message.text);
+                let words = theirs.as_ref().map_or(&message.text, |(_, words)| words);
+                let mut text = format!("## {speaker}\n\n{words}");
                 for image in &message.images {
                     text.push_str(&format!("\n\n![image]({})", image.path));
                 }

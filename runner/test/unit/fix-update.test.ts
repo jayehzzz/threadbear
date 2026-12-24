@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -203,7 +204,7 @@ const C2 = 'b'.repeat(40);
 const C3 = 'c'.repeat(40);
 const MIN = 60_000;
 
-function remoteRig(opts: { own?: string } = {}) {
+function remoteRig(opts: { own?: string; awake?: Set<string>; ownFailing?: () => boolean; home?: string; refuse?: () => boolean } = {}) {
   const started: { text: string; title: string }[] = [];
   const sent: { threadId: string; text: string; turnId: string }[] = [];
   const queued = new Set<string>();
@@ -212,7 +213,7 @@ function remoteRig(opts: { own?: string } = {}) {
   let now = 0;
   const known = new Set([C1, C2, C3]);
   const fixer = new RemoteUpdateFixer({
-    home: tmpDir('tb-fix-remote-'),
+    home: opts.home ?? tmpDir('tb-fix-remote-'),
     log: nullLogger,
     start: (r) => {
       started.push(r);
@@ -220,6 +221,7 @@ function remoteRig(opts: { own?: string } = {}) {
     },
     open: (id) => !archived.has(id),
     send: (threadId, text) => {
+      if (opts.refuse?.()) throw new Error('moving');
       const turnId = `turn${sent.length + 1}`;
       sent.push({ threadId, text, turnId });
       queued.add(turnId);
@@ -228,6 +230,8 @@ function remoteRig(opts: { own?: string } = {}) {
     unqueue: (_t, turnId) => queued.delete(turnId),
     onMain: (c) => (lookups++, known.has(c) ? { short: c.slice(0, 7), subject: `Subject ${c[0]}` } : undefined),
     ownAt: (c) => (opts.own === c ? 'own' : undefined),
+    asleep: (id) => !archived.has(id) && !opts.awake?.has(id),
+    ownFailing: (id) => id === 'own' && (opts.ownFailing?.() ?? false),
     // Main is C1, C2, C3 in that order.
     before: (a, b) => [C1, C2, C3].indexOf(a) < [C1, C2, C3].indexOf(b),
     now: () => now,
@@ -417,4 +421,130 @@ test('the failure on disk is what the first heartbeats after a restart report', 
   assert.equal(reportedOnDisk(home)?.short, 'c2');
   f.through('c3full');
   assert.equal(reportedOnDisk(home), undefined);
+});
+
+// 22 Dec 2026: bruce got through two hours after the fix, but its thread
+// slept out its day and came back to the inbox.
+const clear = (sent: { threadId: string; text: string }[]) => sent.filter((s) => /no longer reports? a failed update/.test(s.text));
+
+test('a thread is told once its runner gets through, after two looks, and only once', () => {
+  const { fixer, sent, later } = remoteRig();
+  fixer.consider([xps(C1)]);
+  later(120 * MIN);
+  fixer.consider([]);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 0, 'one look may be a restart');
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent)[0]?.threadId, 'r1');
+  assert.match(clear(sent)[0].text, /archive: true/);
+  assert.doesNotMatch(clear(sent)[0].text, /Dell XPS/);
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 1);
+});
+
+test('a runner that keeps failing and clearing is told a few times at most; a blip not at all', () => {
+  const { fixer, sent, later } = remoteRig();
+  fixer.consider([xps(C1)]);
+  for (let i = 0; i < 3; i++) {
+    fixer.consider([], ['runner-xps']);
+    later(2 * MIN);
+    fixer.consider([xps(C1)]);
+  }
+  assert.equal(clear(sent).length, 0);
+  for (let i = 0; i < 6; i++) {
+    fixer.consider([], ['runner-xps']);
+    later(4 * MIN);
+    fixer.consider([], ['runner-xps']);
+    fixer.consider([xps(C1)]);
+  }
+  assert.equal(clear(sent).length, 3);
+});
+
+test('a thread still working, or waiting on Alex, is told only once it sleeps', () => {
+  const awake = new Set(['r1']);
+  const { fixer, sent, later } = remoteRig({ awake });
+  fixer.consider([xps(C1)]);
+  fixer.consider([], ['runner-xps']);
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 0);
+  awake.clear();
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 1);
+});
+
+test('a shared thread is told once, when every machine on it is through', () => {
+  const { fixer, sent, later } = remoteRig();
+  const two = { ...xps(C1), id: 'runner-two' };
+  fixer.consider([xps(C1), two]);
+  const before = sent.length;
+  fixer.consider([two], ['runner-xps']);
+  later(4 * MIN);
+  fixer.consider([two], ['runner-xps']);
+  assert.equal(sent.length, before);
+  fixer.consider([], ['runner-xps', 'runner-two']);
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps', 'runner-two']);
+  assert.equal(clear(sent).length, 1);
+  assert.match(clear(sent)[0].text, /runner-xps and runner-two/);
+  // This Mac's own update on the thread counts too.
+  let failing = true;
+  const own = remoteRig({ own: C1, ownFailing: () => failing });
+  own.fixer.consider([xps(C1)]);
+  own.fixer.consider([], ['runner-xps']);
+  own.later(4 * MIN);
+  own.fixer.consider([], ['runner-xps']);
+  assert.equal(clear(own.sent).length, 0);
+  failing = false;
+  own.fixer.consider([], ['runner-xps']);
+  assert.equal(clear(own.sent)[0]?.threadId, 'own');
+});
+
+test('a state file that stops saving tells its thread once, not every look', () => {
+  const home = tmpDir('tb-fix-remote-');
+  const { fixer, sent, later } = remoteRig({ home });
+  const file = path.join(home, 'runner', 'fix-update-remote.json');
+  fixer.consider([xps(C1)]);
+  fixer.consider([], ['runner-xps']);
+  const saved = fs.readFileSync(file, 'utf8');
+  for (let i = 0; i < 3; i++) {
+    later(4 * MIN);
+    fixer.consider([], ['runner-xps']);
+    fs.writeFileSync(file, saved);
+  }
+  assert.equal(clear(sent).length, 1);
+});
+
+test('an archived thread hears nothing when its runner gets through', () => {
+  const { fixer, sent, archived, later } = remoteRig();
+  fixer.consider([xps(C1)]);
+  archived.add('r1');
+  fixer.consider([], ['runner-xps']);
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(sent.length, 0);
+});
+
+test("a runner named like one of Object's own properties is one like any other", () => {
+  const { fixer, started } = remoteRig();
+  for (const id of ['constructor', '__proto__', 'toString']) fixer.consider([{ ...xps(C1), id }], ['hasOwnProperty']);
+  fixer.consider([xps(C2)]);
+  assert.equal(started.length, 2);
+});
+
+test('news refused is tried again, and a runner gone offline since is not through', () => {
+  let refuse = true;
+  const { fixer, sent, later } = remoteRig({ refuse: () => refuse });
+  fixer.consider([xps(C1)]);
+  fixer.consider([], ['runner-xps']);
+  later(4 * MIN);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 0);
+  refuse = false;
+  fixer.consider([]);
+  assert.equal(clear(sent).length, 0);
+  fixer.consider([], ['runner-xps']);
+  assert.equal(clear(sent).length, 1);
 });

@@ -2,7 +2,7 @@
 //! show, in what order, and under which headings. Newest added first with
 //! no headings until the sort or group menu says otherwise.
 use crate::inbox::{ago, parse_ms};
-use crate::project_tasks::{Priority, ProjectTask, Status};
+use crate::project_tasks::{Priority, ProjectTask, Standing, Status, StatusGroup};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
@@ -107,7 +107,7 @@ impl Default for Show {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line<'a> {
     pub task: &'a ProjectTask,
-    pub status: Status,
+    pub standing: Standing,
     /// Subtasks folded into this row: how many are done, of how many.
     pub subtasks: Option<(usize, usize)>,
 }
@@ -161,10 +161,6 @@ pub enum Row<'a> {
 /// its subtasks).
 pub fn quiet_key(task_id: &str) -> String {
     format!("quiet:{task_id}")
-}
-
-fn closed(status: Status) -> bool {
-    matches!(status, Status::Done | Status::Dropped)
 }
 
 /// When it was added. A task from before the runner stamped that falls back
@@ -229,12 +225,12 @@ fn is_child_of(child: &ProjectTask, parent: &ProjectTask) -> bool {
 
 /// A task's subtasks as its row counts them: how many are done, of how many
 /// that weren't dropped.
-fn folded(task: &ProjectTask, all: &[(&ProjectTask, Status)]) -> Option<(usize, usize)> {
+fn folded(task: &ProjectTask, all: &[(&ProjectTask, Standing)]) -> Option<(usize, usize)> {
     let kids = all
         .iter()
-        .filter(|(kid, status)| is_child_of(kid, task) && *status != Status::Dropped);
-    let (done, total) = kids.fold((0, 0), |(done, total), (_, status)| {
-        (done + usize::from(*status == Status::Done), total + 1)
+        .filter(|(kid, s)| is_child_of(kid, task) && s.status != Status::Dropped);
+    let (done, total) = kids.fold((0, 0), |(done, total), (_, s)| {
+        (done + usize::from(s.status == Status::Done), total + 1)
     });
     (total > 0).then_some((done, total))
 }
@@ -244,16 +240,17 @@ fn folded(task: &ProjectTask, all: &[(&ProjectTask, Status)]) -> Option<(usize, 
 /// two weeks. It sinks, without a nag: the user never asked for it.
 fn is_quiet(
     task: &ProjectTask,
-    status: Status,
-    all: &[(&ProjectTask, Status)],
+    standing: Standing,
+    all: &[(&ProjectTask, Standing)],
     now_ms: i64,
 ) -> bool {
     task.by.as_deref().is_some_and(|by| by != "you")
-        && matches!(status, Status::Todo | Status::Waiting)
+        && !standing.needs_you
+        && (standing.status.group() == StatusGroup::Todo || standing.status == Status::Waiting)
         && now_ms - changed_ms(task) > QUIET_MS
         && !all
             .iter()
-            .any(|(kid, status)| is_child_of(kid, task) && !closed(*status))
+            .any(|(kid, s)| is_child_of(kid, task) && !s.status.closed())
 }
 
 /// One heading's rows with each unfolded task's subtasks under it, every
@@ -263,7 +260,7 @@ fn is_quiet(
 /// ones show only with done and dropped tasks switched on.
 pub fn rows<'a>(
     lines: &[Line<'a>],
-    all: &[(&'a ProjectTask, Status)],
+    all: &[(&'a ProjectTask, Standing)],
     unfolded: &BTreeSet<String>,
     show: Show,
     now_ms: i64,
@@ -272,7 +269,7 @@ pub fn rows<'a>(
         out: &mut Vec<Row<'a>>,
         line: Line<'a>,
         (depth, quiet): (usize, bool),
-        all: &[(&'a ProjectTask, Status)],
+        all: &[(&'a ProjectTask, Standing)],
         unfolded: &BTreeSet<String>,
         show: Show,
         now_ms: i64,
@@ -289,25 +286,26 @@ pub fn rows<'a>(
         if open != Some(true) {
             return;
         }
-        let mut kids: Vec<(&ProjectTask, Status)> = all
+        let mut kids: Vec<(&ProjectTask, Standing)> = all
             .iter()
             .copied()
-            .filter(|(kid, status)| {
-                is_child_of(kid, line.task) && (show.closed || *status != Status::Dropped)
+            .filter(|(kid, s)| {
+                is_child_of(kid, line.task) && (show.closed || s.status != Status::Dropped)
             })
             .collect();
         kids.sort_by(|a, b| {
-            closed(a.1)
-                .cmp(&closed(b.1))
+            a.1.status
+                .closed()
+                .cmp(&b.1.status.closed())
                 .then(a.0.order.total_cmp(&b.0.order))
                 .then(a.0.number.cmp(&b.0.number))
         });
         let (sunk, live): (Vec<_>, Vec<_>) = kids
             .into_iter()
-            .partition(|(kid, status)| is_quiet(kid, *status, all, now_ms));
-        let under = |(task, status): (&'a ProjectTask, Status)| Line {
+            .partition(|(kid, standing)| is_quiet(kid, *standing, all, now_ms));
+        let under = |(task, standing): (&'a ProjectTask, Standing)| Line {
             task,
-            status,
+            standing,
             subtasks: folded(task, all),
         };
         for kid in live {
@@ -357,15 +355,15 @@ pub fn rows<'a>(
 /// filter or the switches hide. A subtask that needs you keeps its own row:
 /// folded away, nothing on the page would say so.
 pub fn lines<'a>(
-    matching: &[(&'a ProjectTask, Status)],
-    all: &[(&'a ProjectTask, Status)],
+    matching: &[(&'a ProjectTask, Standing)],
+    all: &[(&'a ProjectTask, Standing)],
     show: Show,
     sort: TaskSort,
 ) -> Vec<Line<'a>> {
-    let visible: Vec<(&ProjectTask, Status)> = matching
+    let visible: Vec<(&ProjectTask, Standing)> = matching
         .iter()
         .copied()
-        .filter(|(_, status)| show.closed || !closed(*status))
+        .filter(|(_, s)| show.closed || !s.status.closed())
         .filter(|(task, _)| show.agent_added || task.by.as_deref().is_none_or(|by| by == "you"))
         .collect();
     let shown: HashSet<(&str, &str)> = visible
@@ -374,19 +372,19 @@ pub fn lines<'a>(
         .collect();
     let mut lines: Vec<Line<'a>> = visible
         .iter()
-        .filter(|(task, status)| {
+        .filter(|(task, standing)| {
             show.subtask_rows
-                || *status == Status::NeedsYou
+                || standing.needs_you
                 || task
                     .parent_id
                     .as_deref()
                     .is_none_or(|parent| !shown.contains(&(task.project_id.as_str(), parent)))
         })
-        .map(|(task, status)| {
+        .map(|(task, standing)| {
             let subtasks = (!show.subtask_rows).then(|| folded(task, all)).flatten();
             Line {
                 task,
-                status: *status,
+                standing: *standing,
                 subtasks,
             }
         })
@@ -410,15 +408,17 @@ pub fn sections<'a>(
     };
     let mut out = match group {
         TaskGroup::None => vec![section(String::new(), "", lines)],
-        TaskGroup::Status => STATUS_ORDER
+        TaskGroup::Status => StatusGroup::LISTED
             .iter()
-            .map(|name| {
-                let rows = lines
+            .map(|group| {
+                // In the group's own order, each status keeping the sort.
+                let mut rows: Vec<Line<'a>> = lines
                     .iter()
-                    .filter(|l| l.task.workspace_group(l.status) == *name)
+                    .filter(|l| l.standing.status.group() == *group)
                     .copied()
                     .collect();
-                section(format!("status:{name}"), name, rows)
+                rows.sort_by_key(|l| l.standing.status);
+                section(format!("status:{}", group.heading()), group.heading(), rows)
             })
             .collect(),
         TaskGroup::Priority => (0..=4)
@@ -477,23 +477,37 @@ pub fn sections<'a>(
     out
 }
 
-/// The list's status headings, most pressing first.
-pub const STATUS_ORDER: [&str; 8] = [
-    "Needs you",
-    "In progress",
-    "Waiting",
-    "Up next",
-    "To do",
-    "Backlog",
-    "Done",
-    "Dropped",
-];
+/// The board: each status group with a column per status that has a task,
+/// the way a task moves. A group with none is left out.
+pub fn columns(lines: Vec<Line<'_>>) -> Vec<(StatusGroup, Vec<Section<'_>>)> {
+    StatusGroup::ALL
+        .into_iter()
+        .map(|group| {
+            let columns: Vec<Section> = group
+                .across()
+                .into_iter()
+                .map(|status| Section {
+                    key: format!("column:{}", status.heading()),
+                    title: status.heading().to_owned(),
+                    lines: lines
+                        .iter()
+                        .filter(|l| l.standing.status == status)
+                        .copied()
+                        .collect(),
+                })
+                .filter(|c| !c.lines.is_empty())
+                .collect();
+            (group, columns)
+        })
+        .filter(|(_, columns)| !columns.is_empty())
+        .collect()
+}
 
-pub fn counts(matching: &[(&ProjectTask, Status)], now_ms: i64) -> Counts {
+pub fn counts(matching: &[(&ProjectTask, Standing)], now_ms: i64) -> Counts {
     let mut counts = Counts::default();
-    for (task, status) in matching {
-        counts.open += usize::from(!closed(*status));
-        counts.needs_you += usize::from(*status == Status::NeedsYou);
+    for (task, standing) in matching {
+        counts.open += usize::from(!standing.status.closed());
+        counts.needs_you += usize::from(standing.needs_you);
         let added = added_ms(task);
         counts.added_this_week += usize::from(added > 0 && now_ms - added < WEEK_MS);
     }
@@ -550,8 +564,8 @@ mod tests {
         serde_json::from_value(v).expect("a task")
     }
 
-    fn with_status(tasks: &[ProjectTask]) -> Vec<(&ProjectTask, Status)> {
-        tasks.iter().map(|t| (t, t.status(|_| None))).collect()
+    fn with_status(tasks: &[ProjectTask]) -> Vec<(&ProjectTask, Standing)> {
+        tasks.iter().map(|t| (t, t.standing(|_| None))).collect()
     }
 
     fn numbers(lines: &[Line]) -> Vec<u32> {
@@ -807,10 +821,25 @@ mod tests {
             shape(TaskGroup::Status),
             [
                 ("In progress".to_owned(), vec![5, 2]),
-                ("To do".to_owned(), vec![4, 3]),
-                ("Backlog".to_owned(), vec![1]),
+                ("To do".to_owned(), vec![4, 3, 1]),
             ]
         );
+        let board: Vec<(StatusGroup, Vec<(String, Vec<u32>)>)> = columns(rows.clone())
+            .into_iter()
+            .map(|(group, columns)| {
+                let columns = columns
+                    .into_iter()
+                    .map(|c| (c.title, c.lines.iter().map(|l| l.task.number).collect()))
+                    .collect();
+                (group, columns)
+            })
+            .collect();
+        let backlog = ("Backlog".to_owned(), vec![1]);
+        let todo = ("To do".to_owned(), vec![4, 3]);
+        let doing = ("In progress".to_owned(), vec![5, 2]);
+        assert_eq!(board.len(), 2);
+        assert!(board.contains(&(StatusGroup::Todo, vec![backlog, todo])));
+        assert!(board.contains(&(StatusGroup::InProgress, vec![doing])));
         assert_eq!(
             shape(TaskGroup::Project),
             [

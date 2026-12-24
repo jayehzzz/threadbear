@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { tmpDir } from '../helpers/tmp.ts';
 import zlib from 'node:zlib';
@@ -123,6 +124,81 @@ test('a cached Codex install refuses added shadow files, a missing archive, link
   assert.equal(integrity.check(folder, pins), false);
   assert.throws(() => archiveFileDigests(tgz([{ name: 'package/evil', type: '2' }])), /entry/);
   assert.throws(() => archiveFileDigests(tgz([{ name: 'package/../../x', body: 'x' }])), /escapes/);
+});
+
+test('a cloud runner remembers what it read across restarts, for files that have not changed since', async () => {
+  const { folder, pins, binary } = install();
+  const remember = path.join(tmpDir(), 'checked.json');
+  assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true);
+  assert.equal(fs.readFileSync(remember, 'utf8').includes(JSON.stringify(binary)), false, 'read too soon after it was written to be sure of');
+  // Two seconds after they were written, by the file system's own clock.
+  let kept = '';
+  type Kept = { ok: true; look: { archives: [string, { hash?: string; files: unknown }][]; files: [string, { hash?: string }][] } };
+  const has = () => !!kept && (JSON.parse(kept) as Kept).look.files.some(([f]) => f === binary) && (JSON.parse(kept) as Kept).look.archives.length === 2;
+  for (const until = Date.now() + 30_000; !has() && Date.now() < until; await new Promise((r) => setImmediate(r))) {
+    assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true);
+    kept = fs.readFileSync(remember, 'utf8');
+  }
+  assert.ok(has());
+
+  // Nor is anything read ahead at the start: no look is begun (it would be saved again).
+  fs.utimesSync(remember, 1, 1);
+  const again = new CodexIntegrity({ remember });
+  await again.prepare(folder, pins);
+  assert.equal(again.check(folder, pins), true);
+  assert.equal(fs.statSync(remember).mtimeMs, 1_000);
+
+  // What's kept is what's used: a wrong digest in it fails the check, and nothing else changed.
+  const trusted = crypto.createHash('sha256').update('trusted').digest('hex');
+  const changed = (change: (look: Kept['look']) => void) => {
+    const k = JSON.parse(kept) as Kept;
+    change(k.look);
+    return JSON.stringify(k);
+  };
+  const entry = (look: Kept['look']) => look.files.find(([f]) => f === binary)![1];
+  assert.equal(entry((JSON.parse(kept) as Kept).look).hash, trusted);
+  fs.writeFileSync(remember, changed((look) => { entry(look).hash = '0'.repeat(64); }));
+  assert.equal(new CodexIntegrity({ remember }).check(folder, pins), false);
+  const misshapen = [
+    changed((look) => { delete entry(look).hash; }),
+    changed((look) => { look.archives[0][1].files = null; }),
+    changed((look) => { look.archives[0][1].files = [['package.json']]; }),
+    changed((look) => { (look as { files: unknown }).files = null; }),
+  ];
+  for (const junk of ['', '{}', '[]', '{"ok":true}', '{"ok":true,"look":{"archives":[1],"files":[null]}}', ...misshapen]) {
+    fs.writeFileSync(remember, junk);
+    assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true, 'read again');
+  }
+
+  // A later runner may pin the same archives with the other kind of digest.
+  fs.writeFileSync(remember, kept);
+  const sha512 = Object.fromEntries(Object.keys(pins).map((t) => [t, crypto.createHash('sha512').update(fs.readFileSync(path.join(folder, ARCHIVES, `${t}.tgz`))).digest('hex')]));
+  const repinned = new CodexIntegrity({ remember });
+  await repinned.prepare(folder, sha512);
+  assert.equal(repinned.check(folder, sha512), true, 'read again for the new pins');
+  assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true, 'and back');
+
+  // One read against a wrong pin isn't kept: a later runner may put the pin right.
+  fs.rmSync(remember);
+  const wrong = { ...pins, 'darwin-arm64': '0'.repeat(64) };
+  const mispinned = new CodexIntegrity({ remember });
+  await mispinned.prepare(folder, wrong);
+  assert.equal(mispinned.check(folder, wrong), false);
+  assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true, 'read again for the right pin');
+
+  // Something else in its place never holds the start up.
+  if (process.platform !== 'win32') {
+    fs.rmSync(remember);
+    execFileSync('mkfifo', [remember]);
+    assert.equal(new CodexIntegrity({ remember }).check(folder, pins), true);
+    fs.rmSync(remember);
+  }
+
+  fs.writeFileSync(remember, kept);
+  const before = fs.statSync(binary);
+  fs.writeFileSync(binary, 'altered');
+  fs.utimesSync(binary, before.atime, before.mtime);
+  assert.equal(new CodexIntegrity({ remember }).check(folder, pins), false, 'altered while it slept, times put back');
 });
 
 test('installing keeps the verified archives the integrity check needs', async () => {

@@ -3,17 +3,26 @@
 // nowhere. ?dark=1 for the dark look, ?activity=1 for a task's activity
 // timeline on its own, ?views=1 for the Mac's synced saved views, changed
 // here with a pretend save (?savefail=1 refuses it) and a pretend Mac that
-// reads a few sentences (?reading=offline or old for one that can't). What
-// it would have saved is in window.__viewsSaved. Dev only.
+// reads a few sentences (?reading=offline or old for one that can't,
+// ?refuse=1 for one that can't take a view with a date op to change). What
+// it would have saved is in window.__viewsSaved. ?rail=1 for the left bar's
+// Tasks button with its badges and their right-click menu. A task's Ask
+// librarian answers a few things: "is this a duplicate?", "put this in
+// ideas", "no room" (?asking=offline or old for a Mac that can't). Dev only.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConvexProvider, ConvexReactClient } from 'convex/react';
 import { TasksPage } from './task-workspace';
+import { TasksButton } from './tasks-button';
+import { describeBadgePills, type BadgePill } from './task-views';
+import * as Icon from './icons';
 import { ActivityTimeline } from './task-activity-view';
 import type { ProjectTask } from './project-tasks';
-import type { ParseReply } from './task-view-edit';
+import type { ThreadRow } from './sections';
+import { explainRefusal, type ParseReply } from './task-view-edit';
 import type { Reading, ViewParser } from './view-parse';
 import type { SavedViews } from './view-top';
+import type { LibrarianAsker } from './task-librarian-ask';
 import './styles.css';
 
 const HOUR = 3_600_000;
@@ -30,7 +39,7 @@ const task = (title: string, hoursAgo: number, over: Partial<ProjectTask> = {}):
 };
 
 const tasks: ProjectTask[] = [
-  task('Make uploads resume after a crash', 8, { owner: { kind: 'you' }, threadIds: ['th1'], details: 'Resume chunked uploads from the last good chunk.' }),
+  task('Make uploads resume after a crash', 8, { state: 'doing', owner: { kind: 'you' }, threadIds: ['th1'], details: 'Resume chunked uploads from the last good chunk.' }),
   task('Retry with backoff', 7, { parentId: 't1', state: 'done', by: 'agent' }),
   task('Keep the chunk map on disk', 6, { parentId: 't1', by: 'agent', details: 'Why: a crash loses the map today.' }),
   task('Log every retry', 600, { parentId: 't1', by: 'agent' }),
@@ -38,6 +47,7 @@ const tasks: ProjectTask[] = [
   task('Relay keys', 5, { state: 'waiting', due: '2026-12-22' }),
   task('Pick a sidebar layout for tasks', 9, { type: 'question', projectIds: ['p_app', 'p_site'] }),
   task('Write the release notes', 30, { state: 'done', projectId: 'p_site' }),
+  task('Fix the sync bug', 3, { state: 'doing', owner: { kind: 'agent' }, by: 'agent' }),
   task('Order more compost', 2, { projectId: 'unfiled', tags: ['garden'] }),
   task('Renew the domain for the blog', 1, { projectId: 'unfiled', priority: 'urgent', list: 'Up next' }),
   task('Book the car in for a service', 1, { projectId: 'unfiled', priority: 'medium', tags: ['weekday'], due: day(0) }),
@@ -45,7 +55,13 @@ const tasks: ProjectTask[] = [
   task('Get the bike brakes fixed', 1, { projectId: 'unfiled', priority: 'high', tags: ['weekend'], due: day(0) }),
   task('Go into Jaycar for the gift', 1, { projectId: 'unfiled', priority: 'medium', tags: ['weekend'], due: day(-1) }),
   task('Plant lettuce seeds in the beds outside', 1, { projectId: 'unfiled', priority: 'high', tags: ['weekend'], due: day(-2), list: 'Backlog' }),
+  task('Post the presents', 1, { projectId: 'unfiled', due: day(3) }),
+  task('Take the tree down', 1, { projectId: 'unfiled', due: day(12) }),
 ];
+
+// The first task's thread waits on you; the second's is at rest.
+const thread = (threadId: string, waitState: string): ThreadRow => ({ threadId, title: threadId, preview: '', cwd: '/', status: 'idle', needsYou: waitState === 'needsYou', unread: false, lastActivityMs: 0, waitState });
+const threads = [thread('th1', 'needsYou'), thread('th2', 'done')];
 
 const params = new URLSearchParams(location.search);
 
@@ -61,12 +77,16 @@ const viewList: unknown[] = [
   { id: 'v_garden', name: 'garden', filter: { all: [{ field: 'tag', op: 'is', values: ['garden'] }] } },
   { id: 'v_weekday', name: 'weekday', filter: { all: [{ field: 'status', op: 'isNot', values: ['done'] }, { any: [{ field: 'due', op: 'is', values: ['overdue', 'today'] }, { field: 'priority', op: 'is', values: ['urgent'] }] }, { field: 'tag', op: 'is', values: ['weekday'] }] } },
   { id: 'v_either', name: 'Weekday or urgent', filter: { any: [{ field: 'tag', op: 'is', values: ['weekday'] }, { all: [{ field: 'priority', op: 'is', values: ['high'] }, { field: 'due', op: 'is', values: ['any'] }] }] } },
+  { id: 'v_status', name: 'By status', group: 'status', filter: { all: [{ field: 'status', op: 'is', values: ['doing', 'waiting', 'upNext', 'plainTodo'] }, { field: 'status', op: 'isNot', values: ['needsYou'] }] } },
+  { id: 'v_mixed', name: 'Needs you or under way', filter: { all: [{ field: 'status', op: 'is', values: ['needsYou', 'doing'] }] } },
   { id: 'v_done', name: 'Done this week', sort: 'changed', filter: { all: [{ field: 'status', op: 'is', values: ['done'] }, { field: 'changed', op: 'is', values: ['last7Days'] }] } },
+  { id: 'v_soon', name: 'Due before a day', filter: { all: [{ field: 'due', op: 'before', values: [day(3)] }, { field: 'due', op: 'on', values: ['someday'] }] } },
+  { id: 'v_days', name: 'Between two days', filter: { all: [{ any: [{ field: 'due', op: 'between', values: [day(3), day(12)] }, { field: 'priority', op: 'is', values: ['urgent'] }] }] } },
   { id: 'v_newer', name: 'From a newer app', kind: 'board', filter: 'not a filter yet' },
 ];
 
 const urgentClause = { field: 'priority', op: 'is', values: ['urgent'] };
-const notBacklog = { field: 'list', op: 'isNot', values: ['Backlog'] };
+const notBacklog = { field: 'status', op: 'isNot', values: ['backlog'] };
 const filterOf = (current?: Record<string, unknown>) => {
   const filter = current?.filter as { all?: unknown[]; any?: unknown[] } | undefined;
   return filter?.any?.length ? filter.any : (filter?.all ?? []);
@@ -95,7 +115,24 @@ const parser: ViewParser = {
   reading,
   async parse(text, current) {
     await sleep(900);
+    if (current && params.get('refuse') === '1') throw new Error(explainRefusal('current.filter.all[0] is not a clause or group a view can hold.', current));
     return answer(text, current);
+  },
+};
+// What the pretend librarian says. Presses and Undo work but change nothing here.
+const librarian: LibrarianAsker = {
+  reading: (params.get('asking') ?? 'yes') as Reading,
+  async ask(_taskId, text, turns) {
+    await sleep(900);
+    const said = text.toLowerCase();
+    if (said.includes('duplicate')) return { say: 'It looks like the same thing as [#6 Relay keys](task:t6), which has been waiting longer.', offers: [{ label: 'Merge #6 into this', done: 'Merged. [#6 Relay keys](task:t6) is closed, and what was on it is on this one.', changes: [1] }] };
+    if (said.includes('ideas')) return { say: 'Done. This is in Ideas now.', undo: [1], offers: [] };
+    if (said.includes('no room')) return { reason: 'The librarian has no room right now. Try again in a while.', offers: [] };
+    return { say: `You asked: ${text} (${turns.length} earlier)`, offers: [] };
+  },
+  async apply() {
+    await sleep(500);
+    return { undo: [1] };
   },
 };
 let rev = 1;
@@ -130,15 +167,39 @@ const activity = [
 // A client that never connects: the page's ticks and saves need one to exist.
 const client = new ConvexReactClient('https://fixture.invalid', { skipConvexDeploymentUrlCheck: true });
 
+// The rail's Tasks button (tasks-button.tsx), its counts as a runner sent them.
+const badgeList = viewList.map((v) => {
+  const { id } = v as { id: string };
+  return id === 'v_needsyou' ? { ...(v as object), badge: 'blue' } : id === 'v_duenow' ? { ...(v as object), badge: 'amber' } : id === 'v_garden' ? { ...(v as object), badge: 'red' } : v;
+});
+const railPills: BadgePill[] = [{ color: 'red', count: 2, view: 'garden' }, { color: 'amber', count: 12, view: 'Due now' }, { color: 'blue', count: 5, view: 'Needs you' }];
+const railFixture = (
+  <div className="shell">
+    <nav className="rail" aria-label="Views">
+      <TasksButton
+        pills={railPills}
+        source={{ ...saved, list: badgeList }}
+        link={(pills) => (
+          <a className="rail-btn" href="#tasks" title={describeBadgePills(pills ?? [])} aria-label="Tasks">
+            <Icon.CircleCheck />
+            <span className="word">Tasks</span>
+            <span className="pills" aria-hidden="true">{pills?.map((p) => <b key={p.color} className={p.color}>{p.count}</b>)}</span>
+          </a>
+        )}
+      />
+    </nav>
+  </div>
+);
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ConvexProvider client={client}>
-      {new URLSearchParams(location.search).get('activity') === '1' ? (
+      {params.get('rail') === '1' ? railFixture : params.get('activity') === '1' ? (
         <aside className="task-history">
           <ActivityTimeline items={activity} />
         </aside>
-      ) : <main className="workspace">
-        <TasksPage token="fixture" runnerId="mac" live={tasks} names={new Map([['p_app', 'Uploader'], ['p_site', 'Website']])} threads={[]} saved={params.get('views') === '1' ? saved : undefined} finished={[{ taskId: 't5', threadId: 'th2' }]} />
+      ) : <main className="workspace" style={{ height: '100%' }}>
+        <TasksPage token="fixture" runnerId="mac" live={tasks} names={new Map([['p_app', 'Uploader'], ['p_site', 'Website']])} threads={threads} saved={params.get('views') === '1' ? saved : undefined} finished={[{ taskId: 't5', threadId: 'th2' }]} librarian={librarian} />
       </main>}
     </ConvexProvider>
   </StrictMode>,

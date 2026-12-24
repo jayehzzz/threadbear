@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { convexPoster, forbiddenText } from '../../src/sync.ts';
-import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, isIsoTime, mayCall, mayClaim, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
+import { ACCESS, actsAs, badRunnerStats, BOX_CALLS, BOX_READS, callerFrom, holdThreadTimes, isIsoTime, mayCall, mayClaim, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, sameKey, webLinksOnly, wholeIn, type Caller } from '../../../convex/runnerAccess.ts';
 
 const OWNER_KEY = 'owner-key-of-the-deployment';
 const LAPTOP = 'laptop000001';
@@ -129,11 +129,11 @@ test('the owner key can do everything', () => {
   assert.equal(mayFinish(owner, { runnerId: 'any' }), true);
 });
 
-// boxes:exchange is a box's first call: it has a boot token, not a key.
-const KEYLESS = ['exchange'];
+// boxes:exchange and cloudHost:exchange are a machine's first call: it has a boot token, not a key.
+const KEYLESS = ['exchange', 'exchange'];
 
-test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts, boxService.ts and archive.ts is sorted, and asks the gate under its own name', () => {
-  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts', 'boxService.ts', 'archive.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
+test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts, boxService.ts, archive.ts and cloudHost.ts is sorted, and asks the gate under its own name', () => {
+  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts', 'boxService.ts', 'archive.ts', 'cloudHost.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
   const exported = [...src.matchAll(/^export const (\w+) = (?:mutation|query|action)\(/gm)].map((m) => m[1]!);
   assert.ok(exported.length > 40, 'found the functions');
   assert.deepEqual([...exported].sort(), [...Object.keys(ACCESS), ...KEYLESS].sort());
@@ -151,7 +151,7 @@ test('every function in convex/sync.ts, relay.ts, moves.ts, boxes.ts, boxService
 
 // A box call that can write can make work (lib.ts keyUsed): BOX_READS is exactly its queries.
 test("BOX_READS is exactly the box calls that are queries", () => {
-  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
+  const src = ['sync.ts', 'relay.ts', 'moves.ts', 'boxes.ts', 'cloudHost.ts'].map((f) => fs.readFileSync(path.join(import.meta.dirname, '../../../convex', f), 'utf8')).join('\n');
   const queries = new Set([...src.matchAll(/^export const (\w+) = query\(/gm)].map((m) => m[1]!));
   assert.deepEqual([...BOX_CALLS].filter((f) => queries.has(f)).sort(), [...BOX_READS].sort());
 });
@@ -202,6 +202,17 @@ test("a runner key's startedAt has to be a time, and its figures in range", () =
   for (const [field, value] of [['cores', 1e20], ['cores', 8.5], ['cores', -1], ['cpuPercent', 101], ['memUsed', 1e300], ['diskFree', -5], ['uptimeSec', Infinity], ['load1', NaN], ['memTotal', undefined]] as const) {
     assert.match(badRunnerStats({ ...stats, [field]: value }) ?? '', new RegExp(`stats\\.${field}`), `${field} ${value}`);
   }
+});
+
+test("a turn's start that isn't a real time never reaches a phone", () => {
+  const row = (turnStartedAt: string) => {
+    const t: Record<string, unknown> = { lastActivityAt: '2026-12-22T05:03:41.000Z', createdAt: '2026-12-22T04:00:00.000Z', turnStartedAt };
+    holdThreadTimes(t);
+    return t.turnStartedAt;
+  };
+  assert.equal(row('2026-12-22T04:07:41.000Z'), '2026-12-22T04:07:41.000Z');
+  assert.equal(row('+999999999-12-31T23:59:59Z'), undefined);
+  assert.equal(row('2026-11-05T01:00:00+////'), undefined);
 });
 
 // Box keys (docs/virtual-runners.md, decision 4): one box's, for one

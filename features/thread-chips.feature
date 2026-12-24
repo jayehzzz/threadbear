@@ -46,6 +46,13 @@ Feature: Threads named in a reply
     Then the open thread is "Tidy the imports in the uploader"
     And the open thread's row is in view in the sidebar
 
+  @rich.threadlinkmarks @drag.threadout
+  Scenario: A link to another thread dragged onto the message box goes in as its chip
+    When I open the thread "Morning brief"
+    And a reply linking "the uploads thread" to the thread "demo_upload_resume" streams in
+    And I drag the link "the uploads thread" onto the message box
+    Then the composer's chips are "thread: Make uploads resume after a crash"
+
   # A link to another thread has a mark before it saying how that thread's
   # getting on, which changes as it does (Mike, 17 Nov, after Capy's marks).
   # The Swift app is frozen and draws only the link.

@@ -48,9 +48,11 @@ test('sync stores large HTML in file storage as private by default, updates in p
   assert.ok(slug);
   assert.equal(await sync.storageInUse(b.ctx, f1), true);
 
-  // Hosted query reports storageId and private visibility.
+  // A private page never returns its file to the gate.
   const read1 = await call(b.ctx, sync.hostedArtifact, { slug });
-  assert.deepEqual(read1, { title: 'Phone sizes', storageId: f1, visibility: 'private' });
+  assert.deepEqual(read1, { gate: 'private' });
+  const { ticket } = await call(b.ctx, sync.issueArtifactView, { slug, token: TOKEN });
+  assert.deepEqual(await call(b.ctx, sync.hostedArtifact, { slug, ticket }), { title: 'Phone sizes', storageId: f1, visibility: 'private' });
 
   // Switch visibility to public; custom origin URL still matches by slug.
   const customUrl = `https://threadbear.example/a/${slug}`;
@@ -129,8 +131,11 @@ test('legacy inline HTML rows without visibility remain public on read and when 
   const b = await setup();
   const slug = 'f0c19bda392576b4eee9c2fa5dd1000a';
   await b.ctx.db.insert('artifacts', { slug, title: 'Legacy', html: '<h1>Old</h1>', source: SOURCE });
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug }), { html: '<h1>Old</h1>' });
+  await call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
   const read = await call(b.ctx, sync.hostedArtifact, { slug });
   assert.deepEqual(read, { title: 'Legacy', html: '<h1>Old</h1>', visibility: 'public' });
+  assert.deepEqual(await call(b.ctx, sync.artifactPreview, { key: OWNER, slug }), { html: '<h1>Old</h1>' });
 
   const upgradedBlob = b.file('upgraded', 4096);
   const upgraded = await call(b.ctx, sync.manageArtifact, {
@@ -140,7 +145,113 @@ test('legacy inline HTML rows without visibility remain public on read and when 
   });
   assert.equal(upgraded.changed, true);
   assert.equal(upgraded.visibility, 'public');
+  assert.equal(b.rows('artifactBodies').length, 0);
   assert.equal((await call(b.ctx, sync.hostedArtifact, { slug })).visibility, 'public');
+});
+
+function pageRoute(b: ReturnType<typeof memoryBackend>) {
+  type Route = { pathPrefix: string; method: string; handler(ctx: unknown, req: Request): Promise<Response> };
+  const route = (load('http').__default.routes as Route[]).find((r) => r.pathPrefix === '/a/' && r.method === 'GET')!;
+  const run = (fn: unknown, args: Record<string, unknown>) => {
+    const parts = String(fn).split('.');
+    return call(b.ctx, load(parts.at(-2)!)[parts.at(-1)!], args);
+  };
+  return { route, run };
+}
+
+test('Live page limits leave room for the reload after the last status poll', async () => {
+  const b = await setup();
+  const artifacts = load('artifacts');
+  const { route, run } = pageRoute(b);
+  const url = await call(b.ctx, artifacts.publish, { title: 'Open', html: '<p>Home</p>' });
+  const get = (suffix: string) => route.handler({ runQuery: run, runMutation: run }, new Request(url + suffix));
+  assert.equal((await get('/access-status')).status, 200);
+  const [counter] = b.componentRows('writeLimits');
+  assert.ok(counter);
+  assert.equal(counter.count, 1);
+  counter.count = artifacts.PAGE_GET_LIMITS.shared - 1;
+  assert.equal((await get('/access-status')).status, 200);
+  assert.equal((await get('/access-status')).status, 429);
+  assert.equal((await get('')).status, 200);
+  const pageCounter = b.componentRows('writeLimits')[1]!;
+  pageCounter.count = artifacts.PAGE_GET_LIMITS.shared;
+  for (const suffix of ['', '/card?v=0']) {
+    const response = await route.handler({ runMutation: run }, new Request(url + suffix));
+    assert.equal(response.status, 429);
+    assert.ok(Number(response.headers.get('retry-after')) > 0);
+  }
+  const slug = slugFromUrl(url)!;
+  const from = (source: string) => call(b.ctx, artifacts.admitPageGet, { slug, source, poll: false });
+  for (let i = 0; i < artifacts.PAGE_GET_LIMITS.source; i++) assert.equal(await from('192.0.2.1'), 0);
+  assert.ok(await from('192.0.2.1') > 0);
+  assert.equal(await from('192.0.2.2'), 0);
+});
+
+test('the one-time inline migration pauses GETs until the last batch is done', async () => {
+  const b = await setup();
+  const slug = '8'.repeat(32);
+  const html = '<p>Plan</p>'.padEnd(512 * 1024);
+  for (let i = 0; i < 10; i++) {
+    await b.ctx.db.insert('artifacts', { slug: i ? i.toString().padStart(32, '0') : slug, title: 'Plan', html });
+  }
+  const { route, run } = pageRoute(b);
+  const get = () => route.handler({ runQuery: run, runMutation: run }, new Request('https://site.example/a/' + slug));
+  const steps = load('stepping').STEPPING as string[];
+  steps.push('artifactBodies');
+  try {
+    assert.equal((await get()).status, 503);
+    assert.equal(b.bytesRead(), 0);
+    const migrate = () => call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
+    assert.equal((await migrate()).done, false);
+    assert.equal((await get()).status, 503);
+    assert.equal((await migrate()).done, true);
+    assert.equal(b.rows('artifactBodies').length, 10);
+    assert.equal((await get()).status, 200);
+  } finally {
+    steps.pop();
+  }
+});
+
+test('private Live page gates and polling read only metadata, including after the inline backfill', async () => {
+  const b = await setup();
+  const artifacts = load('artifacts');
+  const migrations = load('migrations');
+  const html = '<h1>Trip</h1>'.padEnd(512 * 1024);
+  const oldSlug = '3'.repeat(32);
+  await b.ctx.db.insert('artifacts', { slug: oldSlug, title: 'Before', visibility: 'private', html });
+  const url = await call(b.ctx, artifacts.publish, { title: 'Now', visibility: 'private', html });
+  for (let i = 0; i < 2; i++) assert.deepEqual(await call(b.ctx, migrations.run, { name: 'artifactBodies' }), { done: true });
+  assert.equal(b.rows('artifactBodies').length, 2);
+  const { route, run } = pageRoute(b);
+  for (const slug of [oldSlug, slugFromUrl(url)!]) {
+    const get = async (suffix = '', ticket?: string) => {
+      b.resetReads();
+      return route.handler({ runQuery: run, runMutation: run }, new Request('https://site.example/a/' + slug + suffix, {
+        headers: ticket ? { cookie: 'tb_a=' + ticket } : {},
+      }));
+    };
+    assert.deepEqual(await (await get('/access-status')).json(), { ok: true, public: false });
+    assert.ok(b.bytesRead() < 4096);
+    assert.equal((await get('/card?v=0')).status, 404);
+    assert.ok(b.bytesRead() < 4096);
+    assert.doesNotMatch(await (await get()).text(), /parts.push\("/);
+    assert.ok(b.bytesRead() < 4096);
+    b.resetReads();
+    const { ticket } = await call(b.ctx, sync.issueArtifactView, { slug, token: TOKEN });
+    assert.ok(ticket);
+    assert.ok(b.bytesRead() < 4096);
+    const page = await get('', ticket);
+    assert.equal(page.status, 200);
+    assert.ok(b.bytesRead() >= html.length);
+    assert.match(await page.text(), /parts.push\("PGgxPlRyaXA8L2gx/);
+    await get('', ticket);
+    assert.ok(b.bytesRead() < 4096);
+  }
+  await call(b.ctx, artifacts.publish, { slug: oldSlug, title: 'Updated', html: '<p>new</p>', visibility: 'public' });
+  assert.equal(b.rows('artifactBodies').length, 2);
+  assert.equal((await call(b.ctx, artifacts.readPreview, { slug: oldSlug, version: 1 })).html, '<p>new</p>');
+  await call(b.ctx, artifacts.unpublish, { slug: oldSlug });
+  assert.equal(b.rows('artifactBodies').length, 1);
 });
 
 test('private artifact view tickets require a valid token, match one slug, and are single-use', async () => {
@@ -417,6 +528,7 @@ test('artifactsList gives the owner every page for the Live pages list, and neve
   });
   // A row from before visibility and sources: inline HTML, public, made by the CLI.
   const legacyId = await b.ctx.db.insert('artifacts', { slug: 'c'.repeat(32), title: 'Old report', html: '<p>old</p>' });
+  await call(b.ctx, load('migrations').run, { name: 'artifactBodies' });
   const rows = await call(b.ctx, sync.artifactsList, { key: OWNER });
   assert.equal(rows.length, 2);
   const row = rows.find((r: { title: string }) => r.title === 'Phone sizes');
@@ -510,9 +622,7 @@ test('ConvexSync lists hosted pages only from an owner backend of API 137, with 
 
 test('only a currently public Live page serves its preview, including cached and in-flight images', async () => {
   const b = await setup();
-  const artifacts = load('artifacts');
-  type Route = { pathPrefix: string; method: string; handler(ctx: unknown, req: Request): Promise<Response> };
-  const route = (load('http').__default.routes as Route[]).find((r) => r.pathPrefix === '/a/' && r.method === 'GET')!;
+  const { route, run } = pageRoute(b);
   const change = (params: object) => call(b.ctx, sync.manageArtifact, { key: OWNER, source: SOURCE, change: params });
   const html = '<title>Picnic &amp; lunch</title><meta name="description" content="&quot;&gt;&lt;script&gt;">';
   const storageId = b.file('picnic', html.length);
@@ -521,8 +631,8 @@ test('only a currently public Live page serves its preview, including cached and
   let duringRender = async () => {};
   const get = (href: string) => route.handler({
     storage: { get: async (id: string) => id === storageId ? new Blob([html]) : null },
-    runQuery: (fn: unknown, args: Record<string, unknown>) => call(b.ctx, String(fn).includes('.sync.') ? sync.hostedArtifact : artifacts.readPreview, args),
-    runMutation: (_fn: unknown, args: Record<string, unknown>) => call(b.ctx, artifacts.savePreview, args),
+    runQuery: run,
+    runMutation: run,
     runAction: async (_fn: unknown, args: Record<string, unknown>) => {
       assert.deepEqual(args, { title: 'Picnic & lunch', description: '"><script>' });
       renders++;

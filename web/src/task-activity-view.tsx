@@ -4,7 +4,7 @@
 // are task-activity.ts's.
 import type { FunctionReturnType } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
-import { Mark } from './project-tasks-view';
+import { Mark } from './task-mark';
 import type { Status } from './project-tasks';
 import { threadPath } from './route';
 import { ago } from './format';
@@ -32,7 +32,7 @@ function ActivityTurn({ turn }: { turn: Turn<ActivityItem> }) {
     const symbol = changeMark(turn.change.kind, turn.change.body);
     const status = said[0]?.tone?.startsWith('status:') ? (said[0].tone.slice(7) as Status) : undefined;
     const Drawn = symbol ? CHANGE_MARKS[symbol] : undefined;
-    mark = Drawn ? <Drawn /> : status ? <Mark status={status} question={false} /> : <Icon.Pencil />;
+    mark = Drawn ? <Drawn /> : status ? <Mark status={status} /> : <Icon.Pencil />;
   }
   return (
     <li className={`activity-turn ${logo ? 'logo' : ''}`}>

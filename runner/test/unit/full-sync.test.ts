@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { BodyCollector, BODY_DIFFS_BYTES, BODY_INPUT_BYTES, BODY_TEXT_BYTES, cutUtf8, prepareBody, type BodyDoc } from '../../src/full-sync.ts';
-import { BACKEND_API_VERSION, BODIES_API_VERSION, ConvexSync } from '../../src/sync.ts';
+import { BACKEND_API_VERSION, BODIES_API_VERSION, ConvexSync, indexPartTimeoutMs } from '../../src/sync.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
@@ -614,6 +614,41 @@ test("the archive's text (archive-upload.ts): a 151 backend is sent none of 152'
       await sync.archiveLimits();
       assert.ok(calls.some((c) => c.fn === 'archive:textLimits'));
     } else await assert.rejects(sync.archiveLimits(), /no archive limits yet/);
+    await sync.stop();
+  }
+});
+
+test("the archive's index segments (archive-put.ts) only from API 169 and the owner key: none of their calls before", async () => {
+  for (const api of [168, 169]) {
+    const { sync, calls } = setup({ apiVersion: api });
+    sync.start();
+    await sync.flushNow();
+    const t = sync.archiveText();
+    assert.ok(t && t !== 'tooOld');
+    assert.equal(t.segments !== undefined, api >= 169, `api ${api}`);
+    assert.equal(t.segmentsOwnerOnly, undefined);
+    if (t.segments) {
+      await t.segments.liveSegments();
+      await t.segments.indexUploadUrl({ bytes: 10, replaces: [], put: 'p1' });
+      await t.segments.putSegment({ put: 'p1', span: { t0: 0, t1: null }, replaces: [] });
+      // A part goes with the time its size takes at a slow link (indexPartTimeoutMs), not the 15 s of any POST.
+      const limits: (number | undefined)[] = [];
+      (sync as unknown as { upload: (u: string, b: Uint8Array, m: string, ms?: number) => Promise<string> }).upload = async (_u, _b, _m, ms) => (limits.push(ms), 'st');
+      await t.segments.upload('https://x.convex.site/archive/upload?ticket=t', new Uint8Array(8 * 1024 * 1024));
+      assert.deepEqual(limits, [indexPartTimeoutMs(8 * 1024 * 1024)]);
+      assert.deepEqual(
+        calls.filter((c) => c.fn.startsWith('archive:') && /Segment|indexUpload/.test(c.fn)).map((c) => [c.fn, c.args.key, c.args.runnerId]),
+        [
+          ['archive:liveSegments', 'k', 'r1'],
+          ['archive:indexUploadUrl', 'k', 'r1'],
+          ['archive:putSegment', 'k', 'r1'],
+        ],
+      );
+      // A runner on a key of its own: none (Convex takes segments from the owner key only).
+      (sync as unknown as { deps: { key: string } }).deps.key = 'tbr_mini';
+      const mine = sync.archiveText();
+      assert.ok(mine && mine !== 'tooOld' && mine.segments === undefined && mine.segmentsOwnerOnly === true);
+    }
     await sync.stop();
   }
 });

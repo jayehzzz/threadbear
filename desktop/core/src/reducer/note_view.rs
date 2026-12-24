@@ -281,6 +281,7 @@ pub fn note_view(text: &str) -> NoteView {
         .or_else(|| network(t))
         .or_else(|| outside(t))
         .or_else(|| saved(t))
+        .or_else(|| started(t))
         .unwrap_or_else(|| other(t))
 }
 
@@ -1125,6 +1126,21 @@ fn saved(t: &str) -> Option<NoteView> {
             NoteTone::Info,
             "Message saved",
             Some("for your next send".to_owned()),
+            t,
+        )
+    })
+}
+
+/// "Started a new thread from a follow-up: "<row>"." (`threads.carryOn`): which
+/// follow-up leads the quieter words, so two of them can be told apart.
+fn started(t: &str) -> Option<NoteView> {
+    let lead = "Started a new thread from a follow-up: ";
+    t.starts_with(lead).then(|| {
+        view(
+            NoteKind::Other,
+            NoteTone::Info,
+            "Started a new thread",
+            quoted_after(t, lead).map(str::to_owned),
             t,
         )
     })

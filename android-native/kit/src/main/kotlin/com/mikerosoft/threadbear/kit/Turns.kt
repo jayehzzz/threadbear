@@ -35,6 +35,14 @@ sealed class ThreadItem {
     }
 
     /**
+     * The email or message that woke the thread, in place of the runner's
+     * message or note that brought it (Turns.fold).
+     */
+    data class Reply(val message: PhoneMessage) : ThreadItem() {
+        override val id get() = message.seq.toLong()
+    }
+
+    /**
      * Where an item sits among the thread's rows, for placing a note. A
      * turn's folded work has no place of its own: its line goes above the
      * turn's replies whichever rows it holds, so the note goes by the
@@ -44,6 +52,7 @@ sealed class ThreadItem {
         get() = when (this) {
             is Message -> message.seq
             is Note -> message.seq
+            is Reply -> message.seq
             is Tools -> items.firstOrNull()?.seq
             is Worked -> null
             is Gap -> gap.seq
@@ -53,6 +62,8 @@ sealed class ThreadItem {
         fun group(messages: List<PhoneMessage>): List<ThreadItem> {
             val out = mutableListOf<ThreadItem>()
             for (m in messages) {
+                // Drawn as its sender's, where it came in (Turns.fold).
+                if (Turns.bringsReply(m)) continue
                 val last = out.lastOrNull()
                 if (m.role == Role.NOTE) {
                     out += Note(m)
@@ -181,13 +192,69 @@ object Turns {
      */
     fun fold(messages: List<PhoneMessage>, busy: Boolean, keepTurn: String? = null): List<ThreadItem> {
         val foldedNotes = foldedReviewNoteSeqs(messages, busy)
-        val notes = messages.filter { it.role == Role.NOTE && it.seq !in foldedNotes }
+        // The "Woke up" note just before the message that woke it goes, as on
+        // the Mac: the message says it better.
+        val said = messages.zipWithNext().filter { (a, b) -> a.role == Role.NOTE && a.text.startsWith("Woke up") && bringsReply(b) }.map { it.first.seq }.toSet()
+        val notes = messages.filter { bringsReply(it) || (it.role == Role.NOTE && it.seq !in foldedNotes && it.seq !in said) }
         val body = messages.filter { it.role != Role.NOTE || it.seq in foldedNotes }
         if (notes.isEmpty()) return foldTurns(body, busy, keepTurn)
         val out = foldTurns(body, busy, keepTurn).toMutableList()
         for (note in notes) {
             val at = out.indexOfFirst { (it.placedSeq ?: Int.MIN_VALUE) > note.seq }.takeIf { it >= 0 } ?: out.size
-            out.add(at, ThreadItem.Note(note))
+            if (bringsReply(note)) {
+                // The message that started the work goes over it, with the
+                // notes from before it, when the work is all from after.
+                val k = out.subList(0, at).indexOfLast { it !is ThreadItem.Note && it !is ThreadItem.Reply }
+                val above = out.getOrNull(k) as? ThreadItem.Worked
+                if (above != null && (above.worked.items.firstOrNull()?.placedSeq ?: Int.MIN_VALUE) > note.seq) {
+                    out.removeAt(k)
+                    out.addAll(at - 1, listOf(ThreadItem.Reply(note), above))
+                    continue
+                }
+            }
+            out.add(at, if (bringsReply(note)) ThreadItem.Reply(note) else ThreadItem.Note(note))
+        }
+        return out
+    }
+
+    /**
+     * Whether a row is drawn as the message that woke the thread. Only the
+     * runner says who that was, never a message anyone sent.
+     */
+    fun bringsReply(m: PhoneMessage): Boolean =
+        (m.role == Role.NOTE || (m.role == Role.USER && m.origin == "runner")) && WokenBy.of(m.reply) != null
+
+    /**
+     * Whether the agent hasn't read the message that woke the thread: it
+     * came as a note (Codex), and nothing has been sent since.
+     */
+    fun replyUnread(m: PhoneMessage, messages: List<PhoneMessage>): Boolean =
+        m.role == Role.NOTE && messages.none { it.seq > m.seq && (it.role == Role.USER || bringsReply(it)) }
+
+    /**
+     * Which of a done card's rows were started in a new thread, and which
+     * thread each is in, from the notes since the card
+     * (runner/src/runner/new-threads.ts). The Mac's started_note_row: the
+     * runner cuts a long row short with "...", and words that could be either
+     * of two rows name neither.
+     */
+    fun startedRows(next: List<String>, messages: List<PhoneMessage>, card: Int?): Map<Int, String> {
+        val opening = "Started a new thread from a follow-up: \""
+        val closing = "\"."
+        val out = HashMap<Int, String>()
+        if (card == null) return out
+        for (m in messages) {
+            val id = m.startedThreadId?.ifEmpty { null } ?: continue
+            if (m.role != Role.NOTE || m.seq <= card || m.text.length < opening.length + closing.length) continue
+            if (!m.text.startsWith(opening) || !m.text.endsWith(closing)) continue
+            val quoted = m.text.substring(opening.length, m.text.length - closing.length)
+            // One ending in "..." may have been cut, or be a row's own words.
+            val row = if (quoted.endsWith("...") && quoted.length > 3) {
+                next.indices.filter { next[it].startsWith(quoted.dropLast(3)) }.singleOrNull() ?: -1
+            } else {
+                next.indexOf(quoted)
+            }
+            if (row >= 0) out[row] = id
         }
         return out
     }
@@ -218,12 +285,13 @@ object Turns {
             if (reply.isEmpty()) { out += shownWhole(body); continue }
             val replySet = reply.toSet()
             val folded = body.filterIndexed { k, _ -> k !in replySet }
-            if (folded.isNotEmpty() && folded.any { it.role == Role.TOOL || it.role == Role.ASSISTANT || isReviewMessage(it) }) {
+            val work = ThreadItem.group(folded)
+            if (work.isNotEmpty() && folded.any { it.role == Role.TOOL || it.role == Role.ASSISTANT || isReviewMessage(it) }) {
                 val end = body[(reply + foldedReviewEnds).max()].at
                 val duration = starter?.let { (end.toEpochMilli() - it.at.toEpochMilli()) / 1000.0 }
-                out += ThreadItem.Worked(WorkedTurn(ThreadItem.group(folded), duration))
+                out += ThreadItem.Worked(WorkedTurn(work, duration))
             } else {
-                out += ThreadItem.group(folded)
+                out += work
             }
             val walls = dividers(body, replySet)
             for (r in reply.sorted()) {

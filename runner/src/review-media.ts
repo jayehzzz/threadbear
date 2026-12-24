@@ -11,7 +11,7 @@ import zlib from 'node:zlib';
 import { cssUrlCaptures, cutQueryAndHash } from './linear-text.ts';
 import { copyImageInto, readAudioInfo, readImageInfo, readVideoInfo } from './media.ts';
 import type { ImageRef } from './protocol.ts';
-import { copyRegular, readRegular } from './fsutil.ts';
+import { copyRegular, openRegular, readRegular } from './fsutil.ts';
 
 const MAC = process.platform === 'darwin';
 // Longest side of a still, about what the window's stage shows.
@@ -28,8 +28,60 @@ export type ReviewMediaKind = 'video' | 'audio' | 'page';
 
 export function copyReviewMedia(dir: string, src: string, kind: ReviewMediaKind): { image: ImageRef; media: ImageRef } {
   const media = kind === 'video' ? copyVideo(dir, src) : kind === 'audio' ? copyAudio(dir, src) : copyPage(dir, src);
-  return { image: stillOf(dir, media.path, kind), media };
+  return { image: stillOf(dir, media.path, kind, kind === 'page' ? pageSizeOf(media) : undefined), media };
 }
+
+// The size a page says it's drawn at, in its viewport meta:
+// <meta name="viewport" content="width=1280, height=800">. Without one it's
+// laid out 1024 wide and as tall as Quick Look's still, a square, which cut
+// the right side off every mockup of a window, so agents showed screenshots
+// of their pages instead (Mike, 22 Dec 2026: "why can't you just use the
+// HTML anyway?"). Both or neither: a width alone says nothing about shape.
+export type PageSize = { width: number; height: number };
+const PAGE_SIDE = { min: 160, max: 4096 };
+const PAGE_TOP = 8192;
+export function pageSize(html: string): PageSize | undefined {
+  // The top only: that's where it belongs, and it bounds the matching. A
+  // tag in a comment, a script or a stylesheet isn't one.
+  const top = html.slice(0, PAGE_TOP).replace(/<!--[\s\S]*?(?:-->|$)|<(script|style|template)\b[\s\S]*?(?:<\/\1|$)/gi, '');
+  let size: PageSize | undefined;
+  for (const [tag] of top.matchAll(/<meta\b(?:[^<>"']|"[^"]*"|'[^']*')*>/gi)) {
+    const said = new Map<string, string>();
+    for (const [, name, a, b, c] of tag.slice(5).matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+?)(?=\/?>|\s)))?/g)) said.set(name!.toLowerCase(), a ?? b ?? c ?? '');
+    if (said.get('name')?.trim().toLowerCase() !== 'viewport') continue;
+    const sides = new Map((said.get('content') ?? '').split(/[,;]/).map((part) => part.split('=').map((s) => s.trim().toLowerCase()) as [string, string]));
+    const side = (name: string) => (/^\d+$/.test(sides.get(name) ?? '') ? Number(sides.get(name)) : 0);
+    const [width, height] = [side('width'), side('height')];
+    const ok = (n: number) => n >= PAGE_SIDE.min && n <= PAGE_SIDE.max;
+    // The last one that says a size, as a browser takes the last tag.
+    if (ok(width) && ok(height)) size = { width, height };
+  }
+  return size;
+}
+
+/** The size the page in a file says it is, from its top alone. */
+export function pageSizeIn(file: string): PageSize | undefined {
+  const opened = openRegular(file);
+  if (!opened) return undefined;
+  try {
+    const top = Buffer.alloc(Math.min(opened.size, PAGE_TOP * 2));
+    return pageSize(top.subarray(0, fs.readSync(opened.fd, top, 0, top.length, 0)).toString('utf8'));
+  } catch {
+    return undefined;
+  } finally {
+    fs.closeSync(opened.fd);
+  }
+}
+
+/** That size for a page from another runner, which sends none. Not when marks were drawn on a still of another shape: they'd point at the wrong things. */
+export function pageSizeFor(file: string, still: ImageRef | undefined, marked: boolean): PageSize | undefined {
+  const size = pageSizeIn(file);
+  if (!size || !marked) return size;
+  const shape = still?.width && still.height ? still.width / still.height : 0;
+  return Math.abs((shape * size.height) / size.width - 1) < 0.02 ? size : undefined;
+}
+
+const pageSizeOf = (media: ImageRef): PageSize | undefined => (media.width && media.height ? { width: media.width, height: media.height } : undefined);
 
 const AUDIO_EXT: Record<string, string> = { 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/wav': 'wav' };
 
@@ -94,7 +146,7 @@ function copyPage(dir: string, src: string): ImageRef {
     // A stylesheet names its own pictures and fonts.
     if (/\.css$/i.test(file)) for (const named of namedFiles(asset.toString('utf8'), path.dirname(file), root)) queue.push(named);
   }
-  return { path: page, mediaType: 'text/html' };
+  return { path: page, mediaType: 'text/html', ...pageSize(html.toString('utf8')) };
 }
 
 // A page with no charset of its own is read as Latin-1, by WebKit and by
@@ -159,14 +211,15 @@ function inside(file: string, root: string): boolean {
 // on a Mac (a frame of a video, the top of a page); ffmpeg for a video
 // elsewhere, and for a sound its waveform (Quick Look's is a music note);
 // a plain dark card when none can, so the review still opens.
-function stillOf(dir: string, file: string, kind: ReviewMediaKind): ImageRef {
+function stillOf(dir: string, file: string, kind: ReviewMediaKind, size?: PageSize): ImageRef {
   fs.mkdirSync(dir, { recursive: true });
   const tmp = fs.mkdtempSync(path.join(dir, '.still-'));
   try {
-    const made = kind === 'audio' ? stills.ffmpegWaveform(file, tmp) : (MAC ? stills.quickLook(file, tmp) : undefined) ?? (kind === 'video' ? stills.ffmpegFrame(file, tmp) : undefined);
+    const made = kind === 'audio' ? stills.ffmpegWaveform(file, tmp) : (MAC ? (size ? stills.sizedPage(file, tmp, size) : stills.quickLook(file, tmp)) : undefined) ?? (kind === 'video' ? stills.ffmpegFrame(file, tmp) : undefined);
     if (made) return copyImageInto(dir, made);
     const card = path.join(tmp, 'card.png');
-    fs.writeFileSync(card, solidPng(16, 9, [24, 24, 27]));
+    // In a sized page's own shape, which the pane gives the page.
+    fs.writeFileSync(card, size ? solidPng(Math.round(size.width / 4), Math.round(size.height / 4), [24, 24, 27]) : solidPng(16, 9, [24, 24, 27]));
     return copyImageInto(dir, card);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -174,7 +227,7 @@ function stillOf(dir: string, file: string, kind: ReviewMediaKind): ImageRef {
 }
 
 // The makers of stills, an object so a test can stand in for them.
-export const stills = { quickLook, ffmpegFrame, ffmpegWaveform };
+export const stills = { quickLook, sizedPage, ffmpegFrame, ffmpegWaveform };
 
 function quickLook(file: string, out: string): string | undefined {
   try {
@@ -186,6 +239,41 @@ function quickLook(file: string, out: string): string | undefined {
   }
   const made = path.join(out, path.basename(file) + '.png');
   return readImageInfo(made)?.width ? made : undefined;
+}
+
+// Quick Look draws any page in a 1024 pt square. So a page with a size goes
+// in a frame that size, scaled to fit the middle of the square, and the bars
+// either side are cut off. The frame's page sits beside the real one when that
+// names files, which it finds from there. A page Quick Look is too slow for
+// isn't tried again without the frame: the runner waits on it.
+const QUICK_LOOK_SIDE = 1024;
+function sizedPage(file: string, out: string, { width, height }: PageSize): string | undefined {
+  const scale = QUICK_LOOK_SIDE / Math.max(width, height);
+  const at = (side: number) => (QUICK_LOOK_SIDE - side * scale) / 2;
+  const folder = path.dirname(file);
+  const alone = fs.readdirSync(folder).length === 1;
+  const framed = path.join(alone ? out : folder, `.still-${crypto.randomUUID()}.html`);
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
+  } catch {
+    return stills.quickLook(file, out); // some other encoding, which the frame would garble
+  }
+  try {
+    const page = text.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+    fs.writeFileSync(framed, `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;overflow:hidden}iframe{position:absolute;border:0;width:${width}px;height:${height}px;left:${at(width)}px;top:${at(height)}px;transform:scale(${scale});transform-origin:0 0}</style><iframe srcdoc="${page}"></iframe>`);
+    const square = quickLook(framed, out);
+    if (!square) return undefined;
+    const cut = path.join(out, 'page.png');
+    const drawn = readImageInfo(square)?.width ?? 0;
+    const side = (n: number) => String(Math.round((n / Math.max(width, height)) * drawn));
+    execFileSync('/usr/bin/sips', ['-c', side(height), side(width), square, '--out', cut], { stdio: 'ignore', timeout: 8_000 });
+    return readImageInfo(cut)?.width ? cut : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    fs.rmSync(framed, { force: true });
+  }
 }
 
 function ffmpegFrame(file: string, out: string): string | undefined {

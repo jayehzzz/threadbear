@@ -1507,6 +1507,71 @@ test("a failed or unreadable answer to whether any computer is on puts nothing u
   assert.deepEqual(backendFiles(backend).map((f) => f.path), ['memory/~-dev-me-misc/a.md', 'memory/~-dev-me-misc/b.md']);
 });
 
+test("Claude's memory folders go to other computers only until the vault has taken them in; then their copies go, and the rules and notes stay", async () => {
+  const backend = new FakeBackend();
+  const m5 = mac('m5mike');
+  const bruce = mac('bruce', 1);
+  const misc = memDir(m5, m5.claude[0]!, '~-dev-me-misc');
+  let taken = false;
+  const start = (vaultSync = true) => {
+    const sync = new MemorySync({
+      home: m5.home,
+      dataDir: m5.data,
+      vault: { dir: path.join(m5.data, 'memory-vault'), scan: () => new Map([['vault/global/topics/a.md', '- a\n']]), apply: () => true, removed: () => false, reconciled: () => taken },
+      claudeDirs: () => m5.claude,
+      codexDirs: () => m5.codex,
+      scrub: (t) => t,
+      log: quiet,
+      setTimer: () => ({}),
+    });
+    sync.attach(backend.as(true, 'm5', vaultSync));
+    return sync;
+  };
+  let owner = start();
+  const other = syncFor(bruce);
+  other.attach(backend.as(false, 'bruce'));
+  const at = (name: string, login = 0) => path.join(memDir(bruce, bruce.claude[login]!, '~-dev-me-misc'), name);
+  const up = () => [...backend.files.values()].filter((f) => !f.gone).map((f) => f.path).sort();
+  write(path.join(m5.claude[0]!, 'CLAUDE.md'), 'rules\n');
+  write(path.join(misc, 'MEMORY.md'), 'index\n');
+  write(path.join(misc, 'edited.md'), 'v1\n');
+  await owner.tick();
+  await other.tick();
+  assert.equal(read(at('MEMORY.md', 1)), 'index\n', 'not taken in yet: the folders go, as before');
+  write(at('edited.md'), 'v1, and a line from bruce\n');
+  write(at('own.md'), "bruce's own\n");
+
+  taken = true;
+  // A backend that doesn't take the vault yet still gets the folders.
+  owner.stop();
+  owner = start(false);
+  await owner.tick();
+  assert.ok(up().includes('memory/~-dev-me-misc/MEMORY.md'));
+  owner.stop();
+  owner = start();
+  await owner.tick();
+  assert.deepEqual(up(), [GLOBAL_PATH, 'vault/global/topics/a.md']);
+  await other.tick();
+  assert.equal(read(at('MEMORY.md')), undefined);
+  assert.equal(read(at('MEMORY.md', 1)), undefined, "gone from every login there");
+  assert.equal(read(path.join(bruce.claude[0]!, 'CLAUDE.md')), 'rules\n', 'the rules stay');
+  assert.equal(read(at('edited.md')), 'v1, and a line from bruce\n', 'one changed there stays');
+  assert.equal(read(at('own.md')), "bruce's own\n");
+  assert.equal(read(path.join(misc, 'MEMORY.md')), 'index\n', "the main Mac's own are never touched");
+  await owner.tick();
+  assert.deepEqual(saved(m5, 'bruce', 'memory/~-dev-me-misc/edited.md'), ['v1, and a line from bruce\n']);
+  assert.deepEqual(saved(m5, 'bruce', 'memory/~-dev-me-misc/own.md'), ["bruce's own\n"]);
+
+  // The reconcile's record can't be read for a while, over a restart: they
+  // don't all go out again.
+  taken = false;
+  owner.stop();
+  owner = start();
+  write(path.join(misc, 'later.md'), 'later\n');
+  await owner.tick();
+  assert.deepEqual(up(), [GLOBAL_PATH, 'vault/global/topics/a.md']);
+});
+
 test('whether any other computer is switched on, as the main Mac reads the list', async () => {
   const list = (rows: unknown) => async () => rows;
   assert.equal(await memoryAnyOn(144, 'm5', list([{ runnerId: 'bruce', access: 'on' }])), true);

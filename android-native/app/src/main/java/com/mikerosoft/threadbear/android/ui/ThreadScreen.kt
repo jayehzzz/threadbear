@@ -582,6 +582,7 @@ private fun Transcript(
                         is Row_.Item -> ItemView(
                             row.item, pins.under,
                             review = thread.review.takeIf { (row.item as? ThreadItem.Message)?.message?.seq == reviewAt },
+                            unread = (row.item as? ThreadItem.Reply)?.let { Turns.replyUnread(it.message, messages) } == true,
                         )
                         Row_.Earlier -> {
                             EarlierButton(loadingMore, waitingForMac = !paged && macAsleep, load = loadMore)
@@ -619,14 +620,19 @@ private fun Transcript(
     }
 }
 
-/** Below the newest message: a running council's stage bar, then what the thread is doing, or the card waiting on Mike. */
+/**
+ * Below the newest message: what the thread is doing, or the card waiting on
+ * Mike, then a running council's stage bar, just above the message box as on
+ * the Mac and the iPhone.
+ */
 @Composable
 private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, live: Boolean, leave: () -> Unit) {
     Column {
+        StatusCardBody(vm, thread, messages, nothingOnItsWay, live, leave)
         thread.council?.takeIf { thread.archivedAt == null }?.let { council ->
+            Spacer(Modifier.height(10.dp))
             CouncilBar(council) { press, failed -> vm.send(press.command, onFailed = { failed() }) }
         }
-        StatusCardBody(vm, thread, messages, nothingOnItsWay, live, leave)
     }
 }
 
@@ -671,6 +677,8 @@ private fun StatusCardBody(vm: ThreadViewModel, thread: PhoneThread, messages: L
     fun explained() = explainedFor.second.takeIf { explainedFor.first == doneCard } ?: emptySet()
     val carrying by vm.carryingOn.collectAsStateWithLifecycle()
     val carried by vm.carried.collectAsStateWithLifecycle()
+    // Rows started from any device, by the notes they left.
+    val started = remember(thread.next, messages, lastSeq) { Turns.startedRows(thread.next.orEmpty(), messages, lastSeq) }
     // Read by a start's late failure: it puts picks back only on the card it was started from.
     val currentCard by rememberUpdatedState(doneCard)
     LaunchedEffect(lastSeq) { vm.keepCarriedFor(lastSeq) }
@@ -697,7 +705,7 @@ private fun StatusCardBody(vm: ThreadViewModel, thread: PhoneThread, messages: L
             }
         }
         // Its own id per status, so the seconds start again when a stopped one runs.
-        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working, if (thread.isBusy && live) Turns.liveStart(messages) else null) }
+        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working, if (thread.isBusy) thread.turnStart() ?: (if (live) Turns.liveStart(messages) else null) else null) }
         // A finished turn's card shows while its sub-agents still work, with
         // their line above it (the working line alone hid it, ThreadView.swift).
         showsAsks -> Column {
@@ -720,7 +728,7 @@ private fun StatusCardBody(vm: ThreadViewModel, thread: PhoneThread, messages: L
         }
         done -> DoneCard(
             thread.next.orEmpty(), ticked(), busy = answeredDone == lastSeq,
-            nextPick = thread.nextPick, nextSuggested = thread.nextSuggestedIndex, nextNote = thread::nextNote,
+            nextPick = thread.nextPick, nextSuggested = thread.nextSuggestedIndex,
             looseEnds = thread.looseEnds.orEmpty(), openThread = LocalPushThread.current,
             tick = { i ->
                 val now = ticked()
@@ -754,9 +762,10 @@ private fun StatusCardBody(vm: ThreadViewModel, thread: PhoneThread, messages: L
                 }
             } else null,
             carryOnOffer = { i ->
-                thread.next?.getOrNull(i)?.let { CarryOnOffer.of(CarryOnRow(lastSeq, i, it), carrying, carried) } ?: CarryOnOffer.Start
+                thread.next?.getOrNull(i)?.let { CarryOnOffer.of(CarryOnRow(lastSeq, i, it), carrying, carried, started[i]) } ?: CarryOnOffer.Start
             },
-            openCarried = { id -> if (model.knows(id)) push(id) else model.note("That thread isn't on this phone yet.") },
+            // One its note names opens as the note's pill does: put away, it's on no list here.
+            openCarried = { id -> if (id in started.values || model.knows(id)) push(id) else model.note("That thread isn't on this phone yet.") },
             send = {
                 val next = thread.next.orEmpty()
                 vm.sendFollowUps(ticked().sorted().mapNotNull { next.getOrNull(it) }, explained().sorted().mapNotNull { next.getOrNull(it) }, lastSeq)

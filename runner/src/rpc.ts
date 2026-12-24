@@ -7,6 +7,8 @@ import type { Duplex } from 'node:stream';
 import { awakeTimeout, type AwakeTimer } from './awake-timer.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
+import type { CloudStart } from './store.ts';
+import { paths } from './config.ts';
 import type { Logger } from './log.ts';
 import { AGENT_MESSAGE_PREFIX, ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CARRY_ON_MOVING, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
 import { askRuleOf, type AskViews } from './rule-cards.ts';
@@ -117,8 +119,8 @@ export const THREAD_METHODS = new Set([
   'threads.commands',
   'threads.contextUsage',
   'threads.explain',
-  'threads.editWatch',
   'threads.hibernateWhen',
+  'threads.keepWaiting',
   'threads.removeHighlight',
   'threads.panelShown',
   'threads.showPanel',
@@ -152,6 +154,8 @@ export type RemoteThreads = {
   call(threadId: string, method: string, params: Record<string, unknown>): Promise<unknown>;
   summaries(include: Bucket[]): ThreadSummary[];
   search(query: string, limit: number): Promise<ThreadSummary[]>;
+  /** Why a thread between the two runners can't be reached now (handover.ts). */
+  notHereYet?(threadId: string): RpcError | undefined;
 };
 
 // relay.ts's Relay, as the server uses it.
@@ -194,6 +198,8 @@ export type RpcServerOptions = {
   relay?: RelayHandler;
   // threads.create with a serviceId: a thread on a virtual runner (virtual-runners.ts).
   virtualStart?: (params: Record<string, unknown>) => Promise<unknown>;
+  // threads.create with `cloud`: the thread held here until it's on Cloud (cloud-starts.ts).
+  cloudStart?: () => CloudStart;
   // Whether this runner knows of a move under way for another runner's
   // thread (main.ts remoteMoving). A relayed send or edit that doesn't say
   // which runner it's shown on is refused meanwhile (mustReachShown).
@@ -584,10 +590,10 @@ export class RpcServer {
       // review of finding 175): it hasn't been placed yet.
       if (!c.authed || c.identifying || c.dropped || c.ws.readyState !== WebSocket.OPEN) continue;
       if (n.method === 'thread.event' && !c.subs.has(n.params.threadId)) continue;
-      // Which page's Data view is open, its rows, visitor access requests and
-      // the Live pages list (files from every thread): the app's and tb's
-      // business, not an agent's.
-      if ((n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged' || n.method === 'artifacts.updated') && c.owner !== true) continue;
+      // Which page's Data view is open, its rows, visitor access requests, the
+      // Live pages list (files from every thread) and Cloud's setup (its Fly
+      // sign-in page): the app's and tb's business, not an agent's.
+      if ((n.method === 'cloudRunner.changed' || n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged' || n.method === 'artifacts.updated') && c.owner !== true) continue;
       this.write(c, msg, transient);
     }
   }
@@ -839,6 +845,8 @@ export class RpcServer {
       // its threads waits for the thread to move (round-two review).
       if (method === 'threads.carryOn' && this.opts.remote?.owns(tid)) throw new RpcError(ErrorCode.busy, CARRY_ON_MOVING);
       if (this.opts.remote?.owns(tid)) return this.forward(conn, method, p, tid);
+      const notYet = this.opts.remote?.notHereYet?.(tid);
+      if (notYet) throw notYet;
       if (this.opts.onlyOwn) throw new RpcError(ErrorCode.moved, 'This runner has handed that thread over to the new one.');
       if (this.opts.relay?.owns(tid)) {
         return this.opts.relay.call(tid, method, p).then((res) => {
@@ -906,11 +914,18 @@ export class RpcServer {
         return remote.search(query, limit ?? 50).then((more) => ({ threads: mergeSummaries(local, more).slice(0, limit ?? 50) }));
       }
       case 'threads.create': {
+        if (p.cloud !== undefined && (p.cloud !== true || p.runnerId !== undefined || p.serviceId !== undefined || p.startedBy !== undefined)) throw bad('cloud: true goes without runnerId, serviceId and startedBy');
         // On a virtual runner (docs/protocol/keys.md, Virtual runners, "Starting from the Mac").
         if (p.serviceId !== undefined) {
           if (typeof p.serviceId !== 'string' || !p.serviceId) throw bad('serviceId must be a virtual runner\'s id');
           if (!this.opts.virtualStart) throw bad("This runner can't start threads on a virtual runner.");
           return this.opts.virtualStart(p);
+        }
+        // On Cloud (docs/protocol/cloud-start.md): made here as any other, and held.
+        let cloudStart: CloudStart | undefined;
+        if (p.cloud !== undefined) {
+          if (!this.opts.cloudStart) throw bad("This runner can't start threads on Cloud.");
+          cloudStart = this.opts.cloudStart();
         }
         // On another runner (docs/protocol/runners.md, "Other runners' threads through the backend").
         if (typeof p.runnerId === 'string' && this.opts.relay) {
@@ -960,7 +975,8 @@ export class RpcServer {
           ...(p.fromThread === true ? { fromThread: true as const } : {}),
           ...optProjectIds(p),
           // A CLI this connection had started ahead of it (threads.warm).
-          ...(typeof p.warmId === 'string' ? { warmId: p.warmId } : {}),
+          ...(typeof p.warmId === 'string' && !cloudStart ? { warmId: p.warmId } : {}),
+          ...(cloudStart ? { cloudStart } : {}),
           // Started by a thread outside content holds back, on a draining
           // runner: it starts held back too (runner/outside.ts). Only ever lowers.
           ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}),
@@ -1103,6 +1119,7 @@ export class RpcServer {
         // whose patches were deferred on list() loads them now.
         const st = r.threads.get(threadId);
         r.recheckLooseEnds(st, true);
+        r.threadTouched(threadId);
         if (st) r.warmPatches(st);
         return backlog;
       }
@@ -1137,10 +1154,10 @@ export class RpcServer {
           accountId: p.accountId === undefined ? undefined : reqString(p, 'accountId'),
           permissionMode: optMode(p),
         });
-      case 'threads.editWatch':
-        return { thread: r.editWatch(reqString(p, 'threadId'), reqString(p, 'id'), reqString(p, 'action'), p.indices) };
       case 'threads.hibernateWhen':
         return r.hibernateWhen({ threadId: reqString(p, 'threadId'), said: reqString(p, 'said') });
+      case 'threads.keepWaiting':
+        return r.keepWaiting(reqString(p, 'threadId'), reqString(p, 'id'));
       case 'threads.removeHighlight':
         return r.removeHighlight(reqString(p, 'threadId'), reqString(p, 'highlightId'));
       case 'threads.panelShown':
@@ -1298,7 +1315,7 @@ export class RpcServer {
         return ghCall(() => fetchPrFiles(reqPrRef(p)));
       case 'github.prStates': {
         if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
-        return ghCall(async () => ({ states: await prStates(p.urls as string[]) }));
+        return ghCall(() => prStates(p.urls as string[]));
       }
       // What decides whether each of a thread's PRs can merge, for
       // Highlights' Pull requests.
@@ -1322,14 +1339,14 @@ export class RpcServer {
         return r.listPrWatch();
       case 'github.prAct': {
         const ref = reqPrRef(p);
-        const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body') } as PrAction;
+        if (p.images !== undefined && (!Array.isArray(p.images) || p.images.some((i) => typeof i !== 'string'))) throw bad('images must be an array of paths');
+        const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body'), images: p.images, id: optString(p, 'id'), content: optString(p, 'content'), thread: optString(p, 'thread'), on: p.on !== false } as PrAction;
         return ghCall(async () => {
           try {
-            await prAct(ref, action);
+            return await prAct(ref, action, undefined, paths.inbox(r.cfg.home));
           } finally {
             forgetStates(ref);
           }
-          return {};
         });
       }
       // Each starts its work and answers at once; progress comes through

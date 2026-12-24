@@ -300,17 +300,71 @@ if [ "$MODE" != "print" ] && [ -x "$NODE" ] && ! check_launch "$RUNNER_DIR/launc
   LAUNCH_OK=0
 fi
 
+# A failed print can also mean launchd couldn't be reached. Only 113
+# (service not found) confirms that the job is gone. This stricter check
+# belongs to uninstall, not the best-effort cleanup during install rollback.
+mac_job_loaded() {
+  local target="$DOMAIN/$1" rc
+  # Read just the first state, like jobAlive in reinstall.ts. Keep reading
+  # to EOF so a broken pipe can't mask launchctl's exit status.
+  if JOB_STATE=$("$LAUNCHCTL" print "$target" 2>/dev/null | awk '/^[[:space:]]*state = / && !seen++ {sub(/^[[:space:]]*state = /, ""); print}'); then
+    return 0
+  else
+    rc=$?
+  fi
+  if [ "$rc" = 113 ]; then return 1; fi
+  echo "Couldn't check $1 (launchctl print exited $rc). Check with: launchctl print $target" >&2
+  exit 1
+}
+
+# The one-shot updater can restore both the plist and tb. Don't interrupt
+# the swap. A finished job stays registered but can't start again by itself.
+check_mac_updater() {
+  if mac_job_loaded "$LABEL.reinstall" && [ "$JOB_STATE" != "not running" ]; then
+    echo "Wait for $LABEL.reinstall to finish and retry uninstall. Check with: launchctl print $DOMAIN/$LABEL.reinstall" >&2
+    exit 1
+  fi
+}
+
 if [ "$MODE" = "uninstall" ]; then
   if [ "$FORCE" = 0 ] && [ "$LAUNCH_OK" = 0 ]; then
     echo "$RUNNER_DIR/launch.mjs doesn't load (above), so this can't check whether threads are busy. Fix it, or add --force." >&2
     exit 1
   fi
-  if [ "$FORCE" = 0 ] && svc_loaded && [ -x "$NODE" ] \
+  LOADED=0
+  if [ "$LINUX" = 1 ]; then
+    svc_loaded && LOADED=1
+  else
+    check_mac_updater
+    if mac_job_loaded "$LABEL"; then LOADED=1; fi
+  fi
+  if [ "$FORCE" = 0 ] && [ "$LOADED" = 1 ] && [ -x "$NODE" ] \
     && ! THREADBEAR_NODE="$NODE" bash "$RUNNER_DIR/scripts/deploy-runner.sh" --home "$DATA_HOME" --label "$LABEL" --check-idle; then
     echo "Not removing $LABEL while threads are busy: they'd be cut short. Run it again once they finish, or add --force." >&2
     exit 1
   fi
-  svc_remove
+  if [ "$LINUX" = 1 ]; then
+    svc_remove
+  else
+    if [ "$LOADED" = 1 ]; then
+      # The plist allows 30 seconds to shut down. Even a bootout that
+      # reports EINPROGRESS (36) can still be tearing down the job.
+      rc=0
+      "$LAUNCHCTL" bootout "$DOMAIN/$LABEL" || rc=$?
+      if [ "$rc" = 0 ] || [ "$rc" = 36 ]; then
+        for _ in $(seq 1 140); do
+          mac_job_loaded "$LABEL" || break
+          sleep 0.25
+        done
+      fi
+    fi
+    if mac_job_loaded "$LABEL"; then
+      echo "$LABEL is still loaded. Check with: launchctl print $DOMAIN/$LABEL" >&2
+      exit 1
+    fi
+    # A runner can start its updater while we wait for it to exit.
+    check_mac_updater
+  fi
   rm -f "$PLIST"
   [ "$LINUX" = 0 ] || "$SYSTEMCTL" --user daemon-reload 2>/dev/null || true
   echo "Removed $LABEL. The data in $DATA_HOME (releases included) is untouched."

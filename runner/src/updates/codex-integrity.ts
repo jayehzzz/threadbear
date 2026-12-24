@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import { Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { MessageChannel, receiveMessageOnPort, Worker, type MessagePort } from 'node:worker_threads';
+import { atomicWriteFileSync } from '../fsutil.ts';
 import { spawnGateInstalled } from '../spawn-gate.ts';
 
 // Where an install keeps the official archives it was extracted from, one
@@ -342,6 +343,8 @@ export async function lookAtCopy(folder: string, pins: Record<string, string>, s
 // takes 2-3 s) counts as a failed check. A start waits for its looks, all at
 // once, so this stays well inside launch.mjs's 90 s.
 const LOOK_TIMEOUT_MS = 30_000;
+// A cloud runner's disk: about 600 MB at 16 MB a second, and no launch.mjs waiting on it.
+const SLOW_LOOK_TIMEOUT_MS = 120_000;
 type Job = { flag: Int32Array; port: MessagePort; worker: Worker; done: Promise<CopyLook>; result?: CopyLook | Error; end: (e: Error) => void };
 export function startJob(folder: string, pins: Record<string, string>): Job {
   // Box mode's gate (spawn-gate.ts) holds the main thread's processes only.
@@ -391,10 +394,33 @@ function fromReply(m: WorkerReply): CopyLook | Error {
   if (!m.ok) return new Error(m.error);
   return { archives: m.look.archives.map(([f, a]) => [f, { identity: a.identity, hash: a.hash, files: new Map(a.files), racy: a.racy }]), files: m.look.files };
 }
+// What a `remember` file holds, or nothing unless all of it has the right
+// shape: a digest missing from it would otherwise be compared as if it were one.
+const MAX_REMEMBERED_BYTES = 16n * 1024n * 1024n;
+function readRemembered(file: string): CopyLook | undefined {
+  const sha = (h: unknown) => typeof h === 'string' && /^([0-9a-f]{64}|[0-9a-f]{128})$/.test(h);
+  const pairs = (v: unknown, ok: (second: never) => boolean) => Array.isArray(v) && v.every((p) => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string' && ok(p[1] as never));
+  type Kept = { identity?: unknown; hash?: unknown; racy?: unknown; files?: unknown };
+  const read = (d: Kept | null) => !!d && typeof d.identity === 'string' && sha(d.hash) && !d.racy;
+  try {
+    // Opened as the others are, so a pipe in its place never holds the start up.
+    const fd = fs.openSync(file, OPEN_FLAGS);
+    let m: WorkerReply;
+    try {
+      loneFile(fs.fstatSync(fd, { bigint: true }), MAX_REMEMBERED_BYTES);
+      m = JSON.parse(fs.readFileSync(fd, 'utf8')) as WorkerReply;
+    } finally { fs.closeSync(fd); }
+    if (!m.ok || !pairs(m.look.files, read) || !pairs(m.look.archives, (a: Kept) => read(a) && pairs(a.files, sha))) return undefined;
+    const look = fromReply(m);
+    return look instanceof Error ? undefined : look;
+  } catch {
+    return undefined;
+  }
+}
 const TIMED_OUT = 'Looking at a Codex copy took too long';
-function waitForJob(job: Job): CopyLook {
+function waitForJob(job: Job, timeoutMs: number): CopyLook {
   if (job.result === undefined) {
-    if (Atomics.wait(job.flag, 0, 0, LOOK_TIMEOUT_MS) === 'timed-out') {
+    if (Atomics.wait(job.flag, 0, 0, timeoutMs) === 'timed-out') {
       job.end(new Error(TIMED_OUT));
     } else {
       const m = receiveMessageOnPort(job.port);
@@ -423,6 +449,64 @@ export class CodexIntegrity {
   // on again. A copy put in their place (a reinstall) is another key.
   private hung = new Map<string, Job>();
   private stopped = false;
+  private remember?: string;
+  private lookMs: number;
+  // Something was read since what's remembered was last written.
+  private unsaved = false;
+
+  /**
+   * `remember`: a file to keep what was read in, for a personal cloud runner
+   * (docs/cloud-runner.md): it starts again for every message after a sleep,
+   * and its disk reads 16 MB a second, so a look takes over half a minute.
+   * What's kept is used as if this process had read it, only for a file
+   * whose identity hasn't moved. Something running as the runner's user
+   * could write the file, but there it could as well change the release it
+   * starts from, on the same disk, which nothing checks. Nowhere else.
+   */
+  constructor(o: { remember?: string } = {}) {
+    this.remember = o.remember;
+    this.lookMs = o.remember ? SLOW_LOOK_TIMEOUT_MS : LOOK_TIMEOUT_MS;
+    if (!o.remember) return;
+    // None yet, or not one: everything is read.
+    const kept = readRemembered(o.remember);
+    if (kept) this.take(kept);
+    this.unsaved = false;
+  }
+
+  // Whether what was read of `file` still holds: not a racy one, which is
+  // only good for the check that read it, nor one for a file that has changed or gone.
+  private holds(file: string, d: { identity: string; racy?: boolean } | undefined): boolean {
+    try {
+      return !!d && !d.racy && identityOf(fs.lstatSync(file, { bigint: true })) === d.identity;
+    } catch {
+      return false;
+    }
+  }
+
+  // Whether everything a check of this copy needs has been read already, and nothing of it has changed since.
+  private hasRead(folder: string, pins: Record<string, string>): boolean {
+    return Object.entries(pins).every(([target, pin]) => {
+      const file = path.join(folder, ARCHIVES, `${target}.tgz`);
+      const archive = this.archives.get(file);
+      return archive?.hash.length === pin.length && this.holds(file, archive) && [...archive.files.keys()].every((rel) => {
+        const name = path.join(folder, 'node_modules', codexPackageDir(target), rel);
+        return this.holds(name, this.measured.get(name));
+      });
+    });
+  }
+
+  private save(): void {
+    if (!this.remember || !this.unsaved) return;
+    const still = ([file, d]: [string, { identity: string; racy?: boolean }]) => this.holds(file, d);
+    // Nor an archive that didn't match its pin, which was read without its
+    // files: a later release may put the pin right.
+    try {
+      atomicWriteFileSync(this.remember, JSON.stringify(toReply({ archives: [...this.archives].filter((a) => a[1].files.size > 0 && still(a)), files: [...this.measured].filter(still) })));
+      this.unsaved = false;
+    } catch {
+      // Read again next time.
+    }
+  }
 
   private archiveStat(file: string): string {
     const stat = fs.lstatSync(file, { bigint: true });
@@ -468,15 +552,19 @@ export class CodexIntegrity {
   private take(look: CopyLook): void {
     for (const [file, a] of look.archives) this.archives.set(file, a);
     for (const [name, d] of look.files) this.measured.set(name, d);
+    this.unsaved = true;
   }
 
   // The archive at `file` now, if it's one a look has read; else a look at
   // the copy, waited for here.
   private archive(folder: string, pins: Record<string, string>, file: string): ArchiveDigests {
     const identity = this.archiveStat(file);
+    const pin = pins[path.basename(file, '.tgz')];
     const known = this.archives.get(file);
-    if (known?.identity === identity && !known.racy) return known;
-    if (spawnGateInstalled()) return this.readHere(file, identity, pins[path.basename(file, '.tgz')]);
+    // Read again for a pin of the other kind (SHA-512 from npm's provenance,
+    // SHA-256 once a release of the runner pins that version).
+    if (known?.identity === identity && !known.racy && known.hash.length === pin.length) return known;
+    if (spawnGateInstalled()) return this.readHere(file, identity, pin);
     const key = this.copyKey(folder, pins);
     // A look already under way (prepare's) may have read the archive before
     // this check began: a racy read from it gets one look of this check's own.
@@ -486,7 +574,7 @@ export class CodexIntegrity {
       const joined = job === running;
       let look: CopyLook;
       try {
-        look = waitForJob(job);
+        look = waitForJob(job, this.lookMs);
         this.take(look);
       } catch (e) {
         if ((e as Error).message === TIMED_OUT) this.gaveUp(key, job);
@@ -529,6 +617,7 @@ export class CodexIntegrity {
   async prepare(folder: string, pins: Record<string, string> | undefined): Promise<void> {
     if (this.stopped || !pins || !Object.keys(pins).length) return;
     try {
+      if (this.remember && this.hasRead(folder, pins)) return;
       const key = this.copyKey(folder, pins);
       if (this.hung.has(key)) return;
       // Box mode: the same look, streamed, in this thread.
@@ -536,12 +625,14 @@ export class CodexIntegrity {
       const done = job ? job.done : lookAtCopy(folder, pins, () => this.stopped);
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise<'late'>((resolve) => {
-        timer = setTimeout(() => resolve('late'), LOOK_TIMEOUT_MS);
+        timer = setTimeout(() => resolve('late'), this.lookMs);
         timer.unref();
       });
       const look = await Promise.race([done, late]).finally(() => clearTimeout(timer));
-      if (look !== 'late') this.take(look);
-      else if (job) this.gaveUp(key, job);
+      if (look !== 'late') {
+        this.take(look);
+        this.save();
+      } else if (job) this.gaveUp(key, job);
     } catch {
       // check() says what's wrong, if anything is.
     }
@@ -584,10 +675,12 @@ export class CodexIntegrity {
         if (known?.identity !== identity || known.racy) {
           known = digest(name);
           this.measured.set(name, known);
+          this.unsaved = true;
           if (known.identity !== identity) return false;
         }
         if (known.hash !== expected.get(rel)) return false;
       }
+      this.save();
       return true;
     } catch { return false; }
   }

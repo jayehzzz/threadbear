@@ -163,7 +163,7 @@ fn inherited(
     (priority, due)
 }
 
-fn rank(p: Option<Priority>) -> u8 {
+pub(crate) fn rank(p: Option<Priority>) -> u8 {
     match p {
         Some(Priority::Urgent) => 0,
         Some(Priority::High) => 1,

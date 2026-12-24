@@ -1,98 +1,120 @@
-# Personal cloud runner on Fly
+# Cloud runner on Fly
 
-This developer trial gives several threads one private Linux machine. The
-[setup script](../runner/scripts/fly-runner.ts) starts the ordinary runner,
-which checks in with Convex under one runner ID. Its disk keeps the runner
-history and working files when the machine stops. The earlier
-[per-thread boxes](virtual-runners.md) have a separate lifecycle.
+One private Linux machine in your own Fly account, shared by all the threads
+you send there. It's an ordinary [runner](protocol/runners.md#personal-cloud-runner)
+with a key of its own. Its disk keeps its threads and files while it sleeps,
+and a message wakes it, with your Mac on or off. Behind the `cloudRunner`
+[experiment](experiments.md). The earlier [per-thread boxes](virtual-runners.md)
+have a separate lifecycle.
 
-**A running machine costs money until it stops.** A stopped machine still
-incurs storage charges. See [Fly pricing](https://fly.io/docs/about/pricing/).
-Automatic wake and sleep are opt-in. Use disposable test data.
-The encrypted 3 GB volume has automatic backups turned off.
+**An awake machine costs money, and so does its disk while it sleeps.** See
+[Fly pricing](https://fly.io/docs/about/pricing/). The encrypted 10 GB
+volume has automatic backups turned off, so push work you want to keep.
 
-## First setup
+## Setting it up
 
-Use a new, dedicated Fly app with no public IPs, services or other machines.
-Check its [organization](https://fly.io/organizations) and billing page
-first. The name "Personal" alone doesn't tell you which organization pays.
-Fly app secrets are available to every machine you create in that app.
-Use Node 24, flyctl and an app-scoped Fly token in `FLY_API_TOKEN`. Keep that
-token on the provisioning computer. Use a test Threadbear deployment and
-a fresh runner ID. Run these commands yourself in a terminal on the owner
-runner, from the root of the checkout.
+The main Mac's runner does this for the person at the app
+(`cloudRunner.*` in [the protocol](protocol/connection.md)). A thread's key
+is refused, as someone pays for it.
 
-```bash
-# Set APP to the dedicated app and URL to your Convex deployment URL.
-ID=cloud-test
-REV=$(git rev-parse HEAD)  # use a trusted commit published on mikecann/threadbear
-(
-  set -eu
-  private=$(mktemp -d)
-  trap 'rm -f "$private/key"; rmdir "$private"' EXIT
-  tb runner add "$ID" --id "$ID" --out "$private/key"
-  { printf 'TB_RUNNER_KEY='; cat "$private/key"; } | flyctl secrets import --stage -a "$APP"
-)
-```
+1. **Sign in to Fly.** [fly-connect.ts](../runner/src/fly-connect.ts) opens
+   the same browser sign-in as `flyctl`, with PKCE and a listener on
+   127.0.0.1 for 15 minutes.
+2. **Say who pays.** The name "Personal" alone doesn't tell you, as an
+   account can have two, so the app shows Fly's own short name as well. An
+   organization with no way to pay is refused.
+3. **One app, one key.** It makes a Fly app for this runner alone, on a
+   private network of its own, and a deploy key that lasts a year. Fly's
+   deploy keys can also add tunnels into the organization's private networks,
+   so [fly-key.ts](../runner/src/fly-key.ts) limits it to the one app before
+   it leaves the Mac. A key it can't limit isn't used. Then it ends the Fly sign-in, which was only ever in
+   memory. If Fly won't end it, `create` says so.
+4. **The machine.** The key goes to your Convex deployment, which makes the
+   disk and machine in the Fly region nearest your Mac.
 
-Check the key was staged before continuing. This issues a dedicated
-[runner key](protocol/keys.md). Never put an owner key in the app.
+Setup gives your deployment `BOX_SEAL_KEY` if it has none. It must be able
+to reach the release your Mac runs on `mikecann/threadbear`, as the machine
+installs that.
 
-## Create or check
+### The first thread
 
-```bash
-node runner/scripts/fly-runner.ts "$APP" iad "$ID" "$URL" "$REV"
-```
+Cloud is in Runs on before it exists. A thread sent to it waits on the Mac while
+it's set up, then starts there ([cloud-start.md](protocol/cloud-start.md)).
+Later threads go the same way, in seconds when it's awake.
 
-Run one setup at a time per app. The script prints the machine ID, volume ID
-and Fly state. It does not wait for a heartbeat. The first boot downloads the
-selected public revision from GitHub and installs the locked dependencies from
-npm under the unprivileged `node` user. The [boot script](../runner/scripts/fly-runner.sh)
-keeps the home at `/data`, runner data at `/data/.threadbear` and a work folder
-at `/data/work`. Verify the named runner appears in Threadbear before using it.
+- **Logins.** With "Use this Mac's Claude logins", each login with a year-long
+  token goes to the machine sealed to its own key, as in
+  [settings.md](protocol/settings.md). Codex isn't covered: sign in there.
+- **Repos.** Each gets one copy in `~/work`, shared by its threads, on the
+  branch the Mac was on as origin has it.
+- **GitHub.** A repo it can't fetch asks for GitHub's own sign-in, with a code
+  you enter on github.com. The Mac's GitHub token is never read. The one GitHub
+  gives stays on the machine's disk, where every agent there can use it.
 
-If a response is lost, inspect both lists below and let any in-progress create
-settle. Repeat only the create or check command with the same arguments. It
-can finish a partial setup with an unattached volume. It leaves a matching
-machine alone even when stopped. An unexpected disk or machine needs review.
-Use `flyctl machine stop MACHINE_ID -a "$APP"` and
-`flyctl machine start MACHINE_ID -a "$APP"` to exercise a restart.
+### Who holds what
 
-## Wake on a message
+| Secret | Where | Reaches |
+|---|---|---|
+| Your Fly sign-in | the Mac runner's memory, until the app's key is made | your whole Fly account |
+| The app's Fly key | your Convex deployment, sealed | makes, wakes and deletes machines in that one app |
+| The boot token | the machine's settings | says which key is the runner's, once, before it first checks in |
+| Claude logins you share, and GitHub's | the machine's disk | those accounts, for every agent on the machine |
+| The runner key | the machine's disk, where it's made | that runner's own threads and commands |
 
-On the provisioning computer, sign in to the Convex CLI and set
-`FLY_API_TOKEN` to a [dedicated deploy token](https://fly.io/docs/security/tokens/)
-for this one app. Create it separately from the token used for provisioning
-so you can revoke it independently. Set its expiry to cover the trial.
-After the first heartbeat, substitute the machine and volume IDs from setup.
+Convex can wake the machine for a year without your Mac. The price is that
+whoever controls the deployment can also create machines in that one app.
+The machine never has a Fly key. Anyone you let into that Fly organization
+can reach the machine and its disk, so they can act as the runner.
 
-```bash
-node runner/scripts/fly-control.ts "$APP" "$ID" "$MACHINE" "$VOLUME" "$URL" --watch
-```
+### Lifecycle
 
-The [helper](../runner/scripts/fly-control.ts) uses flyctl to narrow the
-grant to read and control that machine. It checks the runner key and live
-machine, then pipes the scoped grant to a single Convex environment variable
-on the named deployment. Only one personal runner can be enrolled at a time.
-Keep both deploy tokens off the Fly machine and out of Convex.
+[cloudHostMachine.ts](../convex/cloudHostMachine.ts) holds it: `creating`,
+`booting`, `ready`, `removing` and `failed`. Each step on Fly lists what's
+there first, so a lost answer never makes a second machine.
 
-The grant lasts up to 14 days or until the parent token expires, whichever
-comes first. The helper replaces it halfway through its lifetime while the
-trusted computer is online. Omit `--watch` for a single check. For short
-trials, `--seconds=90` sets a 90-second grant. Keep just one helper running.
-The laptop can disconnect between renewals. Convex can wake the machine
-until the grant expires. After that, run the helper again with a valid
-parent token before sending more work.
+- Making it is tried again every 90 seconds for up to 10 minutes.
+- The first boot has 15 minutes to check in. It downloads the release, its
+  packages and the CLIs.
+- Anything that fails goes through `removing` first, so `failed` means
+  nothing is left on Fly.
+- One step on Fly runs at a time, so two tries never overlap.
+- Its runner key can't be revoked or replaced by itself: without one it
+  couldn't ask whether to sleep, and would stay on.
+- Deleting revokes the runner key at once and goes on, up to an hour apart,
+  until the app itself is gone, with the machine and disk in it.
+  Anything you put in that app yourself is left alone, and so is the app.
+- If Fly stops taking the app's key first, only you can delete the app, on
+  fly.io. Saying you have (`gone`) then puts the runner away here.
+- A copy of the data on another deployment never touches the machine.
+  Deleting the runner there only drops the row.
 
-On a stopped machine, start a thread with the runner selected or send a
-message to one already there. The [normal command queue](protocol/runners.md#personal-cloud-runner)
-handles both the phone and Mac. A title edit or a message from another agent can wait until the next
-start. The Mac can show the runner as reachable even after its last
-heartbeat ages out.
+### Tools
+
+The machine's own [boot step](../convex/cloudFly.ts) puts the release on the
+disk and hands over to [fly-runner.sh](../runner/scripts/fly-runner.sh),
+under the unprivileged `node` user, with its home at `/data`. The image
+brings Node and git. Each boot then runs the
+[tools script](../runner/scripts/cloud-tools.sh), which puts Claude Code and
+GitHub's `gh` in `/data/.local/bin` when they aren't there, checking each
+download first. The runner installs its own Codex and keeps Claude Code and
+Codex up to date, as on any machine. Fly's disk reads about 16 MB a second,
+so the runner remembers its check of the Codex files
+([codex-integrity.ts](../runner/src/updates/codex-integrity.ts)) and reads
+again only the ones that changed, instead of all 600 MB at every wake. If a download fails the runner starts
+without that tool and the next boot tries again. Signing in is still by hand.
+The image has no bubblewrap, jq, lsof or rsync.
+
+## Waking
+
+The [command queue](protocol/runners.md#personal-cloud-runner) handles both
+the phone and the Mac. A title edit or a message from another agent waits
+until the next start. The Mac shows the runner as reachable even after its
+last heartbeat ages out. Convex checks that the machine is the one it made,
+and that the message is still waiting, right before it starts it.
 
 ## Sleep and crash recovery
 
-The enrolled machine shuts down after five minutes with all its threads
+The machine shuts down after five minutes with all its threads
 idle. A turn, command, background job, hook or move keeps it up. So does
 an active schedule assigned to this runner, since a stopped runner cannot
 fire a local timer. Pause those schedules to let it sleep. For a short
@@ -102,9 +124,8 @@ test set `CLOUD_RUNNER_IDLE_SECONDS` on the deployment to an integer from
 Before exiting it sends outstanding changes to Convex and checks the
 queue again. A message arriving during shutdown stays in the queue while
 Convex waits for the machine to stop and starts it again. If the runner
-can't confirm the queue is clear, it stays up. A machine that is already running still
-shuts down when the grant expires and it becomes idle. Renew the grant
-before relying on another automatic start.
+can't confirm the queue is clear, it stays up. A machine that's running still
+shuts down when idle after its Fly key has run out, but nothing can wake it then.
 
 Fly [retries a crash](https://fly.io/docs/machines/guides-examples/machine-restart-policy/)
 up to three times in five minutes. A normal idle exit leaves the machine
@@ -119,15 +140,16 @@ Convex reads [Fly machine events](https://fly.io/docs/machines/api/machines-reso
 on boot and shortly after shutdown. Every 15 minutes a live runner also
 leaves a delayed check for stops that happen without a goodbye. These
 checks only read existing events. To see the most recent 512 completed
-intervals, run the internal query on the test deployment. Replace the two
+intervals, run the internal query on your deployment. The machine ID is in
+the `cloudHosts` row. Replace the two
 rates with the cost of 30 days of compute and the full volume in your
 region. This example uses [Ashburn rates](https://fly.io/docs/about/pricing/)
-for two shared CPUs, 2 GB of memory and a 3 GB volume.
+for two shared CPUs, 2 GB of memory and a 10 GB volume.
 
 ```bash
 host=${URL#https://}
 npx convex run cloudRunner:usage \
-  "{\"machineId\":\"$MACHINE\",\"computeUsd30Days\":13.39,\"volumeUsd30Days\":0.45}" \
+  "{\"machineId\":\"$MACHINE\",\"computeUsd30Days\":13.39,\"volumeUsd30Days\":1.5}" \
   --deployment "${host%%.*}"
 ```
 
@@ -138,38 +160,10 @@ Check `from`, `until` and `more` for the covered window. Volume cost covers
 that whole window. The estimate omits the stopped root filesystem, traffic,
 backups and discounts. Fly's invoice is authoritative.
 
-## Withdraw access
+## Not built yet
 
-To withdraw access, stop the helper, revoke its dedicated parent in the
-app's Tokens page on Fly and remove the grant from the named deployment.
-Removing the variable alone leaves any issued copies valid until expiry.
-
-```bash
-host=${URL#https://}
-npx convex env remove CLOUD_RUNNER_FLY --deployment "${host%%.*}"
-```
-
-## Cleanup
-
-List both resources even after a failed setup. A volume can exist without a
-machine. Check the IDs against the trial before removing anything.
-
-```bash
-flyctl machine list -a "$APP"
-flyctl volumes list -a "$APP"
-```
-
-Once you have saved any work you want to keep, stop and destroy the trial
-machine. Destroying the volume discards its files. Revoke the trial runner's
-access from the owner runner and remove the staged secret.
-
-```bash
-flyctl machine stop MACHINE_ID -a "$APP"
-flyctl machine destroy MACHINE_ID -a "$APP"
-flyctl volumes destroy VOLUME_ID -a "$APP"
-tb runner revoke "$ID"
-flyctl secrets unset TB_RUNNER_KEY --stage -a "$APP"
-```
-
-Repeat both lists and check that no running or stopped trial machine or
-allocated trial volume remains.
+- The buttons in the app, signing in to Claude, Codex and GitHub on the
+  machine, and cloning a thread's repo there.
+- Moving the runner to a newer release: it stays on the one it was made with.
+- Renewing the app's Fly key before its year is up.
+- Its threads stay listed after it's deleted, on a runner that's offline.

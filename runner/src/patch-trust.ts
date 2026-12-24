@@ -55,6 +55,7 @@ import { followOptions, isFile, MAX_PATH, namedPaths, PICTURES, realpath, repoTo
 import { folderEntries, folderFp, folderScan, MAX_ENTRIES, RepoStore, type RepoRecord } from './patch-repos.ts';
 import { exposure } from './patch-exposure.ts';
 import { legacyPatchHash } from './patch-trust-legacy.ts';
+import { dotDirOf, folderHolding, isWorktreeJson, parseWorktreeJson, commandsIn } from './worktree-json.ts';
 export { followOptions, namedPaths, scanModule };
 
 export type TrustVerdict =
@@ -375,6 +376,8 @@ export class PatchTrust implements PatchTrustStore {
   private file?: string;
   private folders = new Map<string, string[]>();
   private always: string[];
+  // A box approves one patch version at a time, never a repo's future patches.
+  private readonly exactPatches: boolean;
   // Bounds the .mcp.json search (claude-trust.ts); tests set it.
   private claudeHome?: string;
   // Each patch file's hash, cached while nothing it was made from changes.
@@ -414,8 +417,9 @@ export class PatchTrust implements PatchTrustStore {
   // Home's patches folder (~/.threadbear/patches), as given (tests).
   private readonly homePatches: string;
 
-  constructor(opts: { file?: string; always?: string[]; claudeHome?: string; offThread?: TrustOffThread; byContent?: boolean; homePatches?: string } = {}) {
+  constructor(opts: { file?: string; always?: string[]; exactPatches?: boolean; claudeHome?: string; offThread?: TrustOffThread; byContent?: boolean; homePatches?: string } = {}) {
     this.file = opts.file;
+    this.exactPatches = opts.exactPatches ?? false;
     this.homePatches = path.resolve(opts.homePatches ?? path.join(os.homedir(), '.threadbear', 'patches'));
     this.byContent = opts.byContent ?? IS_WINDOWS;
     this.claudeHome = opts.claudeHome;
@@ -729,6 +733,12 @@ export class PatchTrust implements PatchTrustStore {
     };
     const rec = this.repos.get(key);
     if (!rec) return waits('new');
+    // A repo trusted for its patches hasn't said yes to a setup of its own.
+    if (isWorktreeJson(file) && !rec.worktreeJson) return waits('new');
+    if (this.exactPatches) {
+      const approved = rec.patchHashes?.[path.resolve(file)];
+      if (approved !== hash) return waits(approved ? 'changed' : 'new');
+    }
     // Trusted the old way, and this folder was there then (made before it
     // was carried over): as far as the old check would have passed.
     // A folder made since counts as a new checkout of a trusted repo only
@@ -1126,7 +1136,8 @@ export class PatchTrust implements PatchTrustStore {
       // From the start of time: the repo's other folders are looked at
       // against every window, not only those after this yes.
       const rec = this.repos.ensure(key, 0);
-      this.approveDir(rec, file, entry.dir, true, !known);
+      if (this.exactPatches) (rec.patchHashes ??= {})[path.resolve(file)] = entry.hash;
+      this.approveDir(rec, file, entry.dir, true, !known && !this.exactPatches);
     });
   }
 
@@ -1175,15 +1186,11 @@ export class PatchTrust implements PatchTrustStore {
   // runs, and the folder from now on. `explicit`: you trusted it (a card), which also takes a worktree
   // moved in from another Mac as it is now.
   private approveDir(rec: RepoRecord, file: string, dir: string, explicit: boolean, all = true): void {
-    const patches = path.dirname(path.resolve(file));
-    let names: string[] = [path.basename(file)];
-    try {
-      if (all) names = fs.readdirSync(patches).filter((n) => isPatchFile(path.join(patches, n)));
-    } catch {
-      // only this one
-    }
-    for (const n of names) {
-      const f = path.join(patches, n);
+    const own = path.resolve(file);
+    // The repo's worktree.json needs a yes of its own: a thread can list a
+    // patch without it.
+    if (isWorktreeJson(own)) rec.worktreeJson = true;
+    for (const f of new Set([own, ...(all ? patchFilesIn(dotDirOf(file)) : [])])) {
       let e: HashEntry;
       try {
         e = this.hashOf(f);
@@ -1301,8 +1308,8 @@ export class PatchTrust implements PatchTrustStore {
 
   private versionOf(file: string, entry: HashEntry): { key: string; folder: string; files: FileShas } {
     const named = path.resolve(file);
-    const folder = realpath(path.dirname(path.dirname(path.dirname(named))));
-    const own = path.relative(path.dirname(path.dirname(path.dirname(named))), named).split(path.sep).join('/');
+    const folder = realpath(folderHolding(named));
+    const own = path.relative(folderHolding(named), named).split(path.sep).join('/');
     const files = fileShas(entry.deps.filter((d) => !isInside(d.path, entry.dir)).map((d): [string, string | null] => [scriptName(d.path, folder), d.sha256 ?? null]));
     return { key: versionKey(folderKey(file), own), folder, files };
   }
@@ -1329,6 +1336,7 @@ export class PatchTrust implements PatchTrustStore {
   }
 
   trustAgentWrite(file: string, sha256: string, base: string | null, folder: string): string[] {
+    if (this.exactPatches) return [];
     const target = realpath(path.resolve(file));
     // The thread's own folder only: an agent working in one repo doesn't
     // vouch for another project's patches, or a tool patch's.
@@ -1339,22 +1347,17 @@ export class PatchTrust implements PatchTrustStore {
     if (base !== null && !this.isApproved(target, base) && !this.scriptApproved(target, base)) return [];
     this.approve(target, sha256);
     // A patch it writes in a repo not trusted yet: the repo, when nothing
-    // in that patches folder is anything but such an edit's. Only the
-    // folder's own `.threadbear/patches`: in a thread in a parent folder
+    // in that `.threadbear` is anything but such an edit's. Only the
+    // folder's own: in a thread in a parent folder
     // (~, ~/dev), every repo under it is inside, but their patches aren't
     // this thread's.
-    if (!isPatchFile(file)) return [];
-    const patches = path.dirname(target);
-    if (path.dirname(path.dirname(patches)) !== within) return [];
+    // Never for its worktree.json, whose yes is yours alone.
+    if (!isPatchFile(file) || isWorktreeJson(file)) return [];
+    const dot = dotDirOf(target);
+    if (path.dirname(dot) !== within) return [];
     const key = folderKey(file);
     if (this.alwaysFor(key, file) || this.repos.get(key)) return [];
-    let names: string[];
-    try {
-      names = fs.readdirSync(patches).filter((n) => isPatchFile(path.join(patches, n)));
-    } catch {
-      return [];
-    }
-    const all = names.map((n) => path.join(patches, n));
+    const all = patchFilesIn(dot);
     for (const f of all) {
       let e: HashEntry;
       try {
@@ -1370,7 +1373,7 @@ export class PatchTrust implements PatchTrustStore {
       if (!parts.every((d) => d.sha256 === undefined || this.isApproved(d.path, d.sha256))) return [];
     }
     const rec = this.repos.ensure(key, 0);
-    this.approveDir(rec, target, path.dirname(patches), false);
+    this.approveDir(rec, target, dot, false);
     this.repos.save();
     return all;
   }
@@ -1399,7 +1402,7 @@ export class PatchTrust implements PatchTrustStore {
   }
 
   loadsUnhashed(dir: string): boolean {
-    const key = folderKeyOfDir(path.dirname(path.dirname(path.resolve(dir))));
+    const key = isWorktreeJson(dir) ? folderKey(dir) : folderKeyOfDir(path.dirname(path.dirname(path.resolve(dir))));
     return this.alwaysFor(key, dir);
   }
 
@@ -1407,7 +1410,8 @@ export class PatchTrust implements PatchTrustStore {
     this.load();
     if (this.alwaysFor(folderKey(file), file)) return true;
     const rec = this.repos.get(folderKey(file));
-    if (!rec) return false;
+    if (!rec || (this.exactPatches && rec.patchHashes?.[path.resolve(file)] !== hash)) return false;
+    if (isWorktreeJson(file) && !rec.worktreeJson) return false;
     try {
       const fresh = patchHash(file);
       if (fresh.incomplete || fresh.hash !== hash) return false;
@@ -1604,6 +1608,7 @@ function scriptsOf(entry: PatchHash): Script[] {
 export function patchFolderOf(file: string): { dir: string } | { problem: string } {
   const named = path.resolve(file);
   const patches = path.dirname(named);
+  const json = isWorktreeJson(named);
   const real = (p: string) => {
     try {
       return realPathSync(p);
@@ -1611,10 +1616,16 @@ export function patchFolderOf(file: string): { dir: string } | { problem: string
       return undefined;
     }
   };
-  const dir = real(path.dirname(patches));
+  const dir = real(dotDirOf(named));
   const realPatches = real(patches);
   const root = real(named);
   if (!dir || !realPatches || !root) return { problem: `can't read ${file}` };
+  if (json) {
+    if (path.basename(dir) !== '.threadbear' || !spelledOnDisk(dir)) return { problem: `its folder is ${dir} on disk, not a .threadbear folder named just so, which only Full access can change.` };
+    if (!ownFolder(patches, dir)) return { problem: `its .threadbear folder is a link to ${dir}, which counts as another folder's: put the folder itself there.` };
+    if (root !== path.join(dir, path.basename(named)) || !spelledOnDisk(root)) return { problem: `it's a link to ${root}, or spelt another way on disk. Put the file itself in .threadbear.` };
+    return { dir };
+  }
   if (path.basename(dir) !== '.threadbear' || path.basename(realPatches) !== 'patches' || path.dirname(realPatches) !== dir || !spelledOnDisk(dir) || !spelledOnDisk(realPatches)) {
     return { problem: `its folder is ${realPatches} on disk, not a .threadbear/patches folder named just so, which only Full access can change.` };
   }
@@ -1648,14 +1659,15 @@ export function patchHash(file: string, patchOpts: { unhashed?: boolean } = {}):
   const own = sha256(text);
   let incomplete: string | undefined;
   const placed = patchFolderOf(file);
-  const dir = 'dir' in placed ? placed.dir : path.dirname(path.dirname(root));
+  const json = isWorktreeJson(file);
+  const dir = 'dir' in placed ? placed.dir : json ? path.dirname(root) : path.dirname(path.dirname(root));
   if ('problem' in placed && !patchOpts.unhashed) incomplete = `patch trust won't load it: ${placed.problem}`;
   const resolve = (from: string, spec: string) => resolveHelper(from, spec, reads);
   // The folder holding `.threadbear/`: where its commands run (a thread's
   // folder, or the worktree's root for setup), so `./setup.sh` is there.
   // The folder as it's named, not its real one, as its commands run from
   // beside the name (bindAutomatic, live `sh`).
-  const folder = realpath(path.dirname(path.dirname(path.dirname(path.resolve(file)))));
+  const folder = realpath(folderHolding(file));
   const seen = new Set([root]);
   const deps: Dep[] = [];
   const code = new Map<string, Buffer>([[root, text]]);
@@ -1674,11 +1686,16 @@ export function patchHash(file: string, patchOpts: { unhashed?: boolean } = {}):
   // Every string in the patch and its helpers: any could be a command it
   // runs (an action's `run`, `sh("node scripts/x.mjs")` in a live function).
   const commands = new Set<string>();
-  const queue: { from: string; text: string }[] = [{ from: root, text: text.toString('utf8') }];
+  // Settings are data: nothing in them loads, so what's read is their
+  // commands.
+  const parsed = json ? parseWorktreeJson(text) : undefined;
+  if (parsed && 'problem' in parsed) incomplete ??= parsed.problem;
+  const settings = parsed && 'value' in parsed ? commandsIn(parsed.value) : [];
+  const queue: { from: string; text: string }[] = [{ from: root, text: json ? JSON.stringify(settings) : text.toString('utf8') }];
   const top = repoTop(folder);
   scan: while (queue.length) {
     const { from, text: src } = queue.shift()!;
-    const { specifiers, packages, strings, problem } = scanModule(src, from);
+    const { specifiers, packages, strings, problem } = json ? { specifiers: [], packages: [], strings: settings, problem: undefined } : scanModule(src, from);
     for (const s of strings) if (commands.size < 2000 && /\S/.test(s) && s.length < 2000) commands.add(s);
     if (!patchOpts.unhashed) {
       const pkg = packages.find((p) => !isBuiltin(p));
@@ -2155,10 +2172,22 @@ function fileSha(file: string): string | undefined {
   }
 }
 
-// A file in some `.threadbear/patches/` folder with a patch's extension.
+// A file in some `.threadbear/patches/` folder with a patch's extension, or
+// a repo's `.threadbear/worktree.json`, which is trusted the same way.
 export function isPatchFile(file: string): boolean {
+  if (isWorktreeJson(file)) return true;
   const dir = path.dirname(path.resolve(file));
   return path.basename(dir) === 'patches' && path.basename(path.dirname(dir)) === '.threadbear' && ['.ts', '.js', '.mjs'].includes(path.extname(file));
+}
+
+// The patches in a `.threadbear` folder.
+function patchFilesIn(dot: string): string[] {
+  const patches = path.join(dot, 'patches');
+  try {
+    return fs.readdirSync(patches).map((n) => path.join(patches, n)).filter(isPatchFile);
+  } catch {
+    return [];
+  }
 }
 
 function isInside(dir: string, parent: string): boolean {
@@ -2169,7 +2198,7 @@ function isInside(dir: string, parent: string): boolean {
 // The folder a patch file's trust is kept under: the one holding its
 // `.threadbear/`, or, in a git worktree, the same place in the main checkout.
 export function folderKey(file: string): string {
-  return folderKeyOfDir(path.dirname(path.dirname(path.dirname(path.resolve(file)))));
+  return folderKeyOfDir(folderHolding(file));
 }
 
 // The same for a folder itself: where its Claude Code settings' trust is
@@ -2191,6 +2220,10 @@ export function folderKeyOfDir(dir: string): string {
 function alwaysDir(file: string): string | undefined {
   try {
     const real = realpath(path.resolve(file));
+    if (isWorktreeJson(file)) {
+      const placed = patchFolderOf(file);
+      return 'dir' in placed ? placed.dir : undefined;
+    }
     const dir = path.dirname(path.dirname(real));
     return path.basename(dir) === '.threadbear' && spelledOnDisk(dir) && path.basename(path.dirname(real)) === 'patches' && spelledOnDisk(path.dirname(real)) && ownFolder(path.dirname(path.dirname(path.resolve(file))), dir) ? dir : undefined;
   } catch {

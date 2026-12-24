@@ -43,6 +43,11 @@ test('a move to or from Hibernating or the archive goes up as a note row too, as
     unscheduledNote({ now: Date.parse(at(0)), timeZone: 'UTC' }),
   ]) assert.deepEqual(note(text), { threadId: 't1', seq: 8, role: 'note', text, noteCard: noteCard(text), at: at(0) }, text);
   assert.equal(note('Resumed session'), undefined);
+  // One that woke by itself says so; one a message follows has that message's divider.
+  const text = 'Woke up after hibernating for a day.';
+  const woke = { type: 'system.note', seq: 9, ts: at(0), threadId: 't1', text };
+  assert.equal(toMessageDoc('t1', { ...woke, woke: true } as never)?.noteCard?.headline, 'Woke up');
+  assert.equal(toMessageDoc('t1', woke as never), undefined);
 });
 
 test("a login's note goes up as a note row, and no other note does", () => {
@@ -212,9 +217,14 @@ test("the backend keeps a note's card fitted, and only on a note", async () => {
       { threadId: 'A', seq: 3, role: 'user', text: 'Hi', noteCard: card, at: at(3) },
       { threadId: 'A', seq: 4, role: 'note', text: 'Long.', noteCard: { kind: 'login', headline: 'h'.repeat(1000), detail: 'd'.repeat(1000), facts: [...many, { label: '', value: 'x' }] }, at: at(4) },
       { threadId: 'A', seq: 5, role: 'note', text: 'Blank.', noteCard: { kind: 'login', headline: '  ' }, at: at(5) },
+      { threadId: 'A', seq: 6, role: 'note', text: 'Started.', startedThreadId: 'th_new', at: at(6) },
+      { threadId: 'A', seq: 7, role: 'note', text: 'Started.', startedThreadId: '../x?y', at: at(7) },
+      { threadId: 'A', seq: 8, role: 'user', text: 'Hi', startedThreadId: 'th_new', at: at(8) },
     ],
   });
-  const rows = (await call(b.ctx, phone.messages, { token: 'phone-token', threadId: 'A', notes: true })).messages as { seq: number; noteCard?: { headline: string; detail: string; facts: { value: string }[] } }[];
+  const rows = (await call(b.ctx, phone.messages, { token: 'phone-token', threadId: 'A', notes: true })).messages as { seq: number; startedThreadId?: string; noteCard?: { headline: string; detail: string; facts: { value: string }[] } }[];
+  // Only an id, and only on a note (API 167).
+  assert.deepEqual(rows.filter((r) => r.startedThreadId !== undefined).map((r) => [r.seq, r.startedThreadId]), [[6, 'th_new']]);
   const bySeq = new Map(rows.map((r) => [r.seq, r.noteCard]));
   assert.deepEqual(bySeq.get(1), card);
   assert.deepEqual(bySeq.get(2), { kind: 'other', headline: 'Something new' });

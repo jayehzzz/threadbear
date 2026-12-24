@@ -24,6 +24,7 @@ struct NoteRow: View {
     /// Bottom right of the opened box, and what tapping one does.
     var buttons: [NoteButton] = []
     var act: (NoteButton) -> Void = { _ in }
+    @Environment(\.pushThread) private var pushThread
     @State private var open = NoteRow.startOpen
     @State private var measured: CGFloat = 0
 
@@ -68,7 +69,9 @@ struct NoteRow: View {
                   buttons: buttons, act: act,
                   open: shown, progress: shown ? 1 : 0, measured: measured,
                   measure: { if abs($0 - measured) > 0.5 { measured = $0 } },
-                  press: { withAnimation(Juice.note) { open.toggle() } })
+                  press: {
+                      if let started = pill.startedThreadId { pushThread(started) } else { withAnimation(Juice.note) { open.toggle() } }
+                  })
     }
 }
 
@@ -203,7 +206,12 @@ private struct NoteFrame: View, Animatable {
 
     @ViewBuilder private func pillButton(tint: Color, settled: Double) -> some View {
         let words = [pill.pillText, time].compactMap { $0 }.joined(separator: ", ")
-        if opens {
+        if pill.startedThreadId != nil {
+            Button(action: press) { pillFace(tint: tint, settled: settled) }
+                .buttonStyle(.plain)
+                .accessibilityLabel([pill.full, time].compactMap { $0 }.joined(separator: ", "))
+                .accessibilityHint("Opens the new thread")
+        } else if opens {
             Button(action: press) { pillFace(tint: tint, settled: settled) }
                 .buttonStyle(.plain)
                 .accessibilityLabel(words)
@@ -249,6 +257,11 @@ private struct NoteFrame: View, Animatable {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(Look.faint)
                     .rotationEffect(.degrees(90 * settled))
+            }
+            if pill.startedThreadId != nil {
+                Image(systemName: "arrow.up.forward")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Look.faint)
             }
         }
         .font(.caption)

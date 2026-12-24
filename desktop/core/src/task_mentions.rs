@@ -110,6 +110,18 @@ fn mentions(
 
 // "PR #67", "pull request #67" and "issue #67" are GitHub's numbers.
 pub(crate) fn named_otherwise(before: &str) -> bool {
+    names_pr(before) || ends_with_word(before, &["issue", "issues"])
+}
+
+/// "PR #67" and "pull request #67", but not "issue #67".
+pub(crate) fn names_pr(before: &str) -> bool {
+    ends_with_word(
+        before,
+        &["pr", "prs", "pull request", "pull requests", "pull"],
+    )
+}
+
+fn ends_with_word(before: &str, words: &[&str]) -> bool {
     let tail: String = before
         .trim_end()
         .chars()
@@ -120,17 +132,7 @@ pub(crate) fn named_otherwise(before: &str) -> bool {
         .rev()
         .collect::<String>()
         .to_lowercase();
-    [
-        "pr",
-        "prs",
-        "pull request",
-        "pull requests",
-        "pull",
-        "issue",
-        "issues",
-    ]
-    .iter()
-    .any(|word| {
+    words.iter().any(|word| {
         tail.strip_suffix(word).is_some_and(|rest| {
             rest.chars()
                 .next_back()

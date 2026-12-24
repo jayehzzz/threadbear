@@ -86,6 +86,10 @@ pub(crate) const CHEVRON_BEARING: f32 = 5.67;
 /// well above it, 9 by 9 at 12 points. Lucide's check is wide and low.
 pub(crate) const CHECKMARK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5l5 5.5L20 3.5"/></svg>"#;
 
+/// The dash a line has when only some of the ones under it are ticked
+/// (`PopupMenuItem::heads`), as heavy as the tick.
+pub(crate) const PARTLY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3" stroke-linecap="round"><path d="M4 12.5h16"/></svg>"#;
+
 /// The menu's colours in the current look.
 #[derive(Clone, Copy)]
 pub struct Colors {

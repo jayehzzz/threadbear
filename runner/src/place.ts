@@ -119,7 +119,7 @@ export type PlaceEvent =
   | { kind: 'snooze'; until: { kind: 'time'; at: string; by?: 'agent'; orInboxEmpty?: true } | { kind: 'restart'; release?: string } }
   | { kind: 'unsnooze' }
   | { kind: 'wordsAsked'; said: string; by?: 'agent' }
-  | { kind: 'wordsAnswered'; said: string; until?: string; topic?: string; by?: 'agent' }
+  | { kind: 'wordsAnswered'; said: string; until?: string; topic?: string; person?: string; by?: 'agent' }
   | { kind: 'wordsFailed'; said: string }
   | { kind: 'waitOn'; waits: Wait[] }
   | { kind: 'forApp' }
@@ -285,7 +285,7 @@ export function movePlace(place: Place, e: PlaceEvent, now: number): PlaceMove {
     }
     case 'wordsAnswered': {
       if (!pendingWords(place, e.said)) return no('it was woken or put away again while its words were read');
-      const wakeWhen: WakeWhen = { said: e.said, ...(e.topic ? { topic: e.topic } : {}), ...(e.by ? { by: e.by } : {}) };
+      const wakeWhen: WakeWhen = { said: e.said, ...(e.topic ? { topic: e.topic } : {}), ...(e.person ? { person: e.person } : {}), ...(e.by ? { by: e.by } : {}) };
       // What it already checked counts only for the same words, from its agent.
       const stale = marks.wakeChecked && (!e.by || marks.wakeChecked.said !== e.said);
       return ok({ ...place, sleep: { until: e.until ?? FAR_OFF, for: { kind: 'words', wakeWhen } }, marks: stale ? drop(marks, 'wakeChecked') : marks } as Place);

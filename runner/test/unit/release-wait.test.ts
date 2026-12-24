@@ -49,6 +49,7 @@ test('wakeNote: threads waited on, a condition, a topic; nothing for a plain tim
   assert.equal(wakeNote({ ...s, waitingOn: [{ threadId: 'a', title: 'A' }, { threadId: 'b', title: 'B' }] }), '"A" and "B" finish');
   assert.equal(wakeNote({ ...s, waitingOn: [{ threadId: 'a', title: 'A', done: true }, { threadId: 'b', title: 'B', until: 'reports the saving' }] }), '"B" reports the saving');
   assert.equal(wakeNote({ ...s, wakeWhen: { said: 'next time', topic: 'woodworking' } }), 'you talk about woodworking');
+  assert.equal(wakeNote({ ...s, wakeWhen: { said: 'until Dana replies', topic: 'Dana has replied', agent: true } }), 'Dana has replied', "its agent's wait isn't something to talk about");
   assert.equal(wakeNote(s), undefined);
   assert.equal(wakeNote({ waitingOn: [{ threadId: 'a', title: 'A' }] }), undefined);
 });

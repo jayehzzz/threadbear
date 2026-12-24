@@ -6,6 +6,7 @@ use super::row_wrap;
 use crate::style::{MAX_CONTENT_WIDTH, SIDE_INSET};
 use crate::thread::ThreadPane;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
@@ -140,6 +141,11 @@ impl ThreadPane {
         };
         let mut grid = div().relative().h(px(height)).w(px(width)).flex_none();
         let all: Vec<ImageRef> = images.to_vec();
+        let spots: Vec<_> = images
+            .iter()
+            .map(|_| crate::viewer::Place::default())
+            .collect();
+        let places = crate::viewer::Places::of(spots.clone(), Some(cx.theme().background));
         // Another Mac's thread: its pictures are asked of the runner (remote_pictures.rs).
         let remote = self.summary.runner_id.clone();
         let runner_name = remote
@@ -157,6 +163,7 @@ impl ThreadPane {
             // Its file's name, for VoiceOver and for scripts.
             let label = SharedString::from(file_name(&path));
             let tile_images = all.clone();
+            let places = places.clone();
             let tile = div()
                 .id(("image", i))
                 .absolute()
@@ -165,7 +172,8 @@ impl ThreadPane {
                 .w(px(frame.w))
                 .h(px(frame.h))
                 .rounded(px(8.))
-                .overflow_hidden();
+                .overflow_hidden()
+                .children(spots.get(i).map(crate::viewer::Place::tracker));
             let Some(runner) = remote.clone() else {
                 grid = grid.child(
                     tile.cursor_pointer()
@@ -173,7 +181,14 @@ impl ThreadPane {
                         // The in-app viewer, not the file's default app: only a
                         // real picture opens, and nothing is ever run (viewer.rs).
                         .on_click(move |_, window, cx| {
-                            crate::viewer::open_from_tile(&tile_images, i, None, window, cx)
+                            crate::viewer::open_from_tile(
+                                &tile_images,
+                                i,
+                                &places,
+                                None,
+                                window,
+                                cx,
+                            )
                         })
                         // Dragged, it goes out as the file itself (file_drag.rs).
                         .file_drag(Some(path.clone()))
@@ -219,6 +234,7 @@ impl ThreadPane {
                             crate::viewer::open_from_tile(
                                 &tile_images,
                                 i,
+                                &places,
                                 Some(&runner),
                                 window,
                                 cx,

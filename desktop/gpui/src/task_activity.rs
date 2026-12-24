@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use threadbear_core::chrono::{DateTime, Local};
 use threadbear_core::project_tasks::{ProjectTask, Status};
-use threadbear_core::task_activity::{actor, phrases, turns, Entry, Tone, Turn};
+use threadbear_core::task_activity::{actor, said_by, turns, Entry, Tone, Turn};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -202,14 +202,18 @@ impl Threadbear {
         let mut rows = vec![MenuRow::heading("Open in this thread")];
         for task in linked {
             let indent = if task.parent_id.is_some() { "    " } else { "" };
-            let status = self.task_status(task);
+            let standing = self.task_standing(task);
             rows.push(
                 MenuRow::item(
                     format!("{indent}#{}  {}", task.number, task.title),
-                    "circle",
+                    standing.status.symbol(),
                     MenuAction::ProjectTask(TaskMenuAction::OpenTask(task.id.clone())),
                 )
-                .with_detail(status.heading()),
+                .with_detail(if standing.needs_you {
+                    "Needs you"
+                } else {
+                    standing.status.heading()
+                }),
             );
         }
         let hover = style::hover_fill(cx);
@@ -517,7 +521,10 @@ impl Threadbear {
                     .text_color(style::label_text(cx))
                     .child(who),
             );
-        let said = turn.change.map(|c| phrases(&c.body)).unwrap_or_default();
+        let said = turn
+            .change
+            .map(|c| said_by(&c.by, &c.body))
+            .unwrap_or_default();
         for (i, phrase) in said.iter().enumerate() {
             if i > 0 {
                 words = words.child(div().text_color(style::faint_text(cx)).child("·"));
@@ -629,7 +636,7 @@ impl Threadbear {
                 })
                 .when(!enabled, |s| s.text_color(style::faint_text(cx)))
                 .child(if sending { "Posting…" } else { "Comment" }),
-            "Post a task comment",
+            "Post a task comment, without starting or waking a thread",
         )
         .on_click(cx.listener(move |this, _, _, cx| {
             if enabled {
@@ -659,13 +666,7 @@ impl Threadbear {
                 h_flex()
                     .gap(px(6.))
                     .w_full()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(style::secondary_text(cx))
-                            .child("Won’t start or wake a thread"),
-                    )
+                    .child(div().flex_1())
                     .child(post),
             )
             .into_any_element()

@@ -11,6 +11,7 @@ use gpui_kit::*;
 use serde_json::json;
 use threadbear_core::projects::Project;
 use threadbear_core::pull_requests::{decode_repo_prs, PrState, RepoPr};
+use threadbear_core::thread_mentions::KnownPr;
 
 /// GitHub's merged purple (matches `pr_view.rs`).
 const MERGED: u32 = 0xa371f7;
@@ -42,6 +43,27 @@ impl Threadbear {
             .filter(|pr| matches!(pr.state, PrState::Open | PrState::Draft))
             .count();
         Some(open)
+    }
+
+    /// The pull requests the # menu can offer in `thread`'s message box:
+    /// the pane's, and the lists of any project opened.
+    pub(crate) fn known_prs(
+        &self,
+        thread: Option<&str>,
+        linked: &[String],
+        cx: &App,
+    ) -> Vec<KnownPr> {
+        let listed: Vec<&RepoPr> = self
+            .projects
+            .prs
+            .values()
+            .filter_map(|load| match load {
+                ProjectPrsLoad::Ready { prs, .. } => Some(prs),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        self.side.read(cx).known_prs(thread, linked, &listed)
     }
 
     /// Loads open (or all) PRs across a project's folders via `github.repoPrs`.

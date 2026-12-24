@@ -9,9 +9,10 @@
 // as it was, and only what changed is written (docs/protocol/task-workspace.md,
 // "Saved views (desktop)"). No React here, so the tests run it bare:
 // node --test web/src/task-view-edit.test.ts
-import type { ProjectTask } from './project-tasks.ts';
+import { describeDays, getToday } from './days.ts';
+import { STATUS_GROUPS, STATUS_LABELS, statusOfList, type ProjectTask, type Status } from './project-tasks.ts';
 import { GROUPS, SORTS } from './task-view.ts';
-import { BADGE_COLORS, isObject, otherJoin, readClause, readFilter, readGroupOf, type BadgeColor, type Join, type ViewClause, type ViewField } from './task-views.ts';
+import { BADGE_COLORS, DATE_OPS, isDateOp, isObject, otherJoin, readClause, readDays, readFilter, readGroupOf, type BadgeColor, type DateOp, type Join, type ViewClause, type ViewField } from './task-views.ts';
 
 export const VIEWS_MAX = 50;
 export const CLAUSES_MAX = 12;
@@ -29,12 +30,21 @@ type Raw = Record<string, unknown>;
 // entry's group when it's in one.
 export type At = { entry: number; choice?: number };
 
-// The fields a condition can be added for by hand, in the ＋ menu's order.
-// `title` text comes only from a sentence.
-export const PICKABLE: ViewField[] = ['status', 'priority', 'due', 'project', 'tag', 'list', 'kind', 'owner', 'addedBy', 'threads', 'added', 'changed'];
+// What a chip is about: a field, or Needs you, which isn't a status but is
+// written as the status clause `[needsYou]`, as it was when it was one.
+export type ChipField = ViewField | 'needsYou';
 
-const FIELD_LABELS: Record<ViewField, string> = {
+const just = (values: string[], word: string) => values.length === 1 && values[0].toLowerCase() === word;
+
+export const getChipField = (c: ViewClause): ChipField => (c.field === 'status' && just(c.values, 'needsyou') ? 'needsYou' : c.field);
+
+// What a condition can be added for by hand, in the ＋ menu's order.
+// `title` text comes only from a sentence.
+export const PICKABLE: ChipField[] = ['status', 'needsYou', 'priority', 'due', 'project', 'tag', 'list', 'kind', 'owner', 'addedBy', 'threads', 'added', 'changed'];
+
+const FIELD_LABELS: Record<ChipField, string> = {
   status: 'Status',
+  needsYou: 'Needs you',
   list: 'List',
   priority: 'Priority',
   due: 'Due date',
@@ -49,14 +59,47 @@ const FIELD_LABELS: Record<ViewField, string> = {
   changed: 'Changed',
 };
 
-export const getFieldLabel = (field: ViewField) => FIELD_LABELS[field];
+export const getFieldLabel = (field: ChipField) => FIELD_LABELS[field];
+
+// Status's menu: the statuses under their groups, each as the clause writes
+// it (To do itself is `plainTodo`, `todo` being its whole group), and how a
+// chip names a whole group.
+type StatusChoice = { status: Status; value: string };
+export const STATUS_MENU: { title: string; whole: string; choices: StatusChoice[] }[] = STATUS_GROUPS.map(({ title, statuses }) => ({
+  title,
+  whole: statuses.some((s) => STATUS_LABELS[s] === title) ? `${title} (all)` : title,
+  choices: statuses.map((status) => ({ status, value: status === 'todo' ? 'plainTodo' : status })),
+}));
+const listStatusValues = (group: { choices: StatusChoice[] }) => group.choices.map((c) => c.value);
+const TODO_VALUES = listStatusValues(STATUS_MENU[0]);
+
+// The values a clause ticks in its menu: `todo` is the three it covers.
+export const listTicked = (field: ChipField, values: string[]): string[] => (field === 'status' ? [...new Set(values.flatMap((v) => (v === 'todo' ? TODO_VALUES : [v])))] : values);
+
+// Ticked values as a clause writes them: all of To do as `todo`, which an
+// app from before Backlog and Up next were statuses reads too.
+function writeTicked(field: ChipField, ticked: string[]): string[] {
+  if (field !== 'status' || !TODO_VALUES.every((v) => ticked.includes(v))) return ticked;
+  const first = ticked.find((v) => TODO_VALUES.includes(v));
+  return ticked.flatMap((v) => (v === first ? ['todo'] : TODO_VALUES.includes(v) ? [] : [v]));
+}
+
+// A clause's values once `picked` (one, or a whole status group) is ticked,
+// or unticked when all of it was.
+export function flipValues(field: ChipField, values: string[], picked: string[]): string[] {
+  const now = listTicked(field, values);
+  const on = picked.every((v) => now.includes(v));
+  return writeTicked(field, on ? now.filter((v) => !picked.includes(v)) : [...now, ...picked.filter((v) => !now.includes(v))]);
+}
 
 // A field's fixed values, in menu order; undefined for those taken from the
 // tasks (list, project, tag) and for title text.
-function findFixedValues(field: ViewField): string[] | undefined {
+function findFixedValues(field: ChipField): string[] | undefined {
   switch (field) {
     case 'status':
-      return ['needsYou', 'doing', 'waiting', 'todo', 'done', 'dropped'];
+      return STATUS_MENU.flatMap(listStatusValues);
+    case 'needsYou':
+      return [];
     case 'priority':
       return ['urgent', 'high', 'medium', 'low', 'none'];
     case 'due':
@@ -80,8 +123,8 @@ function findFixedValues(field: ViewField): string[] | undefined {
   }
 }
 
-const VALUE_WORDS: Partial<Record<ViewField, Record<string, string>>> = {
-  status: { needsYou: 'Needs you', doing: 'In progress', waiting: 'Waiting', todo: 'To do', done: 'Done', dropped: 'Dropped' },
+const VALUE_WORDS: Partial<Record<ChipField, Record<string, string>>> = {
+  status: { ...Object.fromEntries(STATUS_MENU.flatMap((g) => g.choices.map((c) => [c.value, STATUS_LABELS[c.status]]))), needsYou: 'Needs you' },
   priority: { urgent: 'Urgent', high: 'High', medium: 'Medium', low: 'Low' },
   due: { overdue: 'Overdue', today: 'Today', tomorrow: 'Tomorrow', thisWeek: 'This week', next7Days: 'Next 7 days', thisMonth: 'This month', any: 'Any date', none: 'No date' },
   kind: { feature: 'Feature', bug: 'Bug', chore: 'Chore' },
@@ -96,39 +139,60 @@ const VALUE_WORDS: Partial<Record<ViewField, Record<string, string>>> = {
 };
 
 // A value as a chip shows it. A project's is its name when `projects` has it.
-export function describeValue(field: ViewField, value: string, projects?: Map<string, string>): string {
+export function describeValue(field: ChipField, value: string, projects?: Map<string, string>): string {
   if (field === 'title') return `“${value}”`;
   if (field === 'project' && value !== 'none') return projects?.get(value) ?? value;
   return VALUE_WORDS[field]?.[value] ?? (value === 'none' ? 'None' : value);
 }
 
-const describeValues = (c: ViewClause, projects?: Map<string, string>) => c.values.map((v) => describeValue(c.field, v, projects)).join(', ');
+// A clause's values as a chip lists them, a whole status group named once.
+export function describeValues(field: ChipField, values: string[], projects?: Map<string, string>): string {
+  const ticked = listTicked(field, values);
+  const whole = field === 'status' ? STATUS_MENU.filter((g) => listStatusValues(g).every((v) => ticked.includes(v))) : [];
+  return [...new Set(ticked.map((v) => whole.find((g) => listStatusValues(g).includes(v))?.whole ?? describeValue(field, v, projects)))].join(', ');
+}
 
 // The ops a chip's op menu offers (docs/protocol/task-workspace.md, "Saved
-// views (desktop)"). On the wire there are only `is` and `isNot`: the empty
-// ops are `is [none]` and `isNot [none]` (`due` and `threads` write Is not
-// empty as `is [any]`).
-export type MenuOp = 'is' | 'isNot' | 'empty' | 'notEmpty';
+// views (desktop)"). The empty ops aren't on the wire: they are `is [none]`
+// and `isNot [none]` (`due` and `threads` write Is not empty as `is [any]`).
+export type MenuOp = ViewClause['op'] | 'empty' | 'notEmpty';
 
 const EMPTY_OPS: MenuOp[] = ['empty', 'notEmpty'];
-const hasEmptyOps = (field: ViewField) => ['priority', 'kind', 'owner', 'list', 'due', 'tag', 'project', 'threads'].includes(field);
-export const isEmptyOp = (op: MenuOp) => op === 'empty' || op === 'notEmpty';
+const hasEmptyOps = (field: ChipField) => ['priority', 'kind', 'owner', 'list', 'due', 'tag', 'project', 'threads'].includes(field);
+const isEmptyOp = (op: MenuOp) => op === 'empty' || op === 'notEmpty';
+// Whether a chip with this op has values to tick: not Is empty, nor Needs
+// you, whose ops are its Yes and No.
+export const takesValues = (field: ChipField, op: MenuOp) => field !== 'needsYou' && !isEmptyOp(op);
 
-export function listOps(field: ViewField): MenuOp[] {
-  if (field === 'threads') return EMPTY_OPS;
-  return hasEmptyOps(field) ? ['is', 'isNot', ...EMPTY_OPS] : ['is', 'isNot'];
+// The op menu's parts, a line between each: `due` has its date ops between
+// the two pairs, the rest have one part.
+export function listOpParts(field: ChipField): MenuOp[][] {
+  if (field === 'threads') return [EMPTY_OPS];
+  if (field === 'due') return [['is', 'isNot'], [...DATE_OPS], EMPTY_OPS];
+  return [hasEmptyOps(field) ? ['is', 'isNot', ...EMPTY_OPS] : ['is', 'isNot']];
 }
+
+export const listOps = (field: ChipField): MenuOp[] => listOpParts(field).flat();
+
+const DATE_OP_LABELS: Record<DateOp, string> = {
+  on: 'Is on',
+  before: 'Is before',
+  after: 'Is after',
+  onOrBefore: 'Is on or before',
+  onOrAfter: 'Is on or after',
+  between: 'Is between',
+};
 
 // An op as its menu names it; a chip shows it lower case. Tags and projects,
 // which a task can have several of, and title text say Contains.
-export function getOpLabel(field: ViewField, op: MenuOp): string {
+export function getOpLabel(field: ChipField, op: MenuOp): string {
+  if (field === 'needsYou') return op === 'is' ? 'Yes' : 'No';
+  if (isDateOp(op)) return DATE_OP_LABELS[op];
   const contains = field === 'tag' || field === 'project' || field === 'title';
   if (op === 'is') return contains ? 'Contains' : 'Is';
   if (op === 'isNot') return contains ? 'Does not contain' : 'Is not';
   return op === 'empty' ? 'Is empty' : 'Is not empty';
 }
-
-const just = (values: string[], word: string) => values.length === 1 && values[0].toLowerCase() === word;
 
 // The op a clause shows: an empty one when its values are exactly that op's,
 // else is or is not with its values (`is [high, none]` shows its values).
@@ -142,22 +206,24 @@ export function readOp(c: ViewClause): MenuOp {
 }
 
 // An empty op as it's written.
-function writeEmptyOp(field: ViewField, op: 'empty' | 'notEmpty'): { op: 'is' | 'isNot'; values: string[] } {
+function writeEmptyOp(field: ChipField, op: 'empty' | 'notEmpty'): { op: 'is' | 'isNot'; values: string[] } {
   if (op === 'empty') return { op: 'is', values: ['none'] };
   return field === 'due' || field === 'threads' ? { op: 'is', values: ['any'] } : { op: 'isNot', values: ['none'] };
 }
 
-// A clause in words: "Tag contains weekend", "Priority is empty".
-export function describeClause(c: ViewClause, projects?: Map<string, string>): string {
+// A clause in words: "Tag contains weekend", "Needs you: Yes", "Due
+// date is before 25 Dec" (with the year when it isn't `today`'s).
+export function describeClause(c: ViewClause, projects?: Map<string, string>, today = getToday(Date.now())): string {
+  if (getChipField(c) === 'needsYou') return `${getFieldLabel('needsYou')}: ${getOpLabel('needsYou', c.op)}`;
   const op = readOp(c);
   const said = `${getFieldLabel(c.field)} ${getOpLabel(c.field, op).toLowerCase()}`;
-  return isEmptyOp(op) ? said : `${said} ${describeValues(c, projects)}`;
+  return isEmptyOp(op) ? said : `${said} ${isDateOp(c.op) ? describeDays(c.values, today) : describeValues(c.field, c.values, projects)}`;
 }
 
 // The values a chip's menu offers: the field's own, or those the tasks use
 // (projects in their order, the rest A to Z). `none` only where Is empty
 // can't say it.
-export function listFieldValues(field: ViewField, tasks: ProjectTask[], projects: Map<string, string>): string[] {
+export function listFieldValues(field: ChipField, tasks: ProjectTask[], projects: Map<string, string>): string[] {
   if (field === 'threads') return [];
   const fixed = findFixedValues(field);
   // Is not empty is `any` for due, as Is empty is `none`.
@@ -167,7 +233,8 @@ export function listFieldValues(field: ViewField, tasks: ProjectTask[], projects
     const v = value?.trim();
     if (v && !out.some((o) => o.toLowerCase() === v.toLowerCase())) out.push(v);
   };
-  if (field === 'list') tasks.forEach((t) => push(t.list));
+  // Backlog and Up next are picked as a Status.
+  if (field === 'list') tasks.forEach((t) => statusOfList(t.list) ?? push(t.list));
   if (field === 'tag') tasks.forEach((t) => t.tags?.forEach(push));
   if (field === 'project') {
     const used = new Set(tasks.flatMap((t) => t.projectIds ?? (t.projectId && t.projectId !== 'unfiled' ? [t.projectId] : [])));
@@ -303,37 +370,49 @@ function findClause(view: Raw, at: At): ViewClause | undefined {
   return readClause(at.choice === undefined ? entry : listMembers(entry)[at.choice]);
 }
 
-// Picking an op from a chip's op menu. Is and is not (contains and does not
-// contain) keep the values; Is empty and Is not empty set them. From an
-// empty op, is or is not needs the value ticked with it (`value`): without
-// one the clause stays as it was, as a clause needs a value.
-export function setOp(view: Raw, at: At, op: MenuOp, value?: string): Raw {
-  const clause = findClause(view, at);
-  if (!clause || !listOps(clause.field).includes(op)) return view;
-  const now = readOp(clause);
-  if (isEmptyOp(op)) {
-    if (now === op) return view;
-    const written = writeEmptyOp(clause.field, op as 'empty' | 'notEmpty');
-    return updateClause(view, at, (c) => ({ ...c, ...written }));
-  }
-  if (isEmptyOp(now)) {
-    if (value === undefined) return view;
-    return updateClause(view, at, (c) => ({ ...c, op, values: [clip(value, VALUE_CHARS_MAX)] }));
-  }
-  return now === op ? view : updateClause(view, at, (c) => ({ ...c, op }));
+// The values a clause of op `now` carries over to the one picked: is and is
+// not swap keeping theirs, and a date op hands a one-day op its (first) day.
+// Undefined when the new op needs values picked for it, as a clause can't be
+// without: the chip holds the op until they are.
+export function keepValues(now: MenuOp, values: string[], op: MenuOp): string[] | undefined {
+  if (now === op) return values;
+  if (isDateOp(now)) return isDateOp(op) && op !== 'between' ? values.slice(0, 1) : undefined;
+  return isEmptyOp(now) || isDateOp(op) ? undefined : values;
 }
 
-// Ticking a value in a chip's menu, or unticking it. Unticking the last one
-// takes the condition away.
-export function toggleValue(view: Raw, at: At, value: string): Raw {
+// An op with its values as they're written; undefined when it needs some and
+// has none, or a date op's aren't its days.
+function writeOp(field: ChipField, op: MenuOp, values: string[] | undefined): Pick<ViewClause, 'op' | 'values'> | undefined {
+  if (op === 'empty' || op === 'notEmpty') return writeEmptyOp(field, op);
+  if (!values) return undefined;
+  if (!isDateOp(op)) return { op, values: writeTicked(field, values) };
+  const days = readDays(op, values);
+  return days && { op, values: days };
+}
+
+const clipValues = (values: string[] | undefined) => values?.map((v) => clip(v, VALUE_CHARS_MAX));
+
+// Picking an op from a chip's op menu, with the values picked for it when it
+// needs some (`picked`: keepValues has none for it) or a date op's days were
+// changed. Missing any it needs, the clause stays as it was.
+export function setOp(view: Raw, at: At, op: MenuOp, picked?: string[]): Raw {
   const clause = findClause(view, at);
-  if (!clause) return view;
-  if (clause.values.includes(value)) {
-    const values = clause.values.filter((v) => v !== value);
-    return values.length ? updateClause(view, at, (c) => ({ ...c, values })) : removeCondition(view, at);
-  }
-  if (clause.values.length >= VALUES_MAX) return view;
-  return updateClause(view, at, (c) => ({ ...c, values: [...clause.values, clip(value, VALUE_CHARS_MAX)] }));
+  const now = clause && readOp(clause);
+  if (!clause || !now || !listOps(clause.field).includes(op) || (now === op && !picked)) return view;
+  const written = writeOp(clause.field, op, clipValues(picked) ?? keepValues(now, clause.values, op));
+  if (!written || (written.op === clause.op && written.values.join('\n') === clause.values.join('\n'))) return view;
+  return updateClause(view, at, (c) => ({ ...c, ...written }));
+}
+
+// Ticking a value in a chip's menu (or a status group's own line, all of its
+// values), or unticking it. Unticking the last one takes the condition away.
+export function toggleValue(view: Raw, at: At, ...picked: string[]): Raw {
+  const clause = findClause(view, at);
+  if (!clause || isDateOp(clause.op)) return view;
+  const values = flipValues(clause.field, clause.values, picked);
+  if (!values.length) return removeCondition(view, at);
+  if (values.length > clause.values.length && values.length > VALUES_MAX) return view;
+  return updateClause(view, at, (c) => ({ ...c, values: values.map((v) => clip(v, VALUE_CHARS_MAX)) }));
 }
 
 // A chip's ×. Taking one out of a group of two leaves the other as a plain
@@ -352,13 +431,13 @@ export function removeCondition(view: Raw, at: At): Raw {
   return withEntries(view, all);
 }
 
-// A finished condition from a chip: its op, and its one value unless the op
-// is an empty one. Undefined when the field doesn't offer the op or it
-// needs a value it hasn't got.
-export function makeClause(field: ViewField, op: MenuOp, value?: string): Raw | undefined {
-  if (!listOps(field).includes(op)) return undefined;
-  if (isEmptyOp(op)) return { field, ...writeEmptyOp(field, op as 'empty' | 'notEmpty') };
-  return value === undefined ? undefined : { field, op, values: [clip(value, VALUE_CHARS_MAX)] };
+// A finished condition from a chip: its op, and its values unless the op is
+// an empty one. Undefined when the field doesn't offer the op or the values
+// aren't what it needs.
+export function makeClause(field: ChipField, op: MenuOp, values?: string[]): Raw | undefined {
+  if (field === 'needsYou') return op === 'is' || op === 'isNot' ? { field: 'status', op, values: ['needsYou'] } : undefined;
+  const written = listOps(field).includes(op) ? writeOp(field, op, clipValues(values)) : undefined;
+  return written && { field, ...written };
 }
 
 // Whether there's room for another entry on the line (＋), `waiting` of
@@ -449,11 +528,14 @@ const knownGroup = (v: unknown) => (GROUPS.some((g) => g.group === v) ? (v as st
 // its filter without what this version can't read (`{ any }` for an "or"
 // line), its sort and grouping.
 export function getCurrent(view: Raw): Raw {
+  // A between saved the other way round goes earliest first, as it's written.
+  const known = (raw: unknown): unknown[] => {
+    const clause = readClause(raw);
+    return clause ? [clause.op === 'between' ? { ...(raw as Raw), values: clause.values } : raw] : [];
+  };
   const entries = listEntries(view).flatMap((entry) => {
-    if (readClause(entry)) return [entry];
     const group = readGroupOf(entry);
-    if (!group) return [];
-    return tidyEntry({ [group.join]: group.members.filter((c) => readClause(c)) });
+    return group ? tidyEntry({ [group.join]: group.members.flatMap(known) }) : known(entry);
   });
   const sort = knownSort(view.sort);
   const group = knownGroup(view.group);
@@ -549,6 +631,7 @@ export function duplicateView(list: unknown[], id: string, copyId: string): unkn
   const name = nameOf(view) ?? '';
   const copy: Raw = { ...view, id: copyId, name: tidyName(`${name} copy`) ?? name };
   delete copy.badge;
+  delete copy.inbox;
   return [...list.slice(0, at + 1), copy, ...list.slice(at + 1)];
 }
 
@@ -589,6 +672,13 @@ export function setBadge(list: unknown[], id: string, color: BadgeColor | undefi
     }
     return v;
   });
+}
+
+// The list with `color` off whichever view holds it. The list as it was when
+// none does.
+export function clearBadge(list: unknown[], color: BadgeColor): unknown[] {
+  const holder = findBadgeHolder(list, color);
+  return holder ? setBadge(list, holder.id, undefined) : list;
 }
 
 // The same lists, key order aside: a list that came back from the backend
@@ -662,6 +752,15 @@ export type Judged = { kind: 'use'; draft: ParsedDraft; note?: string } | { kind
 
 export const NEEDS_UPDATE = 'Your Mac’s Threadbear needs updating to read that.';
 export const NEEDS_MAC = 'Your Mac’s Threadbear needs to be online to read sentences.';
+
+// Why the Mac refused a sentence, in words for the dialog. One from before
+// the date ops refuses the whole view it's given to change when a clause has
+// one ("current.filter.all[0] is not a clause..."): it needs updating.
+export function explainRefusal(note: string, current?: Raw): string {
+  const dated = current && listChipEntries(current).some((e) => e.chips.some(({ clause }) => isDateOp(clause.op)));
+  return dated && /\bcurrent\.filter\b/.test(note) ? NEEDS_UPDATE : note;
+}
+
 export const NO_ANSWER = 'Your Mac didn’t answer. It may be asleep, offline or need updating.';
 
 export function judgeReply(reply: ParseReply, changing: boolean): Judged {

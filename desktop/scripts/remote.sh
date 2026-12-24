@@ -116,6 +116,14 @@ wait_run() {
   return "$rc"
 }
 ssh_pid=""
+# host_step <command line>: runs it on the host as a background ssh this waits
+# for, so a signal stops it at once, on a stdin that only ends when this goes.
+host_step() {
+  alive_stdin 7 || return 1
+  "${SSH[@]}" "$host" "$1" <&7 &
+  ssh_pid=$!
+  wait_run
+}
 lock_pid=""
 # The turn is kept until the host says the run has gone (30 s at most): the
 # guard there takes up to 5 s to stop a command that ignores TERM, and the
@@ -174,21 +182,26 @@ if ! "${turn[@]}"; then
   lock_pid=""
 fi
 
-# A checkout that hasn't been run for a few days gives its folders back: a
-# target is many GB and the machines are short of disk. The bare src and target
-# are from before each checkout had its own. The target is touched as well as
-# the src because cargo working inside it doesn't change its time, and a folder
-# in daily use would otherwise look a few days old.
+# A run waits in the host's queue once, for its real turn. Until 22 Dec 2026 it
+# waited twice: a turn of its own to tidy the host before the copy, then the
+# back of the queue again to run (37 minutes on cloud for seconds of tidying,
+# then behind six more runs). So before the copy it only marks this checkout's
+# own folders as used (trim-remote-cache.sh, mark), which needs no host lock:
+# this checkout's turn (fd 9) and its copy's lock on the host keep its other
+# runs out of them, and the trim's own lock keeps out another run's eviction.
+# Giving disk back can remove GB in
+# the middle of someone's measurement, so that's done under the host's lock,
+# at the start of the real turn (the prelude below).
 #
-# A target with no .synced-by-content was built from copies made with rsync -a
-# (below), and may hold a build cargo wrongly calls fresh that a copy by content
-# would never fix, as nothing in it changes. Its sources are touched once, so
-# its own crates build again, and a run that can't do that doesn't go on.
-# Exit 9 is that touch failing; any other failure here is let go, as before (a
-# marker not written, on a full disk, just means touching them again next time).
-# Cache eviction can remove GB, so it gets a turn too. Bootstrap the small
-# guard files first: the worktree copy may not exist yet, or be queued for
-# eviction. No build or capture starts until the final whole-command turn.
+# Two kinds of run still tidy in a turn of its own before the copy:
+# - --try, which never queues. It finds out here that the host is busy, before
+#   it copies anything, and defers.
+# - one whose copy can't go ahead yet (mark's exit 4): the host's too full, or
+#   an older remote.sh there may be deleting the copy that's here. It does
+#   wait twice, and says so.
+#
+# The small guard files go up first: the worktree copy may not exist yet, or
+# be queued for eviction. No build or capture starts until the real turn.
 # A host can answer ssh keep-alives while macOS holds mkdir for permission
 # to use a removable disk. Bound the short setup calls, including uploads
 # (keep their stdin). Never put a build or its queue wait on this timer.
@@ -265,33 +278,20 @@ for helper in perf-lock.pl perf-children.pl hangup-guard.sh; do
   setup_ssh "cat > $boot/$helper" <"$root/scripts/$helper"
 done
 setup_ssh "cat > $boot/trim-remote-cache.sh" <"$root/desktop/scripts/trim-remote-cache.sh"
-# The age limit goes by the folder's own time, which a long run inside it
-# doesn't move: one with anything changed inside in the last 15 minutes (a
-# run's .in-use marker, perf-lock.pl's heartbeat) stays, as the trim's do
-# (9c00a5ed, 13 Nov).
-#
-# A checkout's target from before the shared ones (cargo's own folders in it)
-# is a whole build, many GB, that nothing reads any more: it goes, and the
-# folder's left for the programs builds hand back. Not on a --perf run, whose
-# own target is perf-target and whose old one the perf threads may still want.
-# Found with find, not a glob: Tinker Desk's login shell is zsh, where a glob
-# that matches nothing ends the whole command.
-old_target=""
-[ "$perf" = 1 ] || old_target="[ -z \"\$(find $base/target-$key -maxdepth 3 -name .fingerprint -type d 2>/dev/null | head -1)\" ] || rm -rf $base/target-$key; "
-precopy="$old_target""mkdir -p $src $target; [ -e $target/.synced-by-content ] || { if [ -d $src ]; then find $src -type f -exec touch -c {} + || exit 9; fi; touch $target/.synced-by-content 2>/dev/null; }; touch $src $target; find $base -mindepth 1 -maxdepth 1 \\( -name 'src-*' -o -name 'target-*' -o -name src -o -name target \\) -mtime +3 ! -name 'src-$key' ! -name '${target##*/}' 2>/dev/null | while IFS= read -r d; do [ -n \"\$(find \"\$d\" -mmin -15 2>/dev/null | head -1)\" ] || rm -rf \"\$d\"; done; find $base -mindepth 1 -maxdepth 1 -name 'run-*' -mmin +720 -exec rm -rf {} + 2>/dev/null; true
-cd \"\$HOME/$base\"
-bash \"\$HOME/$boot/trim-remote-cache.sh\" $key ${target##*/}"
-phase "taking the host's lock, then trimming its cache"
-alive_stdin 7
-remote="env ${first_env}THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" THREADBEAR_REMOTE_TOOLS=\"\$HOME/$boot\" perl $boot/perf-lock.pl ${build_flag}${try_flag}- bash -c $(single_quoted "$precopy")"
-"${SSH[@]}" "$host" "$remote" <&7 &
-ssh_pid=$!
+tidy="cd \"\$HOME/$base\" && bash \"\$HOME/$boot/trim-remote-cache.sh\" $key ${target##*/}"
 rc=0
-wait_run || rc=$?
-if [ "$rc" = 9 ]; then
-  echo "Couldn't mark this checkout's copy on $host to build again, so it may hold a stale build. Not running." >&2
-  exit 1
+if [ -z "$try_flag" ]; then
+  phase "marking this checkout's folders on $host as used"
+  host_step "$(guarded_cmd - bash -c "$tidy mark")" || rc=$?
 fi
+if [ -n "$try_flag" ] || [ "$rc" = 4 ]; then
+  [ "$rc" != 4 ] || echo "remote.sh: so this run takes a turn on $host to give back idle build folders before it copies, then waits again to run." >&2
+  phase "taking the host's lock, then trimming its cache"
+  rc=0
+  host_step "env ${first_env}THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" THREADBEAR_REMOTE_TOOLS=\"\$HOME/$boot\" perl $boot/perf-lock.pl ${build_flag}${try_flag}- bash -c $(single_quoted "$tidy")" || rc=$?
+fi
+# The trim has said why: this checkout's copy may hold a stale build.
+[ "$rc" != 9 ] || exit 1
 if [ "$rc" != 0 ]; then
   # A deferred attempt has only uploaded its own helpers. Give those back
   # now rather than accumulate a tools folder at every five-minute retry.
@@ -336,12 +336,19 @@ if [ -n "\${1:-}" ]; then
 fi
 set -e
 if [ "$desk" = 1 ]; then caffeinate -u -t 2 >/dev/null 2>&1 || true; fi
+# Now the host's lock is held: gives disk back, and ends the run here if the
+# host is still too full (3), or this copy may hold a stale build (9, which is
+# 1 from here, as it is before the copy).
+trimmed=0
+( $tidy ) || trimmed=\$?
+[ "\$trimmed" != 9 ] || trimmed=1
+[ "\$trimmed" = 0 ] || exit "\$trimmed"
 cd "\$HOME/$src"
-# rsync changes this folder's time only when it writes into it, and the age limit above reads it.
+# rsync changes this folder's time only when it writes into it, and the trim's age limit reads it.
 touch .
 # So trim-remote-cache.sh can tell this target's in use for the whole run. Its
 # output goes nowhere, or ssh would wait for it after the command ends.
-# The mkdir is for a host so full the one above failed, until the trim made room.
+# The mkdir is for a host so full the trim's failed, until it made room.
 # || true because this inherits set -e, and a touch on a full disk mustn't end it.
 mkdir -p "\$HOME/$target"
 ( while kill -0 \$\$ 2>/dev/null; do touch "\$HOME/$target/.in-use" || true; sleep 60; done ) >/dev/null 2>&1 </dev/null &
@@ -431,26 +438,25 @@ $postlude"
 
 # The run goes up as a file, as ssh's stdin is the guard's: nothing is sent on
 # it, and it ending is how the host knows this has gone.
-# Named by this run alone: a stopped --desk run's .gone file stays there (the
-# guard's comment says why) until the clear-out above, half a day on.
-script="$base/run-$tag.sh"
+# In the tools folder, which perf-lock.pl keeps from the trim's half-day
+# clear-out however long this waits: the trim there runs once it's over too.
+script="$boot/run.sh"
 phase "sending the run"
 setup_ssh "cat > $script" <<<"$run"
-alive_stdin 7
 # What a run waiting for the host's perf lock is told the holder is running
 # (perf-lock.pl's holder note): the checkout's folder, which names the thread's
 # slot, and the command.
 label="remote.sh from $(basename "$root")$([ "$desk" = 1 ] && printf ' --desk' || true)$([ -n "$build_flag" ] && printf ' --build' || true): $*"
 label="THREADBEAR_PERF_LOCK_LABEL=$(single_quoted "${label:0:200}")"
 if [ "$desk" = 1 ]; then
+  # Named by this run alone: a stopped run's .gone file stays there (the
+  # guard's comment says why) until the trim's clear-out, half a day on.
   pidfile="$base/run-$tag.pid"
-  remote="env ${first_env}$label THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" perl $src/scripts/perf-lock.pl ${try_flag}--desk $pidfile bash $script $pidfile"
+  remote="env ${first_env}$label THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" THREADBEAR_REMOTE_TOOLS=\"\$HOME/$boot\" perl $src/scripts/perf-lock.pl ${try_flag}--desk $pidfile bash $script $pidfile"
 else
-  remote="env ${first_env}$label THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" perl $src/scripts/perf-lock.pl ${build_flag}${try_flag}- bash $script"
+  remote="env ${first_env}$label THREADBEAR_REMOTE_SOURCE=\"\$HOME/$src\" THREADBEAR_REMOTE_TARGET=\"\$HOME/$target\" THREADBEAR_REMOTE_TOOLS=\"\$HOME/$boot\" perl $src/scripts/perf-lock.pl ${build_flag}${try_flag}- bash $script"
 fi
 phase "taking the host's lock and running: $*"
-"${SSH[@]}" "$host" "$remote; rc=\$?; rm -f $script; rm -rf $boot; exit \$rc" <&7 &
-ssh_pid=$!
 rc=0
-wait_run || rc=$?
+host_step "$remote; rc=\$?; rm -rf $boot; exit \$rc" || rc=$?
 exit "$rc"

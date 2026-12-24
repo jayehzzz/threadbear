@@ -61,17 +61,17 @@ public enum TaskFilter: Hashable, Sendable {
     }
 
     /// `views` and `now` are for a saved view, matched as the Mac does.
-    public func matches(_ task: PhoneTask, status: TaskStatus, today: TaskDay, timeZone: TimeZone = .current,
+    public func matches(_ task: PhoneTask, status: TaskStatus, needsYou: Bool, today: TaskDay, timeZone: TimeZone = .current,
                         views: [SavedTaskView] = [], now: Date = .now) -> Bool {
         switch self {
         case .all: true
-        case .needsYou: status == .needsYou
+        case .needsYou: needsYou
         case .pressing: TaskFilters.isPressing(task, today: today, timeZone: timeZone)
-        case .upNext: TaskView.heading(task, status) == "Up next"
-        case .backlog: TaskView.heading(task, status) == "Backlog"
+        case .upNext: status == .upNext
+        case .backlog: status == .backlog
         case .noProject: TaskView.memberships(task).isEmpty
         case let .project(id): TaskView.memberships(task).contains(id)
-        case let .view(id): views.first { $0.id == id }?.matches(task, status: status, now: now, timeZone: timeZone) ?? false
+        case let .view(id): views.first { $0.id == id }?.matches(task, status: status, needsYou: needsYou, now: now, timeZone: timeZone) ?? false
         }
     }
 
@@ -104,11 +104,11 @@ public enum TaskFilter: Hashable, Sendable {
     }
 }
 
-/// A Board column: one status heading and its rows.
+/// A Board column: one status and its rows.
 public struct TaskBoardColumn: Identifiable, Sendable {
-    public var title: String
+    public var status: TaskStatus
     public var lines: [TaskLine]
-    public var id: String { title }
+    public var id: TaskStatus { status }
 }
 
 public enum TaskFilters {
@@ -128,8 +128,8 @@ public enum TaskFilters {
                                       now: Date = .now) -> [TaskFilter: Int] {
         var out: [TaskFilter: Int] = [:]
         for f in filters { out[f] = 0 }
-        for (task, status) in all where status != .done && status != .dropped {
-            for f in filters where f.matches(task, status: status, today: today, timeZone: timeZone, views: views, now: now) {
+        for (task, status, needsYou) in all where !status.isClosed {
+            for f in filters where f.matches(task, status: status, needsYou: needsYou, today: today, timeZone: timeZone, views: views, now: now) {
                 out[f, default: 0] += 1
             }
         }
@@ -144,15 +144,14 @@ public enum TaskFilters {
         return words.allSatisfy { text.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
     }
 
-    /// The Mac's columns, left to right.
-    public static let boardOrder = ["Backlog", "To do", "Up next", "In progress", "Needs you", "Waiting", "Done", "Dropped"]
+    /// The Mac's columns, left to right: each group's together.
+    public static let boardOrder: [TaskStatus] = [.backlog, .todo, .upNext, .doing, .waiting, .done, .dropped]
 
     /// The lines in their columns, leaving out empty ones. Done and Dropped
     /// only come with done and dropped tasks switched on, as `lines` has them.
     public static func listBoardColumns(_ lines: [TaskLine]) -> [TaskBoardColumn] {
-        var by: [String: [TaskLine]] = [:]
-        for line in lines { by[TaskView.heading(line.task, line.status), default: []].append(line) }
-        return boardOrder.compactMap { title in by[title].map { TaskBoardColumn(title: title, lines: $0) } }
+        let by = Dictionary(grouping: lines, by: \.status)
+        return boardOrder.compactMap { status in by[status].map { TaskBoardColumn(status: status, lines: $0) } }
     }
 }
 

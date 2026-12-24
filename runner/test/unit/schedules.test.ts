@@ -12,7 +12,7 @@ import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CheckResult } from '../../src/schedule-check.ts';
 import { readRunnerJson } from '../../src/config.ts';
-import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION } from '../../src/sync.ts';
+import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION, SCHEDULE_WAITING_FOR_API_VERSION } from '../../src/sync.ts';
 import { keptCheckFile } from '../../src/schedule-check.ts';
 import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
@@ -1095,6 +1095,21 @@ test("a thread's key can't make a thread look started by a schedule or the runne
   const auto = new CallerGate({ runner: { has: () => true, get: () => ({ permissionMode: 'auto', title: 'Auto thread' }), accessOf: () => 'auto' } as never });
   assert.deepEqual(auto.check('t_auto', 'threads.create', { text: 'x', startedBy: { kind: 'tool', label: 'Sentry', threadId: 't_auto' } }).startedBy, { kind: 'tool', label: 'Sentry', threadId: 't_auto' });
   assert.deepEqual(auto.check('t_auto', 'threads.create', { text: 'x', startedBy: { kind: 'runner', label: 'Email' } }).startedBy, { kind: 'thread', label: 'Email', threadId: 't_auto' });
+});
+
+test('a schedule can name the work its thread waits on, only for a thread', async () => {
+  const { h, sched } = setup();
+  const m = scheduleMethods(sched);
+  const { thread } = idleThread(h);
+  await assert.rejects(async () => m['schedules.create']({ text: 'x', cron: '@daily', waitingFor: 'the upload' }), /waitingFor is for a schedule that messages a thread/);
+  const sc = ((await m['schedules.create']({ text: 'x', cron: '*/5 * * * *', threadId: thread.id, waitingFor: ' Waiting for the\nYouTube upload. ' })) as { schedule: { id: string; waitingFor?: string } }).schedule;
+  assert.equal(sc.waitingFor, 'the YouTube upload');
+  assert.equal((await sched.update({ scheduleId: sc.id, title: 'Upload' })).waitingFor, 'the YouTube upload');
+  const row = { ...sched.find(sc.id), runnerId: 'r1' };
+  assert.equal(toOwnedScheduleDoc(row, SCHEDULE_WAITING_FOR_API_VERSION).waitingFor, 'the YouTube upload');
+  assert.ok(!('waitingFor' in toOwnedScheduleDoc(row, SCHEDULE_WAITING_FOR_API_VERSION - 1)));
+  assert.equal(((await m['schedules.update']({ scheduleId: sc.id, waitingFor: null })) as { schedule: { waitingFor?: string } }).schedule.waitingFor, undefined);
+  sched.stop();
 });
 
 test('a new-thread schedule can start each of its threads starred', async () => {

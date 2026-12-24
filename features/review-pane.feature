@@ -86,7 +86,7 @@ Feature: A design review beside its thread
     When I press the pen on the review's bar
     Then the agent's marks are showing in the review beside the thread
 
-  # Tabbed comparisons (multiReview): with TB_MOCK_REVIEW_TABS the demo review
+  # Several questions in one review: with TB_MOCK_REVIEW_TABS the demo review
   # asks two questions, "Account" (A and B) and "Fallback" (C, and D for
   # reference). A row's ⋯ shows on the row on show (or under the pointer).
   # Mike's pick, 21 Dec: an answer tray along the bottom, a row a

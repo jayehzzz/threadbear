@@ -245,10 +245,10 @@ struct ThreadView: View {
                 try? await Task.sleep(for: .seconds(1))
                 if let thread = detail?.thread, let text = thread.next?.first {
                     let seq = Turns.doneCardSeq(history.live != nil ? history.messages : detail?.messages ?? [])
-                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text, why: thread.nextNote(0))
+                    let followUp = FollowUpToSave(index: 0, seq: seq, text: text)
                     if args.contains("-ThreadbearSavedTask"), let backend = model.backend,
                        let made = try? await backend.createTask(runnerId: thread.runnerId, title: FollowUpTask.title(text), projectIds: [],
-                                                                details: FollowUpTask.details(text, why: thread.nextNote(0)), threadId: thread.threadId) {
+                                                                details: FollowUpTask.details(text), threadId: thread.threadId) {
                         markSaved(followUp, number: made.number, project: nil)
                     } else {
                         followUpToSave = followUp
@@ -360,6 +360,7 @@ struct ThreadView: View {
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
                         case let .gap(gap): NoteRow(gap: gap)
+                        case let .reply(message): WokenByRow(message: message, unread: Turns.replyUnread(message, in: messages))
                         case let .note(note):
                             let pill = NotePill(note: note)
                             NoteRow(note: note,
@@ -376,6 +377,12 @@ struct ThreadView: View {
                             }
                         }
                     }
+                    // The transcript can be tapped to put the reply keyboard away.
+                    // Only the reply box answers this: a tap into a live page's
+                    // own field mustn't take the focus from it.
+                    .simultaneousGesture(TapGesture().onEnded {
+                        UIApplication.shared.sendAction(#selector(PastingTextView.putKeyboardAway), to: nil, from: nil, for: nil)
+                    })
                     ForEach(pins.trailing) { PinnedPicture(image: $0) }
                     let offline = model.offlineRunner(of: thread)
                     let shown = WaitingSends.shown(waiting + gone, messages: messages)
@@ -391,7 +398,7 @@ struct ThreadView: View {
                             .id(pending.id)
                             .transition(Juice.cardGoes)
                     } else if thread.isBusy || (thread.working != nil && !asksShowing(thread)) {
-                        WorkingLine(text: thread.working, since: thread.isBusy && history.live != nil ? Turns.liveStart(messages) : nil)
+                        WorkingLine(text: thread.working, since: thread.isBusy ? thread.turnStart() ?? (history.live != nil ? Turns.liveStart(messages) : nil) : nil)
                             .id("working:\(thread.status == .running)")
                     } else if let asks = thread.asks, !asks.isEmpty, showsAsks(thread) {
                         // A finished turn's card shows while its sub-agents
@@ -422,7 +429,7 @@ struct ThreadView: View {
                         // Ticked follow-ups go from the card's Send on their
                         // own; anything typed stays in the box for later.
                         // Already archived, its button takes it back to the inbox (26 Nov).
-                        DoneCard(next: thread.next ?? [], nextNotes: (thread.next ?? []).indices.map { thread.nextNote($0) },
+                        DoneCard(next: thread.next ?? [],
                                  nextPick: thread.nextPick, nextSuggested: thread.nextSuggestedIndex, looseEnds: thread.looseEnds ?? [],
                                  tasks: DoneTaskRows(strip: thread.doneTasks, pending: model.doneTaskTick(thread.threadId)),
                                  tasksBusy: model.doneTaskBusy(thread.threadId), tick: { model.tickDoneTask(thread.threadId, $0) },
@@ -435,14 +442,19 @@ struct ThreadView: View {
                         .savingTasks(model.canSaveFollowUps(thread) ? { index in
                             let next = thread.next ?? []
                             guard next.indices.contains(index) else { return }
-                            followUpToSave = FollowUpToSave(index: index, seq: Turns.doneCardSeq(messages), text: next[index], why: thread.nextNote(index))
+                            followUpToSave = FollowUpToSave(index: index, seq: Turns.doneCardSeq(messages), text: next[index])
                         } : nil, savedAs: savedFollowUps.seq == Turns.doneCardSeq(messages) ? savedFollowUps.rows : [:])
                         .carryingOn(explained: $nextExplains, start: model.canCarryOn(thread) ? { index in
                             carryOn(thread, card: Turns.doneCardSeq(messages), index: index)
                         } : nil, state: { index in
                             let next = thread.next ?? []
                             guard next.indices.contains(index) else { return .none }
-                            return model.carryOnState(CarryOnRow(threadId: thread.threadId, card: Turns.doneCardSeq(messages), index: index, text: next[index]))
+                            let card = Turns.doneCardSeq(messages)
+                            let state = model.carryOnState(CarryOnRow(threadId: thread.threadId, card: card, index: index, text: next[index]))
+                            // Started from another device, or before the app was
+                            // reopened: its note says which thread it's in.
+                            guard state == .none || state == .started(nil), let made = Turns.startedRows(next, messages: messages, card: card)[index] else { return state }
+                            return .started(made)
                         })
                         .onChange(of: Turns.doneCardSeq(messages), initial: true) {
                             // A new reply's card starts with nothing ticked.
@@ -517,6 +529,7 @@ struct ThreadView: View {
             .environment(\.picturesWaitUntilSeen, true)
             .environment(\.threadLink) { url, seq in follow(url, from: seq, in: items) }
             .environment(\.buttonThreadId, threadId)
+            .environment(\.prFacts, model.prFacts(threadId))
             .sheet(item: $workLink) { WorkingSheet(link: $0).environment(\.threadPictures, pictures) }
             .environment(\.openPlan) { planShown = $0 }
             .sheet(item: $planShown) { plan in
@@ -1116,6 +1129,7 @@ struct MessageView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.threadPictures) private var pictures
+    @Environment(\.prFacts) private var prFacts
 
     var body: some View {
         switch message.role {
@@ -1143,6 +1157,7 @@ struct MessageView: View {
                 if !shownText.isEmpty {
                     userText
                         .textSelection(.enabled)
+                        .onAppear { prFacts?.want(CardMentions.find(in: shownText).compactMap { $0.pr?.url }) }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                         .background(BubbleBackground().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
@@ -1217,7 +1232,7 @@ struct MessageView: View {
         PhotoChip.text(text, font: .preferredFont(forTextStyle: .body), traits: UITraitCollection { traits in
             traits.userInterfaceStyle = colorScheme == .dark ? .dark : .light
             traits.displayScale = displayScale
-        })
+        }, prs: prFacts?.known ?? [:])
     }
 
     /// Without the "[2 pictures]" line once the photos are over it.
@@ -1514,10 +1529,10 @@ struct MarkdownText: View {
         let text = ReplyButtons.unlinking(written, except: Set((buttons ?? []).map(\.id)))
         let split = ReplyButtons.trailing(in: text)
         if split.links.isEmpty {
-            Text(Self.inline(text))
+            LinkedText(Self.inline(text))
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                if !split.text.isEmpty { Text(Self.inline(split.text)) }
+                if !split.text.isEmpty { LinkedText(Self.inline(split.text)) }
                 FlowLayout(spacing: 6) {
                     ForEach(split.links, id: \.id) { link in
                         if let button = buttons?.first(where: { $0.id == link.id }) {
@@ -1543,7 +1558,7 @@ struct MarkdownText: View {
         case let .paragraph(text):
             line(text)
         case let .heading(level, text):
-            Text(Self.inline(text)).font(level <= 2 ? .headline : .subheadline.weight(.semibold))
+            LinkedText(Self.inline(text)).font(level <= 2 ? .headline : .subheadline.weight(.semibold))
         case let .listItem(text, marker, depth, task):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if let task {
@@ -1704,7 +1719,7 @@ private struct MarkdownTable: View {
 
     private func cells(_ texts: [String]) -> some View {
         ForEach(Array(texts.enumerated()), id: \.offset) { i, text in
-            Text(MarkdownText.inline(text))
+            LinkedText(MarkdownText.inline(text))
                 // Cells wrap rather than run off forever; past this the row scrolls.
                 .frame(maxWidth: 220, alignment: frameAlignment(i))
                 .gridColumnAlignment(columnAlignment(i))

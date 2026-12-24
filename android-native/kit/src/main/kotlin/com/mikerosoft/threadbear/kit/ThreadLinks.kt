@@ -140,7 +140,7 @@ object ThreadLinks {
         is ThreadItem.Message -> if (matches(item.message, q)) item.message.seq else null
         is ThreadItem.Tools -> item.items.lastOrNull { matches(it, q) }?.seq
         is ThreadItem.Worked -> item.worked.items.asReversed().firstNotNullOfOrNull { step(it, q) }
-        is ThreadItem.Gap, is ThreadItem.Note -> null
+        is ThreadItem.Gap, is ThreadItem.Note, is ThreadItem.Reply -> null
     }
 
     private val ownLink = Regex("""\]\(work:[^)\n]*(\))?""")
@@ -170,6 +170,6 @@ object ThreadLinks {
         is ThreadItem.Message -> message.seq == seq
         is ThreadItem.Tools -> items.any { it.seq == seq }
         is ThreadItem.Worked -> worked.items.any { it.holds(seq) }
-        is ThreadItem.Gap, is ThreadItem.Note -> false
+        is ThreadItem.Gap, is ThreadItem.Note, is ThreadItem.Reply -> false
     }
 }

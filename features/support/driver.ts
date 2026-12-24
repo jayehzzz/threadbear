@@ -12,6 +12,12 @@ export type Row = {
   /** A system note on its own (rows/note.rs): its kind, whether it's a
    * warning, the words on its pill and the facts its box lists. */
   note?: { kind: string; warning: boolean; pill: string; facts: [string, string][] };
+  /** The card a hibernating note is drawn as while the thread waits for a
+   * person (rows/person_wait.rs): its title, and what wakes it. */
+  waiting?: { title: string; wakes: string };
+  /** The message that woke a thread waiting for a person, and whether Not
+   * it, keep waiting is offered. */
+  reply?: { from: string; app?: string | null; text?: string | null; keepWaiting: boolean; open?: string | null };
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -73,7 +79,7 @@ export type Dump = {
   selection?: Thread | null;
   sidebar: {
     mode: string;
-    sections: { name: string; collapsed?: boolean; count?: number | null; shown?: number | null; threads: Thread[] }[];
+    sections: { name: string; collapsed?: boolean; count?: number | null; shown?: number | null; threads: Thread[]; tasks?: { id: string; number: number; title: string }[] }[];
     snoozed: number;
     archived: number;
     /** The Inbox's sort: "needsYou", "newest" or "oldest". */
@@ -110,6 +116,8 @@ export type Dump = {
   } | null;
   /** The # thread picker over the composer while it's open (GPUI only). */
   threadPicker?: { query: string; threads: { id: string; title: string; folder: string }[]; picked?: string | null } | null;
+  /** The : emoji list over the composer while it's open. */
+  emojiPicker?: { query: string; emoji: { emoji: string; name: string }[]; picked?: string | null } | null;
   /** ⌘K's box while it's up: what's typed, each group's entries as their
    *  lines read ("Inbox | ⌘1"), and the pick's title. */
   anything?: {

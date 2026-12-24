@@ -42,6 +42,149 @@ runner message giving the agent a turn to check for itself and snooze again
 with the same words if it hasn't. That message names the other thread's id
 only when send_message would let it without a card.
 
+**Waiting on a person.** "Until Priya sends the test files, or Friday" waits
+for Priya, and Friday is only the latest it waits. The email watcher reads
+the words themselves (`said`) beside each email and direct message, and
+wakes the thread on the one that looks like it (`runner/src/mail-watch.ts`).
+The model that reads the words also says who and what they wait for when
+it's a person: someone writing, answering, sending or approving something. A
+thread, an agent, a council, a build or a service isn't one, whatever it
+replies or sends, and nor is Mike. The record and the summary keep it as
+`wakeWhen.person`, worded to follow "Waiting for" ("Priya to send the test
+files", "Tom or Ana to quote"): one line, at most 120 characters, and absent
+when it's no person. Anything else found there (an older record, a thread
+moved from another runner) is dropped as the record loads. With it:
+
+- The model gives what has to have happened ("Priya has sent the test
+  files") as well as the latest time, and the note says both ("Hibernating
+  until Priya has sent the test files, or Friday 25 December, 9 am at the
+  latest."). Before 22 Dec 2026 it was told a reply couldn't be watched for
+  and gave only a time, so the note, the phone and the wake lost who the
+  thread waited for.
+- **Its agent's** keeps that as its topic, or the agent's own words if the
+  model gives none, so its latest time gives it a turn to check.
+- **Mike's own** has no topic, as his topic is something he talks about. Its
+  row on the phone says "Until you hear back, waiting for Priya to send the
+  test files", and at its latest time it comes back saying "Woke up after 2
+  days: you were waiting for Priya to send the test files."
+- The librarian isn't shown either: only the email watcher and the latest
+  time wake them.
+- With no time from the model, the latest is a week away, as an email
+  watcher that is off or paused never wakes it.
+- With commits not on main it's `hibernating`, not `landing` (`waitState`).
+
+Without `person` a wait is what its topic and time say, as above.
+
+**The reply that woke it.** While it sleeps, `wakeWhen.watched: true` on the
+summary says an email or direct message really can wake it: this runner's own
+email watcher is looking (not paused, with a model to sort with, its command
+working, and never on a second runner or in a box) and the folder isn't
+private. Without it only the latest time does, and an app shouldn't say
+Threadbear is watching.
+
+The watcher's wake (`Runner.wakeForMail`) says whose reply it was. The
+runner's `user.message` that starts the turn, and on a Codex thread, which
+gets no turn, the `system.note` in its place, carry
+
+```ts
+reply?: {
+  id: string        // this wake's own id, what `keepWaiting.id` matches
+  from: string      // the sender's display name, never their address
+                    // ("Someone" when an address is all there is)
+  app?: string      // the chat app ("Slack"); absent for an email
+  subject?: string  // an email's
+  text?: string     // the message alone, up to about 2,000 characters
+  at?: string       // when it was sent, an ISO time
+  url?: string      // where to open it: an https: or slack: link only
+}
+```
+
+for the apps to draw. So does the note about such a message that was held
+back because the thread's access was raised while it slept (threads.md,
+Ceilings). It's outside content, so an app shows it as plain text: the runner
+and Convex both leave out control characters and marks that turn text back to
+front, and a link that isn't `https:` or `slack:`, has a login in it or names
+no real host. The agent still gets `text`, which hasn't changed.
+
+The watcher's models take a while, so a thread can change under them. A wake
+goes only to the wait they compared the message with. If the thread waits for
+something else by then (it was open, or its wait changed), the email stays
+unseen and the next look sorts it against the wait the thread has now, once
+more at most; after that it's kept for the thread's next turn. A thread whose
+folder was marked private meanwhile gets nothing of it.
+
+One message wakes a thread at a time. Another the watcher matches to the same
+wait while that one has it awake is kept beside it (`keepWait.more` in the
+record), with a note. If the first ends any other way than below (the user
+writes, another message reaches the agent, it's archived), the kept ones go
+with the thread's next message (`heldMail`).
+
+Should the thread hibernate again, put back by the user or because its agent
+says the first wasn't it, they wait on its record (`mailAgain`), and nowhere
+else. The watcher asks for them at its next look, soon after, and sorts each
+once more, for that thread alone: against the wait in words it has then, with
+nothing passed to it, marked or logged again. The answer settles it
+(`settleMailAgain`): it wakes the thread the ordinary way, or is kept for its
+next message, moved from one to the other in one save. Until then it stays on
+the record, so a runner that crashes or hands over leaves it to the next one,
+and a sort that fails is tried at the next look. Anything else that wakes the
+thread or archives it first takes them along: they go with its next message,
+the user's own if they write while one is being sorted, and the late answer
+does nothing. So do those of a thread asleep until a plain time, in a private
+folder or with this runner's watcher off, which nothing sorts, and those of a
+thread that moves to another Mac.
+
+**Not it, keep waiting.** `threads.keepWaiting { threadId, id }` puts a
+thread back to the wait in words that message ended, with no model call: the
+same words, who and what for, whose wait it is and the access its words come
+back with, and the same latest time, or a week from now if that has passed.
+`id` is the reply's own, so a late press for one message never turns away a
+later one. The answer is `{ thread }`. It also:
+
+- stops the turn that message started, if it's still going. Whatever that
+  turn had said in `end_turn` counts for nothing: no asks, no snooze or
+  archive of its own, no review, no nudge. It ends with a `turn.completed`
+  whose outcome is `interrupted`, with nothing else about a stop.
+- drops the copy a Codex thread keeps for its next message, and the runner's
+  own "carry on" for that turn: a wait for a full login or a lost network that
+  it had left ends.
+- leaves a note ("Back to waiting for Priya to send the test files."), after
+  the stopped turn has ended.
+- tells the agent, in front of its next message, that the user said the
+  message wasn't what it was waiting for, so it doesn't act on it and checks
+  anything it had half done. Only if the agent had read it.
+- names the message as `turnedAway`, its `id`, on the stopped turn's
+  `turn.completed` and on the note, whichever there are. A later session that
+  starts from the thread's log (another login or provider, a session that's
+  gone, another Mac) isn't told of that message, read or not.
+- leaves the other messages kept beside this one for the watcher (above), once
+  the stopped turn is over. It never wakes the thread itself.
+
+A runner that stops or crashes before the stopped turn has ended leaves that
+to the next one, which ends it the same way.
+
+`keepWaiting?: { id: string, from: string, app?: string }` on the summary says
+it's there to use, with the reply's own `id`, `from` and `app`, so a row can
+say "Priya replied" and an app puts the button on the row whose `reply.id`
+matches. It lasts from the wake, through the end of the turn and a restart of
+the runner, until one of these: the user writes in the thread; anything else
+reaches its agent (another thread's message, a schedule's, a background job
+that ends), except the runner carrying on the same turn after a restart, a
+lost network or a full login; it hibernates again, by its agent, the user or
+`threads.keepWaiting` itself; or it's archived. A thread moved to another Mac
+leaves it behind. Asked for after that, or with another message's `id`, the
+call fails with `-32000` ("That message isn't the one that woke this thread
+any more."). Only the user's apps may ask: never a thread's own key, whatever
+its access.
+
+**Private folders.** The librarian and the email watcher are never shown a
+thread in a private folder, its title or what it waits for, so only the
+latest time wakes one: a week away when there's none, and the note says why.
+What its agent waits for goes to no model either: the runner takes the words
+as they are, with the limit when it can read one ("…, or Friday"). The folder's
+worktrees and a thread that came from one count too
+(`Runner.isThreadPrivate`).
+
 **A check is quiet.** Both wakes that give the agent a turn to check (the
 librarian's, above, and one at a wait's latest time, below) go through
 `Runner.wakeToCheck`. The wake doesn't mark the thread unread (no `woke`
@@ -114,8 +257,8 @@ as before.
 The thread gets a `system.note` saying what was worked out ("Hibernating
 until Saturday 31 October, 9 am. You said "at the weekend"."). A model
 that can't say (no pool room, an answer that isn't a time or a topic)
-puts the thread back and fails the call. A private folder's thread is
-asked about with his words alone. Any other snooze, a wake or a message
+puts the thread back and fails the call. For a private folder's thread it is
+asked about Mike's words alone. Any other snooze, a wake or a message
 clears `wakeWhen`, and a runner that restarts while one is pending wakes
 the thread, as the answer is lost.
 

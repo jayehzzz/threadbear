@@ -1,4 +1,5 @@
-// The # menu shares arrow navigation and selection between tasks and threads.
+// The # menu shares arrow navigation and selection between tasks, pull requests
+// and threads.
 // Return or Tab puts the highlighted one in; Esc then Return sends a plain #27.
 use crate::composer::Composer;
 use crate::style::{self, size};
@@ -14,6 +15,7 @@ use serde_json::{json, Value};
 use threadbear_core::inbox::folder_name;
 use threadbear_core::inline_chips::draft_pieces;
 use threadbear_core::project_tasks::Status;
+use threadbear_core::pull_requests::PrState;
 use threadbear_core::slash::PaletteKey;
 use threadbear_core::thread_mentions::{self as mentions, Typed};
 
@@ -23,7 +25,31 @@ struct Choice {
     title: String,
     place: String,
     link: String,
-    status: Option<Status>,
+    kind: ChoiceKind,
+}
+
+#[derive(Clone, Copy)]
+enum ChoiceKind {
+    Thread,
+    Task(Status),
+    /// Its state once the runner has said.
+    Pr(Option<PrState>),
+}
+
+fn pr_choice(known: &mentions::KnownPr) -> Choice {
+    let (pr, url) = (&known.pr, known.pr.url());
+    let title = known.title.as_deref().unwrap_or_default();
+    let repo = format!("{}/{}", pr.owner, pr.repo);
+    Choice {
+        title: format!("#{}  {title}", pr.number).trim_end().to_owned(),
+        place: match known.state {
+            Some(state) => format!("{repo} · {}", state.words()),
+            None => repo,
+        },
+        link: threadbear_core::inline_chips::pr_reference(&url, title) + " ",
+        kind: ChoiceKind::Pr(known.state),
+        id: known.id(),
+    }
 }
 
 impl mentions::PickerItem for Choice {
@@ -49,6 +75,30 @@ impl Composer {
         let app = self.app.upgrade()?;
         let app = app.read(cx);
         let current = self.thread_id.as_deref();
+        let prs = |query: &str| {
+            let known = app.known_prs(current, &self.linked_prs, cx);
+            mentions::pr_matches(known, query, self.thread_picker.pick())
+                .iter()
+                .map(pr_choice)
+                .collect::<Vec<_>>()
+        };
+        match mentions::wanted(&text, &typed) {
+            mentions::Wanted::Anything => {}
+            mentions::Wanted::Nothing => return None,
+            mentions::Wanted::PullRequests => {
+                let found = prs(&typed.query);
+                return (!found.is_empty()).then_some((typed, found));
+            }
+        }
+        // A bare # is for threads.
+        let prs = if typed.query.is_empty() {
+            Vec::new()
+        } else {
+            prs(&typed.query)
+        };
+        // Where the pull requests go: after a task with that very number, or
+        // for words after the first tasks and thread.
+        let mut prs_at = usize::from(!mentions::is_number(&typed.query));
         let all = app.threads.values().cloned().collect::<Vec<_>>();
         let mut found = mentions::matches(&all, &typed.query, current)
             .iter()
@@ -63,12 +113,12 @@ impl Composer {
                         folder
                     },
                     link: mentions::reference(thread),
-                    status: None,
+                    kind: ChoiceKind::Thread,
                 }
             })
             .collect::<Vec<_>>();
         if app.task_workspace_on() {
-            let query = mentions::task_query(&text, &typed)?.to_lowercase();
+            let query = typed.query.to_lowercase();
             let projects = current
                 .and_then(|id| app.threads.get(id))
                 .and_then(|t| t.projects.as_deref())
@@ -96,18 +146,18 @@ impl Composer {
             tasks.sort_unstable_by_key(|(rank, _)| *rank);
             // Keep recent threads first for a bare #. Otherwise show two
             // matching tasks, then a thread. Never split exact number matches.
-            let count = if query.is_empty() {
-                0
+            let exact = tasks
+                .iter()
+                .take_while(|(_, t)| t.number.to_string() == query)
+                .count();
+            let count = if query.is_empty() { 0 } else { 2.max(exact) };
+            prs_at += if mentions::is_number(&query) {
+                exact
             } else {
-                2.max(
-                    tasks
-                        .iter()
-                        .take_while(|(_, t)| t.number.to_string() == query)
-                        .count(),
-                )
+                count.min(tasks.len())
             };
             for (i, (_, task)) in tasks.into_iter().take(mentions::MAX_ROWS).enumerate() {
-                let status = app.task_status(task);
+                let status = app.task_standing(task).status;
                 let index = if i < count { i } else { i + (i - count) + 1 };
                 found.insert(
                     index.min(found.len()),
@@ -123,12 +173,14 @@ impl Composer {
                                 &task.title
                             )
                         ),
-                        status: Some(status),
+                        kind: ChoiceKind::Task(status),
                     },
                 );
             }
-            found.truncate(mentions::MAX_ROWS);
         }
+        let at = prs_at.min(found.len());
+        found.splice(at..at, prs);
+        found.truncate(mentions::MAX_ROWS);
         (!found.is_empty()).then_some((typed, found))
     }
 
@@ -144,9 +196,65 @@ impl Composer {
         {
             self.thread_picker.closed_at = None;
         }
+        // Another letter starts from the best match again.
+        self.thread_picker.shown = None;
         if self.thread_picker_open(cx).is_none() {
             self.thread_picker.selected = None;
         }
+        self.ask_pr_titles(cx);
+    }
+
+    fn typing_reference(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        mentions::typed(&input.value(), input.cursor()).is_some()
+    }
+
+    /// The thread's PR links say only "owner/repo#12", so a new # asks for
+    /// their titles and states as Highlights does, and draws again as they
+    /// come. Once for each # and as the thread links more, not each letter: a
+    /// PR GitHub won't give would be asked for again every time.
+    fn ask_pr_titles(&mut self, cx: &mut Context<Self>) {
+        let typing = self.typing_reference(cx);
+        let Some(app) = self.app.upgrade().filter(|_| typing) else {
+            self.pr_titles_sub = None;
+            return;
+        };
+        let side = app.read(cx).side.clone();
+        let started = self.pr_titles_sub.is_none();
+        if started {
+            self.pr_titles_sub = Some(cx.observe(&side, |this, _, cx| {
+                // A send empties the box without a change to hear of.
+                if this.typing_reference(cx) {
+                    cx.notify();
+                } else {
+                    this.pr_titles_sub = None;
+                }
+            }));
+        }
+        // From the messages on show too: another machine's thread has no
+        // Highlights, and this one's come a second after a reply.
+        let pane = self.pane.upgrade();
+        let at = pane.as_ref().map(|p| {
+            let feed = &p.read(cx).feed;
+            (feed.accepted_seq(), feed.model().rows().len())
+        });
+        if !started && at == self.linked_prs_at {
+            return;
+        }
+        self.linked_prs_at = at;
+        let linked = pane.map(|p| p.read(cx).linked_prs()).unwrap_or_default();
+        if !started && linked == self.linked_prs {
+            return;
+        }
+        self.linked_prs = linked;
+        let (thread, linked) = (self.thread_id.clone(), self.linked_prs.clone());
+        // Later: a draft put in the box from inside the pane's own update
+        // would find it already borrowed.
+        cx.defer(move |cx| {
+            side.update(cx, |side, cx| {
+                side.ask_thread_prs(thread.as_deref(), &linked, cx)
+            })
+        });
     }
 
     /// Arrows, Tab, Return and Esc while the picker is open. False lets the
@@ -198,6 +306,7 @@ impl Composer {
     ) -> Option<AnyElement> {
         let (_, found) = self.thread_picker_open(cx)?;
         let picked = mentions::picked(&found, &self.thread_picker).map(|t| t.id.clone());
+        self.thread_picker.shown.clone_from(&picked);
         // In points, as the slash palette works them out (slash_palette.rs).
         let zoom = style::zoom_scale();
         let window_height = f64::from(window.viewport_size().height / zoom);
@@ -267,11 +376,12 @@ impl Composer {
             style::primary_opacity(cx, 0.05),
         );
         let text = if on { style::on_accent_text(cx) } else { fg };
-        let tip: SharedString = if thread.status.is_some() {
-            format!("Insert task {title} (Return)").into()
-        } else {
-            format!("Put a link to \"{title}\" in the message (Return)").into()
-        };
+        let tip: SharedString = match thread.kind {
+            ChoiceKind::Task(_) => format!("Insert task {title} (Return)"),
+            ChoiceKind::Pr(_) => format!("Insert pull request {title} (Return)"),
+            ChoiceKind::Thread => format!("Put a link to \"{title}\" in the message (Return)"),
+        }
+        .into();
         let picked = thread.clone();
         h_flex()
             .id(SharedString::from(format!(
@@ -293,10 +403,17 @@ impl Composer {
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.pick_reference(&picked, window, cx);
             }))
-            .child(if let Some(status) = thread.status {
-                crate::project_tasks::status_icon(status, cx)
-            } else {
-                div()
+            .child(match thread.kind {
+                ChoiceKind::Task(status) => crate::project_tasks::status_icon(status, cx),
+                ChoiceKind::Pr(state) => crate::icons::symbol("arrow.triangle.pull")
+                    .flex_none()
+                    .size(px(14.))
+                    .text_color(match state {
+                        Some(state) if !on => crate::pr_view::state_colour(state, cx),
+                        _ => text,
+                    })
+                    .into_any_element(),
+                ChoiceKind::Thread => div()
                     .flex_none()
                     .opacity(0.6)
                     .child(
@@ -304,7 +421,7 @@ impl Composer {
                             .size(px(14.))
                             .text_color(text),
                     )
-                    .into_any_element()
+                    .into_any_element(),
             })
             .child(
                 v_flex()

@@ -41,7 +41,8 @@ struct ProjectSheet: View {
     @State private var loaded = false
     /// Ticks sent and not yet in the live list: task id to the state shown.
     @State private var ticking: [String: Bool] = [:]
-    @State private var open: Set<TaskStatus> = []
+    @State private var open: Set<TaskStatusGroup> = []
+    @ScaledMetric(relativeTo: .title3) private var markSize = 18
 
     private var project: PhoneProject? { model.project(target.projectId, runnerId: target.runnerId) ?? model.project(target.projectId, runnerId: "") }
 
@@ -69,13 +70,15 @@ struct ProjectSheet: View {
                         .foregroundStyle(.secondary)
                         .listRowSeparator(.hidden)
                 }
-                ForEach(groups, id: \.0) { status, rows in
+                ForEach(groups, id: \.0) { group, rows in
+                    let folded = group.folded && !open.contains(group)
                     Section {
-                        if !status.folded || open.contains(status) {
-                            ForEach(rows) { row($0).listRowSeparator(.hidden) }
+                        // Folded, the ones that need you still show: nothing else here would say so.
+                        ForEach(folded ? rows.filter(\.needsYou) : rows) { r in
+                            row(r, depth: folded ? 0 : r.depth).listRowSeparator(.hidden)
                         }
                     } header: {
-                        heading(status, count: rows.count)
+                        heading(group, count: rows.count)
                     }
                 }
             }
@@ -102,15 +105,15 @@ struct ProjectSheet: View {
         .task(id: target) { await follow() }
     }
 
-    private func heading(_ status: TaskStatus, count: Int) -> some View {
+    private func heading(_ group: TaskStatusGroup, count: Int) -> some View {
         Button {
-            if status.folded { if open.contains(status) { open.remove(status) } else { open.insert(status) } }
+            if group.folded { if open.contains(group) { open.remove(group) } else { open.insert(group) } }
         } label: {
             HStack(spacing: 4) {
-                Text(status.heading)
-                if status.folded {
+                Text(group.title)
+                if group.folded {
                     Text("· \(count)")
-                    Image(systemName: open.contains(status) ? "chevron.down" : "chevron.right").font(.caption2)
+                    Image(systemName: open.contains(group) ? "chevron.down" : "chevron.right").font(.caption2)
                 }
                 Spacer()
             }
@@ -119,15 +122,19 @@ struct ProjectSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!status.folded)
-        .accessibilityHint(status.folded ? (open.contains(status) ? "Hides these tasks" : "Shows these tasks") : "")
+        .disabled(!group.folded)
+        .accessibilityHint(group.folded ? (open.contains(group) ? "Hides these tasks" : "Shows these tasks") : "")
     }
 
-    private func row(_ row: TaskRow) -> some View {
+    private func row(_ row: TaskRow, depth: Int) -> some View {
         let t = row.task
         let closed = t.isClosed
         return HStack(spacing: 10) {
-            Button { Task { await tick(t) } } label: { circle(row) }
+            Button { Task { await tick(t) } } label: {
+                TaskStatusMark(status: row.status, size: markSize)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
                 .buttonStyle(.plain)
                 .disabled(ticking[t.id] != nil)
                 .accessibilityLabel(closed ? "Open \(t.title) again" : "Tick off \(t.title)")
@@ -137,14 +144,22 @@ struct ProjectSheet: View {
                 openThread(id)
             } label: {
                 HStack(spacing: 6) {
-                    Text(t.title)
-                        .strikethrough(closed)
-                        .foregroundStyle(closed ? .secondary : .primary)
-                        .multilineTextAlignment(.leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t.title)
+                            .strikethrough(closed)
+                            .foregroundStyle(closed ? .secondary : .primary)
+                            .multilineTextAlignment(.leading)
+                        if row.needsYou || row.status.rowTitle != nil {
+                            HStack(spacing: 6) {
+                                if row.needsYou { NeedsYouBadge() }
+                                if let word = row.status.rowTitle { Text(word).font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    }
                     Text("#\(t.number)").font(.caption).foregroundStyle(.tertiary)
                     Spacer(minLength: 4)
                     if let tag = t.ownerLabel {
-                        Text(tag).font(.caption).foregroundStyle(row.status == .needsYou && t.owner?.kind == "you" ? Look.needsYou : .secondary)
+                        Text(tag).font(.caption).foregroundStyle(.secondary)
                     }
                     if !t.threadIds.isEmpty {
                         Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -156,29 +171,8 @@ struct ProjectSheet: View {
             .disabled(t.threadIds.isEmpty)
             .accessibilityHint(t.threadIds.isEmpty ? "" : "Opens its thread")
         }
-        .padding(.leading, CGFloat(row.depth) * 22)
+        .padding(.leading, CGFloat(depth) * 22)
         .font(.subheadline)
-    }
-
-    @ViewBuilder private func circle(_ row: TaskRow) -> some View {
-        let t = row.task
-        ZStack {
-            if t.isClosed {
-                Image(systemName: t.state == .dropped ? "xmark.circle" : "checkmark.circle.fill")
-                    .foregroundStyle(.secondary)
-            } else if t.type == .question {
-                Image(systemName: "questionmark.circle").foregroundStyle(Look.needsYou)
-            } else if row.status == .doing {
-                Image(systemName: "circle.lefthalf.filled").foregroundStyle(.blue)
-            } else if row.status == .waiting {
-                Image(systemName: "circle.dashed").foregroundStyle(.yellow)
-            } else {
-                Image(systemName: "circle").foregroundStyle(.secondary)
-            }
-        }
-        .font(.title3)
-        .frame(width: 26, height: 26)
-        .contentShape(Rectangle())
     }
 
     private func follow() async {
@@ -385,17 +379,9 @@ private struct ActivityTurnRow: View {
         }
     }
 
-    @ViewBuilder private func statusMark(_ tone: TaskActivityWords.Tone?) -> some View {
-        Group {
-            switch tone {
-            case .status("doing"): Image(systemName: "circle.lefthalf.filled").foregroundStyle(.blue)
-            case .status("waiting"): Image(systemName: "circle.dashed").foregroundStyle(.yellow)
-            case .status("done"): Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-            case .status("dropped"): Image(systemName: "xmark.circle").foregroundStyle(.secondary)
-            default: Image(systemName: "circle").foregroundStyle(.secondary)
-            }
-        }
-        .font(.system(size: 12))
+    private func statusMark(_ tone: TaskActivityWords.Tone?) -> some View {
+        let state: String? = if case let .status(s) = tone { s } else { nil }
+        return TaskStatusMark(status: state.flatMap(TaskStatus.init(rawValue:)) ?? .todo, size: 13, turns: false)
     }
 
     /// A tone's colour, as the Mac's status_color and priority_color.

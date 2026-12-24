@@ -251,6 +251,7 @@ class MessageHistory private constructor(
         /** About how much a row holds: its text and the other words on it, plus a little for the rest. */
         internal fun bytes(m: PhoneMessage): Int {
             var n = 64 + utf8(m.text) + utf8(m.origin) + utf8(m.toolKind) + utf8(m.turn)
+            m.reply?.let { n += 256 + utf8(it.text) + utf8(it.subject) }
             n += (m.buttons?.size ?: 0) * 256 + (m.wokeBy?.size ?: 0) * 256
             return n
         }

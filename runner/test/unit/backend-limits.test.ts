@@ -761,9 +761,13 @@ test('the backfill brings clears from before their machine over, and the sweep a
 // way it did before the machine, and the clear's row has its clearState
 // (the release's schema needs it once the stone is done).
 test('during the stepping stone a removal needing a clear goes through with the rest of its batch', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
+  const top = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stepping-'));
   try {
     const convex = path.join(import.meta.dirname, '../../../convex');
+    // Beside runner/ as in the repo, as the backend shares some of its files.
+    const root = path.join(top, 'convex');
+    fs.mkdirSync(root);
+    fs.symlinkSync(path.join(convex, '../runner'), path.join(top, 'runner'));
     for (const f of fs.readdirSync(convex)) if (f.endsWith('.ts')) fs.copyFileSync(path.join(convex, f), path.join(root, f));
     const stepping = path.join(root, 'stepping.ts');
     fs.writeFileSync(stepping, fs.readFileSync(stepping, 'utf8').replace('export const STEPPING: readonly string[] = [];', "export const STEPPING: readonly string[] = ['clearState'];"));
@@ -778,7 +782,7 @@ test('during the stepping stone a removal needing a clear goes through with the 
     assert.equal(s.rows('threadClears').length, 0, 'the id opens');
     assert.equal(s.rows('messages').filter((m) => m.threadId === 'BIG').length, 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(top, { recursive: true, force: true });
   }
 });
 

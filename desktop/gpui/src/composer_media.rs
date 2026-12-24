@@ -174,8 +174,10 @@ pub(crate) fn install(cx: &mut gpui_kit::App) {
 /// The attachment picker: pictures, which become chips, and Markdown files,
 /// which go in as their path as a dropped file does. AppKit filters the sheet
 /// by type; elsewhere GPUI's unfiltered picker is checked before anything is added.
+/// `takes_svgs`: the composer sends an SVG as its path and a PNG. A PR reply's
+/// pictures go to GitHub, so it takes none.
 pub(crate) fn choose_images(
-    svg_previews: bool,
+    takes_svgs: bool,
     window: &gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> impl std::future::Future<Output = Result<Option<Vec<PathBuf>>, String>> {
@@ -184,14 +186,14 @@ pub(crate) fn choose_images(
         std::env::var_os("THREADBEAR_TEST_ATTACHMENT").filter(|_| crate::scripted::scripted())
     {
         return Either::Left(ready(
-            image_selection(svg_previews, vec![path.into()]).map(Some),
+            image_selection(takes_svgs, vec![path.into()]).map(Some),
         ));
     }
-    Either::Right(choose_native_images(svg_previews, window, cx))
+    Either::Right(choose_native_images(takes_svgs, window, cx))
 }
 
 fn choose_native_images(
-    svg_previews: bool,
+    takes_svgs: bool,
     window: &gpui_kit::Window,
     cx: &mut gpui_kit::App,
 ) -> impl std::future::Future<Output = Result<Option<Vec<PathBuf>>, String>> {
@@ -211,7 +213,7 @@ fn choose_native_images(
                 unsafe {
                     tb_composer_choose_images(
                         handle.ns_view.as_ptr(),
-                        svg_previews,
+                        takes_svgs,
                         image_picker_finished,
                         context,
                     );
@@ -225,7 +227,7 @@ fn choose_native_images(
             receive
                 .await
                 .map_err(|_| "Couldn't open the image picker".to_owned())?
-                .map(|paths| image_selection(svg_previews, paths))
+                .map(|paths| image_selection(takes_svgs, paths))
                 .transpose()
         }
     }
@@ -243,17 +245,17 @@ fn choose_native_images(
                 .await
                 .map_err(|error| error.to_string())?
                 .map_err(|error| error.to_string())?
-                .map(|paths| image_selection(svg_previews, paths))
+                .map(|paths| image_selection(takes_svgs, paths))
                 .transpose()
         }
     }
 }
 
-fn image_selection(svg_previews: bool, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+fn image_selection(takes_svgs: bool, paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
     if paths.iter().any(|path| {
         !(crate::composer::is_picture(path)
             || crate::composer::is_markdown(path)
-            || (svg_previews && crate::composer::is_svg(path)))
+            || (takes_svgs && crate::composer::is_svg(path)))
     }) {
         return Err("Choose images or Markdown files to attach.".to_owned());
     }
@@ -322,7 +324,7 @@ type Sink = extern "C" fn(
 extern "C" {
     fn tb_composer_choose_images(
         view: *mut std::ffi::c_void,
-        svg_previews: bool,
+        takes_svgs: bool,
         finished: extern "C" fn(*mut std::ffi::c_void, *const *const std::ffi::c_char, usize),
         context: *mut std::ffi::c_void,
     );

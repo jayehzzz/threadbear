@@ -14,6 +14,12 @@ export type WakeWhen = {
   said: string;
   // What to listen for, when it's a topic ("woodworking").
   topic?: string;
+  // Who it waits for and to do what, when what has to happen is a person
+  // writing, answering, sending or approving something, as the model that
+  // read the words says ("Waiting on a person", below): it follows "Waiting
+  // for" ("Priya to send the test files"). The email watcher may wake it,
+  // the librarian never does, and it's never waiting to land.
+  person?: string;
   // Set while the model works it out. A runner that restarts meanwhile
   // puts the thread back in the inbox, as the answer is lost.
   pending?: true;
@@ -28,7 +34,7 @@ export type WakeWhen = {
   by?: 'agent';
 };
 
-export type WakeAnswer = { until?: string; topic?: string; why: string };
+export type WakeAnswer = { until?: string; topic?: string; person?: string; why: string };
 
 export type WakeInput = {
   said: string;
@@ -50,9 +56,10 @@ export const WAKE_SYSTEM = [
   'Answer with a time, a topic, or both:',
   '- A time when they name one, however loosely: "at the weekend" is Saturday 9 am, "tonight" 7 pm, "in a few weeks" three weeks on at 9 am, "after Christmas" 27 December 9 am. Pick a sensible hour when they give none: 9 am for a day. Never a time that has already passed.',
   '- A topic when they want it back the next time they bring something up ("next time I talk about woodworking", "when I get back to the shed"): a few words for what to listen for, as you would say it in "when the user talks about …" ("woodworking", "the shed build"). Add a time as well only when they give a limit ("or in a month at the latest").',
-  "- Something you can't watch for (a reply from someone, a PR merging, a delivery): the time it's most likely to have happened by, and say so in why.",
+  "- Something you can't watch for (a PR merging, a delivery): the time it's most likely to have happened by, and say so in why.",
   "When it's the thread's own agent asking, it is waiting for something to happen before it carries on (\"until the GPUI app replaces the Swift app\"). Then a topic is that thing, said as done (\"the GPUI app has replaced the Swift app\"), which another thread's messages will show once it has, not a subject to listen for; add a time only when they give a limit.",
-  'Reply with JSON only, no prose and no code fence: {"until": "an ISO 8601 time with its UTC offset, or null", "topic": "a few words, or null", "why": "one short line, in plain words"}',
+  'Say too who it waits for, when what has to happen is a person writing, answering, calling, sending or approving something ("until Priya replies", "when the plumber calls", "until Tom signs off the design"): "person" is who, then "to" and what they are to do, worded to follow "Waiting for" ("Priya to send the test files", "Tom or Ana to quote"). It is null for everything else, even when the words sound alike: a thread, an agent, an AI model, a council, a build, a fix, an app or a service that replies, answers, sends or is confirmed is no person, and nor is the user. When there is a person, whoever asks, give both of the others too: the topic is that thing said as done, keeping who, where and what about ("Priya has replied on Slack about the export bug"), and the time is the limit they give, or else when it would be worth chasing.',
+  'Reply with JSON only, no prose and no code fence: {"until": "an ISO 8601 time with its UTC offset, or null", "topic": "a few words, or null", "person": "who, to do what, or null", "why": "one short line, in plain words"}',
 ].join('\n\n');
 
 export function wakePrompt(input: WakeInput): string {
@@ -80,8 +87,9 @@ export function readWakeAnswer(text: string, now: number): WakeAnswer | { error:
     if (t > now + LATEST_MS) return { error: 'That is more than two years away.' };
     until = new Date(t).toISOString();
   }
-  if (!until && !topic) return { error: why || "Couldn't work out when from that." };
-  return { ...(until ? { until } : {}), ...(topic ? { topic } : {}), why };
+  const person = personOf(obj.person);
+  if (!until && !topic && !person) return { error: why || "Couldn't work out when from that." };
+  return { ...(until ? { until } : {}), ...(topic ? { topic } : {}), ...(person ? { person } : {}), why };
 }
 
 // ---- Local time parsing (no model needed) ----
@@ -367,16 +375,64 @@ export function parseWakeTime(said: string, now: number): { until: string; why: 
   return undefined;
 }
 
+// ---- Waiting on a person ----
+//
+// "Until Priya sends the test files, or Friday": the email watcher
+// (mail-watch.ts) reads the words beside each email and direct message and
+// wakes the thread on the one that looks like it, so what it waits for is
+// Priya, and Friday is only the latest. Before 22 Dec 2026 the model was told
+// a reply can't be watched for, so an agent waiting on one got a note with
+// only a date and no check that day. The model says which waits these are:
+// matching words took "until the email change ships" for one, and missed
+// "until Priya approves it".
+
+const PERSON_MAX = 120;
+// WakeWhen.person from outside (a model's answer, a record from disk or
+// another runner): one line, capped, or nothing if it names no one.
+export function personOf(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const who = trimEndOfOrSpace(oneLine(v), '.').replace(/^waiting for /i, '');
+  return !who || /^(?:null|none|nobody|no one|true|false)$/i.test(who) ? undefined : cutSafely(who, PERSON_MAX, '…');
+}
+
+// How long a wait lasts at most when nothing says and nothing may ever wake
+// it: one on a person, as the email watcher can be off or paused, and any in
+// a private folder, which the watcher and the librarian are never shown.
+export const UNHEARD_WAIT_MS = 7 * 86_400_000;
+
+// An agent's own words as what has to happen, for a model that says it
+// waits on a person but not for what: "until Jo calls." is "Jo calls".
+export function ownWords(said: string): string {
+  return cutSafely(trimEndOfOrSpace(oneLine(said), '.').replace(/^(?:until|till|when|once)\s+/i, ''), TOPIC_MAX, '…');
+}
+
+const PRIVATE_PASSED_MS = 60 * 60_000;
+// A private thread's agent's words, read with no model: the limit when it
+// ends in one it can work out ("…, or Friday"), and the rest as what has to
+// happen.
+export function privateWait(said: string, now: number): WakeAnswer {
+  const line = oneLine(said);
+  const at = line.toLowerCase().lastIndexOf(' or ');
+  const limit = at > 0 ? parseWakeTime(line.slice(at + 4).replace(/ at the latest\.?$/i, ''), now) : undefined;
+  if (!limit) return { topic: ownWords(line), why: '' };
+  // A limit it can read but not use ("or today at 9am", at 10) is a check soon, not
+  // a week of quiet.
+  const until = 'until' in limit ? limit.until : new Date(now + PRIVATE_PASSED_MS).toISOString();
+  return { until, topic: ownWords(line.slice(0, at).replace(/,$/, '')), why: '' };
+}
+
 // The note the thread gets: "Hibernating until Saturday 1 November, 9 am."
-export function hibernateNote(answer: WakeAnswer, said: string, timeZone: string, by?: 'agent'): string {
+// `unheard`: it waits for something in a private folder.
+export function hibernateNote(answer: WakeAnswer, said: string, timeZone: string, by?: 'agent', unheard = false): string {
   const when = answer.until ? localWhen(Date.parse(answer.until), timeZone) : undefined;
   const latest = when ? `, or ${when} at the latest` : '';
+  const tail = unheard ? ' Threadbear watches for nothing in a private folder, so it wakes then.' : '';
   if (by === 'agent') {
     const head = answer.topic ? `Hibernating until ${answer.topic}${latest}.` : `Hibernating until ${when}.`;
-    return `${head} The agent said "${cut(said.trim(), 120)}".`;
+    return `${head} The agent said "${cut(said.trim(), 120)}".${tail}`;
   }
-  const head = answer.topic ? `Hibernating until you next talk about ${answer.topic}${latest}.` : `Hibernating until ${when}.`;
-  return `${head} You said "${cut(said.trim(), 120)}".`;
+  const what = answer.topic ? `${answer.person ? '' : 'you next talk about '}${answer.topic}` : answer.person && `you hear back, waiting for ${answer.person}`;
+  return `Hibernating until ${what ? `${what}${latest}` : when}. You said "${cut(said.trim(), 120)}".${tail}`;
 }
 
 // ---- The latest time passing (runner/hibernation.ts, wakeAtTime) ----
@@ -416,19 +472,22 @@ export const LATE_SLEEP_MAX_MS = 7 * 86_400_000;
 export type LateChecks = { n: number; waitedMs: number; since: string; backOff?: string };
 
 // What a thread whose time has come was waiting for, when that was more
-// than the time: `by` as WakeWhen's, `latest` its snoozedUntil.
-export type LateWait = { said: string; topic: string; by?: 'agent'; latest: number };
+// than the time: `by` and `person` as WakeWhen's, `latest` its snoozedUntil.
+// Mike's own wait on a person has no topic, so there it's the person.
+export type LateWait = { said: string; topic: string; person?: string; by?: 'agent'; latest: number };
 
 // A sleeping record's wait, if its time is the latest for a wait in words.
 // A time alone, in words or not, is a plain snooze.
 export function lateWait(rec: { wakeWhen?: WakeWhen; snoozedUntil?: string }): LateWait | undefined {
   const w: unknown = rec.wakeWhen;
   if (!w || typeof w !== 'object') return undefined;
-  const { said, topic, pending, by } = w as Partial<WakeWhen>;
-  if (pending || typeof said !== 'string' || typeof topic !== 'string' || !topic.trim()) return undefined;
+  const { said, topic, pending, by, person: who } = w as Partial<WakeWhen>;
+  const person = personOf(who);
+  const what = typeof topic === 'string' && topic.trim() ? topic : person;
+  if (pending || typeof said !== 'string' || !what) return undefined;
   const latest = Date.parse(rec.snoozedUntil ?? '');
   if (Number.isNaN(latest)) return undefined;
-  return { said, topic, ...(by === 'agent' ? { by } : {}), latest };
+  return { said, topic: what, ...(person ? { person } : {}), ...(by === 'agent' ? { by } : {}), latest };
 }
 
 // The checks a record has had, or undefined for none it can count on.
@@ -453,7 +512,7 @@ const oneLine = (t: string) => t.replace(/\s+/g, ' ').trim();
 // to check, or has had all its checks (`stopped`), or neither (Mike's own).
 export function lateWhy(w: LateWait, timeZone: string, how?: 'checking' | { stopped: LateChecks; now: number }): string {
   const latest = `this was the latest it would wait (${localWhen(w.latest, timeZone)})`;
-  if (w.by !== 'agent') return `you haven't talked about ${w.topic}, and ${latest}`;
+  if (w.by !== 'agent') return w.person ? `you were waiting for ${w.person}` : `you haven't talked about ${w.topic}, and ${latest}`;
   const head = `still no sign that ${w.topic}, and ${latest}`;
   if (how === 'checking') return `${head}. Its agent is checking for itself`;
   if (!how) return head;
@@ -485,6 +544,7 @@ export function lateCheckPrompt(w: LateWait, timeZone: string, check: number): s
 export function lateNews(w: LateWait, timeZone: string, now: number, how?: 'checking' | { stopped: LateChecks }): string {
   const when = localWhen(now, timeZone);
   const latest = `${localWhen(w.latest, timeZone)} was the latest it would wait`;
+  if (w.by !== 'agent' && w.person) return `Note from Threadbear: this thread woke by itself on ${when}, and no turn ran. The user had hibernated it waiting for ${w.person} (they said "${cut(oneLine(w.said), 120)}"). Nothing Threadbear saw says that has happened, and ${latest}.`;
   if (w.by !== 'agent') return `Note from Threadbear: this thread woke by itself on ${when}, and no turn ran. The user had hibernated it until they next talked about ${w.topic} (they said "${cut(oneLine(w.said), 120)}"). They hadn't, and ${latest}.`;
   const why = `You had hibernated it until: ${oneLine(w.said)} (${w.topic}). Nothing Threadbear saw says that has happened, and ${latest}.`;
   if (how === 'checking') return `Note from Threadbear: this thread woke by itself on ${when}. ${why}`;

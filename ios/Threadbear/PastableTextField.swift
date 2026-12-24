@@ -159,6 +159,10 @@ final class PastingTextView: UITextView {
 
     required init?(coder: NSCoder) { fatalError("not from a storyboard") }
 
+    /// Sent down the responder chain, so it does nothing while another field
+    /// (a live page's, a card's) has the keyboard.
+    @objc func putKeyboardAway() { resignFirstResponder() }
+
     override var accessibilityLabel: String? {
         get { placeholderLabel.text }
         set {}

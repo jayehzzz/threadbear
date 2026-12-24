@@ -1,7 +1,7 @@
 // node --test web/src/review-pane-fit.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FIT_FLOOR, fitWidth } from './review-pane-fit.ts';
+import { FIT_FLOOR, fitWidth, PAGE_WIDTH, pageLayout } from './review-pane-fit.ts';
 
 test('a shot that fits keeps the full width', () => {
   assert.equal(fitWidth(500, 600, 1), 500);
@@ -24,4 +24,10 @@ test('nothing measured yet leaves the full width', () => {
   assert.equal(fitWidth(0, 400, 1), 0);
   assert.equal(fitWidth(490, 0, 1), 490);
   assert.equal(fitWidth(490, 400, 0), 490);
+});
+
+test('a page is laid out at the size it says, or 1024 wide in its still\'s shape', () => {
+  assert.deepEqual(pageLayout(1, 1280, 800), { width: 1280, height: 800, aspect: 1.6 });
+  assert.deepEqual(pageLayout(1), { width: PAGE_WIDTH, height: 1024, aspect: 1 });
+  assert.deepEqual(pageLayout(2, 1280), { width: PAGE_WIDTH, height: 512, aspect: 2 }, 'half a size is none');
 });

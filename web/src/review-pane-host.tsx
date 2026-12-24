@@ -13,13 +13,13 @@ import { createRoot } from 'react-dom/client';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { markStrokes, part, pathData, seedOf, type AgentMark, type DesignReview, type ReviewOption, type ReviewShot } from './review-model';
-import { fitWidth } from './review-pane-fit';
+import { fitWidth, pageLayout } from './review-pane-fit';
 import { FITTED, isZoomed, overflows, panBy, place, step as zoomStep, toggleAt, zoomAt, type Space, type Zoom } from './picture-zoom';
 import './review-pane.css';
 
 /** Why the app stopped a page (html_canvas.rs, card_watch.rs): it's sent as its still from then on. */
 type Stopped = 'froze' | 'cpu' | 'memory' | 'crashed';
-type HostPicture = { src: string; url: string; width?: number; height?: number; cardUrl?: string; stopped?: Stopped };
+type HostPicture = { src: string; url: string; width?: number; height?: number; pageWidth?: number; pageHeight?: number; cardUrl?: string; stopped?: Stopped };
 
 /** What a stopped page's still says. The pages running when it happened are all stopped, as the app can't tell which did it. */
 const STOPPED: Record<Stopped, string> = {
@@ -67,8 +67,6 @@ const host = window as unknown as { __tbCanvas?: PaneApi };
 // The agent's three inks, as the board draws them.
 const INK: Record<string, string> = { yellow: '#F3B01C', green: '#6FD08C', rose: '#F07A9A' };
 const inkOf = (ink?: string) => INK[ink ?? ''] ?? INK.yellow!;
-/** A page is laid out this wide and scaled to the pane, as on the board. */
-const PAGE_WIDTH = 1024;
 
 function formatTime(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
@@ -197,8 +195,14 @@ function Shot(props: {
   if (!live && frameLoaded) setFrameLoaded(false);
   const stopped = isPage ? (pic?.stopped ? STOPPED[pic.stopped] : props.stoppedAll && pic?.cardUrl ? STOPPED_ALL : undefined) : undefined;
   // A sound's still is its waveform: a strip, not a picture's height.
-  const aspect = isAudio ? 5 : width && height ? width / height : 16 / 10;
-  const frameHeight = Math.max(320, Math.round(PAGE_WIDTH / aspect));
+  const shape = width && height ? width / height : 16 / 10;
+  const pageWidth = pic?.pageWidth;
+  const pageHeight = pic?.pageHeight;
+  const page = useMemo(() => pageLayout(shape, pageWidth, pageHeight), [shape, pageWidth, pageHeight]);
+  // Its still, while that's what shows, in its own shape if that's another
+  // one (a page whose size came after its still, or that couldn't be drawn).
+  const alike = !width || !height || Math.abs(shape / page.aspect - 1) < 0.02;
+  const aspect = isAudio ? 5 : live || alike ? page.aspect : shape;
   // An option's only shot fits the pane with its words, narrowed to its
   // shape, so a page that fits doesn't scroll by the height of its note.
   const fitW = props.room === undefined ? frame.w : fitWidth(frame.w, props.room - frame.words - 1, aspect);
@@ -359,7 +363,7 @@ function Shot(props: {
             src={pic!.cardUrl}
             sandbox="allow-scripts"
             title={label}
-            style={{ width: PAGE_WIDTH, height: frameHeight, transform: `scale(${size.w / PAGE_WIDTH})`, opacity: frameLoaded ? 1 : 0 }}
+            style={{ width: page.width, height: page.height, transform: `scale(${size.w / page.width})`, opacity: frameLoaded ? 1 : 0 }}
             onLoad={() => setFrameLoaded(true)}
           />
         ) : null}

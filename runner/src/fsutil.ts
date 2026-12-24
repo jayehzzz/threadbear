@@ -13,7 +13,7 @@ const RENAME_RETRY_MS = [10, 25, 50, 100, 200, 400, 800, 1600];
 const RENAME_BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 // A pause that holds this thread, as the writes it serves are synchronous.
-function sleepSync(ms: number): void {
+export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 

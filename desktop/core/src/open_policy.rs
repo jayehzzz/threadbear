@@ -63,7 +63,7 @@ pub fn hides_text(text: &str) -> bool {
 }
 
 /// One character `hides_text` looks for.
-fn hides(c: char) -> bool {
+pub(crate) fn hides(c: char) -> bool {
     c.is_control()
         || matches!(c as u32,
             0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E

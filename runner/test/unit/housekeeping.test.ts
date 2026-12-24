@@ -97,6 +97,21 @@ test("without archivedMediaDays, archived threads' pictures are kept however old
   assert.equal(tidy({ home, logs: [], now: NOW }).media, 0);
 });
 
+test("a picture on a PR comment that hasn't been sent stays past its week", () => {
+  const home = tmpDir();
+  ensureHome(home);
+  const inbox = paths.inbox(home);
+  const long = new Date(NOW - 30 * 86_400_000);
+  for (const name of ['unsent.png', 'other.png']) {
+    fs.writeFileSync(path.join(inbox, name), 'x');
+    fs.utimesSync(path.join(inbox, name), long, long);
+  }
+  const kept = { drafts: { 'https://github.com/acme/app/pull/72': { text: 'Look', images: [path.join(inbox, 'unsent.png')] }, odd: null } };
+  fs.writeFileSync(path.join(home, 'desktop-pr-replies.json'), JSON.stringify(kept));
+  tidy({ home, logs: [], now: NOW });
+  assert.deepEqual(fs.readdirSync(inbox), ['unsent.png']);
+});
+
 test("a thread's import's half-made copy, and a send's held copy, go after an hour; a picture stays its week", () => {
   const home = tmpDir();
   ensureHome(home);

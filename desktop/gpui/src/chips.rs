@@ -283,7 +283,6 @@ impl ChipKind {
             ChipKind::Task { .. } => "checklist",
             ChipKind::Thread { .. } => "bubble.left",
             ChipKind::File { name, .. } => crate::composer_inline::file_symbol(name),
-            // GitHub's pull request mark, as a PR link in a reply has (`PrMarks`).
             ChipKind::Pr { .. } => "arrow.triangle.pull",
         }
     }
@@ -370,6 +369,12 @@ fn text_width(text: &str, font_size: f32, window: &Window) -> Pixels {
 /// A chip's width: its picture and gap, its label (a card's cut short), the
 /// room after it, and its edges.
 fn chip_width(kind: &ChipKind, window: &Window) -> Pixels {
+    if let ChipKind::Pr { title, url } = kind {
+        let measure = |text: &str, size: f32| text_width(text, size, window);
+        if let Some(width) = crate::pr_pills::PrPill::width(title, url, measure) {
+            return width;
+        }
+    }
     let mut label = text_width(&kind.label(), CHIP_LABEL, window).ceil();
     if !matches!(kind, ChipKind::Picture(_)) {
         label = label.min(px(CARD_LABEL_MAX));
@@ -476,15 +481,14 @@ fn drawn_width(tokens: &[Token], window: &Window) -> Pixels {
 }
 
 /// A chip's face (PictureChip.draw, CardChip.draw): a small rounded tag
-/// with its symbol, in `mark`, and its label. Mike's bubble's, and a done
-/// card's rows' (`row_words`).
-fn chip_face(
-    key: &SharedString,
-    kind: &ChipKind,
-    mark: Hsla,
-    retina: bool,
-    cx: &App,
-) -> Stateful<Div> {
+/// with its symbol and its label, or a PR's pill (pr_pills.rs). Mike's
+/// bubble's, and a done card's rows' (`row_words`).
+fn chip_face(key: &SharedString, kind: &ChipKind, retina: bool, cx: &App) -> Stateful<Div> {
+    if let ChipKind::Pr { title, url } = kind {
+        if let Some(pill) = crate::pr_pills::PrPill::chip(title, url, cx) {
+            return pill.pressable(key.clone(), cx);
+        }
+    }
     let (fill, secondary) = (style::chip_fill(cx), style::secondary_label(cx));
     // Its half-point edge (NSColor.separatorColor): a pixel on a Retina
     // screen; on a 1x one AppKit's comes out at half strength, so this
@@ -512,7 +516,7 @@ fn chip_face(
         .child(
             crate::icons::symbol(kind.symbol())
                 .size(px(13.))
-                .text_color(mark),
+                .text_color(secondary),
         );
     div()
         .id(ElementId::Name(key.clone()))
@@ -631,13 +635,13 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = SharedString::from(format!("bubble-chip-{ix}-{line}-{at}-{}", kind.label()));
-        let mark = match &kind {
-            ChipKind::Pr { url, .. } => pr_colour(url, cx),
-            _ => style::secondary_label(cx),
-        };
-        let chip = chip_face(&key, &kind, mark, retina, cx);
+        if let ChipKind::Pr { url, .. } = &kind {
+            crate::pr_pills::ask(url, cx);
+        }
+        let chip = chip_face(&key, &kind, retina, cx);
         let origin = self.origin();
         let name = kind.label();
+        let place = crate::viewer::Place::default();
         let chip = match kind {
             // Another Mac's picture: its path names a file on that Mac, and
             // read here it's whatever this Mac has at that path (Codex's review
@@ -647,9 +651,18 @@ impl ThreadPane {
             ChipKind::Picture(index) if origin != Origin::ThisMac => {
                 let runner = self.summary.runner_id.clone();
                 let images = images.to_vec();
-                chip.tip(crate::viewer::TILE_TIP)
+                let places = crate::viewer::Places::only(index, place.clone());
+                chip.child(place.tracker())
+                    .tip(crate::viewer::TILE_TIP)
                     .on_click(move |_, window, cx| {
-                        crate::viewer::open_from_tile(&images, index, runner.as_deref(), window, cx)
+                        crate::viewer::open_from_tile(
+                            &images,
+                            index,
+                            &places,
+                            runner.as_deref(),
+                            window,
+                            cx,
+                        )
                     })
             }
             ChipKind::Picture(index) => {
@@ -658,11 +671,13 @@ impl ThreadPane {
                     .filter(|_| card_shown(&key, QUICK))
                     .map(|p| under_chip(picture_card(p, cx)));
                 let images = images.to_vec();
+                let places = crate::viewer::Places::only(index, place.clone());
                 let hover_key = key;
-                chip.on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
+                chip.child(place.tracker())
+                    .on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
                     // The in-app viewer, as a click on the picture over the words does.
                     .on_click(move |_, window, cx| {
-                        crate::viewer::open_from_tile(&images, index, None, window, cx)
+                        crate::viewer::open_from_tile(&images, index, &places, None, window, cx)
                     })
                     .children(shown)
             }
@@ -764,22 +779,6 @@ fn page_title(words: &str, url: &str) -> String {
 fn the_app(cx: &App) -> Option<Entity<crate::app::Threadbear>> {
     cx.try_global::<crate::open_gate::GateNotices>()
         .and_then(|n| n.0.upgrade())
-}
-
-/// A PR chip's mark colour: its state's (`pr_view::state_colour`), grey
-/// until the runner says, asked of it the first time it's drawn
-/// (`ask_pr_states`), as a PR link's mark in a reply is.
-fn pr_colour(url: &str, cx: &mut App) -> Hsla {
-    let faint = style::faint_text(cx);
-    let (Some(app), Some(url)) = (the_app(cx), crate::pr_view::pr_url(url)) else {
-        return faint;
-    };
-    let side = app.read(cx).side.clone();
-    let state = side.update(cx, |side, cx| {
-        side.ask_pr_states(std::slice::from_ref(&url), cx);
-        side.pr_state(&url)
-    });
-    state.map_or(faint, |s| crate::pr_view::state_colour(s, cx))
 }
 
 /// A PR chip's card: its title once the pane has read it, else the chip's
@@ -944,10 +943,13 @@ fn row_chip(
     cx: &mut App,
 ) -> AnyElement {
     let name = kind.label();
-    let (mark, delay, target) = match &kind {
-        ChipKind::Pr { url, .. } => (pr_colour(url, cx), SLOWER, url.clone()),
-        ChipKind::Thread { id, .. } => (style::secondary_label(cx), QUICK, format!("thread:{id}")),
-        ChipKind::Card { url, .. } => (style::secondary_label(cx), SLOWER, url.clone()),
+    let (delay, target) = match &kind {
+        ChipKind::Pr { url, .. } => {
+            crate::pr_pills::ask(url, cx);
+            (SLOWER, url.clone())
+        }
+        ChipKind::Thread { id, .. } => (QUICK, format!("thread:{id}")),
+        ChipKind::Card { url, .. } => (SLOWER, url.clone()),
         ChipKind::Picture(_) | ChipKind::Task { .. } | ChipKind::File { .. } => {
             return div().child(name).into_any_element()
         }
@@ -969,7 +971,7 @@ fn row_chip(
         .flatten()
         .map(under_chip);
     let hover_key = key.clone();
-    chip_face(&key, &kind, mark, retina, cx)
+    chip_face(&key, &kind, retina, cx)
         .on_hover(move |on, window, cx| hover(&hover_key, *on, delay, window, cx))
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -1433,9 +1435,9 @@ impl ThreadPane {
 
     /// A reply's markdown with a live mark's link before each link to a
     /// thread the app has (threadbear_core::link_marks, thread_link_marks.rs).
-    /// A PR's state mark before each link to
-    /// a PR too (pr_view.rs's `PrMarks`), its state asked of the runner the
-    /// first time.
+    /// A link that names a PR as its pill (pr_pills.rs) and a state mark
+    /// before any other link to one (pr_view.rs's `PrMarks`), the states
+    /// and titles asked of the runner the first time.
     pub(crate) fn with_link_marks(&self, text: String, cx: &mut App) -> String {
         let Some(app) = self.composer.read(cx).app.upgrade() else {
             return text;

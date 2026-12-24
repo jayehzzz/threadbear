@@ -222,6 +222,7 @@ const inputs: Gen<WaitInputs> = map(
     waitingOn: opt(array(map(opt(constant(true as const)), (done) => drop({ done })), { max: 2 })),
     awaitingAppRestart: opt(constant(true as const)),
     awaitingRuns: opt(constant(true as const)),
+    waitingForWork: opt(constant({ what: 'the upload' })),
     looseEnds: opt(map(array(elementOf('unlanded', 'pr', 'job'), { max: 2 }), (kinds) => ({ ends: kinds.map((kind) => ({ kind })) }))),
     waitingForRoom: opt(constant({ until: FUTURE })),
     archivedAt: opt(constant(PAST)),

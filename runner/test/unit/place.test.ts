@@ -54,6 +54,7 @@ const EVENTS: Record<string, PlaceEvent> = {
   wordsAsked: { kind: 'wordsAsked', said: 'soon', by: 'agent' },
   wordsAnswered: { kind: 'wordsAnswered', said: 'soon', until: FUTURE, topic: 't' },
   wordsAnsweredByAgent: { kind: 'wordsAnswered', said: 'soon', topic: 't', by: 'agent' },
+  wordsAnsweredPerson: { kind: 'wordsAnswered', said: 'soon', until: FUTURE, topic: 't', person: 'Priya to reply', by: 'agent' },
   wordsFailed: { kind: 'wordsFailed', said: 'soon' },
   waitOn: { kind: 'waitOn', waits: [wait('c')] },
   forApp: { kind: 'forApp' },
@@ -77,6 +78,7 @@ const REFUSED: Record<string, string[]> = {
   wordsAsked: allBut('time', 'timePassed', 'timeOrEmpty'),
   wordsAnswered: allBut('wordsPending'),
   wordsAnsweredByAgent: allBut('wordsPending'),
+  wordsAnsweredPerson: allBut('wordsPending'),
   wordsFailed: allBut('wordsPending'),
   waitOn: allBut('time', 'timePassed', 'timeOrEmpty'),
   forApp: allBut('time', 'timePassed', 'timeOrEmpty'),
@@ -119,7 +121,7 @@ function byHand(r: Rec, e: PlaceEvent): void {
       return;
     case 'wordsAnswered': {
       r.snoozedUntil = e.until ?? NO_WAKE_TIME;
-      r.wakeWhen = { said: e.said, ...(e.topic ? { topic: e.topic } : {}), ...(e.by ? { by: e.by } : {}) };
+      r.wakeWhen = { said: e.said, ...(e.topic ? { topic: e.topic } : {}), ...(e.person ? { person: e.person } : {}), ...(e.by ? { by: e.by } : {}) };
       const c = r.wakeChecked as ThreadRecord['wakeChecked'];
       if (c && (!e.by || c.said !== e.said)) del('wakeChecked');
       return;

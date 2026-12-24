@@ -32,9 +32,6 @@ use threadbear_core::chrono::Local;
 use threadbear_core::highlights::Schedule;
 use threadbear_core::schedules::{self as rules, ScheduleSection};
 
-mod watches;
-pub(crate) use watches::render_watch_sources;
-
 /// The Scheduled view's own state; the app holds one (`Threadbear::scheduled`).
 pub(crate) struct ScheduledState {
     pub(crate) detail: Option<crate::schedule_detail::ScheduleDetail>,
@@ -42,7 +39,6 @@ pub(crate) struct ScheduledState {
     /// The runner's list (`schedules.list`, then `schedules.updated`), in its
     /// order: soonest first.
     pub(crate) list: Vec<Schedule>,
-    pub(crate) watch_thread: Option<String>,
     /// The headings folded away, by `ScheduleSection`'s key, saved as
     /// `collapsedScheduleSections`.
     pub(crate) folded: HashSet<&'static str>,
@@ -63,7 +59,6 @@ impl ScheduledState {
             Some(saved) => ScheduleSection::ALL
                 .into_iter()
                 .map(ScheduleSection::key)
-                .chain(["watching"])
                 .filter(|k| saved.iter().any(|s| s == k))
                 .collect(),
             // Done starts folded (`storedCollapsedScheduleSections`).
@@ -73,7 +68,6 @@ impl ScheduledState {
             detail: None,
             history_request: 0,
             list: Vec::new(),
-            watch_thread: None,
             folded,
             hovered: None,
             busy: HashSet::new(),
@@ -448,9 +442,6 @@ impl Threadbear {
         let now = now_ms();
         let groups = ScheduleSection::group(&self.scheduled.list);
         let mut list = v_flex().px(px(OUTER_INSET)).pt(px(4.)).pb(px(32.));
-        let watches = self.render_event_watch_list(&p, cx);
-        let has_watches = watches.is_some();
-        list = list.children(watches);
         for (section, rows) in &groups {
             let key = section.key();
             let folded = self.scheduled.folded.contains(key);
@@ -478,7 +469,7 @@ impl Threadbear {
                 }
             }
         }
-        if !has_watches && self.scheduled.list.is_empty() {
+        if self.scheduled.list.is_empty() {
             list = list.child(
                 div()
                     .pl(px(LEADING))
@@ -906,10 +897,6 @@ impl Threadbear {
     /// `ScheduledHome`: what clicking Scheduled in the activity bar shows in
     /// the main panel, beside the sidebar's list.
     pub(crate) fn render_scheduled_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(detail) = self.render_event_watch_detail(cx) {
-            return detail;
-        }
-        self.scheduled.watch_thread = None;
         if let Some(detail) = self.render_schedule_detail(cx) {
             return detail;
         }
@@ -944,7 +931,7 @@ impl Threadbear {
     pub(crate) fn scheduled_dump(&self) -> Value {
         let now = now_ms();
         let groups = ScheduleSection::group(&self.scheduled.list);
-        let mut sections: Vec<Value> = ScheduleSection::ALL
+        let sections: Vec<Value> = ScheduleSection::ALL
             .into_iter()
             .map(|section| {
                 let rows = groups.iter().find(|(s, _)| *s == section).map(|(_, rows)| rows.as_slice()).unwrap_or(&[]);
@@ -974,15 +961,6 @@ impl Threadbear {
                 json!({ "name": section.title(), "collapsed": self.scheduled.folded.contains(section.key()), "threads": threads })
             })
             .collect();
-        let watches = rules::list_event_watches(self.threads.values().map(AsRef::as_ref));
-        if !watches.is_empty() {
-            let rows: Vec<Value> = watches.into_iter().map(|(thread, watch)| json!({
-                "id": thread.id, "title": watch.title, "status": "watching",
-                "needsYou": false, "unread": false, "hovered": false,
-                "place": watch.sources.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "),
-            })).collect();
-            sections.insert(0, json!({ "name": "Watching", "collapsed": self.scheduled.folded.contains("watching"), "threads": rows }));
-        }
         json!({ "sections": sections, "count": self.scheduled.active_count() })
     }
 
@@ -1031,10 +1009,9 @@ pub(crate) fn automation(
             let key = ScheduleSection::ALL
                 .into_iter()
                 .map(ScheduleSection::key)
-                .chain(["watching"])
                 .find(|k| *k == raw)
                 .ok_or_else(|| {
-                    format!("scheduleSection must be one of watching, active, paused, done, not {raw:?}")
+                    format!("scheduleSection must be one of active, paused, done, not {raw:?}")
                 })?;
             app.update(cx, |t, cx| {
                 if name == "expand" {

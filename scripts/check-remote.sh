@@ -101,9 +101,14 @@ if [ "${1:-}" = "--on-host" ]; then
   # Everything the tests make in a temp folder goes here and is deleted
   # with the run, so nothing piles up in /var/folders.
   export TMPDIR="$base/tmp-$id"
+  # A plugin's kept copy is a read-only folder (agent-plugins.ts), which rm
+  # can't empty: one a killed test left kept its whole temp folder for good.
+  unlock_dirs() { find "$@" -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null || true; }
   rm -rf "$src" "$TMPDIR"
   # Anything a run cut short left (a copy that never got the lock, logs
   # nobody fetched) goes after half a day.
+  find "$base" -mindepth 1 -maxdepth 1 -name 'tmp-*' -mmin +720 -print0 2>/dev/null |
+    while IFS= read -r -d '' old; do unlock_dirs "$old"; done
   find "$base/runs" "$base" -mindepth 1 -maxdepth 1 \( -name '[0-9]*' -o -name 'tmp-*' -o -name 'kept-*' -o -name 'shots-*' -o -name 'check-*.pid*' \) \
     -mmin +720 -exec rm -rf {} + 2>/dev/null
   # A checkout's mirror that hasn't sent a run for a week (a removed worktree).
@@ -176,6 +181,7 @@ if [ "${1:-}" = "--on-host" ]; then
     for d in "$TMPDIR"/threadbear-check.*; do
       [ -d "$d" ] && mkdir -p "$base/kept-$id" && mv "$d" "$base/kept-$id/"
     done
+    unlock_dirs "$TMPDIR"
     rm -rf "$src" "$TMPDIR"
   }
   trap keep_logs EXIT

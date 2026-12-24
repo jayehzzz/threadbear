@@ -1,8 +1,9 @@
 // The What's new page's cards for a fork's Updates panel (src/changelog.ts).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { findTour, selectHighlights } from '../../src/whats-new-tour.ts';
+import { askAboutLateCards, findTour, selectHighlights, type LateCards } from '../../src/whats-new-tour.ts';
 import { releaseTreeAtAsync } from '../../src/update.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -248,6 +249,21 @@ test('a verified release alone cannot invite a fork. Its retained cards wait for
   assert.equal(await findTour({ ...options, get: async () => tourFeed([]) }), undefined);
   const offer = await findTour({ ...options, desktop: { ...desktop, commit: old }, runner: { ...runner, commit: old } });
   assert.deepEqual(offer, { tag, link: SITE + '/changelog#' + release, offer: true, threadId, highlights: selectHighlights(tourFeed([highlight]), tag) });
+
+  // Landed before the pictures were out: a check is asked for once they are, and nothing shows until it answers.
+  const record = (...args: string[]) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, '../../../scripts/record-tour.mjs'), ...args], { cwd: w.theirs, stdio: 'pipe', env: { ...process.env, THREADBEAR_THREAD_ID: threadId } });
+  const late: LateCards[] = [];
+  const waiting = { ...options, late: (c: LateCards) => void late.push(c) };
+  record(release, landed, '--pending');
+  assert.equal(await findTour({ ...waiting, get: async () => tourFeed([{ ...highlight, audience: 'experimental' }]) }), undefined);
+  assert.equal(await findTour({ ...waiting, runner: { ...runner, commit: old, tree: 'old' } }), undefined);
+  assert.deepEqual(late, []);
+  assert.equal(await findTour(waiting), undefined);
+  assert.deepEqual(late, [{ date: release, commit: landed, threadId }]);
+  record(release, landed, '--late', picture);
+  assert.deepEqual(await findTour(waiting), offer);
+  assert.equal(late.length, 1);
+
   git(w.theirs, 'update-ref', 'refs/threadbear/upstream/' + release, released);
   assert.equal(await findTour(options), undefined);
 
@@ -258,4 +274,51 @@ test('a verified release alone cannot invite a fork. Its retained cards wait for
   signedTag(w.mike, 'release/2026-12-15', w.mikeKey.priv);
   const replay = await findTour({ ...options, publisher: true, runner: { ...runner, checkout: w.mike, commit: released }, upstream: upstreamFor(w.mike, w.home), desktop: { ...desktop, commit: released } });
   assert.deepEqual(replay, { tag, link: SITE + '/changelog#' + release, offer: false, highlights: selectHighlights(tourFeed([highlight]), tag) });
+});
+
+test('a late tour answer only replaces the record that waits for it', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tour-record-'));
+  try {
+    git(repo, 'init', '-q', '-b', 'main');
+    const landed = commit(repo, 'a', 'Landed');
+    for (const date of [release, '2026-12-15']) git(repo, 'update-ref', 'refs/threadbear/upstream/' + date, landed);
+    const file = path.join(repo, '.git', 'threadbear-tour.json');
+    const record = (thread: string, ...args: string[]) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, '../../../scripts/record-tour.mjs'), ...args], { cwd: repo, stdio: 'pipe', env: { ...process.env, THREADBEAR_THREAD_ID: thread } });
+    const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+    const [first, second] = ['99531f70-0731-47a8-835c-335c4ed18cd9', '11111111-0731-47a8-835c-335c4ed18cd9'];
+    record(first, release, landed);
+    assert.throws(() => record(second, release, landed, '--late', picture), /moved on/, 'keeping none was an answer');
+    record(first, release, landed, '--pending');
+    fs.writeFileSync(file + '.lock', '');
+    assert.throws(() => record(second, release, landed, '--late', picture), /Another thread/);
+    fs.rmSync(file + '.lock');
+    record(second, release, landed, '--late', picture);
+    assert.deepEqual(saved(), { date: release, commit: landed, threadId: first, pictures: [picture] });
+    record(first, '2026-12-15', landed, '--pending');
+    assert.throws(() => record(second, release, landed, '--late', picture), /moved on/);
+    assert.throws(() => record(second, release, landed, picture), /moved on/);
+    assert.throws(() => record(second, '2027-12-15', landed, picture), /2027-12-15/, 'a date with no signed release');
+    assert.deepEqual(saved(), { date: '2026-12-15', commit: landed, threadId: first, pictures: [], pending: true });
+    fs.writeFileSync(file, JSON.stringify({ ...saved(), date: '2027-12-15' }));
+    record(first, release, landed, picture);
+    assert.equal(saved().date, release, 'a mistyped date from before the check gives way');
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('one thread is started per release to check late cards, and a start that fails is tried again', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'tour-asked-'));
+  try {
+    const cards = { date: release, commit: 'a'.repeat(40), threadId: '99531f70-0731-47a8-835c-335c4ed18cd9' };
+    const sent: string[] = [];
+    const start = (r: { text: string }) => `t${sent.push(r.text)}`;
+    assert.throws(() => askAboutLateCards(cards, home, () => { throw new Error('busy'); }), /busy/);
+    assert.equal(askAboutLateCards(cards, home, start), 't1');
+    assert.equal(askAboutLateCards(cards, home, start), undefined);
+    assert.match(sent[0], /record-tour\.mjs 2026-12-14 a{40} --late/);
+    assert.equal(askAboutLateCards({ ...cards, commit: 'b'.repeat(40) }, home, start), 't2');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

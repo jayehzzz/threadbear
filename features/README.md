@@ -61,7 +61,7 @@ npm run typecheck                       # the steps, support and tools (tsconfig
 node_modules/.bin/cucumber-js                     # TB_APP=gpui is the default and the only app
 TB_TAGS='@sidebar.search' ...                     # just these
 TB_INCLUDE_PENDING=1 ...                          # to see what's left
-TB_SHARD=2/2 ...                                  # half the files, as CI's second Linux job does
+TB_SHARD=2/3 ...                                  # a third of the files, as CI's second Linux job does
 TB_REDUCE_MOTION=on ...                           # GPUI with Reduce Motion (off otherwise, whatever the Mac says)
 ```
 

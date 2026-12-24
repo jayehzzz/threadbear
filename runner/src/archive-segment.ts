@@ -41,9 +41,10 @@ export const MAX_SEGMENT_BYTES = PART_BYTES * MAX_PARTS;
 // The most a segment may be once it's put (the plan's SEG_MAX): one
 // definition for both sides, Convex's put (convex/archiveFiles.ts
 // PUT_MAX_PARTS, PUT_MAX_BYTES) importing it from here, and a test holding
-// them together. The writer above still allows 32 parts: bringing a build
-// under this (a closed month that doesn't fit keeps its weeks, a week
-// that doesn't fails its build) is S5's, and changes what a build makes.
+// them together. A build stops at it (archive-build.ts, S5): a period
+// whose segment would pass it isn't built and says so, `tooBig`, and is
+// cut smaller (archive-periods.ts, layout). The writer's own limit above bounds what any
+// segment may be, read or written.
 export const SEG_MAX_PARTS = 8;
 export const SEG_MAX_BYTES = PART_BYTES * SEG_MAX_PARTS;
 export const SLOT_BYTES = 2048;
@@ -205,6 +206,15 @@ export function cutToken(word: string): string {
   return word.slice(0, end);
 }
 
+/**
+ * Whether a query word is a single letter or digit (ASCII, as é is e here):
+ * nearly every event has them, so a ranked search leaves them out beside
+ * longer words. Any other single character may be a word (Chinese, Japanese).
+ */
+export function isLetter(word: string): boolean {
+  return /^[\x00-\x7f]$/.test(word);
+}
+
 /** The words a segment keys `text` by, in order, repeats kept. Queries are cut the same way. */
 export function segmentTokens(text: string): string[] {
   return ftsTokens(text).map(cutToken);
@@ -262,6 +272,8 @@ export const zigzag = (n: number) => (n < 0 ? -2 * n - 1 : 2 * n);
 const unzigzag = (n: number) => (n % 2 ? -(n + 1) / 2 : n / 2);
 
 export class SegmentError extends Error {}
+/** A segment past the most it may be (SegmentBuildOptions.maxBytes, SEG_MAX_BYTES for a build): sizes only in its words. */
+export class SegmentTooBig extends SegmentError {}
 
 // Reads what a segment holds, never past `end`: a bad segment is an error, never a wrong answer.
 class Cursor {
@@ -350,6 +362,13 @@ export type ReadRange = (start: number, end: number) => Promise<Uint8Array>;
 /** A segment read a range at a time from its parts, each PART_BYTES but the last: one read a part a range touches. */
 export function partsReader(readPart: (part: number, start: number, end: number) => Promise<Uint8Array>, partBytes = PART_BYTES): ReadRange {
   return async (start, end) => {
+    // All in one part: its bytes as they came, with no copy beside them.
+    const first = Math.floor(start / partBytes);
+    if (end > start && end <= (first + 1) * partBytes) {
+      const got = await readPart(first, start - first * partBytes, end - first * partBytes);
+      if (got.length !== end - start) throw new SegmentError('a segment part ends early');
+      return got;
+    }
     const out = new Uint8Array(end - start);
     for (let at = start; at < end; ) {
       const part = Math.floor(at / partBytes);
@@ -375,6 +394,9 @@ export type Postings = {
   norm: Uint8Array;
 };
 
+/** A term's dictionary entry (SegmentReader.entry): its postings' bytes, inline or at `at` from the segment's start. */
+export type TermEntry = { df: number; bytes: number } & ({ inline: Uint8Array; at?: undefined } | { inline?: undefined; at: number });
+
 export class SegmentReader {
   readonly header: SegmentHeader;
   private read: ReadRange;
@@ -392,8 +414,13 @@ export class SegmentReader {
     return new SegmentReader(checkHeader({ ...header }), read);
   }
 
-  /** The term's postings (cut as a query word is), or undefined when the segment hasn't it. */
-  async lookup(word: string): Promise<Postings | undefined> {
+  /**
+   * The term's dictionary entry (cut as a query word is), or undefined when
+   * the segment hasn't it: how many pieces it's in and how many bytes its
+   * postings are, one read, so a search knows what they cost before it
+   * reads them (postings()).
+   */
+  async entry(word: string): Promise<TermEntry | undefined> {
     const term = utf8(cutToken(word));
     if (!term.length) return undefined;
     const h = this.header;
@@ -411,56 +438,142 @@ export class SegmentReader {
         const df = c.num();
         const x = c.num();
         const n = Math.floor(x / 2);
-        const inline = x % 2 === 1;
-        let at = 0;
-        if (inline) at = c.at;
-        else at = c.num();
-        if (inline) c.take(n);
+        const inline = x % 2 === 1 ? c.take(n) : undefined;
+        const at = inline ? 0 : h.postingsStart + c.num();
         if (len !== term.length || !t.every((b, i) => b === term[i])) continue;
         if (df < 1 || df > h.docs) throw new SegmentError('a term in more documents than its segment has');
-        if (inline) return decodePostings(window.subarray(at, at + n), df);
-        if (h.postingsStart + at + n > h.bytes) throw new SegmentError('postings past the segment');
-        return decodePostings(await this.read(h.postingsStart + at, h.postingsStart + at + n), df);
+        shortOf(df, n);
+        // A copy, so an entry kept doesn't keep its whole window.
+        if (inline) return { df, bytes: n, inline: inline.slice() };
+        if (at + n > h.bytes) throw new SegmentError('postings past the segment');
+        return { df, bytes: n, at };
       }
     }
     return undefined;
   }
+
+  /** An entry's postings: no read when they're inline. */
+  async postings(e: TermEntry): Promise<Postings> {
+    return decodePostings(await this.bytesOf(e), e.df);
+  }
+
+  /** The same a group at a time, every one checked first: a bad one is an error before any is used. */
+  async walk(e: TermEntry): Promise<PostingsWalk> {
+    const bytes = await this.bytesOf(e);
+    for (const w = new PostingsWalk(bytes, e.df); w.step(); );
+    return new PostingsWalk(bytes, e.df);
+  }
+
+  private async bytesOf(e: TermEntry): Promise<Uint8Array> {
+    if (e.inline) return e.inline;
+    const bytes = await this.read(e.at, e.at + e.bytes);
+    if (bytes.length !== e.bytes) throw new SegmentError('a segment ends early');
+    return bytes;
+  }
+
+  /** The term's postings, or undefined when the segment hasn't it. */
+  async lookup(word: string): Promise<Postings | undefined> {
+    const e = await this.entry(word);
+    return e && this.postings(e);
+  }
 }
 
-/** A term's postings, from their bytes (a skip table first when over SKIP_BYTES). */
-function decodePostings(bytes: Uint8Array, df: number): Postings {
-  const c = new Cursor(bytes, 0, bytes.length);
-  if (bytes.length > SKIP_BYTES) {
-    const groups = c.num();
-    for (let i = 0; i < groups; i++) {
-      c.num();
-      c.num();
+/**
+ * A term's postings one at a time, in key order, a group of them decoded at
+ * once: what a search holds of a common word is then its bytes, not three
+ * and a half times that more. It starts on the first; `step` goes to the next.
+ */
+export class PostingsWalk {
+  // The one it's on: `num` (hi), and lo, ts, tf and norm at `i`.
+  num = 0;
+  i = 0;
+  readonly lo: Uint32Array;
+  readonly ts: Uint32Array;
+  readonly tf: Uint8Array;
+  readonly norm: Uint8Array;
+  readonly df: number;
+  private c: Cursor;
+  // In this group, and in those before it; the last one's lo.
+  private n = 0;
+  private before = 0;
+  private last = -1;
+
+  constructor(bytes: Uint8Array, df: number) {
+    this.df = df;
+    this.c = new Cursor(bytes, 0, bytes.length);
+    if (bytes.length > SKIP_BYTES) {
+      const groups = this.c.num();
+      for (let i = 0; i < groups; i++) {
+        this.c.num();
+        this.c.num();
+      }
     }
+    shortOf(df, bytes.length);
+    const most = Math.min(df, GROUP_ENTRIES);
+    this.lo = new Uint32Array(most);
+    this.ts = new Uint32Array(most);
+    this.tf = new Uint8Array(most);
+    this.norm = new Uint8Array(most);
+    this.group();
   }
-  // A posting is 4 bytes or more: checked before anything is made for `df` of them.
-  if (df * 4 > bytes.length) throw new SegmentError('postings shorter than their count');
-  const p: Postings = { df, hi: new Uint32Array(df), lo: new Uint32Array(df), ts: new Uint32Array(df), tf: new Uint8Array(df), norm: new Uint8Array(df) };
-  let num = 0;
-  let i = 0;
-  while (c.at < c.end) {
-    num += c.num();
+
+  /** On to the next: false when there's none. */
+  step(): boolean {
+    return ++this.i < this.n || this.group();
+  }
+
+  private group(): boolean {
+    const { c, df } = this;
+    this.before += this.n;
+    this.i = 0;
+    this.n = 0;
+    if (c.at >= c.end) {
+      if (this.before !== df) throw new SegmentError('postings not as many as their count');
+      return false;
+    }
+    const num = this.num + c.num();
     const count = c.num();
     let minute = c.num();
     let seq = 0;
-    if (count < 1 || count > GROUP_ENTRIES || i + count > df || num > 0xffffffff) throw new SegmentError('a postings group out of bounds');
-    for (let k = 0; k < count; k++, i++) {
+    if (count < 1 || count > GROUP_ENTRIES || this.before + count > df || num > 0xffffffff) throw new SegmentError('a postings group out of bounds');
+    let last = num === this.num ? this.last : -1;
+    for (let k = 0; k < count; k++) {
       const x = c.num();
       seq += Math.floor(x / 2);
       const piece = x % 2 ? c.num() : 0;
       minute += unzigzag(c.num());
       if (piece > 255 || seq > 0xffffff || minute < 0 || minute > 0xffffffff) throw new SegmentError('a posting out of bounds');
-      p.hi[i] = num;
-      p.lo[i] = seq * 256 + piece;
-      p.ts[i] = minute;
-      p.tf[i] = c.byte();
-      p.norm[i] = c.byte();
+      const lo = seq * 256 + piece;
+      if (lo <= last) throw new SegmentError('postings out of order');
+      this.lo[k] = last = lo;
+      this.ts[k] = minute;
+      this.tf[k] = c.byte();
+      this.norm[k] = c.byte();
     }
+    this.last = last;
+    this.num = num;
+    this.n = count;
+    return true;
   }
-  if (i !== df) throw new SegmentError('postings not as many as their count');
+}
+
+// At least one, and 4 bytes or more each: checked before anything is made for `df` of them.
+function shortOf(df: number, bytes: number): void {
+  if (!(df >= 1) || df * 4 > bytes) throw new SegmentError('postings shorter than their count');
+}
+
+/** A term's postings, from their bytes (a skip table first when over SKIP_BYTES). */
+function decodePostings(bytes: Uint8Array, df: number): Postings {
+  const w = new PostingsWalk(bytes, df);
+  const p: Postings = { df, hi: new Uint32Array(df), lo: new Uint32Array(df), ts: new Uint32Array(df), tf: new Uint8Array(df), norm: new Uint8Array(df) };
+  let i = 0;
+  do {
+    p.hi[i] = w.num;
+    p.lo[i] = w.lo[w.i]!;
+    p.ts[i] = w.ts[w.i]!;
+    p.tf[i] = w.tf[w.i]!;
+    p.norm[i] = w.norm[w.i]!;
+    i++;
+  } while (w.step());
   return p;
 }

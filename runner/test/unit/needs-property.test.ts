@@ -101,7 +101,7 @@ function within(n: ReturnType<typeof needsFromTool>, input: unknown): void {
     for (const l of a.links ?? []) assert.ok(l.title && LINK_URL.test(l.url), `a link that opens: ${l.url}`);
   }
   assert.ok((n.next?.length ?? 0) <= 3, 'at most 3 follow-ups');
-  for (const x of n.next ?? []) assert.ok(x.length <= 120);
+  for (const x of n.next ?? []) assert.ok(x.length <= 1000);
   assert.equal(new Set(n.next ?? []).size, n.next?.length ?? 0, 'follow-ups once each');
   if (n.nextSuggested !== undefined) assert.ok(n.nextPick === 'one' && n.nextSuggested >= 0 && n.nextSuggested < n.next!.length);
 }

@@ -126,6 +126,31 @@ test('thread store saves atomically and loads every thread', () => {
   assert.deepEqual(broken, []);
 });
 
+// A box makes its thread again under the id it had when it has none loaded.
+test('create never writes over a record that is on disk, readable or not; one that is no record is kept aside', () => {
+  const home = tmpDir();
+  ensureHome(home);
+  const store = new ThreadStore(home);
+  const rec = { id: 'abc', title: 'kept', cwd: '/tmp', queue: [], pendingApprovals: [] } as unknown as ThreadRecord;
+  store.create(rec);
+  const dir = path.join(home, 'threads', 'abc');
+  const file = path.join(dir, 'thread.json');
+  const text = fs.readFileSync(file, 'utf8');
+  assert.throws(() => store.create({ ...rec, title: 'fresh' }), /nothing was written over it/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  // Can't be read: a folder in its place, whoever runs this.
+  fs.renameSync(file, `${file}.was`);
+  fs.mkdirSync(file);
+  assert.throws(() => store.create({ ...rec, title: 'fresh' }), /nothing was written over it/);
+  assert.ok(fs.statSync(file).isDirectory());
+  fs.rmdirSync(file);
+  fs.writeFileSync(file, '{"id":');
+  store.create({ ...rec, title: 'fresh' });
+  assert.equal(store.load('abc')!.title, 'fresh');
+  const aside = fs.readdirSync(dir).filter((f) => f.includes('unreadable'));
+  assert.deepEqual(aside.map((f) => fs.readFileSync(path.join(dir, f), 'utf8')), ['{"id":']);
+});
+
 // A handover lets go of every idle thread at once; rewriting and fsyncing
 // each unchanged thread.json held a restart back 5.5 s (12 Nov).
 test('saveIfChanged leaves an unchanged thread.json alone and writes a changed or missing one', () => {

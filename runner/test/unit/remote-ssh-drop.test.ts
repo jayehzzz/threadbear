@@ -55,13 +55,13 @@ test('remote.sh sends keep-alives on every ssh and says when the connection drop
   const calls = path.join(work, 'calls');
   fs.mkdirSync(home);
   fs.mkdirSync(bin);
-  // The run itself (perf-lock.pl starting run-<tag>.sh) waits for a lock and
+  // The run itself (perf-lock.pl starting run-<tag>-tools/run.sh) waits for a lock and
   // then loses its connection, as ssh does once 4 keep-alives go unanswered.
   // Everything before it runs here.
   fs.writeFileSync(path.join(bin, 'ssh'), `#!/bin/bash
 printf 'ssh %s\\n' "\${*:1:$#-2}" >>${JSON.stringify(calls)}
 case "\${@: -1}" in
-  *perf-lock.pl\\ -\\ bash\\ .cache/*/run-*.sh*)
+  *perf-lock.pl\\ -\\ bash\\ .cache/*/run-*/run.sh*)
     echo "Waiting for another build or measurement on desk (lock)..." >&2
     echo "Timeout, server host not responding." >&2
     exit 255 ;;

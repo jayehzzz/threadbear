@@ -46,6 +46,7 @@ import { createFolderCopy, deleteFolderCopy, deleteUnwantedFolderCopies, folderC
 import { placeOf } from '../place.ts';
 import { fromMike, oneLine } from './messages.ts';
 import { heldMode } from './outside.ts';
+import { keptFrom } from './pools.ts';
 import { ceilingMode } from './ceiling.ts';
 import { keptForPool, labOfModel, paidPerToken, reviewMode, reviewPicker } from './lab-review.ts';
 import {
@@ -341,6 +342,7 @@ export const councilPart = {
     const { thread } = this.create({
       text: seatBrief({ question: rec.council!.question, copy: Boolean(copy), folder: copy?.folder ?? rec.cwd, minutes, seats: COUNCIL_SEATS, lean: paidPerToken({ account: { provider: pick.provider } }), byAgent: Boolean(rec.council!.by) }),
       cwd: copy?.folder ?? rec.cwd,
+      ...keptFrom(this, rec),
       accountId: pick.accountId,
       model: pick.model ?? this.defaultModelFor(pick.provider),
       effort: pick.effort ?? 'high',
@@ -376,6 +378,7 @@ export const councilPart = {
         const { thread } = this.create({
           text: kind === 'picker' ? pickBrief(c, minutes) : chairBrief(c, minutes),
           cwd: rec.cwd,
+          ...keptFrom(this, rec),
           accountId: account.id,
           model: r.model ?? this.defaultModelFor(r.provider),
           effort: r.effort ?? 'high',
@@ -696,6 +699,7 @@ export const councilPart = {
           const { thread } = this.create({
             text: measureBrief({ question: c.question, evidence: { ...e, runBy: letter }, folder: copy.folder, minutes: Math.round(COUNCIL_MEASURE_MS / 60_000), byAgent: Boolean(c.by) }),
             cwd: copy.folder,
+            ...keptFrom(this, rec),
             accountId: from.accountId,
             model: from.model,
             effort: from.effort ?? 'high',

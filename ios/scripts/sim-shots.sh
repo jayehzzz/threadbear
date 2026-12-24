@@ -42,6 +42,7 @@ shot() {
 }
 shot inbox
 shot inbox-tasks -ThreadbearTaskWorkspace
+shot tasks-in-inbox -ThreadbearTaskWorkspace -ThreadbearInboxTasks
 shot search -ThreadbearSearch settings
 shot approval -ThreadbearOpen a1
 shot question -ThreadbearOpen a2
@@ -61,6 +62,11 @@ shot tasks-board -ThreadbearTasks -ThreadbearTasksLayout board
 shot tasks-month -ThreadbearTasks -ThreadbearTasksLayout month
 shot tasks-month-undated -ThreadbearTasks -ThreadbearTasksLayout month -ThreadbearTasksUndated
 shot task-open -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3
+shot task-status -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work15 -ThreadbearTaskStatusMenu
+shot task-librarian -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian
+shot task-librarian-button -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian -ThreadbearLibrarianAsk "Don't we already have a task for this? Is it a duplicate?"
+shot task-librarian-undo -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian -ThreadbearLibrarianAsk "Make this low priority"
+shot task-librarian-offline -ThreadbearOffline -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskOpen t_work3 -ThreadbearLibrarian
 shot task-due -ThreadbearTasks -ThreadbearTasksLayout list -ThreadbearTaskDue t_work1
 shot new-task -ThreadbearTaskWorkspace -ThreadbearNewTask -ThreadbearNewTaskText "Get the bike brakes fixed this weekend, they're rubbing on the back wheel. Pretty urgent"
 shot tasks-grouped -ThreadbearTasks -ThreadbearTasksLayout list -taskGroup status -taskShowClosed YES
@@ -71,6 +77,7 @@ shot typing-out -ThreadbearOpen a3 -ThreadbearTypingOut
 shot slash-commands -ThreadbearOpen a3 -ThreadbearDraft /co
 shot typed-out -ThreadbearOpen a3 -ThreadbearTypedOut
 shot heard-live -ThreadbearOpen a3 -ThreadbearHeardLive
+shot prs -ThreadbearPRs -ThreadbearOpen prs
 shot pictures -ThreadbearPictures -ThreadbearOpen pics
 shot review -ThreadbearOpen a3 -ThreadbearReview
 shot share -ThreadbearOpen a1 -ThreadbearShare

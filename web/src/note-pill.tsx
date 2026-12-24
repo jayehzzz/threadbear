@@ -29,7 +29,7 @@ const ICONS: Record<NoteKind, () => ReactNode> = {
   other: Icon.Info,
 };
 
-function PillWords({ view, time, chevron }: { view: Pick<NoteView, 'kind' | 'warning' | 'headline' | 'detail'>; time?: string; chevron: boolean }) {
+function PillWords({ view, time, chevron, link = false }: { view: Pick<NoteView, 'kind' | 'warning' | 'headline' | 'detail'>; time?: string; chevron: boolean; link?: boolean }) {
   // A warning keeps its own icon in amber; only one with nothing more
   // specific gets the triangle (as on the Mac).
   const Glyph = view.warning && view.kind === 'other' ? Icon.Warning : ICONS[view.kind];
@@ -42,6 +42,11 @@ function PillWords({ view, time, chevron }: { view: Pick<NoteView, 'kind' | 'war
       {view.detail ? <span className="note-detail">{view.detail}</span> : null}
       {time ? <span className="note-time">· {time}</span> : null}
       {chevron ? <Icon.Chevron className="note-chev" /> : null}
+      {link ? (
+        <span className="note-go">
+          <Icon.ArrowUpRight />
+        </span>
+      ) : null}
     </>
   );
 }
@@ -63,19 +68,36 @@ export type NoteButtonPress = { press: (id: NoteButtonId) => void; busy: boolean
 // bottom right (note-card.ts noteButtons). body: what the box holds in place
 // of the note's sentence (a schedule's message, as a reply's words), drawn
 // only once the box has been opened, so a closed pill lays out no Markdown.
-export function NoteRow({ view, time, body, buttons = [], actions }: { view: NoteView; time?: string; body?: () => ReactNode; buttons?: NoteButton[]; actions?: NoteButtonPress }) {
+// link: the thread the note names (a follow-up started in a new thread). Its
+// pill opens that thread in place of a box, as on the Mac.
+export function NoteRow({ view, time, link, body, buttons = [], actions }: { view: NoteView; time?: string; link?: { href: string; open: () => void }; body?: () => ReactNode; buttons?: NoteButton[]; actions?: NoteButtonPress }) {
   const [open, setOpen] = useState(false);
   const [seen, setSeen] = useState(false);
   // The button last pressed, for its spinner while the command is on its way.
   const [pressed, setPressed] = useState<NoteButtonId>();
   const boxId = useId();
-  const shown = view.opens && open;
+  const opens = view.opens && !link;
+  const shown = opens && open;
   const acts = actions ? buttons : [];
   return (
     <div className={rowClass(view, shown)}>
       <div className="note-seam">
         <div className="note-lg">
-          {view.opens ? (
+          {link ? (
+            <a
+              className="note-pill"
+              href={link.href}
+              aria-label={`${view.full} Open the new thread`}
+              title={view.full}
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+                e.preventDefault();
+                link.open();
+              }}
+            >
+              <PillWords view={view} time={time} chevron={false} link />
+            </a>
+          ) : opens ? (
             <button
               type="button"
               className="note-pill"
@@ -96,7 +118,7 @@ export function NoteRow({ view, time, body, buttons = [], actions }: { view: Not
             </div>
           )}
         </div>
-        {view.opens ? (
+        {opens ? (
           <div className="note-body" id={boxId} aria-hidden={!shown}>
             <div>
               <div className="note-in">

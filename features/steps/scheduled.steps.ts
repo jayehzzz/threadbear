@@ -141,18 +141,6 @@ When('I tick {string} in the schedule editor and save it', async function (this:
   await this.until('the schedule editor closed', (d) => !(d as unknown as StarEditor).scheduleEditor);
 });
 
-Given('{string} is watching for a Slack message from Alex', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'mock', method: 'watch', params: { title, directMessage: true } });
-});
-
-Given('{string} is watching for Ian’s reply', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'mock', method: 'watch', params: { title } });
-});
-
-When('I click the watch chip {string}', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'click', title });
-});
-
 When('I click the schedule row starting {string}', async function (this: ThreadbearWorld, tipPrefix: string) {
   await this.app.do({ cmd: 'click', tipPrefix });
 });

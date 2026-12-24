@@ -76,6 +76,8 @@ Never report these, they are expected between platforms:
 - a picture the reference itself couldn't load (a grey box saying "Couldn't get it ..."): the run's pictures don't reach every app, so its absence elsewhere isn't a difference;
 - collapsed activity rows ("Worked", "Used a tool", tool rows) differing in wording, timings like "0 ms", or being shown vs folded;
 - a note (a pill on a thin line across the thread) opened into a box under it holding its whole sentence on one app and closed on another: the run opens the phones' notes so their words can be read;
+- a thread waiting on its own work (an upload, a render, a job it watches): the reference says it on a card at the bottom ("Waiting for the YouTube upload"), the others on their one-line working status at the bottom, by design. An app that doesn't say what it's waiting for at all is still a difference;
+- "Not it, keep waiting" under someone's message that woke the thread: only the Mac has it, by design;
 - timestamps and dates;
 - text cut off at the edge of a picture or scrolled out of view on a smaller screen, if the rest of the picture agrees with it.
 ${CHOSEN.join('\n')}

@@ -658,6 +658,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         };
         assert_eq!(
             login_line("claude-main", &accounts, Some(&pool)),
@@ -721,6 +722,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         };
         let rows = pool_login_rows(&pool, &accounts, Some("claude"), None, &now());
         assert_eq!(
@@ -951,6 +953,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: folders.iter().map(|f| f.to_string()).collect(),
+            keep_threads: false,
         };
         let pools = vec![
             pool("claude", &["claude-main", "claude-3"], &[]),
@@ -1099,6 +1102,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         }];
         assert_eq!(
             login_line_for("claude-solo", &accounts, None, true),
@@ -1171,6 +1175,7 @@ mod tests {
             backup: Default::default(),
             icon: None,
             folders: vec![],
+            keep_threads: false,
         };
         let rows = pool_login_rows(&pool, &accounts, Some("codex"), None, &now());
         assert!(rows[0].reset.is_none(), "not on Auto");

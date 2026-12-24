@@ -106,6 +106,8 @@ public enum TaskActivityWords {
         case "Changed description": return .said("edited the description")
         case "Changed order": return .said("reordered this")
         case "Changed parent": return .said("moved this under another task")
+        // The librarian's, when told to in its box on the task.
+        case "Asked by you": return .said("as you asked")
         default: break
         }
         if part.hasPrefix("Changed ") { return .said("changed the \(part.dropFirst("Changed ".count))") }

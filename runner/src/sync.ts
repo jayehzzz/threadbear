@@ -12,6 +12,7 @@ import { SHARED_PREVIEW_MAX } from './files.ts';
 // key the deployment's RUNNER_KEY was set to (`npx convex env set`).
 // THREADBEAR_SYNC=off turns it off whatever runner.json says, which
 // check.sh sets so no test runner ever writes to the real project.
+import { WAITING_FOR } from './wait-state.ts';
 import { CommandIntake } from './command-intake.ts';
 import { cloudDelay } from './cloud-idle.ts';
 import { MEMORY_ACCESS_API_VERSION, MEMORY_API_VERSION, memoryAccessFrom, memoryAnyOn, VAULT_SYNC_API_VERSION, type MemoryBackend, type MemoryOffer, type MemoryRow } from './memory-sync.ts';
@@ -42,12 +43,14 @@ import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { AddTextAnswer, DropAnswer, ArchiveTextBackend, TextThreadAnswer } from './archive-upload.ts';
+import type { Live, PutAnswer, SegmentBackend } from './archive-put.ts';
 import type { ArchiveLimits } from './archive-limits.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
-import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, CouncilProgress, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
+import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, CouncilProgress, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, MailReply, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
+import type { FromMac } from './runner/new-threads.ts';
 import type { ScheduleBackend, StoredSchedule } from './schedules.ts';
 import { followSchedules } from './schedule-follow.ts';
 import { ThreadIndex, type RemoteThreads } from './thread-index.ts';
@@ -65,7 +68,7 @@ import type { ConvexUse, ConvexUseTally } from './convex-use.ts';
 import { cutSafely } from './safe-cut.ts';
 import { isPlaceNote } from './place-notes.ts';
 import { siteOf } from './convex-admin.ts';
-import { withNetworkCause } from './network-cause.ts';
+import { markReply, withNetworkCause } from './network-cause.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
@@ -80,6 +83,8 @@ const CALL_ENTRIES = 500;
 // thread's preview and working line change many times a second.
 export const SYNC_COALESCE_MS = 2000;
 export const HEARTBEAT_MS = 60_000;
+// How soon a command for a thread between two runners is looked at again.
+export const ARRIVING_RETRY_MS = 5_000;
 // How many heartbeats a finishCommand that failed is tried again with.
 const FINISH_TRIES = 60;
 // How often other runners' usage readings are read (followSharedUsage).
@@ -234,15 +239,49 @@ const SPEND_LIMIT_API_VERSION = 139;
 // API 160: sync:projectTasksSince, only the tasks that changed (TASK_SINCE_API_VERSION).
 // API 162: sync:appendBodies takes `unknownJob` on a withheld body (a read of a
 // job its runner lost track of, whose full body the backend then keeps).
-// API 163: thread rows carry `nextNotes`, why each follow-up is suggested
-// (NEXT_NOTES_API_VERSION).
+// API 163: thread rows carried `nextNotes`, why each follow-up is suggested,
+// until 23 Dec 2026. Not sent any more.
 // API 164: the heartbeat's `taskBadges`, a pill per saved view holding a
 // badge colour (task-badge.ts taskBadges, TASK_BADGES_API_VERSION).
 // API 165: a note card's `full` and the kind `model` (NOTE_CARD_FULL_API_VERSION).
 // API 166: phone:carryOn, and a `create` with `carryOn` naming its source
 // thread: a done-card follow-up started in a new thread (protocol.ts
 // CARRY_ON_API_VERSION, threads.carryOn).
-export const BACKEND_API_VERSION = 167;
+// API 167: a note row carries `startedThreadId`, the thread its follow-up was
+// started in (STARTED_THREAD_API_VERSION).
+// API 168: an owned schedule carries `waitingFor`
+// (SCHEDULE_WAITING_FOR_API_VERSION).
+// API 169: the archive's index segments go up: archive:liveSegments,
+// archive:indexUploadUrl and the archive:putSegment action
+// (ARCHIVE_SEGMENTS_API_VERSION).
+// API 170: thread rows and threadIndex rows carry `turnStartedAt`, when the
+// turn under way started (TURN_START_API_VERSION).
+// API 171: a shared pool carries `keepThreads` (POOL_KEEPS_API_VERSION).
+// API 172: the owner's cloud runner (CLOUD_HOST_API_VERSION).
+// API 173: message and note rows carry `reply`, the email or message that woke
+// the thread, and thread rows `keepWaiting` (KEEP_WAITING_API_VERSION).
+// API 174: phone:messages returns a row's `reply` too.
+// API 175: the phones' and website's `prStates` command, and the heartbeat's
+// `prStates` saying this runner answers it (PR_STATES_API_VERSION).
+// API 176: a thread started on the cloud runner from Runs on
+// (CLOUD_HOST_API_VERSION, raised to it).
+// API 177: a task's Ask librarian box on the phones and the website: the
+// `askTask` command, and the heartbeat's `askTask` saying this runner answers
+// it (ASK_TASK_API_VERSION).
+// API 178 (this fork): private snapshots shared from desktop file previews.
+export const BACKEND_API_VERSION = 178;
+// An index segment's part (up to 8 MiB) is given the time it takes at a
+// slow uplink (1 Mbit/s: a phone hotspot, hotel wifi), never less than any
+// other POST: at 15 s a part needs 4.5 Mbit/s, so a slower link could never
+// put a period of more than a small part.
+const INDEX_PART_BITS_A_SECOND = 1_000_000;
+export function indexPartTimeoutMs(bytes: number): number {
+  return Math.max(POST_TIMEOUT_MS, Math.ceil((bytes * 8 * 1000) / INDEX_PART_BITS_A_SECOND));
+}
+// From this one a row can carry the reply that woke its thread, and the
+// thread's whose reply it was while its wait can be put back, for another
+// Mac (relay.ts). An older backend's validator would turn both down.
+export const KEEP_WAITING_API_VERSION = 173;
 // From this one the backend takes the archive's text files (archive:textUploadUrl,
 // the /archive/upload route, archive:addText; archive-upload.ts). Older, nothing uploads.
 const ARCHIVE_TEXT_API_VERSION = 151;
@@ -256,6 +295,10 @@ const ARCHIVE_LIMITS_API_VERSION = 152;
 // (archive-build.ts). Against an older backend no segment is built, and
 // tb status says why; nothing else changes.
 const ARCHIVE_NUMS_API_VERSION = 154;
+// API 169: the index segments' put (archive-put.ts). Against an older
+// backend none is called: `tb archive build --upload` says the backend is
+// too old, and nothing else changes.
+const ARCHIVE_SEGMENTS_API_VERSION = 169;
 const TASK_BADGE_API_VERSION = 148;
 // The heartbeat's taskBadges (docs/protocol/task-workspace.md, "The Tasks badge").
 export const TASK_BADGES_API_VERSION = 164;
@@ -269,6 +312,10 @@ export const NOTE_CARD_API_VERSION = 149;
 // aren't the whole note) and the kind `model`; before it the validator
 // refuses `full`, and a kind it doesn't know is kept as "other".
 export const NOTE_CARD_FULL_API_VERSION = 165;
+// From this one a follow-up's note row can carry `startedThreadId`, so its
+// pill opens that thread on the phones, the website and another Mac; before
+// it the validator refuses the field, and the note is only words.
+export const STARTED_THREAD_API_VERSION = 167;
 const beforeFull = ({ full: _, ...card }: NoteCard): NoteCard => (card.kind === 'model' ? { ...card, kind: 'other' } : card);
 export const TASK_WORKSPACE_API_VERSION = 141;
 export const TASK_DELETE_API_VERSION = 146;
@@ -277,8 +324,8 @@ export const TASK_DELETE_API_VERSION = 146;
 export const TASK_SINCE_API_VERSION = 160;
 export const ARTIFACT_LIST_API_VERSION = 137;
 const HELD_CREATE_API_VERSION = 135;
-// API 167: private snapshots explicitly shared from desktop file previews.
-const SHARED_PREVIEWS_API_VERSION = 167;
+// This fork's shared previews use a separate version from upstream's follow-up notes.
+const SHARED_PREVIEWS_API_VERSION = 178;
 // API 131: optional Linear-style metadata (`list`, `priority`, `kind`, `links`) on projectTasks.
 export const PROJECT_TASK_METADATA_API_VERSION = 131;
 // API 130: usagePools entries carry optional `folderKept: true` for pools tied
@@ -383,6 +430,8 @@ export const SCHEDULE_PROVIDER_API_VERSION = 97;
 // From this one it can carry `starThreads`: each new thread starts starred.
 export const SCHEDULE_STAR_API_VERSION = 100;
 export const SCHEDULE_MODEL_FALLBACK_API_VERSION = 115;
+// From this one it can carry `waitingFor`, the thread's own work it watches.
+export const SCHEDULE_WAITING_FOR_API_VERSION = 168;
 // Pools shared between runners: the pools table (shared-pools.ts).
 const SHARED_POOLS_API_VERSION = 38;
 // From this one sync:pools gives other runners' keys a member that has an
@@ -390,6 +439,8 @@ const SHARED_POOLS_API_VERSION = 38;
 // here can be saved by id (pools.ts memberOf, issue 18).
 const POOL_PINS_API_VERSION = 75;
 const POOL_BACKUPS_API_VERSION = 111;
+// A shared pool can carry `keepThreads`.
+const POOL_KEEPS_API_VERSION = 171;
 // Other runners' usage readings of the same logins (sync:sharedUsage).
 const SHARED_USAGE_API_VERSION = 39;
 // From this one the backend scrubs secrets again before storing what a runner
@@ -516,9 +567,20 @@ export const PARSE_VIEW_API_VERSION = 159;
 export const PARSE_VIEW_STALE_MS = 2 * 60_000;
 // The queue parseView commands wait in, apart from the other threadless ones (no thread id looks like it).
 const PARSE_VIEW_LINE = ':parseView';
-// A thread row's nextNotes, the line under each done-card follow-up: an older
-// backend's validator refuses the row with it in.
-export const NEXT_NOTES_API_VERSION = 163;
+// The heartbeat's `prStates`: this runner says what a PR's title and state are
+// for its pill on a phone or the website (a `prStates` command).
+export const PR_STATES_API_VERSION = 175;
+// Those apps wait 20 seconds; past this gh would be asked for nobody.
+export const PR_STATES_STALE_MS = 60_000;
+// gh can take seconds, so these wait in a line of their own too.
+const PR_STATES_LINE = ':prStates';
+// The heartbeat's `askTask`: this runner answers a task's Ask librarian box on
+// the phones and the website (an `askTask` command, task-ask.ts).
+export const ASK_TASK_API_VERSION = 177;
+// Not started past this: the box takes one back after 45 seconds unstarted,
+// and a change made after it said nothing was would be a surprise.
+export const ASK_TASK_STALE_MS = 60_000;
+const ASK_TASK_LINE = ':askTask';
 export const MAX_STARRED_MODELS = 100;
 const MAX_STARRED_MODEL_LEN = 200;
 
@@ -635,6 +697,7 @@ export function validStarredModelKey(key: unknown): key is string {
 }
 // Virtual runners from the Mac (docs/virtual-runners.md, slice 5): boxes:runnerServices to watch, startThread with cwd, cloud tokens' states.
 const VIRTUAL_RUNNERS_API_VERSION = 94;
+const CLOUD_HOST_API_VERSION = 176;
 // Moving a thread to another runner (convex/moves.ts).
 const MOVES_API_VERSION = 64;
 // sync:takeCommand takes `attempt`, and relay:decideRequest `claim`, so a take
@@ -736,6 +799,8 @@ const REVIEW_MEDIA_API_VERSION = 106;
 // work is in view "inbox" though hibernating, as it's drawn under Running.
 // An older backend's validator would turn the row down, so it goes without.
 const WAIT_STATE_API_VERSION = 99;
+// From this one both rows can carry `turnStartedAt`, for a working row's timer.
+export const TURN_START_API_VERSION = 170;
 // How far back a start looks for pictures, as new ones go up as they come.
 // Reading a whole log for each thread is too much to do for all of them on
 // every start, and it's the threads in use that Mike opens on the phone.
@@ -849,7 +914,6 @@ export type ThreadDoc = {
   asks?: PhoneAsk[];
   asksSeq?: number;
   next?: string[];
-  nextNotes?: string[];
   nextPick?: 'one';
   nextSuggested?: number;
   looseEnds?: { kind: string; text: string; threadId?: string; at?: string }[];
@@ -861,7 +925,11 @@ export type ThreadDoc = {
   waitingForRoom?: { until: string; accountId?: string };
   waitingForNetwork?: { since: string };
   council?: CouncilProgress;
+  keepWaiting?: { id: string; from: string; app?: string };
+  // Whom a hibernating thread waits for, for another Mac's waiting card (API 173).
+  wakeWhen?: PersonWait;
   waitState?: string;
+  turnStartedAt?: string;
   links?: { title: string; url: string; icon?: string }[];
   view: 'inbox' | 'hibernating' | 'den';
 };
@@ -874,7 +942,7 @@ export type PhoneAsk = { action: string; why?: string; reply?: string; options?:
 // A text message, or one line for a tool call (role "tool", since backend
 // API 2): what the phone and the website show of a thread.
 type WokeByDoc = { kind: string; description: string };
-export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: true; plan?: true; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: WokeByDoc[]; buttons?: MessageButton[]; pictures?: number; answers?: AskAnswer[]; wakeReason?: string; noteCard?: NoteCard; at: string; pagedAt?: number };
+export type MessageDoc = { threadId: string; seq: number; role: 'user' | 'assistant' | 'tool' | 'note'; text: string; origin?: string; toolKind?: string; summary?: true; plan?: true; planDecision?: 'go' | 'revise'; turn?: string; wokeBy?: WokeByDoc[]; buttons?: MessageButton[]; pictures?: number; answers?: AskAnswer[]; wakeReason?: string; noteCard?: NoteCard; startedThreadId?: string; reply?: MailReply; at: string; pagedAt?: number };
 // A reply button as a message row carries it (API 59): enough to draw it
 // and say where it goes, never its brief or message, which stay on the Mac.
 // target: the new thread's folder name, or the title of the thread it messages.
@@ -955,7 +1023,8 @@ export type Subscribe = (fn: string, args: Record<string, unknown>, onUpdate: (v
 export type Subscriber = { subscribe: Subscribe; close(): Promise<void> | void; reconnect?(): void };
 // Puts a picture's bytes at the upload URL the backend gave (file storage)
 // and returns its storage id. Tests pass a fake.
-export type Upload = (url: string, bytes: Uint8Array, mediaType: string) => Promise<string>;
+// `timeoutMs`: the whole POST's limit (POST_TIMEOUT_MS when none).
+export type Upload = (url: string, bytes: Uint8Array, mediaType: string, timeoutMs?: number) => Promise<string>;
 export type Download = (url: string) => Promise<Uint8Array>;
 const MAX_PHONE_IMAGE_BYTES = 25 * 1024 * 1024;
 
@@ -989,6 +1058,8 @@ type Host = {
   // The thread's reply buttons (buttons.list); absent in small tests, and
   // then no row carries any.
   buttons?: (threadId: string) => ReplyButton[];
+  // Whether its folder is private: then its row doesn't say whom it waits for.
+  threadIsPrivate?: (threadId: string) => boolean;
 };
 
 // What the phone's commands are applied through: the runner's own
@@ -1023,9 +1094,11 @@ export type CommandHost = {
   }): unknown;
   // Hibernate in Mike's words (threads.hibernateWhen): a `snooze: { said }` update from the main Mac.
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
+  // "Not it, keep waiting" (threads.keepWaiting): a `keepWaiting` update from another Mac (API 173).
+  keepWaiting?(threadId: string, id: string): unknown;
   // Seen up to the last event it has.
   markSeen(threadId: string): unknown;
-  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone'; fromThread?: true; startedBy?: ThreadStartedBy; detached?: boolean; outside?: string }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
+  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone'; fromThread?: true; startedBy?: ThreadStartedBy; detached?: boolean; outside?: string; id?: string; fromMac?: FromMac }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
   // The Done card's "Start it in a new thread" (threads.carryOn): a `create` with `carryOn` (API 166).
   startFollowUp?(p: { threadId: string; index: number; text: string; origin?: 'phone' }): Promise<{ thread: ThreadSummary }>;
   // Stops the thread's turn (a command from the main Mac, API 44).
@@ -1040,6 +1113,14 @@ export type CommandHost = {
   // The website's saved view sentences (API 159): tasks.parseView's params
   // and answer (project-tasks-store.ts answerParseView). Never on a box.
   parseView?: (p: Record<string, unknown>) => Promise<unknown>;
+  // A task's Ask librarian box on the phones and the website (API 177):
+  // tasks.ask's params and answer, and tasks.apply's for its buttons and Undo
+  // (project-tasks-store.ts). Never on a box.
+  askTask?: (p: Record<string, unknown>) => Promise<unknown>;
+  applyTaskChanges?: (p: Record<string, unknown>) => { undo: unknown };
+  // The title and state of PRs a thread links to, for the phones and website
+  // (API 175): github.prStates' answer. Never on a box.
+  prStates?: (urls: string[]) => Promise<{ states: Record<string, string>; titles: Record<string, string> }>;
   // The Mac's Move sheet (`moves.describe` and `moves.preview` calls).
   moveDescribe?: (threadId: string) => Promise<MoveInfo>;
   movePreview?: (p: { info: MoveInfo; cwd?: string; accountId?: string }) => Promise<MovePreview>;
@@ -1054,6 +1135,16 @@ export type CommandHost = {
   // is refused). Never on a box.
   loginsSealKey?: () => string;
   loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown>;
+  // On the owner's cloud runner only (docs/protocol/cloud-start.md): a repo
+  // and login ready for a thread the main Mac starts there, GitHub's sign-in
+  // for a repo that needs one, and each of its messages taken once.
+  cloud?: {
+    prepare(p: { repo?: { origin: string; subfolder: string; baseBranch: string }; logins: { provider: string; email: string }[] }): Promise<unknown>;
+    gitHub(action: 'start' | 'check' | 'cancel'): Promise<unknown>;
+    take(id: string, messageId: string, make: () => Promise<unknown> | unknown, add: () => Promise<unknown> | unknown): Promise<void>;
+    thread(id: string, refuse: boolean): Promise<{ had: boolean; refused?: true }>;
+    send(threadId: string, text: string, images: ImageRef[], m: FromMac): void;
+  };
   // The phone's Reviews sheet (API 86).
   listReviews?: (threadId: string) => unknown;
   getReview?: (threadId: string, reviewId: string) => unknown;
@@ -1160,6 +1251,9 @@ export type SyncDeps = {
   // full write's prune. Absent in small tests.
   elsewhere?: (threadId: string) => boolean;
   elsewhereIds?: () => string[];
+  // One of those on its way here from a runner that's done with it: a
+  // command for it waits (takeAndRun).
+  arrivingSoon?: (threadId: string) => boolean;
   // That thread as the draining runner has it, for its folder: a card it
   // puts up is checked against it (remoteCardShowsAll).
   elsewhereThread?: (threadId: string) => ThreadSummary | undefined;
@@ -1223,10 +1317,14 @@ export function convexPoster(url: string, fetchFn: typeof fetch = fetch): Post {
       redirect: 'error',
       signal: AbortSignal.timeout(POST_TIMEOUT_MS),
     }).catch((e: unknown) => { throw withNetworkCause(e); });
+    // A gateway's 5xx, or a good answer cut short, may come after the write
+    // was made. Not a 4xx, which turned it down, or Convex's own 560, which
+    // rolled it back.
+    const mayBeMade = res.ok || (res.status >= 500 && res.status !== 560);
     const body = (await res.json().catch((e: unknown) => {
       // A write may already have committed. Keep the read failure useful
       // without copying JSON parser snippets from the private response.
-      throw withNetworkCause(new Error(`Couldn't read the Convex reply (HTTP ${res.status})`, { cause: e }));
+      throw withNetworkCause(markReply(new Error(`Couldn't read the Convex reply (HTTP ${res.status})`, { cause: e }), mayBeMade));
     })) as { status?: string; value?: unknown; errorMessage?: string; errorData?: unknown } | undefined;
     if (!res.ok || !body || body.status !== 'success') {
       // A ConvexError's data (`{ kind, message }`), as the Convex client
@@ -1237,7 +1335,9 @@ export function convexPoster(url: string, fetchFn: typeof fetch = fetch): Post {
       // read. Anything else keeps errorMessage, request id and all.
       const said = (body?.errorData as { message?: unknown } | null | undefined)?.message;
       const message = typeof said === 'string' && said.trim() ? said : (body?.errorMessage ?? `HTTP ${res.status}`);
-      throw Object.assign(new Error(message), body?.errorData !== undefined ? { data: body.errorData } : {});
+      const failed = Object.assign(new Error(message), body?.errorData !== undefined ? { data: body.errorData } : {});
+      // Convex's own "error" rolled the write back; a gateway's may say it too, on its 5xx.
+      throw markReply(failed, mayBeMade && !(res.ok && body?.status === 'error'));
     }
     return body.value;
   };
@@ -1264,10 +1364,10 @@ export function retryLater(e: unknown): boolean {
 // in it, but the bytes are a thread's pictures: the same rule as the
 // poster's, https or this Mac, and no redirects.
 export function convexUploader(fetchFn: typeof fetch = fetch): Upload {
-  return async (url, bytes, mediaType) => {
+  return async (url, bytes, mediaType, timeoutMs = POST_TIMEOUT_MS) => {
     const problem = credentialUrlProblem(url);
     if (problem) throw new Error(`The upload URL ${problem}.`);
-    const res = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': mediaType }, body: bytes, redirect: 'error', signal: AbortSignal.timeout(POST_TIMEOUT_MS) });
+    const res = await fetchFn(url, { method: 'POST', headers: { 'Content-Type': mediaType }, body: bytes, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
     const body = (await res.json().catch(() => undefined)) as { storageId?: unknown } | undefined;
     // The upload route refusing (403: a used or dead ticket, or over the
     // allowance; 413: too big) won't change on a retry: said as a refusal
@@ -1453,7 +1553,16 @@ function phoneNeedsYou(t: Pick<ThreadSummary, 'needsYou' | 'archivedAt' | 'snooz
   return t.needsYou && !t.archivedAt && !(t.snoozedUntil && Date.parse(t.snoozedUntil) > now);
 }
 
-export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[], scrub?: (text: string) => string, review?: LabReviewLedger, cardTurn?: string, nextPick?: 'one', nextSuggested?: number, doneTasks?: DoneTasks, nextNotes?: string[]): ThreadDoc {
+// Whom a hibernating thread waits for, as its row says it: the words, not one
+// still being read, nor a wait on a topic or a time (`wakeNote` says those).
+type PersonWait = { said: string; topic?: string; person: string; agent?: true; watched?: true };
+function personWait(t: Pick<ThreadSummary, 'wakeWhen' | 'snoozedUntil' | 'archivedAt'>): PersonWait | undefined {
+  const w = t.wakeWhen;
+  if (!w?.person || w.pending || !t.snoozedUntil || t.archivedAt) return undefined;
+  return { said: w.said, ...(w.topic ? { topic: w.topic } : {}), person: w.person, ...(w.agent ? { agent: true as const } : {}), ...(w.watched ? { watched: true as const } : {}) };
+}
+
+export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pending?: PendingApproval, earliestSeq?: number, next?: string[], scrub?: (text: string) => string, review?: LabReviewLedger, cardTurn?: string, nextPick?: 'one', nextSuggested?: number, doneTasks?: DoneTasks): ThreadDoc {
   const doc: ThreadDoc = {
     threadId: t.id,
     runnerId,
@@ -1491,7 +1600,12 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   // doesn't need a write for the fourth decimal.
   if (t.costUsd !== undefined) doc.costUsd = Math.round(t.costUsd * 100) / 100;
   if (t.projects?.length) doc.projects = t.projects.map((p) => ({ id: p.id, title: p.title }));
-  const working = t.background?.find((b) => !b.finished)?.description;
+  // Or its own work outside the CLI: the phone and website draw these words
+  // on its row, as they do a job's.
+  // Past one with no words yet.
+  const job = t.background?.find((b) => !b.finished && b.description.trim())?.description;
+  const ownWork = !job && t.waitState === 'job' ? t.waitingForWork : undefined;
+  const working = job ?? (ownWork ? `${WAITING_FOR}${ownWork.what}` : undefined);
   if (working) doc.working = working;
   if (pending) doc.pendingApproval = pending;
   if (earliestSeq !== undefined) doc.earliestSeq = earliestSeq;
@@ -1505,9 +1619,6 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   }
   if (next?.length) {
     doc.next = next;
-    // Why each is suggested, one per row ("" for none), only when one has a why.
-    const notes = next.map((_, i) => (typeof nextNotes?.[i] === 'string' ? nextNotes[i] : ''));
-    if (notes.some((n) => n)) doc.nextNotes = notes;
     if (nextPick === 'one' && next.length > 1) {
       doc.nextPick = 'one';
       if (typeof nextSuggested === 'number' && Number.isInteger(nextSuggested) && nextSuggested >= 0 && nextSuggested < next.length) {
@@ -1520,7 +1631,9 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   // (runner/loose-ends.ts); the same test as lastEnd keeps an older
   // check off a thread that's moved on.
   if (t.looseEnds && t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) {
-    doc.looseEnds = t.looseEnds.ends.map((e) => ({ kind: e.kind, text: e.text, ...(e.threadId ? { threadId: e.threadId } : {}), ...(e.at ? { at: e.at } : {}) }));
+    // Not the check on the work it's waiting for, while `working` says that: its
+    // next run isn't when the thread is back (the Mac's card_ends leaves it out too).
+    doc.looseEnds = t.looseEnds.ends.filter((e) => !(ownWork && e.work)).map((e) => ({ kind: e.kind, text: e.text, ...(e.threadId ? { threadId: e.threadId } : {}), ...(e.at ? { at: e.at } : {}) }));
   }
   // The done card's Tasks strip, on the same card as the loose ends.
   if (doneTasks && t.status === 'idle' && t.needs === 'nothing' && !t.archivedAt) doc.doneTasks = { closes: doneTasks.closes.map((c) => ({ ...c })) };
@@ -1564,9 +1677,13 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   if (t.waitingForRoom) doc.waitingForRoom = { until: t.waitingForRoom.until, ...(t.waitingForRoom.accountId ? { accountId: t.waitingForRoom.accountId } : {}) };
   if (t.waitingForNetwork) doc.waitingForNetwork = { since: t.waitingForNetwork.since };
   if (t.council && !t.archivedAt) doc.council = { ...t.council, models: t.council.models.map((m) => ({ ...m })) };
+  if (t.keepWaiting) doc.keepWaiting = { id: t.keepWaiting.id, from: t.keepWaiting.from, ...(t.keepWaiting.app ? { app: t.keepWaiting.app } : {}) };
+  const wait = personWait(t);
+  if (wait) doc.wakeWhen = wait;
   // Not for an archived one: archivedAt says it, and the den's hundreds of
   // rows needn't be written again for it.
   if (t.waitState && !t.archivedAt) doc.waitState = t.waitState;
+  if (t.turnStartedAt && !t.archivedAt) doc.turnStartedAt = t.turnStartedAt;
   // The patches' link buttons (url actions, already past their `when`), so
   // the phone can open them itself. Command and prompt chips stay on the Mac.
   // Only the SF Symbol goes: a picture icon is a file on the Mac.
@@ -1630,7 +1747,6 @@ export const THREAD_DOC_SHAPE = {
   asks: [{ action: 1, why: 1, reply: 1, options: 1, optionNotes: 1, rule: { title: 1, remove: 1, add: 1 }, suggested: 1, links: [{ title: 1, url: 1 }], ticked: 1 }],
   asksSeq: 1,
   next: 1,
-  nextNotes: 1,
   nextPick: 1,
   nextSuggested: 1,
   looseEnds: [{ kind: 1, text: 1, threadId: 1, at: 1 }],
@@ -1652,7 +1768,10 @@ export const THREAD_DOC_SHAPE = {
   waitingForRoom: { until: 1, accountId: 1 },
   waitingForNetwork: { since: 1 },
   council: { stage: 1, startedAt: 1, round: 1, finishing: 1, canFinish: 1, models: [{ name: 1, status: 1, active: 1, out: 1 }] },
+  keepWaiting: { id: 1, from: 1, app: 1 },
+  wakeWhen: { said: 1, topic: 1, person: 1, agent: 1, watched: 1 },
   waitState: 1,
+  turnStartedAt: 1,
   links: [{ title: 1, url: 1, icon: 1 }],
   view: 1,
 } as const satisfies DeepShape<ThreadDoc>;
@@ -1687,6 +1806,10 @@ function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: Fi
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
   if (v < COUNCIL_BAR_API_VERSION) delete out.council;
+  if (v < KEEP_WAITING_API_VERSION) {
+    delete out.keepWaiting;
+    delete out.wakeWhen;
+  }
   if (v < WOKE_API_VERSION) delete out.woke;
   if (v < STARTED_BY_API_VERSION) delete out.startedBy;
   if (v < LINKS_API_VERSION) delete out.links;
@@ -1694,11 +1817,11 @@ function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: Fi
   if (v < KEYWORDS_API_VERSION) delete out.keywords;
   if (v < WAKE_NOTE_API_VERSION) delete out.wakeNote;
   if (v < WAIT_STATE_API_VERSION) delete out.waitState;
+  if (v < TURN_START_API_VERSION) delete out.turnStartedAt;
   if (v < NEXT_PICK_API_VERSION) {
     delete out.nextPick;
     delete out.nextSuggested;
   }
-  if (v < NEXT_NOTES_API_VERSION) delete out.nextNotes;
   if (v < STARS_API_VERSION) delete out.starredAt;
   if (v < LOOSE_ENDS_API_VERSION) delete out.looseEnds;
   if (v < RELAY_CARDS_API_VERSION) {
@@ -1709,7 +1832,6 @@ function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: Fi
     delete out.asks;
     delete out.asksSeq;
     delete out.next;
-    delete out.nextNotes;
     delete out.nextPick;
     delete out.nextSuggested;
   } else if (v < OPTION_NOTES_API_VERSION) {
@@ -1796,6 +1918,25 @@ function throughEscapes(text: string, scrub: (text: string) => string): string {
 }
 
 // A phone send's `answers`, kept only when well formed.
+// A create's `cloud`, as convex/relay.ts keeps it, checked again here. One it
+// can't read is refused rather than run with less said about it.
+const isUuid = (x: unknown): x is string => typeof x === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(x);
+function cloudMessage(a: Record<string, unknown>): { id: string; message: FromMac } | undefined {
+  const c = (a.cloud && typeof a.cloud === 'object' ? a.cloud : {}) as Record<string, unknown>;
+  if (a.from !== 'mac' || !isUuid(c.id) || typeof c.messageId !== 'string' || !c.messageId || (c.ceiling !== undefined && !isPermissionMode(c.ceiling))) return undefined;
+  return {
+    id: c.id,
+    message: {
+      messageId: c.messageId,
+      ...(c.notOwner === true ? { notOwner: true } : {}),
+      ...(typeof c.outside === 'string' && c.outside ? { outside: c.outside.slice(0, 40) } : {}),
+      ...(c.ceiling !== undefined ? { ceiling: c.ceiling } : {}),
+      ...(c.origin === 'runner' || c.origin === 'schedule' ? { origin: c.origin } : {}),
+      ...(typeof c.note === 'string' && c.note ? { note: c.note } : {}),
+    },
+  };
+}
+
 // A send or create's words, which can be empty when it carries photos or videos.
 function commandText(a: Record<string, unknown>): string {
   const text = typeof a.text === 'string' ? a.text : '';
@@ -1816,7 +1957,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   const asks = d.asks !== undefined || d.asksSeq !== undefined || d.next !== undefined;
   const sections = d.needs !== undefined || d.pendingReviews !== undefined || d.waitingForRoom !== undefined;
   const mobilePicker = d.poolId !== undefined || d.modelInUse !== undefined || d.effort !== undefined || d.effortInUse !== undefined;
-  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= NEXT_NOTES_API_VERSION || !d.nextNotes) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= COUNCIL_BAR_API_VERSION || !d.council) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
+  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= COUNCIL_BAR_API_VERSION || !d.council) && (v >= KEEP_WAITING_API_VERSION || (!d.keepWaiting && !d.wakeWhen)) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= TURN_START_API_VERSION || !d.turnStartedAt) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
   const out = { ...d };
   if (v < MOBILE_PICKER_API_VERSION) {
     delete out.poolId;
@@ -1832,6 +1973,10 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
   if (v < COUNCIL_BAR_API_VERSION) delete out.council;
+  if (v < KEEP_WAITING_API_VERSION) {
+    delete out.keepWaiting;
+    delete out.wakeWhen;
+  }
   if (v < SECRETS_API_VERSION && out.pendingApproval?.kind === 'secret') delete out.pendingApproval;
   if (v < RELAY_API_VERSION && out.pendingApproval?.seq !== undefined) {
     const { seq: _seq, ...rest } = out.pendingApproval;
@@ -1851,6 +1996,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   if (v < ASKED_API_VERSION) delete out.asked;
   if (v < KEYWORDS_API_VERSION) delete out.keywords;
   if (v < WAKE_NOTE_API_VERSION) delete out.wakeNote;
+  if (v < TURN_START_API_VERSION) delete out.turnStartedAt;
   if (v < WAIT_STATE_API_VERSION && out.waitState) {
     delete out.waitState;
     out.view = threadView(out, now);
@@ -1859,7 +2005,6 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
     delete out.nextPick;
     delete out.nextSuggested;
   }
-  if (v < NEXT_NOTES_API_VERSION) delete out.nextNotes;
   if (v < STARS_API_VERSION && out.starredAt) {
     // That backend's phones have no Starred section to show it in.
     delete out.starredAt;
@@ -1881,7 +2026,6 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
     delete out.asks;
     delete out.asksSeq;
     delete out.next;
-    delete out.nextNotes;
     delete out.nextPick;
     delete out.nextSuggested;
   }
@@ -1891,6 +2035,11 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
 // A body's size in memory and on the way, near enough.
 function rawChars(b: RawBody): number {
   return (b.text?.length ?? 0) + (b.reasoning?.length ?? 0) + (b.input ? JSON.stringify(b.input).length : 0) + (b.diffs ? JSON.stringify(b.diffs).length : 0);
+}
+
+// The reply that woke a thread, its words scrubbed as the message's are.
+function scrubbedReply(r: MailReply, scrub: (text: string) => string): MailReply {
+  return { ...r, from: scrub(r.from), ...(r.subject ? { subject: scrub(r.subject) } : {}), ...(r.text ? { text: scrub(r.text) } : {}), ...(r.url ? { url: scrub(r.url) } : {}) };
 }
 
 // Only events meant for the other apps become message rows.
@@ -1920,8 +2069,10 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
     // And that an ask was ticked off the card as handled in another thread
     // (elsewhere, cross-thread.ts): the card changes there too, so why does.
     // And that a follow-up was started in a new thread (threads.carryOn).
-    const text = e.login || e.folder || e.savedMessage || e.boxLost || e.outside || e.elsewhere || e.startedThreadId || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
-    return text ? { threadId, seq: e.seq, role: 'note', text, noteCard: noteCard(text), ...turn, at: e.ts } : undefined;
+    // And that it woke with nothing after it to say so (woke, hibernation.ts).
+    // And that a Codex thread's reply came in (reply, runner/mail.ts).
+    const text = e.login || e.folder || e.savedMessage || e.boxLost || e.outside || e.elsewhere || e.startedThreadId || e.woke || e.reply || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
+    return text ? { threadId, seq: e.seq, role: 'note', text, noteCard: noteCard(text), ...(e.startedThreadId ? { startedThreadId: e.startedThreadId } : {}), ...(e.reply ? { reply: scrubbedReply(e.reply, scrub) } : {}), ...turn, at: e.ts } : undefined;
   }
   if (e.type === 'plan.proposed') {
     // The plan in full (up to PLAN_CHARS), scrubbed as a reply is, so the
@@ -1966,6 +2117,7 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
     const why = (line.length < clean.length ? `${line}…` : line).slice(0, WAKE_REASON_CHARS);
     if (why) doc.wakeReason = why;
   }
+  if (e.type === 'user.message' && e.origin === 'runner' && e.reply) doc.reply = scrubbedReply(e.reply, scrub);
   if (e.type === 'assistant.text' && e.summary) doc.summary = true;
   return doc;
 }
@@ -2108,6 +2260,7 @@ export function toOwnedScheduleDoc(s: StoredSchedule, apiVersion = BACKEND_API_V
   if (s.provider !== undefined && apiVersion >= SCHEDULE_PROVIDER_API_VERSION) out.provider = s.provider;
   if (s.starThreads && apiVersion >= SCHEDULE_STAR_API_VERSION) out.starThreads = true;
   if (s.modelFallback !== undefined && apiVersion >= SCHEDULE_MODEL_FALLBACK_API_VERSION) out.modelFallback = s.modelFallback;
+  if (s.waitingFor !== undefined && apiVersion >= SCHEDULE_WAITING_FOR_API_VERSION) out.waitingFor = s.waitingFor;
   if (s.lastRun) {
     out.lastRun = { at: s.lastRun.at, outcome: s.lastRun.outcome, ...(s.lastRun.threadId ? { threadId: s.lastRun.threadId } : {}), ...(s.lastRun.note ? { note: s.lastRun.note } : {}) };
   }
@@ -2265,7 +2418,7 @@ export class ConvexSync {
   // start({ hold }) till release(): see release.
   private holding = false;
   private earliest = new Map<string, number | null>(); // threadId -> seq of its first text message (null: none yet)
-  private nexts = new Map<string, { lastSeq: number; next?: string[]; nextNotes?: string[]; nextPick?: 'one'; nextSuggested?: number; review?: LabReviewLedger; turn?: string }>(); // threadId -> its last turn's next steps, review and turn, as of lastSeq
+  private nexts = new Map<string, { lastSeq: number; next?: string[]; nextPick?: 'one'; nextSuggested?: number; review?: LabReviewLedger; turn?: string }>(); // threadId -> its last turn's next steps, review and turn, as of lastSeq
   private lists: { projects?: Project[]; schedules?: Schedule[]; accounts?: Account[] } = {};
   private dirtyLists = new Set<ListName>();
   // Each project as the backend has it, id -> digest of its doc without
@@ -2350,6 +2503,7 @@ export class ConvexSync {
   private unsubCommands?: () => void;
   private intake = new CommandIntake<Command>();
   private cloudIdleMs?: number;
+  private arrivingTimer?: TimerHandle;
   private commandGeneration = 0;
   // Each thread's command being applied, so the next one for that thread
   // waits for it: every update of the pending list starts its own run of
@@ -2518,6 +2672,7 @@ export class ConvexSync {
         takesMode: () => (this.backendApiVersion ?? 0) >= INDEX_MODE_API_VERSION,
         takesWaitState: () => (this.backendApiVersion ?? 0) >= WAIT_STATE_API_VERSION,
         takesPool: () => (this.backendApiVersion ?? 0) >= INDEX_POOL_API_VERSION,
+        takesTurnStart: () => (this.backendApiVersion ?? 0) >= TURN_START_API_VERSION,
         takesSince: () => (this.backendApiVersion ?? 0) >= INDEX_SINCE_API_VERSION,
         takesOrder: () => (this.backendApiVersion ?? 0) >= RUNNER_ORDER_API_VERSION,
         takesServices: () => this.virtualRunnersReady(),
@@ -2638,6 +2793,8 @@ export class ConvexSync {
     this.heartbeatTimer?.cancel();
     this.badgeTimer?.cancel();
     this.badgeTimer = undefined;
+    this.arrivingTimer?.cancel();
+    this.arrivingTimer = undefined;
     this.sharedUsageTimer?.cancel();
     this.sharedUsageTimer = undefined;
     this.presenceTimer?.cancel();
@@ -2696,7 +2853,7 @@ export class ConvexSync {
       const card = (t: ThreadSummary) => Boolean(t.asks?.length) || (t.needs === 'nothing' && t.status === 'idle' && !t.archivedAt);
       // Likewise needs, reviews and waiting for room, for the phone's sections.
       const sections = (t: ThreadSummary) => Boolean(t.needs || t.pendingReviews || t.waitingForRoom);
-      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= COUNCIL_BAR_API_VERSION && t.council && !t.archivedAt) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
+      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= COUNCIL_BAR_API_VERSION && t.council && !t.archivedAt) || (v >= KEEP_WAITING_API_VERSION && (t.keepWaiting || personWait(t))) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= TURN_START_API_VERSION && t.turnStartedAt && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
       this.scheduleFlush();
     }
     // The pictures wait for the first heartbeat to say the backend takes them.
@@ -3555,6 +3712,19 @@ export class ConvexSync {
       },
       runnerId,
       ...(this.backendApiVersion >= ARCHIVE_NUMS_API_VERSION ? { nums: async (threadIds: string[]) => (await post('mutation', 'archive:nums', { threadIds })) as { threadId: string; num: number }[] } : {}),
+      // Only the owner key's: Convex takes index segments from no other yet (stage 4).
+      ...(this.backendApiVersion >= ARCHIVE_SEGMENTS_API_VERSION && !this.ownerKey() ? { segmentsOwnerOnly: true as const } : {}),
+      ...(this.backendApiVersion >= ARCHIVE_SEGMENTS_API_VERSION && this.ownerKey()
+        ? {
+            segments: {
+              liveSegments: async () => (await post('query', 'archive:liveSegments', {})) as Live,
+              indexUploadUrl: async (a) => (await post('mutation', 'archive:indexUploadUrl', a)) as string,
+              upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream', indexPartTimeoutMs(bytes.length)),
+              // An action: as a query goes, never scrubbed (it holds no text).
+              putSegment: async (a) => (await (this.post as (k: string, f: string, x: Record<string, unknown>) => Promise<unknown>)('action', 'archive:putSegment', { key, runnerId, ...a })) as PutAnswer,
+            } satisfies SegmentBackend,
+          }
+        : {}),
     };
   }
 
@@ -3588,6 +3758,11 @@ export class ConvexSync {
   // main Mac's key, and a backend that has them.
   virtualRunnersReady(): boolean {
     return !this.off && this.ownerKey() && (this.deps.virtualRunners?.() ?? false) && (this.backendApiVersion ?? 0) >= VIRTUAL_RUNNERS_API_VERSION;
+  }
+
+  /** Setting up the owner's cloud runner (cloud-runner.ts): the main Mac's key, and a backend that can make one. */
+  cloudHostReady(): boolean {
+    return !this.off && this.ownerKey() && (this.backendApiVersion ?? 0) >= CLOUD_HOST_API_VERSION;
   }
 
   /** A call on this runner's own key, its args as given (boxes:startThread, setCloudToken: a token must reach it whole). */
@@ -4421,9 +4596,9 @@ export class ConvexSync {
         t.needs === 'nothing' ? end?.nextPick : undefined,
         t.needs === 'nothing' ? end?.nextSuggested : undefined,
         t.needs === 'nothing' && !t.archivedAt ? this.deps.doneTasks?.shown(t.id) : undefined,
-        t.needs === 'nothing' ? end?.nextNotes : undefined,
       );
     let doc = build(archivedCached ? undefined : this.earliestSeq(t));
+    if (doc.wakeWhen && this.deps.runner.threadIsPrivate?.(t.id)) delete doc.wakeWhen;
     if (doc.doneTasks) this.withDoneTasks.add(t.id);
     else this.withDoneTasks.delete(t.id);
     // Against the row as this backend took it: `sent` holds that, without
@@ -4938,12 +5113,11 @@ export class ConvexSync {
   // (end_turn's `next`, for the phone's done card, sent only on a turn that
   // needs nothing) and another lab's review ledger (for another Mac's relay).
   // Read from the end of its log once per lastSeq.
-  private lastEnd(t: ThreadSummary): { next?: string[]; nextNotes?: string[]; nextPick?: 'one'; nextSuggested?: number; review?: LabReviewLedger; turn?: string } | undefined {
+  private lastEnd(t: ThreadSummary): { next?: string[]; nextPick?: 'one'; nextSuggested?: number; review?: LabReviewLedger; turn?: string } | undefined {
     if (t.status !== 'idle' || t.archivedAt) return undefined;
     const known = this.nexts.get(t.id);
     if (known && known.lastSeq === t.lastSeq) return known;
     let next: string[] | undefined;
-    let nextNotes: string[] | undefined;
     let nextPick: 'one' | undefined;
     let nextSuggested: number | undefined;
     let review: LabReviewLedger | undefined;
@@ -4955,7 +5129,6 @@ export class ConvexSync {
         if (e.type === 'turn.completed') {
           if (e.next?.length) {
             next = e.next;
-            if (Array.isArray(e.nextNotes)) nextNotes = e.nextNotes;
             if (e.nextPick === 'one' && e.next.length > 1) {
               nextPick = 'one';
               if (typeof e.nextSuggested === 'number' && Number.isInteger(e.nextSuggested) && e.nextSuggested >= 0 && e.nextSuggested < e.next.length) {
@@ -4974,7 +5147,7 @@ export class ConvexSync {
     } catch {
       return undefined;
     }
-    const end = { lastSeq: t.lastSeq, next, nextNotes, nextPick, nextSuggested, review, turn };
+    const end = { lastSeq: t.lastSeq, next, nextPick, nextSuggested, review, turn };
     this.nexts.set(t.id, end);
     return end;
   }
@@ -5687,6 +5860,10 @@ export class ConvexSync {
     // Before API 165 it has no `full` (the apps' box shows the whole note)
     // and no kind `model`.
     else if (v < NOTE_CARD_FULL_API_VERSION) messages = messages.map((m) => (m.noteCard ? { ...m, noteCard: beforeFull(m.noteCard) } : m));
+    // Before API 167 the validator has no `startedThreadId`; the note doesn't link.
+    if (v === undefined || v < STARTED_THREAD_API_VERSION) messages = messages.map((m) => (m.startedThreadId ? (({ startedThreadId, ...rest }) => rest)(m) : m));
+    // Before API 173 it has no `reply`; the message's words still say it.
+    if (v === undefined || v < KEEP_WAITING_API_VERSION) messages = messages.map((m) => (m.reply ? (({ reply, ...rest }) => rest)(m) : m));
     // The buttons' state as it is now, not when the row was made: a press
     // while the row waited would otherwise go up stale.
     if (v !== undefined && v >= BUTTONS_API_VERSION) messages = messages.map((m) => this.withButtons(m));
@@ -6065,6 +6242,8 @@ export class ConvexSync {
       ...((this.backendApiVersion ?? 0) >= TASK_WORKSPACE_API_VERSION && this.deps.taskWorkspace?.() ? {taskWorkspace:true} : {}),
       // The website offers saved views in words only to a runner that says so.
       ...((this.backendApiVersion ?? 0) >= PARSE_VIEW_API_VERSION && this.deps.taskWorkspace?.() && this.deps.commands?.parseView ? { parseView: true } : {}),
+      ...((this.backendApiVersion ?? 0) >= PR_STATES_API_VERSION && this.deps.commands?.prStates ? { prStates: true } : {}),
+      ...((this.backendApiVersion ?? 0) >= ASK_TASK_API_VERSION && this.deps.taskWorkspace?.() && this.deps.commands?.askTask ? { askTask: true } : {}),
       ...(() => {
         const badge = this.badgeNow();
         const finished = this.agentFinishedNow();
@@ -6545,14 +6724,25 @@ export class ConvexSync {
     const key = this.deps.key;
     const runnerId = this.runnerId;
     const sync = this;
-    const compatible = (pools: SharedPool[]) => (sync.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION ? pools
-      : pools.map((p) => ({ ...p, members: p.members.map(({ backup: _backup, ...m }) => m) }));
+    // From 171 it's said either way for a pool with folders: one left out is
+    // an older runner's save, which the backend keeps as it was.
+    const compatible = (pools: SharedPool[]) => {
+      const version = sync.backendApiVersion ?? 0;
+      return pools.map(({ keepThreads, ...p }) => ({
+        ...p,
+        members: version >= POOL_BACKUPS_API_VERSION ? p.members : p.members.map(({ backup: _backup, ...m }) => m),
+        ...(version >= POOL_KEEPS_API_VERSION && p.folders?.length ? { keepThreads: keepThreads === true } : {}),
+      }));
+    };
     this.poolsTable = {
       get backups() {
         return (sync.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION;
       },
       get pins() {
         return (sync.backendApiVersion ?? 0) >= POOL_PINS_API_VERSION;
+      },
+      get keeps() {
+        return (sync.backendApiVersion ?? 0) >= POOL_KEEPS_API_VERSION;
       },
       subscribe: (onRows, onError) => {
         if (!this.subscriber) {
@@ -6651,7 +6841,7 @@ export class ConvexSync {
       // A view's sentence waits on the model, so it has a line of its own
       // rather than holding up a new thread from the phone.
       runs.push(
-        this.inOrder(c.threadId ?? (c.kind === 'parseView' ? PARSE_VIEW_LINE : ''), () =>
+        this.inOrder(c.threadId ?? (c.kind === 'parseView' ? PARSE_VIEW_LINE : c.kind === 'prStates' ? PR_STATES_LINE : c.kind === 'askTask' ? ASK_TASK_LINE : ''), () =>
           this.takeAndRun(c).finally(() => this.intake.abandonInProgress(c.commandId)),
         ),
       );
@@ -6668,6 +6858,15 @@ export class ConvexSync {
     // the next heartbeat: this one waits to go after it (Codex's review).
     if (c.threadId && this.intake.hasEarlierRetryTake(c.threadId, c.commandId, c.createdAt)) {
       this.intake.deferTake(c.commandId);
+      return;
+    }
+    // Its thread is between two runners: left untaken till it's here.
+    if (c.threadId && this.deps.arrivingSoon?.(c.threadId)) {
+      this.intake.deferTake(c.commandId);
+      this.arrivingTimer ??= this.deps.clock.setTimeout(() => {
+        this.arrivingTimer = undefined;
+        if (this.running) this.retryTakes();
+      }, ARRIVING_RETRY_MS);
       return;
     }
     // Not before a heartbeat this start has said which backend it is: a
@@ -6780,10 +6979,13 @@ export class ConvexSync {
     for (const { commandId, args } of this.intake.retryableFinishes(boxSaving)) {
       void this.finishCommand(commandId, args, { retry: true });
     }
-    if (this.deps.commands) {
-      const again = this.intake.retryableTakes();
-      if (again.length) void this.takeCommands(again);
-    }
+    this.retryTakes();
+  }
+
+  private retryTakes(): void {
+    if (!this.deps.commands) return;
+    const again = this.intake.retryableTakes();
+    if (again.length) void this.takeCommands(again);
   }
 
   // Fetches a command's photos and (API 114) videos into inbox/ for as long as
@@ -7002,6 +7204,9 @@ export class ConvexSync {
             if (!host.hibernateWhen) throw new Error("This runner can't hibernate a thread in words from another Mac.");
             await host.hibernateWhen({ threadId: id, said: s.said });
           } else await host.update({ threadId: id, snoozedUntil: s.untilRestart ? 'restart' : s.until ?? null, ...(a.by === 'agent' ? { byAgent: true } : {}) });
+        } else if (typeof a.keepWaiting === 'string') {
+          if (!host.keepWaiting) throw new Error("This runner can't put a thread back to waiting from another Mac.");
+          await host.keepWaiting(id, a.keepWaiting);
         } else if (a.wake) await host.update({ threadId: id, snoozedUntil: null, ...(a.by === 'agent' ? { byAgent: true } : {}) });
         else if (a.archive) {
           // A verdict still rides along if sent (backend API 42), though no app sends one now.
@@ -7097,10 +7302,15 @@ export class ConvexSync {
         // The main Mac's thread that asked for it (API 135; only its runner
         // can say so: the phone's create has no `by`).
         const starter = a.by === 'agent' && typeof a.starter === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(a.starter) ? a.starter : undefined;
+        // From the main Mac's queue, for the thread it chose that id for: made
+        // with its first message, and given each one after (cloud-starts.ts).
+        const mac = a.cloud === undefined ? undefined : cloudMessage(a);
+        if (a.cloud !== undefined && (!mac || !host.cloud)) throw new Error("This runner can't take a thread from another Mac's queue, so it wasn't started.");
         // An agent's with nobody named would start as the user's own.
         if (a.by === 'agent' && !starter) throw new Error("This new thread is an agent's, but doesn't say which thread asked for it, so it wasn't started.");
-        const { thread } = await this.withPhoneMedia(a.images, a.videos, (images, videos) => host.create({
+        const { thread } = await this.withPhoneMedia(a.images, a.videos, async (images, videos) => { const make = () => host.create({
           text,
+          ...(mac ? { id: mac.id, fromMac: mac.message } : {}),
           ...(images.length ? { images } : {}),
           ...(videos.length ? { videos } : {}),
           ...(typeof a.cwd === 'string' ? { cwd: a.cwd } : {}),
@@ -7132,7 +7342,11 @@ export class ConvexSync {
           // runner would (runner/outside.ts). Only ever holding back.
           ...(typeof a.outside === 'string' && a.outside ? { outside: a.outside.slice(0, 40) } : {}),
           ...origin,
-        }));
+        });
+          if (!mac) return make();
+          await host.cloud!.take(mac.id, mac.message.messageId, make, () => host.cloud!.send(mac.id, text, images, mac.message));
+          return { thread: { id: mac.id } };
+        });
         return { threadId: thread.id };
       }
       case 'interrupt': {
@@ -7187,6 +7401,17 @@ export class ConvexSync {
           if (!host.loginsShare) throw new Error("This runner can't take another Mac's logins.");
           if (!Array.isArray(params.logins)) throw new Error('Which logins?');
           return { result: await host.loginsShare(params.logins as { email: unknown; box: unknown }[], c.createdAt) };
+        }
+        // A thread the main Mac starts on this cloud runner. Never a phone's.
+        if (a.method === 'cloud.prepare' || a.method === 'cloud.thread' || a.method === 'github.signIn') {
+          if (a.from !== 'mac' || !host.cloud) throw new Error("This runner can't get ready for a thread from another Mac.");
+          if (a.method === 'cloud.prepare') return { result: await host.cloud.prepare(params as Parameters<typeof host.cloud.prepare>[0]) };
+          if (a.method === 'cloud.thread') {
+            if (!isUuid(params.id)) throw new Error('Which thread?');
+            return { result: await host.cloud.thread(params.id, params.refuse === true) };
+          }
+          if (params.action !== 'start' && params.action !== 'check' && params.action !== 'cancel') throw new Error('Start, check or cancel?');
+          return { result: await host.cloud.gitHub(params.action) };
         }
         if (a.method === 'accounts.yearToken') {
           if (!host.yearToken) throw new Error("This runner can't make tokens from another Mac.");
@@ -7326,6 +7551,26 @@ export class ConvexSync {
         if (this.deps.clock.now() - c.createdAt > PARSE_VIEW_STALE_MS) throw new Error('That was asked a while ago, so it was not read. Try again.');
         // A bad sentence or view fails it with tasks.parseView's own words.
         return { result: await host.parseView({ text: a.text, current: a.current }) };
+      }
+      case 'prStates': {
+        // What a PR's pill on a phone or the website says of it (API 175): a
+        // list, as an address can't be an object key everywhere it goes.
+        if (!host.prStates) throw new Error("This runner can't look up pull requests for the phone.");
+        if (this.deps.clock.now() - c.createdAt > PR_STATES_STALE_MS) throw new Error('That was asked a while ago, so it was not looked up.');
+        const urls = Array.isArray(a.urls) ? a.urls.filter((u): u is string => typeof u === 'string').slice(0, 40) : [];
+        const { states, titles } = await host.prStates(urls);
+        return { result: urls.flatMap((url) => (states[url] ? [{ url, state: states[url], ...(titles[url] ? { title: titles[url] } : {}) }] : [])) };
+      }
+      case 'askTask': {
+        // A task's Ask librarian box on a phone or the website (API 177;
+        // docs/protocol/task-workspace.md, "Asking from the phone and the
+        // website"): a question, or a button's or Undo's changes, for no thread.
+        if (!host.askTask || !host.applyTaskChanges) throw new Error("This runner can't ask the librarian for the phone.");
+        if (!this.deps.taskWorkspace?.()) throw new Error("Tasks isn't on for this runner, so it can't ask about one.");
+        if (this.deps.clock.now() - c.createdAt > ASK_TASK_STALE_MS) throw new Error('That was asked a while ago, so nothing was changed. Try again.');
+        // What it changed reaches the apps as the tasks do, so not here too.
+        if (a.changes !== undefined) return { result: { undo: host.applyTaskChanges({ changes: a.changes, undo: a.undo }).undo } };
+        return { result: await host.askTask({ taskId: a.taskId, text: a.text, turns: a.turns }) };
       }
       case 'save': {
         // A box's thread, saved out of the box before it sleeps or is

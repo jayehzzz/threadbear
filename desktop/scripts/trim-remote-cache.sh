@@ -1,11 +1,11 @@
 #!/bin/bash
-# Run by remote.sh on the host, from its gpui folder, before it copies or builds
-# anything: gives disk back when the host is short, and refuses the run when it
-# still is. remote.sh's age limit doesn't help when several checkouts are all in
-# use, and these folders filled the cloud box on 9 Nov, which runs a runner too:
-# its saves started failing (THREADBEAR-1R).
+# Run by remote.sh on the host, from its gpui folder, under the host's lock and
+# before it builds anything: gives disk back when the host is short, and refuses
+# the run when it still is. The age limit below doesn't help when several
+# checkouts are all in use, and these folders filled the cloud box on 9 Nov,
+# which runs a runner too: its saves started failing (THREADBEAR-1R).
 #
-#   trim-remote-cache.sh <this checkout's key> [active target folder]
+#   trim-remote-cache.sh <this checkout's key> [active target folder] [mark]
 #   trim-remote-cache.sh - [held]
 #
 # Exit 3: too little disk left to build on. With - (scripts/check-remote.sh,
@@ -13,14 +13,24 @@
 # here: it only gives room back, and never refuses. "held": a check that has
 # this host's check lock already, so it isn't waited for (its --on-host part,
 # about to build Rust on a host that's short).
+#
+# "mark": only marks this checkout's own folders as used, before its copy, once
+# any run from it still going here has stopped. It deletes nothing, so it needs
+# none of the host's locks. Exit 4: a full trim, under them, has to come before
+# the copy, and it says why.
+#
+# Exit 9, from either: this checkout's copy couldn't be marked to build again
+# and may hold a stale build, so the run mustn't go on.
 set -u
 own="${1:?usage: trim-remote-cache.sh <key>|-}"
 held=0
+mark=0
 if [ "$own" = - ]; then
   [ "${2:-}" != held ] || held=1
   active_target="target--"
 else
   active_target="${2:-target-$own}"
+  [ "${3:-}" != mark ] || mark=1
 fi
 
 # Under this, idle checkouts lose their target folders: room for a build from
@@ -31,6 +41,9 @@ TRIM_GIB=12
 # with a target to build on.
 REFUSE_GIB=5
 REFUSE_COLD_GIB=8
+# Under this a checkout isn't even copied here before a trim. A copy is about
+# 150 MiB, and a run already going fails if it ends with under 1 GiB free.
+COPY_GIB=3
 # A target with anything changed this recently is in use. Cargo writes as it
 # compiles, and remote.sh touches .in-use inside it every minute of a run, so
 # this also covers a run that's only driving a built binary.
@@ -121,24 +134,95 @@ if [ "$own" = - ]; then
   done
 fi
 
+# lock_fd <fd> [now]: locks the file or folder open on it, waiting unless "now".
+# The lock is the open file's, so it stays after the child that takes it. perl
+# for macOS, which has no flock command.
+lock_fd() {
+  if command -v flock >/dev/null 2>&1; then flock ${2:+-n} "$1"
+  else perl -e 'use Fcntl ":flock"; open(my $f, "<&=", $ARGV[0]) or die "trim: no lock: $!\n"; flock($f, $ARGV[1] ? LOCK_EX | LOCK_NB : LOCK_EX) or exit 1' "$1" "${2:-}"; fi
+}
+
+# A run whose ssh dropped has given up this checkout's turn on the Mac, but its
+# command here may still be stopping: perf-lock.pl keeps the copy locked until
+# it has. Before the trim's lock, so nobody else waits for it too.
+if [ "$mark" = 1 ]; then
+  mkdir -p "src-$own" 2>/dev/null
+  if [ -d "src-$own" ]; then
+    exec 6<"src-$own"
+    lock_fd 6 now || {
+      echo "Waiting for this checkout's last run on this host to finish stopping..." >&2
+      lock_fd 6 || { echo "Couldn't lock this checkout's copy on this host." >&2; exit 1; }
+    }
+  fi
+fi
+
 # One trim at a time on a host, holding a lock (fd 8, so it goes when this
 # does, however it ends) from before it decides a folder is idle until it's
 # gone, and this checkout's own folders are marked used under the same lock.
 # That closes the instant the second look in evict leaves: a run starting
-# between another trim's look and its move. A remote.sh from before this lock
-# still has that instant. The lock is on this folder itself, not a file in it,
-# so a disk too full to make a file still takes turns. perl for macOS, which
-# has no flock command.
+# between another trim's look and its move. For "mark" it's the only thing that
+# does, as that holds none of the host's locks. A remote.sh from before this
+# lock still has that instant, and one from before 22 Dec 2026 applies its age
+# limit outside it: mark's look at the copy's age, below, is for that. The
+# lock is on this folder itself, not a file in it, so a disk too full to make a
+# file still takes turns.
 exec 8<.
-if command -v flock >/dev/null 2>&1; then flock 8
-else perl -e 'use Fcntl ":flock"; open(my $f, "<&=", 8) or die "trim: no lock: $!\n"; flock($f, LOCK_EX) or die "trim: lock: $!\n"' || exit 1; fi
+lock_fd 8 || { echo "trim-remote-cache.sh: couldn't take the trim's lock." >&2; exit 1; }
 if [ "$own" != - ]; then
-  mkdir -p "src-$own" 2>/dev/null
-  touch "src-$own" 2>/dev/null
-  if [ "$active_target" != perf-target ]; then
-    mkdir -p "target-$own" 2>/dev/null
-    touch "target-$own" 2>/dev/null
+  # Old enough for the age limit of a remote.sh from before 22 Dec 2026, which
+  # may be deleting it right now, holding the host's lock but not this one. A
+  # turn under the host's lock waits for that. Its rm makes the folder look new
+  # as it goes, so that's looked for too, second, in case it starts in between.
+  # Not needed once no checkout has a remote.sh that old.
+  if [ "$mark" = 1 ] && { [ -n "$(find "src-$own" -maxdepth 0 -mtime +3 2>/dev/null)" ] \
+    || ps -ww -A -o args= 2>/dev/null | grep "^rm -rf .*/src-$own\$" >/dev/null; }; then
+    echo "This checkout's copy on this host hasn't been used for days, and another run may be clearing it out." >&2
+    exit 4
   fi
+  # This checkout's target from before the shared ones (cargo's own folders in
+  # it) is a whole build, many GB, that nothing reads any more: it goes, and the
+  # folder's left for the programs builds hand back. Not on a --perf run, whose
+  # own target is perf-target and whose old one the perf threads may still want.
+  if [ "$mark" = 0 ] && [ "$active_target" != perf-target ] \
+    && [ -n "$(find "$active_target" -maxdepth 3 -name .fingerprint -type d 2>/dev/null | head -1)" ]; then
+    rm -rf "$active_target"
+  fi
+  mkdir -p "src-$own" "$active_target" 2>/dev/null
+  # A target with no .synced-by-content was built from copies made with rsync -a
+  # (remote.sh), and may hold a build cargo wrongly calls fresh that a copy by
+  # content would never fix, as nothing in it changes. Its sources are touched
+  # once, so its own crates build again, and a run that can't do that doesn't go
+  # on. Not node_modules, which is never copied, and many files to go through
+  # beside someone's measurement. Any other failure here is let go (a marker not written, on a full disk,
+  # just means touching them again next time).
+  if [ ! -e "$active_target/.synced-by-content" ]; then
+    if [ -d "src-$own" ] && ! find "src-$own" -name node_modules -prune -o -type f -exec touch -c {} +; then
+      echo "Couldn't mark this checkout's copy on this host to build again, so it may hold a stale build. Not running." >&2
+      exit 9
+    fi
+    touch "$active_target/.synced-by-content" 2>/dev/null
+  fi
+  # The target as well as the copy, because cargo working inside it doesn't
+  # change its time, and a folder in daily use would otherwise look days old.
+  touch "src-$own" "$active_target" 2>/dev/null
+  if [ "$mark" = 1 ]; then
+    [ "$(free_gib)" -lt "$COPY_GIB" ] || exit 0
+    echo "This host has under $COPY_GIB GiB free, too little to copy a checkout onto." >&2
+    exit 4
+  fi
+
+  # A checkout that hasn't been run for a few days gives its folders back: a
+  # target is many GB and the machines are short of disk. The bare src and
+  # target are from before each checkout had its own. The age limit goes by the
+  # folder's own time, which a long run inside it doesn't move: one with
+  # anything changed inside lately (a run's .in-use marker, perf-lock.pl's
+  # heartbeat) stays (9c00a5ed, 13 Nov).
+  find . -mindepth 1 -maxdepth 1 \( -name 'src-*' -o -name 'target-*' -o -name src -o -name target \) \
+    -mtime +3 ! -name "src-$own" ! -name "$active_target" 2>/dev/null | while IFS= read -r d; do
+    recent "$d" || rm -rf "$d"
+  done
+  # What runs that never tidied up left: their scripts and tools folders.
+  find . -mindepth 1 -maxdepth 1 -name 'run-*' -mmin +720 -exec rm -rf {} + 2>/dev/null
 fi
 
 # Runs' temp files (TMPDIR for every remote.sh run) that nothing has touched for
@@ -259,7 +343,15 @@ need="$REFUSE_GIB"
 # With more than one shared folder (a host that runs builds side by side,
 # shared-cargo/cargo), this build may get a cold one while another build is
 # in a warm one, so it counts as warm only when every one of them is.
-warm_kb() { [ -d "$1" ] && [ "$(du -sk "$1" 2>/dev/null | awk '{print $1}')" -ge 1048576 ] 2>/dev/null; }
+# Added up only until it's enough: du read all of it, 700,000 files in a shared
+# one on Tinker Desk (23 Dec 2026), before every run, with the host's lock held.
+WARM_KB="${THREADBEAR_WARM_KB:-1048576}"
+warm_kb() {
+  [ -d "$1" ] && perl -MFile::Find -e 'my ($dir, $want) = @ARGV; my ($kb, %seen) = 0;
+    find({ no_chdir => 1, wanted => sub { my @s = lstat $_ or return; -f _ or return;
+      return if $s[3] > 1 && $seen{$s[1]}++; $kb += $s[12] / 2; exit 0 if $kb >= $want } }, $dir);
+    exit 1' "$1" "$WARM_KB" 2>/dev/null # a build there may be removing files
+}
 # A checkout's own target only holds the programs builds hand back, which
 # cargo builds nothing from; perf-target is a whole build of its own.
 warm=0

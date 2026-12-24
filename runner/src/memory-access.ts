@@ -3,8 +3,8 @@
 // Settings > Runners, and `tb runner memory`. The main Mac's word, kept in
 // the backend on that runner's row (sync:setRunnerMemoryAccess, API 144),
 // which gives the files only to a runner switched on; memory-sync.ts on that
-// runner does the rest. Covers both kinds of memory, the native files
-// (CLAUDE.md and Claude's memory folders) and the memory vault's.
+// runner does the rest. Covers the rules (CLAUDE.md) and the memory vault's
+// notes, and Claude's memory folders until the vault has taken them in.
 //
 // The rules and words are here; main.ts wires them to `runners.memoryAccess`
 // and `runners.setMemoryAccess`.

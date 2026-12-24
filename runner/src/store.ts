@@ -2,11 +2,13 @@ import type { HighlightState } from './highlights.ts';
 import type { CiRunsState } from './ci-runs.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WaitingForRoom, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, OutsideMark, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
-import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import type { CloudStartStep, WaitingForRoom, MailReply, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, OutsideMark, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
+import { isPermissionMode } from './protocol.ts';
+import { atomicWriteFileSync, sleepSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
-import type { LateChecks, WakeWhen } from './wake-when.ts';
+import { personOf, type LateChecks, type WakeWhen } from './wake-when.ts';
+import { emailsOf, type Email } from './mail-watch.ts';
 import { askRuleOf, type RuleAsk } from './rule-cards.ts';
 import type { ThreadMoving } from './moves.ts';
 import type { SiblingNote } from './cross-thread.ts';
@@ -27,7 +29,8 @@ export type ReviewVerdict = { findings: Pick<LedgerFinding, 'severity' | 'claim'
 
 // `notOwner`: sent with a key or by an agent, not written by Mike
 // (runner/messages.ts fromMike), kept so it still isn't his once queued.
-export type QueuedSend = { persistentOnce?: true; fastOnce?: 'claude' | 'codex'; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true; notOwner?: true };
+export type CloudStart = { newId: string; step: CloudStartStep; message?: string; repo?: string; at?: string };
+export type QueuedSend = { persistentOnce?: true; fastOnce?: 'claude' | 'codex'; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; reply?: MailReply; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true; notOwner?: true };
 
 // What thread.json holds: the public summary fields plus a few internal ones.
 // A report held for a thread from one it started (runner/nested.ts).
@@ -36,7 +39,21 @@ export type QueuedSend = { persistentOnce?: true; fastOnce?: 'claude' | 'codex';
 // `outside`: written while its sender read an email (runner/outside.ts).
 type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode; outside?: string };
 // An email kept for a thread's next turn (runner/mail.ts).
-export type HeldMail = { text: string; at: string };
+// `wake`: it woke a Codex thread (KeptWait.id).
+export type HeldMail = { text: string; at: string; wake?: string };
+// The wait in words an email or message ended, for "Not it, keep waiting"
+// to put back (runner/mail.ts, keepWaiting). `id`: the message to its agent
+// about it, or on a Codex thread the HeldMail kept for its next one.
+// `until` is absent for a wait with no latest time.
+// `begun`: that message's turn has started, so a limit or a lost network since
+// is about it. `read`: the agent had read it. `more`: others matched to the
+// same wait while this one had it awake, only here (ThreadRecord.mailAgain).
+export type KeptWait = { id: string; from: string; app?: string; begun?: true; read?: true; more?: Email[]; wait: { said: string; topic?: string; person?: string; by?: 'agent'; until?: string; ceiling?: PermissionMode } };
+// "Not it, keep waiting", until the turn it stops is over (runner/mail.ts,
+// endPutBack), so a runner that stops first leaves it to the next (recover).
+// `said`: the wait it was put back to; `note`: the line for the thread;
+// `id`, `from`, `app`, `read`: the message it was about (KeptWait).
+export type PutBack = { id: string; from: string; app?: string; said: string; note: string; read?: true };
 type PressNote = { id: string; line: string; told?: { seq: number; inFlight?: boolean } };
 
 // A thread's press notes as read from disk, where another runner may have
@@ -73,9 +90,9 @@ function cleanPresses(raw: unknown): PressNote[] | undefined {
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'pendingReview', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
-const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
+const STRING_LISTS = ['fromMac', 'reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'labReviewSource', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
+const OBJECTS = ['cloudStart', 'wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'labReviewSource', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -98,6 +115,39 @@ const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
 // agent's words, 300 at most, a topic of 80 and a few sentences).
 const WAKE_NEWS_MAX = 2000;
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined);
+function putBackOf(raw: unknown): PutBack | undefined {
+  if (!isObject(raw)) return undefined;
+  const [id, from, said, note, app] = [text(raw.id), text(raw.from), text(raw.said), text(raw.note), text(raw.app)];
+  if (!id || !from || !said || !note) return undefined;
+  return { id, from, ...(app ? { app } : {}), said, note, ...(raw.read === true ? { read: true as const } : {}) };
+}
+// A kept wait as read from disk: only the shape the runner writes.
+function keptWaitOf(raw: unknown): KeptWait | undefined {
+  if (!isObject(raw) || !isObject(raw.wait)) return undefined;
+  const { id, from } = raw;
+  const { said, topic, by, until, ceiling } = raw.wait;
+  if (!text(id) || !text(from) || !text(said)) return undefined;
+  const person = personOf(raw.wait.person);
+  const more = emailsOf(Array.isArray(raw.more) ? raw.more : []);
+  return {
+    id: id as string,
+    from: from as string,
+    ...(text(raw.app) ? { app: raw.app as string } : {}),
+    ...(raw.begun === true ? { begun: true as const } : {}),
+    ...(raw.read === true ? { read: true as const } : {}),
+    ...(more.length ? { more } : {}),
+    wait: {
+      said: said as string,
+      ...(text(topic) ? { topic: topic as string } : {}),
+      ...(person ? { person } : {}),
+      ...(by === 'agent' ? { by } : {}),
+      ...(typeof until === 'string' && Number.isFinite(Date.parse(until)) ? { until } : {}),
+      ...(isPermissionMode(ceiling) ? { ceiling } : {}),
+    },
+  };
+}
 function listOf(v: unknown, kind: 'object' | 'string' | 'number'): unknown[] | undefined {
   if (!Array.isArray(v)) return undefined;
   return v.filter((x) => (kind === 'object' ? isObject(x) : typeof x === kind));
@@ -133,9 +183,6 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   }
   if (isObject(rec.needs)) {
     const next = Array.isArray(rec.needs.next) ? rec.needs.next : undefined;
-    // Why each row is suggested: strings beside rows they can sit under, else nothing.
-    const notes = rec.needs.nextNotes;
-    if (!next || !Array.isArray(notes) || notes.length !== next.length || !notes.every((n) => typeof n === 'string') || !notes.some((n) => n)) delete rec.needs.nextNotes;
     // Rows started in a new thread: only well-formed ones, for rows the card has.
     if (rec.needs.carried !== undefined) {
       const kept = Array.isArray(rec.needs.carried) && next ? rec.needs.carried.filter((c: unknown) => isObject(c) && Number.isInteger(c.index) && typeof c.text === 'string' && next[c.index as number] === c.text && typeof c.threadId === 'string' && c.threadId) : [];
@@ -171,6 +218,28 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.replaces === undefined || (Array.isArray(h.replaces) && h.replaces.every((l) => typeof l === 'string'))) && (h.show === undefined || askRuleOf(h.show) !== undefined) && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
     if (typeof rec.ruleAsks.seq !== 'number' || !items.length) delete rec.ruleAsks;
     else rec.ruleAsks.items = items;
+  }
+  // Who a wait in words is for is drawn, and goes in the notes it wakes with.
+  const inWords = rec.wakeWhen;
+  if (isObject(inWords) && inWords.person !== undefined) {
+    const person = personOf(inWords.person);
+    if (person) inWords.person = person;
+    else delete inWords.person;
+  }
+  if (rec.keepWait !== undefined) {
+    const kept = keptWaitOf(rec.keepWait);
+    if (kept) rec.keepWait = kept;
+    else delete rec.keepWait;
+  }
+  if (rec.putBack !== undefined) {
+    const back = putBackOf(rec.putBack);
+    if (back) rec.putBack = back;
+    else delete rec.putBack;
+  }
+  if (rec.mailAgain !== undefined) {
+    const emails = emailsOf(Array.isArray(rec.mailAgain) ? rec.mailAgain : []);
+    if (emails.length) rec.mailAgain = emails;
+    else delete rec.mailAgain;
   }
   // A lab review's ledger is read as its rounds and findings.
   if (isObject(rec.labReview) && !(typeof rec.labReview.rounds === 'number' && Array.isArray(rec.labReview.findings))) delete rec.labReview;
@@ -241,6 +310,9 @@ export type ThreadRecord = {
   // The pool that picks the login (pools.ts). Absent: pinned to accountId,
   // never moved; every thread from before pools.
   poolId?: string;
+  // The pool its folder keeps its threads on (Pool.keepThreads), as last
+  // seen: it stays kept there after moving to another folder.
+  keptPoolId?: string;
   // Every login in the pool is out of room: the thread carries on by
   // itself at `until` (an ISO time). Kept here so the wait survives a
   // restart; start() re-arms its timer.
@@ -267,6 +339,13 @@ export type ThreadRecord = {
   // `reported`: the backend has heard (boxes:tokenRefused), so a restart
   // before it did says it again, with that version, never a newer one's.
   waitingForToken?: { since: string; turnId: string; refusedSetAt?: number; reported?: boolean };
+  // It's to start on the owner's cloud runner, and waits here until it has
+  // (cloud-starts.ts): `newId` is the thread there, so asked again it's the
+  // same one, and `at` the cloud runner that has been asked for it.
+  cloudStart?: CloudStart;
+  // On the cloud runner, the messages the main Mac started this thread with,
+  // by the ids they had there: each is taken once (cloud-arrivals.ts).
+  fromMac?: string[];
   // The runner's own carry-on after that, so if it can't get through
   // either the thread waits again, counting on from the same outage.
   netCarryOn?: { turnId: string; since: string; tries: number };
@@ -321,7 +400,6 @@ export type ThreadRecord = {
   // When the thread last moved to its folder (cwd), if since it was made:
   // a slot lent out after this was lent from under it (lentFolder).
   cwdAt?: string;
-  eventWatch?: import('./event-watch.ts').EventWatch;
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // snoozedUntil is UNTIL_RESTART; start() wakes it
   untilRelease?: string; // with snoozedUntilRestart: only a start on another release wakes it
@@ -460,6 +538,14 @@ export type ThreadRecord = {
   wakeCeiling?: { said: string; ceiling: PermissionMode };
   // Emails about its work, kept for its agent's next turn (runner/mail.ts).
   heldMail?: HeldMail[];
+  // Someone's message woke it from a wait in words, which can still be put
+  // back (runner/mail.ts, keepWaiting).
+  keepWait?: KeptWait;
+  putBack?: PutBack;
+  // Emails that were KeptWait.more, once the thread hibernates in words
+  // again: for the watcher to sort once more, here till then (runner/mail.ts,
+  // mailAgainMoved).
+  mailAgain?: Email[];
   // Outside content started its agent's work without Mike since he last
   // wrote, and when outside content last reached it so
   // (docs/protocol/outside.md, "Outside content"; runner/outside.ts).
@@ -837,6 +923,10 @@ export class EventLog {
   }
 }
 
+// A thread.json that can't be read as the runner starts (loadAll): reads in all, and the wait between them.
+const READ_TRIES = 4;
+const READ_WAIT_MS = 50;
+
 export class ThreadStore {
   readonly home: string;
   private logs = new Map<string, EventLog>();
@@ -872,33 +962,65 @@ export class ThreadStore {
 
   // Every thread on disk. `broken` lists folders that have an event log but
   // no readable thread.json, so the runner can rebuild them rather than
-  // have the thread vanish.
-  loadAll(): { records: ThreadRecord[]; broken: string[] } {
+  // have the thread vanish. `unread` lists those whose thread.json is there
+  // and can't be read just now, tried again a few times (loadSure): never to
+  // be rebuilt, as that saves over what's in it.
+  loadAll(): { records: ThreadRecord[]; broken: string[]; unread: string[] } {
     const dir = paths.threads(this.home);
     let names: string[] = [];
     try {
       names = fs.readdirSync(dir);
     } catch {
-      return { records: [], broken: [] };
+      return { records: [], broken: [], unread: [] };
     }
     const records: ThreadRecord[] = [];
     const broken: string[] = [];
-    for (const name of names) {
-      if (name.startsWith('.')) continue;
-      const rec = this.load(name);
-      if (!rec) {
-        if (fs.existsSync(path.join(dir, name, 'events.ndjson'))) broken.push(name);
-        continue;
-      }
-      records.push(rec);
+    // All of them once, then only those that couldn't be read, so many at
+    // once (too many files open, say) wait together and not one by one.
+    let unread = names.filter((n) => !n.startsWith('.'));
+    for (let i = 0; unread.length && i < READ_TRIES; i++) {
+      if (i) sleepSync(READ_WAIT_MS);
+      unread = unread.filter((name) => {
+        try {
+          const rec = this.loadSure(name);
+          if (rec) records.push(rec);
+          else if (fs.existsSync(path.join(dir, name, 'events.ndjson'))) broken.push(name);
+          return false;
+        } catch {
+          return true;
+        }
+      });
     }
-    return { records, broken };
+    return { records, broken, unread };
   }
 
   // One thread's record, or undefined when thread.json is missing or isn't
   // that thread's.
   load(id: string): ThreadRecord | undefined {
-    const rec = readJsonSync<ThreadRecord>(path.join(paths.threads(this.home), id, 'thread.json'));
+    try {
+      return this.loadSure(id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  // As load, for whoever would write over one that's missing or corrupt:
+  // throws when the file may well be there and whole (any error reading it
+  // but there being none). Never waits: many threads may be read in a row.
+  loadSure(id: string): ThreadRecord | undefined {
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(paths.threads(this.home), id, 'thread.json'), 'utf8');
+    } catch (e) {
+      if (['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return undefined;
+      throw e;
+    }
+    let rec: ThreadRecord;
+    try {
+      rec = JSON.parse(text) as ThreadRecord;
+    } catch {
+      return undefined;
+    }
     if (!rec || !rec.id || rec.id !== id) return undefined;
     rec.provider ??= 'claude'; // records from before Codex
     rec.queue ??= [];
@@ -927,7 +1049,19 @@ export class ThreadStore {
     }
   }
 
+  // A new thread's folder and record. One on disk already is never written
+  // over: a box makes its thread under the id it's given (boxThreadLost),
+  // and has none loaded when its record couldn't be read as it started.
   create(rec: ThreadRecord): void {
+    let there = true;
+    try {
+      there = this.loadSure(rec.id) !== undefined;
+    } catch {
+      // there, and can't be read
+    }
+    if (there) throw new Error("This thread is on this computer already but couldn't be opened, so nothing was written over it. Restarting Threadbear's runner tries again.");
+    // One that isn't a record any more is kept for a look later.
+    this.setAside(rec.id);
     fs.mkdirSync(this.mediaDir(rec.id), { recursive: true });
     fs.mkdirSync(this.blobsDir(rec.id), { recursive: true });
     this.save(rec);

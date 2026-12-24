@@ -1,0 +1,6 @@
+{
+  "suggests": [
+    { "path": "./.threadbear/plugins/worktrees", "why": "Which worktrees still have work that isn't on main" },
+    { "path": "./.threadbear/plugins/typecheck", "why": "Hands the agent any type error it leaves in the runner" }
+  ]
+}

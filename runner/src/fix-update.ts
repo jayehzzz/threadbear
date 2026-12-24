@@ -198,6 +198,11 @@ export class UpdateFixer {
     return s?.threadId && s.commit === commit && this.deps.open(s.threadId) ? s.threadId : undefined;
   }
 
+  // Whether the thread it last started or joined is this one.
+  isOn(threadId: string): boolean {
+    return this.read()?.threadId === threadId;
+  }
+
   // When main gets through at commit (a release built, or up to date): a
   // follow-up still waiting is about a commit before it.
   through(commit: string): void {
@@ -282,14 +287,22 @@ const UNKNOWN_RETRY_MS = 10 * 60_000;
 // Per runner: the thread on its failures, the commits already handled
 // (whatever kind it says: a compromised runner could otherwise flip between
 // build and backend to start thread after thread), when it last caused a
-// thread or message, and the follow-up that may still be waiting.
-type RemoteEntry = { threadId: string; commit: string; handled: string[]; at: number; queued?: string };
+// thread or message, and the follow-up that may still be waiting. `clearAt`:
+// when it was first seen no longer failing; `tells`: how often its thread has
+// been told so for this commit, and `toldFor` the clearAt it last heard about.
+type RemoteEntry = { threadId: string; commit: string; handled: string[]; at: number; queued?: string; clearAt?: number; tells?: number; toldFor?: number };
 type RemoteState = Record<string, RemoteEntry>;
 
 // Commits remembered per runner, and the least time between two threads or
 // messages one runner's reports cause (a newer one waits for the next look).
 const HANDLED_MAX = 50;
 const REMOTE_GAP_MS = 10 * 60_000;
+// How long a runner is seen not failing before its thread is told: the first
+// heartbeat after a restart can leave the failure out, and the next has it.
+const CLEAR_MS = 3 * 60_000;
+// Each telling is a turn: a runner that keeps failing and clearing at one
+// commit gets this many, then its thread's own snooze brings it back.
+const TELLS_MAX = 3;
 
 export type RemoteUpdateFixerDeps = {
   home: string;
@@ -305,6 +318,10 @@ export type RemoteUpdateFixerDeps = {
   ownAt?: (commit: string) => string | undefined;
   // Whether commit a comes before b on main (git merge-base --is-ancestor).
   before?: (a: string, b: string) => boolean;
+  // Whether a thread is idle in a snooze its own agent set, with nothing queued.
+  asleep?: (threadId: string) => boolean;
+  // Whether a thread is also on this Mac's own update, still not through.
+  ownFailing?: (threadId: string) => boolean;
   now?: () => number;
 };
 
@@ -316,6 +333,8 @@ export class RemoteUpdateFixer {
   private readonly unknown = new Map<string, number>();
   // Reports already logged as behind the last commit handled for a runner.
   private readonly behind = new Set<string>();
+  // What tellClear has said since this runner started.
+  private readonly toldNow = new Set<string>();
 
   constructor(deps: RemoteUpdateFixerDeps) {
     this.deps = deps;
@@ -332,9 +351,11 @@ export class RemoteUpdateFixer {
   private read(): RemoteState {
     try {
       const s = JSON.parse(fs.readFileSync(this.file(), 'utf8')) as RemoteState;
-      return s && typeof s === 'object' ? s : {};
+      // No prototype: a runner's id is its own word, and "constructor" would
+      // find Object's.
+      return Object.assign(Object.create(null) as RemoteState, s);
     } catch {
-      return {};
+      return Object.create(null) as RemoteState;
     }
   }
 
@@ -354,19 +375,30 @@ export class RemoteUpdateFixer {
   // through. Reports only move forward along main: a commit before the last
   // one handled for that runner is ignored, so a compromised runner can't
   // cycle through old commits. A runner heard from and no longer failing
-  // (through) has its waiting follow-up taken back.
+  // (through) has its waiting follow-up taken back, and its thread told.
   consider(runners: FailedRunner[], through: string[] = []): void {
     const state = this.read();
     let changed = false;
+    const now = this.now();
     for (const id of through) {
       const e = state[id];
-      if (!e?.queued) continue;
-      this.takeBack(e);
-      delete e.queued;
-      changed = true;
+      if (!e) continue;
+      if (e.queued) {
+        this.takeBack(e);
+        delete e.queued;
+        changed = true;
+      }
+      if (e.clearAt === undefined) {
+        e.clearAt = now;
+        changed = true;
+      }
     }
-    const now = this.now();
     for (const r of runners) {
+      // Failing again, at a commit handled or not.
+      if (state[r.id]?.clearAt !== undefined) {
+        delete state[r.id].clearAt;
+        changed = true;
+      }
       // It goes into the brief as create_thread's runner.
       if (!/^[\w-]{1,80}$/.test(r.id)) continue;
       const e = state[r.id];
@@ -389,6 +421,7 @@ export class RemoteUpdateFixer {
         this.deps.log.warn('could not start a thread for another runner\'s failed update', { runner: r.id, commit: f.short, error: String(err) });
       }
     }
+    if (this.tellClear(state, new Set(through), now)) changed = true;
     // A failed save is a warning: thrown from here it would end the
     // runner's look at failures as an unhandled rejection (a restart).
     if (changed) {
@@ -398,6 +431,42 @@ export class RemoteUpdateFixer {
         this.deps.log.warn("could not save which runners' failed updates have threads", { error: String(err) });
       }
     }
+  }
+
+  // A thread asleep until its runners get through is woken once they have.
+  // Nothing did before: bruce got past 6673c5799 in two hours, and its thread
+  // slept out the day and came back to Mike's inbox with nothing to say (22 Dec
+  // 2026). It's told rather than archived from here, as no longer reporting
+  // isn't proof: following main switched off, or the runner handing the
+  // failure over itself (overdue), look the same (Codex's and Gemini's
+  // reviews). One that's awake, or that Mike put to sleep, is left alone.
+  private tellClear(state: RemoteState, through: Set<string>, now: number): boolean {
+    let told = false;
+    const entries = Object.entries(state);
+    for (const threadId of new Set(entries.map(([, e]) => e.threadId))) {
+      const on = entries.filter(([, e]) => e.threadId === threadId);
+      // Still clear now: one that's gone offline since may have been restarting.
+      if (!on.every(([id, e]) => through.has(id) && e.clearAt !== undefined && now - e.clearAt >= CLEAR_MS)) continue;
+      const news = on.filter(([, e]) => e.toldFor !== e.clearAt && (e.tells ?? 0) < TELLS_MAX);
+      const key = `${threadId} ${on.map(([, e]) => e.clearAt).join(' ')}`;
+      if (!news.length || this.toldNow.has(key) || !this.deps.asleep?.(threadId) || this.deps.ownFailing?.(threadId)) continue;
+      const ids = on.map(([id]) => id);
+      try {
+        this.deps.send(threadId, remoteClear(ids));
+      } catch (err) {
+        this.deps.log.warn('could not tell a fix-update thread its runner no longer reports a failure', { runners: ids, threadId, error: String(err) });
+        continue;
+      }
+      // In memory as well: a save that fails would tell it again every look.
+      this.toldNow.add(key);
+      for (const [, e] of on) {
+        e.toldFor = e.clearAt;
+        e.tells = (e.tells ?? 0) + 1;
+      }
+      told = true;
+      this.deps.log.info('told the fix-update thread its runner no longer reports a failure', { runners: ids, threadId });
+    }
+    return told;
   }
 
   private handle(r: FailedRunner, f: UpdateFailure, e: RemoteEntry | undefined, state: RemoteState, now: number): RemoteEntry {
@@ -500,7 +569,11 @@ export function commitOnMain(checkout: string, commit: string): { short: string;
 // Whether a comes before b in this Mac's checkout. Not knowing is no.
 export function commitBefore(checkout: string, a: string, b: string): boolean {
   if (a === b) return false;
-  return untrustedGitRunSync(checkout, ['merge-base', '--is-ancestor', a, b], { timeoutMs: 5000 }).ok;
+  try {
+    return untrustedGitRunSync(checkout, ['merge-base', '--is-ancestor', a, b], { timeoutMs: 5000 }).ok;
+  } catch {
+    return false;
+  }
 }
 
 function safeName(name: string): string {
@@ -523,7 +596,12 @@ Threadbear started this thread on this Mac in the background, on this install's 
 1. Work out why. Fetch main first: if a commit since ${f.short} already fixes it, or another thread is on it, don't do it twice. To read its error and log, or try something on that machine, start a thread there with create_thread (runner: "${r.id}") and have it report back to this thread; it can't land anything itself.
 2. If it was a one-off with nothing to fix (that machine was busy, say), have a thread there remove runner/update.json in its Threadbear data folder (\`tb status\` there shows the folder), and it tries again within 5 minutes.
 3. Otherwise fix the cause here and land it on main the usual way (AGENTS.md). A test that failed because that machine is slower or different (another OS, another clock) gets made to hold up there rather than just run again. It picks the fix up from GitHub's main by itself.
-4. Watch \`tb status\` here: its line about that machine not updating goes once it gets through. While you wait, call end_turn with needs "nothing" and snooze "1d" (a newer failure there wakes you). Once it's through, call end_turn with needs "nothing" and archive: true. Only leave it for me if it needs a decision only I can make, a step is waiting on my yes, or it still fails after a real attempt.`;
+4. Watch \`tb status\` here: its line about that machine not updating goes once it gets through. While you wait, call end_turn with needs "nothing" and snooze "1d" (a newer failure there wakes you, and so does it getting through). Once it's through, call end_turn with needs "nothing" and archive: true. Only leave it for me if it needs a decision only I can make, a step is waiting on my yes, or it still fails after a real attempt.`;
+}
+
+function remoteClear(ids: string[]): string {
+  const who = ids.length > 1 ? `Runners ${ids.join(' and ')} no longer report` : `Runner ${ids[0]} no longer reports`;
+  return `${who} a failed update, so your fix has probably got through. Check, as a runner also stops reporting when following main is switched off there or it hands the failure over itself: \`tb status\` here should have no line about it not updating, and it should have built a release from after the fix (one built and waiting for a restart there counts; a thread there can say). If it's through and nothing else is open here, call end_turn with needs "nothing" and archive: true, with a line for a reply. If it isn't, carry on as before.`;
 }
 
 function remoteFollowUp(r: FailedRunner, f: UpdateFailure): string {

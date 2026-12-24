@@ -183,6 +183,9 @@ pub enum ShortcutCommand {
     Back,
     Forward,
     NextInboxThread,
+    /// ⌥⇧⌘↓, ⌥⌘↓'s with Shift: the next thread waiting on an answer, Starred
+    /// ones too (`inbox::next_needing_you`). From Andres Gutierrez's fork.
+    NextNeedingYou,
     /// ⌘K: the box for opening any thread, panel, project or page by name
     /// (open_anything.rs). The GPUI app's own; the Swift app keeps the line
     /// in the file without knowing it.
@@ -202,6 +205,8 @@ pub enum ShortcutCommand {
     ShowRecipes,
     /// ⌘6, the Live pages page. The GPUI app's own.
     ShowLivePages,
+    /// ⌘7, the Plugins page, while the runner has it. The GPUI app's own.
+    ShowPlugins,
     ShowHibernating,
     ShowArchived,
     ZoomIn,
@@ -234,7 +239,7 @@ pub enum ShortcutCommand {
 }
 
 impl ShortcutCommand {
-    pub const ALL: [ShortcutCommand; 36] = [
+    pub const ALL: [ShortcutCommand; 38] = [
         Self::NewThread,
         Self::NewTask,
         Self::NewTab,
@@ -245,6 +250,7 @@ impl ShortcutCommand {
         Self::Back,
         Self::Forward,
         Self::NextInboxThread,
+        Self::NextNeedingYou,
         Self::OpenAnything,
         Self::OpenAnythingAlso,
         Self::OpenAnythingPalette,
@@ -255,6 +261,7 @@ impl ShortcutCommand {
         Self::ShowLibrarian,
         Self::ShowRecipes,
         Self::ShowLivePages,
+        Self::ShowPlugins,
         Self::ShowHibernating,
         Self::ShowArchived,
         Self::ZoomIn,
@@ -285,6 +292,7 @@ impl ShortcutCommand {
             Self::Back => "back",
             Self::Forward => "forward",
             Self::NextInboxThread => "nextInboxThread",
+            Self::NextNeedingYou => "nextNeedingYou",
             Self::OpenAnything => "openAnything",
             Self::OpenAnythingAlso => "openAnythingAlso",
             Self::OpenAnythingPalette => "openAnythingPalette",
@@ -295,6 +303,7 @@ impl ShortcutCommand {
             Self::ShowLibrarian => "showLibrarian",
             Self::ShowRecipes => "showRecipes",
             Self::ShowLivePages => "showLivePages",
+            Self::ShowPlugins => "showPlugins",
             Self::ShowHibernating => "showHibernating",
             Self::ShowArchived => "showArchived",
             Self::ZoomIn => "zoomIn",
@@ -330,6 +339,7 @@ impl ShortcutCommand {
             Self::Back => "Back",
             Self::Forward => "Forward",
             Self::NextInboxThread => "Next Inbox Thread",
+            Self::NextNeedingYou => "Next Thread That Needs You",
             Self::OpenAnything => "Open Anything",
             Self::OpenAnythingAlso => "Open Anything (second key)",
             Self::OpenAnythingPalette => "Open Anything (third key)",
@@ -340,6 +350,7 @@ impl ShortcutCommand {
             Self::ShowLibrarian => "Show Librarian",
             Self::ShowRecipes => "Show Recipes",
             Self::ShowLivePages => "Show Live Pages",
+            Self::ShowPlugins => "Show Plugins",
             Self::ShowHibernating => "Show Hibernating",
             Self::ShowArchived => "Show Archived",
             Self::ZoomIn => "Zoom In",
@@ -372,6 +383,7 @@ impl ShortcutCommand {
             Self::Back => Some(ShortcutKey::new("[")),
             Self::Forward => Some(ShortcutKey::new("]")),
             Self::NextInboxThread => Some(ShortcutKey::with("down", true, false, false)),
+            Self::NextNeedingYou => Some(ShortcutKey::with("down", true, false, true)),
             Self::OpenAnything => Some(ShortcutKey::new("k")),
             Self::OpenAnythingAlso => Some(ShortcutKey::new("p")),
             Self::OpenAnythingPalette => Some(ShortcutKey::with("p", false, false, true)),
@@ -382,6 +394,7 @@ impl ShortcutCommand {
             Self::ShowLibrarian => Some(ShortcutKey::new("4")),
             Self::ShowRecipes => Some(ShortcutKey::new("5")),
             Self::ShowLivePages => Some(ShortcutKey::new("6")),
+            Self::ShowPlugins => Some(ShortcutKey::new("7")),
             // ⌘= is the key under the + sign, so ⌘+ works without shift.
             Self::ZoomIn => Some(ShortcutKey::new("=")),
             Self::ZoomOut => Some(ShortcutKey::new("-")),
@@ -583,7 +596,7 @@ mod tests {
             unique.len(),
             "two commands can't start on one key"
         );
-        assert_eq!(ShortcutCommand::ALL.len(), 36);
+        assert_eq!(ShortcutCommand::ALL.len(), 38);
         assert_eq!(
             ShortcutCommand::NewTask.default_key(),
             Some(key("cmd+shift+n"))
@@ -595,6 +608,14 @@ mod tests {
         assert_eq!(
             ShortcutCommand::from_name("showLivePages"),
             Some(ShortcutCommand::ShowLivePages)
+        );
+        assert_eq!(
+            ShortcutCommand::ShowPlugins.default_key(),
+            Some(key("cmd+7"))
+        );
+        assert_eq!(
+            ShortcutCommand::from_name("showPlugins"),
+            Some(ShortcutCommand::ShowPlugins)
         );
         assert_eq!(
             ShortcutCommand::ShowRecipes.default_key(),

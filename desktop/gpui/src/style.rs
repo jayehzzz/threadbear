@@ -1109,6 +1109,19 @@ pub fn chip_fill(cx: &App) -> Hsla {
     pick(cx, white(0.1), black(0.06))
 }
 
+/// The tab at the front of a PR's pill (pr_pills.rs), in its state's colour,
+/// grey for a draft or until GitHub has said. Deeper than the colours a PR's
+/// mark has on the page, as the mark on it is white.
+pub fn pr_tab(state: Option<threadbear_core::pull_requests::PrState>, cx: &App) -> Hsla {
+    use threadbear_core::pull_requests::PrState;
+    match state {
+        Some(PrState::Open) => pick(cx, rgb_hsla(0x238c43), rgb_hsla(0x1a7f37)),
+        Some(PrState::Merged) => pick(cx, rgb_hsla(0x8957e5), rgb_hsla(0x8250df)),
+        Some(PrState::Closed) => pick(cx, rgb_hsla(0xda3633), rgb_hsla(0xcf222e)),
+        Some(PrState::Draft) | None => pick(cx, rgb_hsla(0x6e7681), rgb_hsla(0x6e7781)),
+    }
+}
+
 /// A composer chip's hover fill (ComposerChip).
 pub fn chip_hover_fill(cx: &App) -> Hsla {
     pick(cx, white(0.07), black(0.05))

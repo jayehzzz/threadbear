@@ -35,6 +35,11 @@ public struct TaskPicks: Equatable, Sendable {
     public var kind: TaskChoice<String> = .auto
     public init() {}
 
+    /// The status the list picked stands for; To do on a list of the user's own.
+    public var status: TaskStatus? { list.value.map { TaskStatus(list: $0) ?? .todo } }
+    /// The list picked, when it isn't a status.
+    public var ownList: String? { list.value.flatMap { TaskStatus(list: $0) == nil ? $0 : nil } }
+
     func isAuto(_ field: TaskAutoField) -> Bool {
         switch field {
         case .title: false
@@ -74,7 +79,10 @@ public struct CapturedTask: Equatable, Sendable {
 public enum TaskCapture {
     public static let priorities = ["urgent", "high", "medium", "low"]
     public static let kinds = ["feature", "bug", "chore"]
-    public static let lists = ["Backlog", "Up next", "Ideas"]
+    /// The statuses a new task can start in. Saved as its list, and one with
+    /// no list goes in the Backlog, so plain To do isn't one.
+    public static let statuses: [TaskStatus] = [.upNext, .backlog]
+    public static let lists = ["Ideas"]
 
     /// Typed text this short (in UTF-16 units, as the runner counts a title)
     /// and on one line is the task's title as it stands.

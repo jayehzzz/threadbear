@@ -100,6 +100,13 @@ test('looseEnds: threads it started count while working or waiting on Alex; chec
   ]);
   assert.deepEqual(booked, [{ kind: 'scheduled', text: 'Review the week', at: '2026-11-13T01:30:00Z' }]);
   assert.equal(anyOpen(booked), false);
+  // Its waiting line names only the soonest of its own work: the card leaves
+  // that one out (`work`) and still lists the rest.
+  const watching = scheduleLooseEnds('t1', [
+    sched({ id: '1', threadId: 't1', title: 'Render over', waitingFor: 'the render', nextRunAt: '2026-11-13T02:00:00Z' }),
+    sched({ id: '2', threadId: 't1', title: 'Upload over', waitingFor: 'the upload', nextRunAt: '2026-11-13T01:30:00Z' }),
+  ]);
+  assert.deepEqual(watching.map((e) => [e.text, e.work]), [['Upload over', true], ['Render over', undefined]]);
   assert.equal(anyOpen([...booked, ...ends]), true);
 });
 
@@ -198,6 +205,13 @@ test('looseEnds: a thread hibernating to wait for its own landing is checked aga
   // Its starter's card counts it as still working.
   h.runner.recheckStarter(st);
   await until(() => Boolean(h.runner.get(parent).looseEnds?.ends.some((e) => e.threadId === id)), 'the child listed as working');
+  // Waiting on a person instead, it isn't waiting to land: the sweep leaves it be.
+  h.clock.advance(10_000);
+  const run = st.rt.looseEndsRun;
+  st.rec.wakeWhen.person = 'Priya to reply';
+  h.runner.recheckWaitingToLand();
+  assert.equal(st.rt.looseEndsRun, run);
+  delete st.rec.wakeWhen.person;
   // A detached tb land puts it on main and tells nobody: the sweep sees it.
   sh(w.mainCheckout, 'git merge -q --ff-only thread/abcd1234');
   h.clock.advance(10_000);

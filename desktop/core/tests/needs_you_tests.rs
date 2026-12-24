@@ -1301,64 +1301,6 @@ fn testDoneCardPickOneFollowUpsAndRecommendation() {
     );
 }
 
-/// Each follow-up's reason (`nextNotes`, docs/protocol/needs-you.md): on the
-/// card by position, "" where the agent gave none, and kept in step with
-/// `next` whatever length the runner sends.
-#[test]
-fn done_card_follow_ups_carry_their_reasons() {
-    let done = |notes: Option<Value>| {
-        let mut fields = json!({
-            "turnId": "t1",
-            "outcome": "completed",
-            "durationMs": 1000,
-            "needs": "nothing",
-            "next": ["Turn on the lint rule", "Tidy the tests too"],
-        });
-        if let Some(notes) = notes {
-            fields["nextNotes"] = notes;
-        }
-        from_events(vec![
-            event_turn(1, "turn.started", json!({"turnId": "t1"}), Some("t1")),
-            event_turn(2, "turn.completed", fields, Some("t1")),
-        ])
-    };
-
-    // Present: one reason, one row without.
-    let model = done(Some(json!(["Nothing stops the mess coming back", ""])));
-    let c = card(&model, "ak:2").expect("done card");
-    assert_eq!(c.next_note(0), Some("Nothing stops the mess coming back"));
-    assert_eq!(c.next_note(1), None);
-    assert_eq!(
-        RowDebug::text(model.row("ak:2").unwrap()),
-        "open, nothing needed, next: Turn on the lint rule (why: Nothing stops the mess coming back); Tidy the tests too"
-    );
-
-    // Absent, as an old runner sends it: no reasons, the row as before.
-    let model = done(None);
-    let c = card(&model, "ak:2").expect("done card");
-    assert_eq!(c.next_notes, vec![String::new(), String::new()]);
-    assert_eq!(
-        RowDebug::text(model.row("ak:2").unwrap()),
-        "open, nothing needed, next: Turn on the lint rule; Tidy the tests too"
-    );
-
-    // Too short: the missing one is "".
-    let model = done(Some(json!(["Only the first"])));
-    let c = card(&model, "ak:2").expect("done card");
-    assert_eq!(c.next_note(0), Some("Only the first"));
-    assert_eq!(c.next_note(1), None);
-    assert_eq!(c.next_notes.len(), 2);
-
-    // Too long, or not strings: extras dropped, odd ones "".
-    let model = done(Some(json!([42, "Second", "Extra"])));
-    let c = card(&model, "ak:2").expect("done card");
-    assert_eq!(c.next_notes, vec![String::new(), "Second".to_owned()]);
-
-    // Not a list at all: no reasons.
-    let model = done(Some(json!("not a list")));
-    assert_eq!(card(&model, "ak:2").unwrap().next_note(0), None);
-}
-
 /// Option A (Mike, 30 Nov 2026): quiet code-review rounds fold their
 /// hibernation/wake lines, checklists, tools, and fix replies into
 /// `Worked for …`, leaving only `Reviewed by …` and the initial reply at top

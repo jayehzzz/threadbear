@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import cp, { exec, execFile, execFileSync, execSync, fork, spawn, spawnSync } from 'node:child_process';
+import { tmpDir } from '../helpers/tmp.ts';
 import { SPAWNERS, SpawnRefused, asSave, closeSpawns, installSpawnGate, openSpawns } from '../../src/spawn-gate.ts';
 import { untrustedGit } from '../../src/safe-git.ts';
 import { runCommand } from '../../src/patches.ts';
@@ -40,7 +41,7 @@ test('closed, every way to start a process is refused, through imports made befo
     }
   };
   assert.equal(await stopped(() => untrustedGit(SRC, ['rev-parse', '--show-toplevel'])), true);
-  const marker = path.join(SRC, '..', `spawn-gate-${process.pid}`);
+  const marker = path.join(tmpDir('spawn-gate-'), 'ran');
   assert.equal(await stopped(() => runCommand(`touch ${marker}`, { cwd: SRC, env: process.env, timeoutMs: 5000 })), true);
   assert.equal(fs.existsSync(marker), false);
   // The save's own git goes.

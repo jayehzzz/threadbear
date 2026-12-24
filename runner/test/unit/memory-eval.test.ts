@@ -7,9 +7,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseClaudeStream, parseCodexStream } from '../../evals/memory/cli.ts';
-import { alert, codeFiles, decide, harnessProblems, RETRY_MS, settle, suspects, WEEK_MS, type Fingerprint, type State } from '../../evals/memory/auto.ts';
+import { alert, codeFiles, decide, forgetGone, harnessProblems, RETRY_MS, settle, suspects, WEEK_MS, type Fingerprint, type State } from '../../evals/memory/auto.ts';
 import { tomlTop } from '../../evals/memory/live.ts';
-import { contractRows, parseDream, parseVerdict, strayed, type Row } from '../../evals/memory/suites.ts';
+import { caseExists, contractRows, parseDream, parseVerdict, strayed, type Row } from '../../evals/memory/suites.ts';
 import { dreamPrompt } from '../../src/dream-prompt.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 
@@ -23,6 +23,8 @@ function row(key: string, passed: boolean, error?: string): Row {
 
 test('the isolation and write-gate checks pass on the real vault', () => {
   const rows = contractRows(tmpDir('memory-eval-'));
+  // Their ids carry a suffix, and still count as cases that exist.
+  for (const r of rows) assert.ok(caseExists(r.key), r.key);
   assert.equal(rows.length, 8);
   for (const r of rows) assert.ok(r.passed, `${r.key}: ${r.why}`);
   // The long-index cases: the newest entry whole, an old one at least by name.
@@ -120,6 +122,14 @@ test('a drop is confirmed by two failing reruns, told once, and cleared when it 
   const back = settle(state, [row(r.key, true)], new Map(), [], NOW);
   assert.deepEqual(back.recovered, ['rules:R1:codex']);
   assert.deepEqual(state.open, {});
+});
+
+test('an open drop of a case since renamed is forgotten, one still there is kept', () => {
+  const gone = 'rules:R08_slack_link_via_slack_read:claude';
+  const kept = 'rules:R08_slack_link_by_channel_kind:claude';
+  const state: State = { history: {}, open: { [gone]: '2026-12-18T19:00:30Z', [kept]: '2026-12-18T19:00:30Z' } };
+  forgetGone(state, caseExists);
+  assert.deepEqual(Object.keys(state.open), [kept]);
 });
 
 test('one fail in three reruns is flaky, not a drop', () => {

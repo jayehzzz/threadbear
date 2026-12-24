@@ -29,7 +29,7 @@ before, every virtual-runner thread left its `runners` row for good. A login's c
 (`cloudTokens.tokenState`: valid, with legacy dead rows)
 became one on 19 Nov 2026 (`convex/cloudTokenMachine.ts`), with a
 `tokenState` backfill (rows set before it are valid), and boxes gained
-`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history. Visitor access requests on private hosted HTML pages (`artifactAccessRequests.requestState`, `convex/artifactAccessRequestMachine.ts`: pending/approved/ignored/expired, API 129) were also born as a state machine with a 24-hour expiry timer.
+`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history. Visitor access requests on private hosted HTML pages (`artifactAccessRequests.requestState`, `convex/artifactAccessRequestMachine.ts`: pending/approved/ignored/expired, API 129) were also born as a state machine with a 24-hour expiry timer. So was the owner's cloud runner on Fly (`cloudHosts.hostState`, `convex/cloudHostMachine.ts`: creating/booting/ready/removing/failed, API 172, [cloud-runner.md](cloud-runner.md)): whatever fails before it checks in goes through `removing`, so nothing is left being billed.
 
 ## Still to do, most worth it first
 

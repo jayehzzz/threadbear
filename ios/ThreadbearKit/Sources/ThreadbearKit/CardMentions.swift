@@ -1,7 +1,7 @@
 import Foundation
 
-/// Notion cards and other threads (`thread:<id>` links) mentioned in a
-/// message, as on the Mac (the Mac's copy is
+/// Notion cards, pull requests and other threads (`thread:<id>` links)
+/// mentioned in a message, as on the Mac (the Mac's copy is
 /// app/Sources/ThreadbearCore/Threads/CardMentions.swift). A message holds a
 /// plain Markdown link, so the agent gets an address it can read the card
 /// from; Mike's bubble draws it as a chip.
@@ -13,10 +13,12 @@ public enum CardMentions {
         public var url: String
         /// A thread: link rather than a Notion card.
         public var isThread: Bool { url.hasPrefix("thread:") }
+        /// The pull request it links, as one dragged into the Mac's message box does.
+        public var pr: PRRef? { url.hasPrefix("https://github.com/") ? PRRef(url) : nil }
     }
 
     public static func find(in text: String) -> [Mention] {
-        guard text.contains("notion.") || text.contains("](thread:") else { return [] }
+        guard text.contains("notion.") || text.contains("](thread:") || text.contains("](https://github.com/") else { return [] }
         let ns = text as NSString
         return links(in: Array(text.utf16)).map { link in
             let title = ns.substring(with: link.title)
@@ -110,8 +112,12 @@ public enum CardMentions {
             let host = begin + https.count
             k = host
             while k < n, isHostCharacter(u[k]) { k += 1 }
-            guard k < n, u[k] == slash, isNotionHost(Array(u[host..<k])) else { return nil }
+            guard k < n, u[k] == slash else { return nil }
+            let name = Array(u[host..<k])
             k = stop[k]
+            // An address longer than any PR's isn't read to its end again.
+            let isPR = name == github && k - begin <= 300 && PRRef(String(decoding: u[begin..<k], as: UTF16.self)) != nil
+            guard isPR || isNotionHost(name) else { return nil }
         } else {
             return nil
         }
@@ -165,6 +171,7 @@ public enum CardMentions {
     /// What `.` doesn't match after a backslash.
     private static let lineBreaks: Set<UInt16> = [0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029]
     private static let https = Array("https://".utf16), threadScheme = Array("thread:".utf16)
+    private static let github = Array("github.com".utf16)
     private static let notionHosts = ["notion.so", "notion.site", "notion.com"].map { Array($0.utf16) }
 
     /// How a pasted thread id goes into a message: a link the agent can read

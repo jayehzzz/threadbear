@@ -298,6 +298,22 @@ impl Threadbear {
         );
     }
 
+    /// A thread that goes on as another (cloud_card.rs): its panel stays
+    /// where it is, on the new one.
+    pub(crate) fn swap_panel_pane(
+        &mut self,
+        from: &str,
+        to: &str,
+        pane: Entity<ThreadPane>,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_panel_pane(to.to_owned(), pane, cx);
+        self.dock.update(cx, |m, cx| {
+            m.rename(&thread_panel(from), &thread_panel(to), cx)
+        });
+        self.thread_panels.panes.remove(from);
+    }
+
     /// A thread: link clicked in a panel's transcript (its id or a unique
     /// start of one). The panel can be in a window of its own, so the main
     /// window does the opening, once this update's over.

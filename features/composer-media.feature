@@ -18,12 +18,6 @@ Feature: Pictures from other Mac apps
     When I drop an unreadable SVG into the composer
     Then I can send the SVG path without a preview
 
-  @composer.filedrop
-  Scenario: Without SVG previews the file goes in as a path alone
-    When I drop the SVG logo into the composer
-    Then the composer contains only the SVG path
-    And the composer's chips are "file: logo.svg"
-
   @composer.svgpreviews @windows-pending @linux-pending
   Scenario: A temporary SVG still has a preview after the source app removes it
     When I drop a temporary SVG and its source disappears

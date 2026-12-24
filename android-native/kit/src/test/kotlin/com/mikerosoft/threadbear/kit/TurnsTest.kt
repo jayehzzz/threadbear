@@ -148,6 +148,7 @@ class TurnsTest {
         is ThreadItem.Tools -> "tools " + item.items.joinToString(" ") { it.seq.toString() }
         is ThreadItem.Gap -> "gap " + item.gap.label
         is ThreadItem.Note -> "note ${item.message.seq}"
+        is ThreadItem.Reply -> "reply ${item.message.seq}"
         is ThreadItem.Worked -> item.worked.title + ": " + item.worked.items.joinToString(", ") { shown(it) }
     }
 
@@ -179,10 +180,36 @@ class TurnsTest {
                     at = T0.plusMillis((m.num("at")!! * 1000).toLong()),
                     plan = m.bool("plan") ?: false,
                     wakeReason = m.str("wakeReason"),
+                    reply = m.obj("reply")?.let { MailReply.read(it) },
                 )
             }
             assertEquals(o.strings("expect"), Turns.fold(rows, input.bool("busy")!!).map { shown(it) }, o.str("name"))
         }
+    }
+
+    /** Which done card rows were started in a new thread, as the iPhone and the website read it (shared/cases/started-rows.json). */
+    @Test fun startedRowsFollowTheSharedCases() {
+        val cases = (parseJson(File("../../shared/cases/started-rows.json").readText()) as JsonObject).arr("cases")!!
+        assertTrue(cases.isNotEmpty())
+        for (c in cases) {
+            val o = c as JsonObject
+            val input = o.obj("input")!!
+            val notes = input.arr("notes")!!.map { n ->
+                val m = n as JsonObject
+                PhoneMessage(m.num("seq")!!.toInt(), Role.NOTE, m.str("text")!!, at = T0, startedThreadId = m.str("startedThreadId"))
+            }
+            val want = o.obj("expect")!!.let { e -> e.keys.associate { it.toInt() to e.str(it)!! } }
+            assertEquals(want, Turns.startedRows(input.strings("next")!!, notes, input.num("card")!!.toInt()), o.str("name"))
+        }
+    }
+
+    /** A start on its way is never covered by an older note, and one the Mac didn't name takes the note's thread. */
+    @Test fun aNoteNamesTheThreadARowIsIn() {
+        val row = CarryOnRow(2, 0, "Ship it")
+        assertEquals(CarryOnOffer.Open("a"), CarryOnOffer.of(row, emptySet(), emptyMap(), "a"))
+        assertEquals(CarryOnOffer.Open("a"), CarryOnOffer.of(row, emptySet(), mapOf(row to null), "a"))
+        assertEquals(CarryOnOffer.Starting, CarryOnOffer.of(row, setOf(row), emptyMap(), "a"))
+        assertEquals(CarryOnOffer.Start, CarryOnOffer.of(row, emptySet(), emptyMap()))
     }
 
     /** Opened 5 minutes into a turn, the working line counts from the turn's start, not from opening it (9 Dec). */
@@ -209,5 +236,13 @@ class TurnsTest {
         assertEquals(null, Turns.liveStart(noted, T0.plusSeconds(7200)))
         // A runner clock ahead of the phone's: the phone's own count, not 0s.
         assertEquals(null, Turns.liveStart(rows, T0.plusSeconds(50)))
+        // The runner's own word for it: a message into the turn doesn't move it.
+        val row = PhoneThread(threadId = "t", title = "t", status = ThreadStatus.RUNNING, lastActivityAt = T0.plusSeconds(3600), turnStartedAt = T0)
+        val later = T0.plusSeconds(7200)
+        assertEquals(T0, row.turnStart(later))
+        assertEquals(T0, row.workingSince(later))
+        val wrong = row.copy(turnStartedAt = T0.minusSeconds(9L * 24 * 3600))
+        assertEquals(null, wrong.turnStart(later))
+        assertEquals(wrong.lastActivityAt, wrong.workingSince(later))
     }
 }

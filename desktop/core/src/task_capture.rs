@@ -267,35 +267,6 @@ pub fn captured_task(text: &str) -> CapturedTask {
     }
 }
 
-/// As `captured_task`, with a reason that came with the box rather than in
-/// it (a done card follow-up's why). With one, nothing is left for the
-/// runner to title: its title model reads the details, and would fold the
-/// reason in. Short text is the title as it stands and the reason the
-/// details; text that had to be cut keeps the rough title, with all of the
-/// text, a blank line and the reason as details. With none, as
-/// `captured_task`.
-pub fn captured_task_with_details(text: &str, why: Option<&str>) -> CapturedTask {
-    let Some(why) = why.map(str::trim).filter(|w| !w.is_empty()) else {
-        return captured_task(text);
-    };
-    let text = text.trim();
-    let title = if !text.contains('\n') && utf16_len(text) <= KEEP_AS_TITLE {
-        text.to_owned()
-    } else {
-        rough_title(text)
-    };
-    let details = if title == text {
-        why.to_owned()
-    } else {
-        format!("{text}\n\n{why}")
-    };
-    CapturedTask {
-        title,
-        details: Some(details),
-        auto_title: false,
-    }
-}
-
 /// How dictated tasks start, which a title can do without.
 const OPENINGS: &[&str] = &[
     "i need to ",
@@ -417,35 +388,6 @@ mod tests {
         assert_eq!(long.title, "Register for the Acme drone photo offer");
         assert_eq!(long.details.as_deref(), Some(said));
         assert!(long.auto_title);
-    }
-
-    #[test]
-    fn a_follow_ups_reason_is_the_details_and_leaves_the_title_alone() {
-        let why = "Only main.ts was checked by hand; a lint rule keeps the other five sorted.";
-        let task =
-            captured_task_with_details("Turn on the lint rule that sorts imports", Some(why));
-        assert_eq!(task.title, "Turn on the lint rule that sorts imports");
-        assert_eq!(task.details.as_deref(), Some(why));
-        assert!(!task.auto_title);
-
-        // No reason, or an empty one: as the plain box saves it.
-        assert_eq!(
-            captured_task_with_details("Fix the login bug", Some("  ")),
-            captured_task("Fix the login bug")
-        );
-        assert_eq!(
-            captured_task_with_details("Fix the login bug", None),
-            captured_task("Fix the login bug")
-        );
-
-        // Long text: a rough title of its own, nothing left for the runner
-        // to title (it would read the reason), all of the text then the
-        // reason as details.
-        let said = "I need to register for the Acme drone photo offer so we can make some money from my pics.";
-        let long = captured_task_with_details(said, Some(why));
-        assert_eq!(long.title, "Register for the Acme drone photo offer");
-        assert_eq!(long.details, Some(format!("{said}\n\n{why}")));
-        assert!(!long.auto_title);
     }
 
     #[test]

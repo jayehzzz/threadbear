@@ -21,6 +21,7 @@ use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
 use crate::style::px;
 use serde_json::{json, Value};
+use threadbear_core::cloud;
 use threadbear_core::runners as rules;
 
 /// What Settings › Runners' picker shows, read from the app in one go.
@@ -43,8 +44,10 @@ impl SettingsWindow {
     fn runners_shown(&self, cx: &App) -> Option<Shown> {
         let app = self.app.upgrade()?;
         let t = app.read(cx);
-        let others = t.remote.machines();
-        let default = t.new_thread.prefs.remembered.default_runner.clone();
+        let others = t.runs_on_machines();
+        let (runner, service) = t.runs_on_default();
+        let cloud = Some(cloud::CLOUD.to_owned());
+        let default = runner.or(service.filter(|s| *s == cloud::CLOUD));
         let mut choices = vec![(None, "This Mac".to_owned(), t.self_runner_symbol())];
         choices.extend(others.iter().map(|r| {
             (
@@ -53,6 +56,9 @@ impl SettingsWindow {
                 icons::runner_symbol(r.icon.as_deref()),
             )
         }));
+        if t.cloud_offered() {
+            choices.push((cloud, cloud::NAME.to_owned(), icons::VIRTUAL_RUNNER));
+        }
         Some(Shown { default, choices })
     }
 
@@ -106,6 +112,7 @@ impl SettingsWindow {
             rows,
             cx,
         ));
+        sections.extend(self.cloud_section(cx));
         sections.push(default_runner);
 
         sections
@@ -149,7 +156,7 @@ impl SettingsWindow {
                             .checked(checked)
                             .on_click(move |_, _, cx| {
                                 let id = id.clone();
-                                app.update(cx, |t, cx| t.set_default_runner(id, cx)).ok();
+                                app.update(cx, |t, cx| set_default(t, id, cx)).ok();
                             }),
                     );
                 }
@@ -200,6 +207,14 @@ impl SettingsWindow {
     }
 }
 
+/// Cloud is kept as the virtual runners are, any machine by its id.
+fn set_default(t: &mut Threadbear, id: Option<String>, cx: &mut Context<Threadbear>) {
+    match id {
+        Some(id) if id == cloud::CLOUD => t.set_default_service(id, cx),
+        id => t.set_default_runner(id, cx),
+    }
+}
+
 /// A Form row with a plain label (`LabeledContent`).
 fn row(label: &'static str, control: impl IntoElement, cx: &App) -> AnyElement {
     row_with(
@@ -223,6 +238,8 @@ pub(crate) fn automation(
     if let Some(name) = cmd["defaultRunner"].as_str() {
         let runner = if name == "This Mac" {
             None
+        } else if name == cloud::NAME && app.read(cx).cloud_offered() {
+            Some(cloud::CLOUD.to_owned())
         } else {
             Some(
                 app.read(cx)
@@ -234,7 +251,7 @@ pub(crate) fn automation(
                     .id,
             )
         };
-        app.update(cx, |t, cx| t.set_default_runner(runner, cx));
+        app.update(cx, |t, cx| set_default(t, runner, cx));
         return Ok(Some(json!("ok")));
     }
     let (Some(from), Some(onto)) = (cmd["drag"].as_str(), cmd["onto"].as_str()) else {

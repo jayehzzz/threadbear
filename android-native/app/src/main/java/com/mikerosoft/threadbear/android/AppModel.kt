@@ -16,11 +16,16 @@ import com.mikerosoft.threadbear.kit.PendingCommands
 import com.mikerosoft.threadbear.kit.InboxSections
 import com.mikerosoft.threadbear.kit.ModelPickerContext
 import com.mikerosoft.threadbear.kit.NewThreadSettings
+import com.mikerosoft.threadbear.kit.SavedTaskView
 import com.mikerosoft.threadbear.kit.SlashPalette
+import com.mikerosoft.threadbear.kit.TaskChoices
+import com.mikerosoft.threadbear.kit.TasksStore
 import com.mikerosoft.threadbear.kit.UserPrefsPatch
 import com.mikerosoft.threadbear.kit.UserPrefsSnapshot
 import com.mikerosoft.threadbear.kit.WaitGuess
+import com.mikerosoft.threadbear.kit.parseJson
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import com.mikerosoft.threadbear.kit.Pairing
 import com.mikerosoft.threadbear.kit.PairingRequest
@@ -306,6 +311,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         _recentSlash.value = emptyList()
         lastPickerPrefs = LastPickerPrefs()
         accentChoice = AccentChoice.SYSTEM
+        setLocalTaskViews(null)
     }
 
     private fun setLocalRecentSlash(list: List<String>) {
@@ -321,6 +327,33 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun setLocalAccent(choice: AccentChoice) {
         if (accentChoice != choice) accentChoice = choice
         prefs.edit().putString("accentChoice", choice.wire).apply()
+    }
+
+    /**
+     * The Mac's saved Tasks views (`userPrefs.taskViews`, API 158), the Tasks
+     * page's chips, kept so they're there before the backend answers. Null
+     * until the Mac has synced them. The phone only reads them.
+     */
+    private val _taskViews = MutableStateFlow(
+        prefs.getString("taskViews", null)?.let { text -> runCatching { SavedTaskView.listViews(parseJson(text)) }.getOrNull() },
+    )
+    val taskViews: StateFlow<List<SavedTaskView>?> = _taskViews
+
+    private fun setLocalTaskViews(views: List<SavedTaskView>?) {
+        if (_taskViews.value == views) return
+        _taskViews.value = views
+        prefs.edit().putString("taskViews", views?.let { JsonArray(it.map(SavedTaskView::json)).toString() }).apply()
+    }
+
+    /** The Tasks page's store: its changes outlive the page, but go only to the pairing it was made on. */
+    fun newTasksStore(): TasksStore {
+        val epoch = pairingEpoch
+        return TasksStore(
+            scope,
+            TaskChoices.of { prefs.getString(it, null) },
+            backend = { liveBackend(epoch) },
+            save = { choices -> prefs.edit().apply { choices.saved().forEach { (key, value) -> putString(key, value) } }.apply() },
+        )
     }
 
     private fun userPrefFieldPending(field: String): Boolean =
@@ -359,6 +392,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             if (r >= cur.rev("dictationWords")) {
                 revs["dictationWords"] = r
                 cur = cur.copy(dictationWords = words, revs = revs.toMap())
+            }
+        }
+        incoming.taskViews?.let { views ->
+            val r = incoming.rev("taskViews")
+            if (r >= cur.rev("taskViews")) {
+                revs["taskViews"] = r
+                cur = cur.copy(taskViews = views, revs = revs.toMap())
+                setLocalTaskViews(views)
             }
         }
         lastServerUserPrefs = cur
@@ -1231,6 +1272,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             is ThreadChange.Snooze, ThreadChange.SnoozeUntilRestart -> return shell.hibernate(threadId, change)
             is ThreadChange.Rename -> return rename(threadId, change.title)
             is ThreadChange.Settings -> return updateSettings(threadId, change.settings)
+            // The Tasks page's store sends these, and shows and puts back its own rows.
+            is ThreadChange.TaskNotFinished -> return
             is ThreadChange.Star -> Triple(CommandKey.Star(threadId), if (change.on) "on" else "off", if (change.on) "star" else "unstar")
             ThreadChange.Wake -> Triple(CommandKey.Wake(threadId), null, "wake")
             ThreadChange.MarkSeen -> Triple(CommandKey.MarkSeen(threadId), null, "mark as read")

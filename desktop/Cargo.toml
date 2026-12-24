@@ -201,3 +201,13 @@ gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
+# The quilt (gpui/src/quilt/art.rs) draws its pictures with these. Unoptimized,
+# a celebration's took 28 seconds on Tinker Desk against under 5, and its specs
+# gave up waiting on GitHub's Windows (22 Dec, run 51024646374).
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+# The video of it (gpui/src/quilt/video_file.rs).
+[profile.dev.package.openh264-sys2]
+opt-level = 3

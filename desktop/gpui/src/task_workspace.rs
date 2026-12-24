@@ -4,7 +4,7 @@ mod list;
 
 use crate::app::Threadbear;
 use crate::highlights::{tipped, tipped_as};
-use crate::project_tasks::{status_or_filling, TaskMenuAction};
+use crate::project_tasks::{needs_you_badge, status_or_filling, TaskMenuAction};
 use crate::section_drag::HeadingDrag;
 use crate::sidebar::{MenuAction, MenuRow};
 use crate::style::{self, px};
@@ -15,9 +15,9 @@ use gpui_kit::*;
 use serde_json::{json, Map};
 use std::collections::BTreeSet;
 use threadbear_core::inbox::parse_ms;
-use threadbear_core::project_tasks::{ProjectTask, Status};
+use threadbear_core::project_tasks::{ProjectTask, Standing};
 use threadbear_core::task_calendar::TaskLayout;
-use threadbear_core::task_view::{self, Counts, Line, Row, Show, TaskGroup, TaskSort};
+use threadbear_core::task_view::{self, Counts, Line, Row, Section, Show, TaskGroup, TaskSort};
 use threadbear_core::task_views::{BadgeColor, TaskView};
 
 /// A switch in the Tasks page's filter menu.
@@ -27,18 +27,6 @@ pub(crate) enum Shown {
     SubtaskRows,
     AgentAdded,
 }
-
-/// The board's columns, left to right.
-const BOARD_ORDER: [&str; 8] = [
-    "Backlog",
-    "To do",
-    "Up next",
-    "In progress",
-    "Needs you",
-    "Waiting",
-    "Done",
-    "Dropped",
-];
 
 const TASKS_MORE: &str = "Save work for later and see what your threads are doing about it. Saving a task never starts a thread.";
 
@@ -124,6 +112,9 @@ pub(crate) struct Workspace {
     pub(crate) undo: Option<crate::task_views::ViewUndo>,
     /// Chips and a group on the open view's line not saved yet (task_views.rs).
     pub(crate) pending: crate::task_views::Pending,
+    /// Change icon's card, open under a view's row (task_views/icon_picker.rs).
+    pub(crate) icon_picker: Option<crate::task_views::icon_picker::IconPicker>,
+    pub(crate) drawn_rows: crate::task_views::icon_picker::DrawnRows,
     /// What the last change in words couldn't use, and the pick it's shown on.
     pub(crate) view_note: Option<(Filter, String)>,
     pub(crate) next_parse: u64,
@@ -138,7 +129,7 @@ pub(crate) struct Workspace {
     tags: Option<(String, Vec<String>, Entity<InputState>, Subscription)>,
     pub(crate) seen: BTreeSet<String>,
     pub(crate) dismissing: BTreeSet<String>,
-    /// The headings folded away, by section key ("status:Backlog").
+    /// The headings folded away, by section key ("status:To do").
     pub(crate) collapsed: BTreeSet<String>,
     /// The tasks whose subtasks are unfolded, by id, and the quiet lines
     /// opened (`task_view::quiet_key`). Folded again when the app restarts.
@@ -206,13 +197,71 @@ impl ProjectStats {
     }
 }
 
+/// The right-hand end of a task's row or card: its status when no heading
+/// says it, Needs you, its counts and its time.
+fn render_task_end(line: &Line, when: String, board: bool, cx: &App) -> Div {
+    let (task, Standing { status, needs_you }) = (line.task, line.standing);
+    let faint = |symbol: &'static str, text: String| {
+        h_flex()
+            .flex_none()
+            .gap(px(4.))
+            .text_color(style::secondary_text(cx))
+            .text_size(px(style::size::SMALL))
+            .child(crate::icons::symbol(symbol).with_size(px(11.)))
+            .child(text)
+    };
+    let mut end = h_flex()
+        .flex_none()
+        .gap(px(10.))
+        .justify_end()
+        .when(!board, |end| {
+            let extra = if line.subtasks.is_some() {
+                list::SUBTASK_WIDTH
+            } else {
+                0.
+            };
+            end.min_w(px(56. + extra))
+        });
+    // The columns' headings already say the status.
+    if let Some(word) = status.row_label().filter(|_| !board) {
+        end = end.child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::SMALL))
+                .text_color(style::secondary_text(cx))
+                .child(word),
+        );
+    }
+    if needs_you {
+        end = end.child(needs_you_badge(&task.id, cx));
+    }
+    // An agent says it finished this task of the user's: the row says so
+    // at its right-hand end, until they close it or set a state.
+    if task.agent_finished() {
+        end = end.child(crate::project_tasks::agent_finished_mark(task, cx));
+    }
+    if let Some((done, total)) = line.subtasks {
+        end = end.child(faint("arrow.turn.down.right", format!("{done} of {total}")));
+    }
+    if !task.thread_ids.is_empty() {
+        end = end.child(faint("bubble.left", task.thread_ids.len().to_string()));
+    }
+    end.child(
+        div()
+            .flex_none()
+            .text_size(px(style::size::SMALL))
+            .text_color(style::secondary_text(cx))
+            .child(when),
+    )
+}
+
 impl Threadbear {
     fn task_project_rows(&self) -> Vec<(String, usize)> {
         // Count every membership once, including secondary projects. Keep
         // the current selection accessible even if its last task was closed.
         let mut stats = std::collections::HashMap::new();
         for task in self.tasks.by_project.values().flatten() {
-            let needs_you = self.task_status(task) == Status::NeedsYou;
+            let needs_you = self.task_standing(task).needs_you;
             let updated = task.updated_at.as_deref().and_then(parse_ms);
             for id in task.memberships() {
                 let s = stats.entry(id).or_insert_with(ProjectStats::default);
@@ -413,6 +462,7 @@ impl Threadbear {
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.tasks.page.filter = filter.clone();
+                this.drop_pending();
                 this.cancel_view_edit(cx);
                 this.set_mode(crate::shell::SidebarMode::Tasks, cx);
             }))
@@ -463,13 +513,13 @@ impl Threadbear {
             .by_project
             .values()
             .flatten()
-            .map(|t| (t, self.task_status(t)))
+            .map(|t| (t, self.task_standing(t)))
             .collect();
         let count = |lens: &Lens| {
             let closed = lens.show(switches).closed;
             tasks
                 .iter()
-                .filter(|(task, status)| lens.matches(task, *status, &clock))
+                .filter(|(task, standing)| lens.matches(task, *standing, &clock))
                 .filter(|(task, _)| closed || !task.state.closed())
                 .count()
         };
@@ -790,7 +840,7 @@ impl Threadbear {
         fold: Fold,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let (task, status) = (line.task, line.status);
+        let (task, status) = (line.task, line.standing.status);
         let board = self.task_layout() == TaskLayout::Columns;
         let selected = self
             .tasks
@@ -855,15 +905,6 @@ impl Threadbear {
         let when = task_view::when(task, time_sort, crate::now_ms());
         let id = task.id.clone();
         let (menu_pid, menu_id) = (task.project_id.clone(), task.id.clone());
-        let faint = |symbol: &'static str, text: String| {
-            h_flex()
-                .flex_none()
-                .gap(px(4.))
-                .text_color(style::secondary_text(cx))
-                .text_size(px(style::size::SMALL))
-                .child(crate::icons::symbol(symbol).with_size(px(11.)))
-                .child(text)
-        };
         // The fold arrow, or its place on a row with nothing to unfold.
         let arrow = fold.list.then(|| {
             let slot = div().flex_none().w(px(14.));
@@ -939,45 +980,14 @@ impl Threadbear {
                     .flex_none()
                     .child(status_or_filling(task, status, cx)),
                 if task.auto_filling.is_empty() {
-                    task.workspace_group(status).to_owned()
+                    status.heading().to_owned()
                 } else {
                     "Filling in from what you wrote".to_owned()
                 },
                 Role::Image,
             ))
             .child(content);
-        let mut end = h_flex()
-            .flex_none()
-            .gap(px(10.))
-            .justify_end()
-            .when(!board, |end| {
-                let extra = if line.subtasks.is_some() {
-                    list::SUBTASK_WIDTH
-                } else {
-                    0.
-                };
-                end.min_w(px(56. + extra))
-            });
-        // An agent says it finished this task of the user's: the row says so
-        // at its right-hand end, until they close it or set a state.
-        if task.agent_finished() {
-            end = end.child(crate::project_tasks::agent_finished_mark(task, cx));
-        }
-        if let Some((done, total)) = line.subtasks {
-            end = end.child(faint("arrow.turn.down.right", format!("{done} of {total}")));
-        }
-        if !task.thread_ids.is_empty() {
-            end = end.child(faint("bubble.left", task.thread_ids.len().to_string()));
-        }
-        row = row.child(
-            end.child(
-                div()
-                    .flex_none()
-                    .text_size(px(style::size::SMALL))
-                    .text_color(style::secondary_text(cx))
-                    .child(when),
-            ),
-        );
+        row = row.child(render_task_end(line, when, board, cx));
         // On the calendar, a row drags onto a day to be due then.
         if self.task_layout() == TaskLayout::Calendar {
             row = row.on_drag(self.task_drag_pill(task, status), |drag, _, _, cx| {
@@ -1058,7 +1068,7 @@ impl Threadbear {
     fn render_folding_tasks(
         &self,
         lines: &[Line],
-        all: &[(&ProjectTask, Status)],
+        all: &[(&ProjectTask, Standing)],
         section: &str,
         (sort, show): (TaskSort, Show),
         cx: &Context<Self>,
@@ -1402,6 +1412,75 @@ impl Threadbear {
             .map(IntoElement::into_any_element)
     }
 
+    /// One heading and its rows: a group of the list, or a column.
+    fn render_task_section(
+        &self,
+        section: &Section,
+        all: &[(&ProjectTask, Standing)],
+        order: (TaskSort, Show),
+        board: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut column = v_flex()
+            .flex_none()
+            .when(board, |el| el.w(px(272.)).gap(px(6.)))
+            .when(!board, |el| el.w_full());
+        let collapsed =
+            !section.title.is_empty() && self.tasks.page.collapsed.contains(&section.key);
+        if !section.title.is_empty() {
+            let key = section.key.clone();
+            column = column.child(
+                tipped(
+                    h_flex()
+                        .id(SharedString::from(format!("task-section-{key}")))
+                        .gap(px(7.))
+                        .cursor_pointer()
+                        .py(px(10.))
+                        .text_size(px(style::size::LABEL))
+                        .child(
+                            crate::icons::symbol(if collapsed {
+                                "chevron.right"
+                            } else {
+                                "chevron.down"
+                            })
+                            .with_size(px(10.)),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(section.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_color(style::secondary_text(cx))
+                                .child(section.lines.len().to_string()),
+                        ),
+                    format!(
+                        "{} {} tasks",
+                        if collapsed { "Show" } else { "Hide" },
+                        section.title
+                    ),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if !this.tasks.page.collapsed.remove(&key) {
+                        this.tasks.page.collapsed.insert(key.clone());
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        if !collapsed {
+            column = column.children(self.render_folding_tasks(
+                &section.lines,
+                all,
+                &section.key,
+                order,
+                cx,
+            ));
+        }
+        column.into_any_element()
+    }
+
     pub(crate) fn render_all_tasks(
         &mut self,
         window: &mut Window,
@@ -1458,7 +1537,7 @@ impl Threadbear {
                 .by_project
                 .values()
                 .flatten()
-                .map(|t| (t, self.task_status(t)))
+                .map(|t| (t, self.task_standing(t)))
                 .filter(|(t, s)| lens.matches(t, *s, &clock))
                 .collect();
             task_view::counts(&here, crate::now_ms())
@@ -1476,7 +1555,7 @@ impl Threadbear {
             .by_project
             .values()
             .flatten()
-            .map(|t| (t, self.task_status(t)))
+            .map(|t| (t, self.task_standing(t)))
             .collect();
         let matching: Vec<_> = all
             .iter()
@@ -1498,17 +1577,8 @@ impl Threadbear {
         let calendar = (layout == TaskLayout::Calendar)
             .then(|| self.render_task_calendar(&matching, &all, &lines, (sort, show), cx));
         let empty = lines.is_empty();
-        let mut sections = task_view::sections(lines, group, &projects);
-        if board {
-            sections.sort_by_key(|s| {
-                BOARD_ORDER
-                    .iter()
-                    .position(|name| s.title == *name)
-                    .unwrap_or(BOARD_ORDER.len())
-            });
-        }
         let mut rows = if board {
-            h_flex().items_start().gap(px(14.))
+            h_flex().items_start().gap(px(26.))
         } else {
             v_flex().w_full()
         };
@@ -1520,67 +1590,33 @@ impl Threadbear {
                     .child("No tasks here yet"),
             );
         }
-        for section in sections.iter().filter(|_| calendar.is_none()) {
-            let mut column = v_flex()
-                .flex_none()
-                .when(board, |el| el.w(px(272.)).gap(px(6.)))
-                .when(!board, |el| el.w_full());
-            let collapsed =
-                !section.title.is_empty() && self.tasks.page.collapsed.contains(&section.key);
-            if !section.title.is_empty() {
-                let key = section.key.clone();
-                column = column.child(
-                    tipped(
-                        h_flex()
-                            .id(SharedString::from(format!("task-section-{key}")))
-                            .gap(px(7.))
-                            .cursor_pointer()
-                            .py(px(10.))
-                            .text_size(px(style::size::LABEL))
-                            .child(
-                                crate::icons::symbol(if collapsed {
-                                    "chevron.right"
-                                } else {
-                                    "chevron.down"
-                                })
-                                .with_size(px(10.)),
-                            )
+        if board && calendar.is_none() {
+            for (group, columns) in task_view::columns(lines) {
+                rows =
+                    rows.child(
+                        v_flex()
+                            .flex_none()
                             .child(
                                 div()
+                                    .w_full()
+                                    .pb(px(7.))
+                                    .border_b_1()
+                                    .border_color(style::hairline(cx))
+                                    .text_size(px(style::size::LABEL))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(section.title.clone()),
+                                    .child(group.heading()),
                             )
-                            .child(
-                                div()
-                                    .text_color(style::secondary_text(cx))
-                                    .child(section.lines.len().to_string()),
-                            ),
-                        format!(
-                            "{} {} tasks",
-                            if collapsed { "Show" } else { "Hide" },
-                            section.title
-                        ),
-                    )
-                    .on_click(cx.listener(
-                        move |this, _: &ClickEvent, _, cx| {
-                            if !this.tasks.page.collapsed.remove(&key) {
-                                this.tasks.page.collapsed.insert(key.clone());
-                            }
-                            cx.notify();
-                        },
-                    )),
-                );
+                            .child(h_flex().items_start().gap(px(14.)).children(
+                                columns.iter().map(|c| {
+                                    self.render_task_section(c, &all, (sort, show), true, cx)
+                                }),
+                            )),
+                    );
             }
-            if !collapsed {
-                column = column.children(self.render_folding_tasks(
-                    &section.lines,
-                    &all,
-                    &section.key,
-                    (sort, show),
-                    cx,
-                ));
+        } else if calendar.is_none() {
+            for section in &task_view::sections(lines, group, &projects) {
+                rows = rows.child(self.render_task_section(section, &all, (sort, show), false, cx));
             }
-            rows = rows.child(column);
         }
         let closed = self.render_show_closed(hidden, cx);
         v_flex()
@@ -1612,19 +1648,36 @@ impl Threadbear {
     ) -> AnyElement {
         let id = task.id.clone();
         let pid = task.project_id.clone();
+        let none = task.memberships().is_empty();
+        let hover = style::hover_fill(cx);
         tipped(
             div()
                 .id("task-projects")
+                .role(Role::Button)
                 .min_w_0()
                 .truncate()
                 .rounded(px(5.))
                 .px(px(7.))
-                .py(px(4.))
-                .bg(style::chip_fill(cx))
-                .text_size(px(style::size::DETAIL))
+                .py(px(3.))
+                .border_1()
+                .border_color(style::card_border(cx))
+                // Always here, dashed while empty: it's where Start runs.
+                .when(none, |s| {
+                    s.border_dashed().text_color(style::secondary_text(cx))
+                })
+                .when(!none, |s| {
+                    s.bg(style::chip_fill(cx))
+                        .text_color(Self::chip_ink(task, "projects", cx))
+                })
+                .hover(move |s| s.bg(hover))
+                .text_size(px(style::size::SMALL))
                 .cursor_pointer()
-                .child(format!("{}  +", self.task_projects_label(task))),
-            "Add or remove projects",
+                .child(if none {
+                    "+  Project".to_owned()
+                } else {
+                    self.task_projects_label(task)
+                }),
+            Self::chip_tip(task, "projects", "Add or remove projects"),
         )
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             let Some(task) = this.task_for(&pid, &id) else {
@@ -1634,6 +1687,19 @@ impl Threadbear {
             this.open_menu(None, rows, ev.position(), false, window, cx);
         }))
         .into_any_element()
+    }
+
+    /// The tags box takes what's typed, once it's drawn.
+    pub(crate) fn focus_task_tags(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, _, input, _)) = self.tasks.page.tags.as_ref() {
+            input.update(cx, |s, cx| s.focus(window, cx));
+            crate::web_panels::keyboard_to_app(window);
+        }
+    }
+
+    /// Escape: what was typed goes, and the next box starts from the task.
+    pub(crate) fn forget_task_tags_box(&mut self) {
+        self.tasks.page.tags = None;
     }
 
     pub(crate) fn render_task_tags(
@@ -1665,6 +1731,8 @@ impl Threadbear {
                         let fields = Map::from_iter([("tags".into(), json!(&tags))]);
                         this.patch_project_task(&task, move |t| t.tags = tags, fields, cx);
                     }
+                    this.tasks.tags_editing = None;
+                    cx.notify();
                 }
             });
             self.tasks.page.tags = Some((task.id.clone(), task.tags.clone(), input, sub));
@@ -1776,7 +1844,6 @@ mod tests {
     use crate::task_views::Lens;
     use serde_json::json;
     use threadbear_core::project_tasks::decode_list;
-    use threadbear_core::project_tasks::Status;
     use threadbear_core::task_views::Clock;
 
     #[test]
@@ -1786,8 +1853,9 @@ mod tests {
             "title":"Test","state":"todo","tags":["Design"],"list":"Up next"
         }]));
         let clock = Clock::local(0);
-        let in_project =
-            |id: &str| Lens::Project(id.to_owned()).matches(&tasks[0], Status::Todo, &clock);
+        let in_project = |id: &str| {
+            Lens::Project(id.to_owned()).matches(&tasks[0], tasks[0].standing(|_| None), &clock)
+        };
         assert!(in_project("also"));
         assert!(!in_project("old"));
     }

@@ -40,7 +40,7 @@ export const COMMAND_INTAKE_STATES: Record<CommandPhase, { description: string }
 
 export const COMMAND_INTAKE_MOVES: { from: (CommandPhase | 'absent')[]; to: CommandPhase | 'absent'; on: string }[] = [
   { from: ['absent', 'retryTake'], to: 'taking', on: 'pendingCommands delivers the command or retryCommands retries untaken commands' },
-  { from: ['taking'], to: 'retryTake', on: 'backendHeard is false, an earlier command on the same thread is pending take, or takeCommand fails transiently' },
+  { from: ['taking'], to: 'retryTake', on: 'backendHeard is false, an earlier command on the same thread is pending take, its thread is between two runners, or takeCommand fails transiently' },
   { from: ['taking'], to: 'running', on: 'takeCommand returns true' },
   { from: ['taking'], to: 'absent', on: 'takeCommand returns false (taken elsewhere), fails permanently, or sync stopped before taking' },
   { from: ['running'], to: 'deferredFinish', on: 'command applied while a box save is under way' },

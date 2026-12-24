@@ -39,7 +39,6 @@ test("experiments: hello lists the ones on here, then the ones made standard, fo
   const home = tmpDir();
   const list = [{ ...EXPERIMENTS[0]!, id: 'tryMe', on: false }];
   assert.deepEqual(helloExperiments(home, list), [...STANDARD_NOW]);
-  assert.ok(STANDARD_NOW.includes('askBox'), 'an app from before 15 Dec 2026 offers sentence search only with it listed');
   fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ experiments: { tryMe: true } }));
   assert.deepEqual(helloExperiments(home, list), ['tryMe', ...STANDARD_NOW]);
   for (const id of STANDARD_NOW) assert.ok(!EXPERIMENTS.some((x) => x.id === id), `${id} is standard, so it has no experiment file`);

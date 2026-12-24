@@ -1,7 +1,7 @@
 import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
 import { env, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from './_generated/server';
-import type { Id } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, sanitizeRequesterName, slugFromUrl } from './artifactPage';
 import {
   UNREAD_DECLARATION,
@@ -107,8 +107,7 @@ function visibilityOf(row: { visibility?: ArtifactVisibility } | null): Artifact
 
 // Every hosted page, for the owner's Live pages list (API 137): what the
 // list shows of each and the `source` the runner pairs with its own record
-// of the file. Never the page itself: a legacy row's inline `html` stays
-// here. Read once by a runner as it starts and when its list is refreshed,
+// of the file. Read once by a runner as it starts and when its list is refreshed,
 // not followed, so a page saving doesn't read the whole table again.
 export const ARTIFACT_LIST_MAX = 2000;
 export const artifactListItem = v.object({
@@ -289,10 +288,12 @@ async function storeArtifact(
     // Taking every table out ends the page's owner tokens: they carry the
     // generation they were minted in, and stale ones are pruned as they expire.
     const dataEpoch = (current.dataEpoch ?? 0) + (current.hasTables && !nextHasTables ? 1 : 0);
+    if (current.bodyId) await ctx.db.delete('artifactBodies', current.bodyId);
     await ctx.db.patch('artifacts', current._id, {
       ...await invalidatePreview(ctx, current),
       title,
-      html: validated.html,
+      html: undefined,
+      bodyId: validated.html === undefined ? undefined : await ctx.db.insert('artifactBodies', { html: validated.html }),
       storageId: validated.storageId,
       bytes: validated.bytes,
       digest: validated.digest,
@@ -334,7 +335,7 @@ async function storeArtifact(
   await ctx.db.insert('artifacts', {
     slug: fresh,
     title,
-    ...(validated.html !== undefined ? { html: validated.html } : {}),
+    ...(validated.html !== undefined ? { bodyId: await ctx.db.insert('artifactBodies', { html: validated.html }) } : {}),
     ...(validated.storageId !== undefined ? { storageId: validated.storageId } : {}),
     bytes: validated.bytes,
     ...(validated.digest !== undefined ? { digest: validated.digest } : {}),
@@ -432,6 +433,7 @@ export async function manageArtifact(
     const oldStorageId = current.storageId;
     const oldSlug = current.slug;
     const hadTables = Boolean(current.hasTables);
+    if (current.bodyId) await ctx.db.delete('artifactBodies', current.bodyId);
     if (current.previewId) await ctx.db.delete('artifactCards', current.previewId);
     await ctx.db.delete('artifacts', current._id);
     if (oldStorageId) await deps.freeStorage(oldStorageId);
@@ -537,8 +539,7 @@ export async function issueViewTicket(
   } catch {
     return { ok: false, status: 401 };
   }
-  // The limits are looked at before the page (whose row can hold 512 KB of
-  // HTML), so a refused sign-in reads only its counters, and counted once the
+  // Check the limits before looking up the page and count the sign-in once the
   // page is known to be there, so a made-up slug leaves no counter behind.
   if (!ARTIFACT_SLUG.test(slug)) return { ok: false, status: 404 };
   const limits = await viewLimits(tokenId, slug, source);
@@ -1000,6 +1001,7 @@ export const unpublish = internalMutation({
     if (!current) return false;
     const oldStorageId = current.storageId;
     const hadTables = Boolean(current.hasTables);
+    if (current.bodyId) await ctx.db.delete('artifactBodies', current.bodyId);
     if (current.previewId) await ctx.db.delete('artifactCards', current.previewId);
     await ctx.db.delete('artifacts', current._id);
     if (oldStorageId) await deleteUnusedArtifactBlob(ctx, oldStorageId);
@@ -1023,6 +1025,25 @@ async function invalidatePreview(ctx: MutationCtx, page: { previewId?: Id<'artif
   return { previewId: undefined, previewVersion: (page.previewVersion ?? 0) + 1 };
 }
 
+// A gate waiting for approval polls 20 times a minute. Allow several tabs
+// at one address. Count polls separately so the last poll that reports
+// approval can still be followed by a page load.
+export const PAGE_GET_LIMITS = { source: 120, shared: 1200 } as const;
+export const admitPageGet = internalMutation({
+  args: { slug: v.string(), source: v.string(), poll: v.boolean() },
+  returns: v.number(),
+  handler: async (ctx, { slug, source, poll }) => {
+    const { who } = await visitorSource(slug, source);
+    const max = source ? PAGE_GET_LIMITS.source : PAGE_GET_LIMITS.shared;
+    const limits = [{ key: `get:${poll ? 'poll' : 'page'}:${who}`, slug, max, windowMs: MINUTE }];
+    const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+    if (!room.ok) return room.retryAfterMs;
+    // Missing links mustn't leave counter rows behind.
+    if (await bySlug(ctx, slug)) await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+    return 0;
+  },
+});
+
 const previewArgs = { slug: v.string(), version: v.number() };
 
 async function findPreviewPage(ctx: QueryCtx, slug: string, version: number) {
@@ -1042,7 +1063,8 @@ export const readPreview = internalQuery({
       const cached = await ctx.db.get('artifactCards', page.previewId);
       if (cached) return { png: cached.png };
     }
-    return { title: page.title, html: page.html, storageId: page.storageId };
+    const html = await readInlineHtml(ctx, page);
+    return { title: page.title, html, storageId: page.storageId };
   },
 });
 
@@ -1061,16 +1083,43 @@ export const savePreview = internalMutation({
   },
 });
 
-export async function readPublished(ctx: QueryCtx, slug: string) {
+async function readInlineHtml(ctx: QueryCtx, page: Doc<'artifacts'>) {
+  // The signed-in runner can still preview a page during the backfill.
+  return page.bodyId ? (await ctx.db.get('artifactBodies', page.bodyId))?.html : page.html ?? undefined;
+}
+
+export async function readOwnerPreview(ctx: QueryCtx, slug: string) {
+  const page = await bySlug(ctx, slug);
+  if (!page) return null;
+  if (page.storageId) {
+    const download = await ctx.storage.getUrl(page.storageId);
+    return download ? { download } : null;
+  }
+  const html = await readInlineHtml(ctx, page);
+  return html ? { html } : null;
+}
+
+// After admission, open the current revision and redeem the ticket in one
+// transaction. A save during a load can't strand a viewer with a spent ticket.
+export async function openHostedPage(ctx: MutationCtx, slug: string, ticket?: string, owner?: boolean) {
   const current = await bySlug(ctx, slug);
   if (!current) return null;
+  const visibility = current.visibility ?? 'public';
+  let dataToken: string | undefined;
+  if (visibility === 'private' || (current.hasTables && owner)) {
+    const checked = ticket && await consumeViewTicketAndMintDataToken(ctx, ticket, slug, Boolean(current.hasTables));
+    if (!checked || !checked.allowed) return { gate: visibility };
+    dataToken = checked.dataToken;
+  }
+  const html = await readInlineHtml(ctx, current);
   return {
     title: current.title,
-    ...(current.html !== undefined ? { html: current.html } : {}),
+    ...(html !== undefined ? { html } : {}),
     ...(current.storageId !== undefined ? { storageId: current.storageId } : {}),
-    visibility: current.visibility ?? 'public',
+    visibility,
     ...(current.previewVersion !== undefined ? { previewVersion: current.previewVersion } : {}),
     ...(current.hasTables ? { hasTables: true } : {}),
+    ...(dataToken ? { dataToken } : {}),
   };
 }
 

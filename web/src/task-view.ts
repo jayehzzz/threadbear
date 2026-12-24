@@ -2,7 +2,7 @@
 // which tasks show, in what order, under which headings, and how subtasks
 // fold under their parent. Newest added first with no headings until the
 // sort or group menu says otherwise. No React here, so the tests run it bare.
-import { HEADINGS, isClosed, STATUS_ORDER, type ProjectTask, type Status } from './project-tasks.ts';
+import { HEADED_GROUPS, isClosed, isToDo, type ProjectTask, type Shown } from './project-tasks.ts';
 
 export type TaskSort = 'added' | 'oldest' | 'changed' | 'priority' | 'due';
 export type TaskGroup = 'none' | 'status' | 'project' | 'priority';
@@ -57,7 +57,7 @@ export const loadView = (): View => readView(typeof localStorage === 'undefined'
 export const saveView = (v: View) => localStorage.setItem(KEY, JSON.stringify(v));
 
 // One row of the list. `subtasks`: the ones folded into it, done of total.
-export type Line = { task: ProjectTask; status: Status; subtasks?: [number, number] };
+export type Line = Shown & { task: ProjectTask; subtasks?: [number, number] };
 // The rows under one heading. `title` is empty when nothing is grouped.
 export type Section = { key: string; title: string; lines: Line[] };
 export type Counts = { open: number; needsYou: number; addedThisWeek: number };
@@ -117,14 +117,7 @@ function memberships(t: ProjectTask): string[] {
   return t.projectIds ?? (t.projectId && t.projectId !== 'unfiled' ? [t.projectId] : []);
 }
 
-// The status heading a task sits under: a To do one by its list.
-export function workspaceGroup(t: ProjectTask, status: Status): string {
-  if (status === 'todo' && t.list === 'Backlog') return HEADINGS.backlog;
-  if (status === 'todo' && t.list === 'Up next') return HEADINGS.upNext;
-  return HEADINGS[status];
-}
-
-type Pair = [ProjectTask, Status];
+type Pair = [ProjectTask, Shown];
 
 const isChildOf = (child: ProjectTask, parent: ProjectTask) => child.projectId === parent.projectId && child.parentId === parent.id;
 
@@ -133,7 +126,7 @@ const isChildOf = (child: ProjectTask, parent: ProjectTask) => child.projectId =
 function folded(task: ProjectTask, all: Pair[]): [number, number] | undefined {
   let done = 0;
   let total = 0;
-  for (const [kid, status] of all) {
+  for (const [kid, { status }] of all) {
     if (!isChildOf(kid, task) || status === 'dropped') continue;
     total += 1;
     if (status === 'done') done += 1;
@@ -141,15 +134,16 @@ function folded(task: ProjectTask, all: Pair[]): [number, number] | undefined {
   return total ? [done, total] : undefined;
 }
 
-// An agent's subtask that is open, isn't waiting on the user or being worked
+// An agent's subtask that is open, doesn't need the user, isn't being worked
 // on, has nothing open under it, and nobody has touched for two weeks.
-function isQuiet(task: ProjectTask, status: Status, all: Pair[], now: number): boolean {
+function isQuiet(task: ProjectTask, { status, needsYou }: Shown, all: Pair[], now: number): boolean {
   return (
     task.by !== undefined &&
     task.by !== 'you' &&
-    (status === 'todo' || status === 'waiting') &&
+    !needsYou &&
+    (isToDo(status) || status === 'waiting') &&
     now - changedMs(task) > QUIET_MS &&
-    !all.some(([kid, s]) => isChildOf(kid, task) && !isClosed(s))
+    !all.some(([kid, s]) => isChildOf(kid, task) && !isClosed(s.status))
   );
 }
 
@@ -158,13 +152,13 @@ function isQuiet(task: ProjectTask, status: Status, all: Pair[], now: number): b
 // the switches hide. A subtask that needs you keeps its own row: folded away,
 // nothing on the page would say so.
 export function lines(matching: Pair[], all: Pair[], show: Show, sort: TaskSort): Line[] {
-  const visible = matching.filter(([t, s]) => (show.closed || !isClosed(s)) && (show.agentAdded || t.by === undefined || t.by === 'you'));
+  const visible = matching.filter(([t, s]) => (show.closed || !isClosed(s.status)) && (show.agentAdded || t.by === undefined || t.by === 'you'));
   const shown = new Set(visible.map(([t]) => `${t.projectId}\n${t.id}`));
   const out = visible
-    .filter(([t, s]) => show.subtaskRows || s === 'needsYou' || t.parentId === undefined || !shown.has(`${t.projectId}\n${t.parentId}`))
-    .map(([task, status]): Line => {
+    .filter(([t, s]) => show.subtaskRows || s.needsYou || t.parentId === undefined || !shown.has(`${t.projectId}\n${t.parentId}`))
+    .map(([task, shownAs]): Line => {
       const subtasks = show.subtaskRows ? undefined : folded(task, all);
-      return subtasks ? { task, status, subtasks } : { task, status };
+      return { task, ...shownAs, ...(subtasks ? { subtasks } : {}) };
     });
   return out.sort((a, b) => compare(sort, a.task, b.task));
 }
@@ -176,11 +170,10 @@ export function sections(list: Line[], group: TaskGroup, projects: [string, stri
   switch (group) {
     case 'none':
       return [{ key: '', title: '', lines: list }];
-    case 'status': {
-      const titles = STATUS_ORDER.map((s) => HEADINGS[s]);
-      out = titles.map((title) => ({ key: `status:${title}`, title, lines: list.filter((l) => workspaceGroup(l.task, l.status) === title) }));
+    // A heading per group, its statuses in order and each keeping the sort.
+    case 'status':
+      out = HEADED_GROUPS.map(({ title, statuses }) => ({ key: `status:${title}`, title, lines: statuses.flatMap((s) => list.filter((l) => l.status === s)) }));
       break;
-    }
     case 'priority':
       out = PRIORITY_TITLES.map((title, rank) => ({ key: `priority:${title}`, title, lines: list.filter((l) => priorityRank(l.task.priority) === rank) }));
       break;
@@ -202,17 +195,17 @@ export function sections(list: Line[], group: TaskGroup, projects: [string, stri
 // done and dropped tasks switched on.
 export function rows(list: Line[], all: Pair[], unfolded: ReadonlySet<string>, show: Show, now: number): Row[] {
   const out: Row[] = [];
-  const under = ([task, status]: Pair): Line => {
+  const under = ([task, shownAs]: Pair): Line => {
     const subtasks = folded(task, all);
-    return subtasks ? { task, status, subtasks } : { task, status };
+    return { task, ...shownAs, ...(subtasks ? { subtasks } : {}) };
   };
   const push = (line: Line, depth: number, quiet: boolean) => {
     const open = line.subtasks ? depth < DEPTH_MAX && unfolded.has(line.task.id) : undefined;
     out.push({ kind: 'task', line, depth, open, quiet });
     if (!open) return;
     const kids = all
-      .filter(([kid, s]) => isChildOf(kid, line.task) && (show.closed || s !== 'dropped'))
-      .sort((a, b) => Number(isClosed(a[1])) - Number(isClosed(b[1])) || a[0].order - b[0].order || a[0].number - b[0].number);
+      .filter(([kid, s]) => isChildOf(kid, line.task) && (show.closed || s.status !== 'dropped'))
+      .sort((a, b) => Number(isClosed(a[1].status)) - Number(isClosed(b[1].status)) || a[0].order - b[0].order || a[0].number - b[0].number);
     const sunk = kids.filter(([kid, s]) => isQuiet(kid, s, all, now));
     for (const kid of kids) if (!sunk.includes(kid)) push(under(kid), depth + 1, false);
     if (!sunk.length) return;
@@ -228,8 +221,8 @@ export function rows(list: Line[], all: Pair[], unfolded: ReadonlySet<string>, s
 export function counts(matching: Pair[], now: number): Counts {
   const c: Counts = { open: 0, needsYou: 0, addedThisWeek: 0 };
   for (const [t, s] of matching) {
-    if (!isClosed(s)) c.open += 1;
-    if (s === 'needsYou') c.needsYou += 1;
+    if (!isClosed(s.status)) c.open += 1;
+    if (s.needsYou) c.needsYou += 1;
     const added = addedMs(t);
     if (added > 0 && now - added < WEEK_MS) c.addedThisWeek += 1;
   }

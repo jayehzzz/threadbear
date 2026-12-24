@@ -75,7 +75,13 @@ through a patch. That is what the rest of this section holds.
   must be approved in their own repo (below, "The short list of shell").
 - A runner's first start with patch trust (no `patch-trust.json` yet)
   trusts the repos of every thread's folder and every project's, since it
-  was already running them.
+  was already running them. A virtual runner's box skips this step,
+  including on restore. It has no always-trusted checkout. It keeps
+  approvals in `box-patch-trust.json` and its companion files because
+  older boxes recorded automatic trust for their clones in the original files.
+  In a box, approval covers just the named patch at that path and the
+  hash of its contents and dependencies. A different version waits
+  for approval, even if a Full access agent made the change.
 - Carried over: the first start with repo trust (no
   `patch-trust-repos.json`) makes every repo with a patch version trusted
   in `patch-trust.json` a trusted repo, so you see no new asks (not one
@@ -209,6 +215,14 @@ reads, copies or generates, like `cp ./payload.txt ./stage.sh && sh
 ./stage.sh`) is trusted with it, and a change another process makes
 while it runs isn't caught: the same as running a shell script you've
 reviewed.
+
+A repo's `.threadbear/worktree.json` (docs/thread-worktrees.md) is held as
+one of its patches is, though it's only data: it's listed as the patch
+`worktree-setup`, and the scripts it names are approved by their bytes. It
+waits, as `new`, for a yes of its own, once for the repo: one given on the
+repo's patches doesn't cover it, however long ago, as a thread can show the
+one without the other, and an agent writing it is never the yes. It has to be the file itself, in the repo's own
+`.threadbear`, not a link.
 
 A new thread's worktree `setup` runs from the worktree's own copy of the
 patch, with the files it names as they are there, only when that copy
@@ -870,7 +884,7 @@ business, then and now: what's checked is which files it runs. When a patch
 makes every edit ask, the thread says so (a `system.note`, once per patch and
 command, the first time an edit asks for it) and the patch's entry in
 Patches has `editsAsk`: which file, the line and command, why, and what to
-change. A patch's `worktree` setup or check doesn't count either: setup runs what's committed, in a new
+change. A patch's or a worktree.json's setup or check doesn't count either: setup runs what's committed, in a new
 worktree, and the check when a land is asked for, so neither runs what an agent
 just wrote until it has got past a step that's asked about. Land itself runs
 nothing else from the branch on this Mac: a format command in the branch's

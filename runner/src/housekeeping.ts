@@ -56,6 +56,22 @@ function olderThan(file: string, ms: number, now: number): boolean {
   }
 }
 
+// The pictures of comments not sent from the PR panel's reply box
+// (desktop-pr-replies.json, desktop/core/src/pr_reply.rs): the inbox has the
+// only copy until they're posted, however long that is.
+function unsentPictures(home: string): Set<string> {
+  const names = new Set<string>();
+  try {
+    const kept = JSON.parse(fs.readFileSync(path.join(home, 'desktop-pr-replies.json'), 'utf8')) as { drafts?: Record<string, { images?: unknown }> };
+    for (const d of Object.values(kept.drafts ?? {})) {
+      if (Array.isArray(d?.images)) for (const file of d.images) if (typeof file === 'string') names.add(path.basename(file));
+    }
+  } catch {
+    // No file, or not one we can read: nothing to keep.
+  }
+  return names;
+}
+
 function entries(dir: string): string[] {
   try {
     return fs.readdirSync(dir).filter((n) => !n.startsWith('.'));
@@ -85,7 +101,9 @@ export function tidy(opts: { home: string; logs: LogToCap[]; now: number; log?: 
   });
 
   const inbox = paths.inbox(home);
+  const unsent = unsentPictures(home);
   for (const name of entries(inbox)) {
+    if (unsent.has(name)) continue;
     const file = path.join(inbox, name);
     // A thread's import's half-made copy (media.ts importOpened), left by a
     // runner that stopped mid-copy, and the copy a send took (media-quota.ts

@@ -23,10 +23,6 @@ Then('my message includes the SVG path and its picture', async function (this: T
     r.kind === 'user' && r.text.includes(logo) && r.chips?.includes('picture: Picture 1')));
 });
 
-Then('the composer contains only the SVG path', async function (this: ThreadbearWorld) {
-  await this.until('the SVG path alone', (d) => d.composer.text.trim() === '`' + logo + '`' && d.composer.images === 0);
-});
-
 const unreadable = path.join(path.dirname(sample), 'missing-logo.svg');
 
 When('I drop an unreadable SVG into the composer', async function (this: ThreadbearWorld) {

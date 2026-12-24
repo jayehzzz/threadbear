@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::project_tasks::{
-    decode_list, filtered, grouped, lists_in, merge_loaded_tasks, thread_live, Kind, Owner,
-    Priority, ProjectTask, State, Status, ThreadLive, WorkKind,
+    decode_list, filtered, grouped, lists_in, merge_loaded_tasks, status_of_list, thread_live,
+    Kind, Owner, Priority, ProjectTask, Standing, State, Status, StatusGroup, ThreadLive, WorkKind,
 };
 
 /// List (Linear table) vs Board (Kanban columns) on a project's Tasks view.
@@ -50,6 +50,24 @@ pub(crate) enum TaskMenuAction {
         project_id: String,
         task_id: String,
     },
+    /// Starts a thread on the task in the background, from the panel's card.
+    Start {
+        project_id: String,
+        task_id: String,
+    },
+    /// The folder the task's next Start runs in.
+    StartIn {
+        task_id: String,
+        folder: String,
+    },
+    OpenThread(String),
+    UnlinkThread {
+        project_id: String,
+        task_id: String,
+        thread_id: String,
+    },
+    /// The panel's + for a field with nothing in it yet.
+    Fill(crate::project_task_drawer::EmptyField, String, String),
     /// Copies the words to the clipboard (a title, `#12`).
     Copy(String),
     /// A row's right-click Delete…: asks, then deletes it for good.
@@ -70,10 +88,10 @@ pub(crate) enum TaskMenuAction {
         task_id: String,
         member: String,
     },
-    SetState {
+    SetStatus {
         project_id: String,
         task_id: String,
-        state: State,
+        status: Status,
     },
     SetPriority {
         project_id: String,
@@ -147,6 +165,10 @@ pub(crate) struct TasksState {
     /// Tasks whose Done card tick is on its way to the runner: a second
     /// click waits for it (`set_task_closing`).
     pub(crate) closing_going: HashSet<String>,
+    /// The task panel's work card: presses on their way (task_work_card.rs).
+    pub(crate) work: crate::task_work_card::TaskWorkState,
+    /// Ask librarian's box in the task panel (task_librarian.rs).
+    pub(crate) librarian: crate::task_librarian::LibrarianState,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Projects whose Done group is open on the page.
@@ -173,6 +195,8 @@ pub(crate) struct TasksState {
     pub(crate) due_picker: Option<crate::due_calendar::DuePicker>,
     pub(crate) due_closed_outside: crate::due_calendar::ClosedOutside,
     pub(crate) link_input: Option<(String, Entity<InputState>, Subscription)>,
+    /// The task whose tags show as a box to type in, not chips.
+    pub(crate) tags_editing: Option<String>,
     pub(crate) subtask_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Resolution-note fields for open questions.
     pub(crate) answer_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
@@ -256,8 +280,9 @@ impl Threadbear {
         })
     }
 
-    pub(crate) fn task_status(&self, task: &ProjectTask) -> Status {
-        task.status(|id| self.task_thread_live(id))
+    /// Its status, and whether it needs the user.
+    pub(crate) fn task_standing(&self, task: &ProjectTask) -> Standing {
+        task.standing(|id| self.task_thread_live(id))
     }
 
     pub(crate) fn task_undo_for(&self, project_id: &str) -> Option<&TaskUndo> {
@@ -472,33 +497,48 @@ impl Threadbear {
         }
     }
 
-    /// Ticks a task or question off, or back on, at once; the runner's
-    /// refusal puts it back and says why.
-    pub(crate) fn set_task_state(
+    /// Opens a closed task again as it was filed: in the Backlog or Up next
+    /// if that's where it was.
+    pub(crate) fn reopen_task(&mut self, task: &ProjectTask, cx: &mut Context<Self>) {
+        let status = task
+            .list
+            .as_deref()
+            .and_then(status_of_list)
+            .unwrap_or(Status::Todo);
+        self.set_task_status(task, status, cx);
+    }
+
+    /// Gives an open task a status at once: its state, and its list with it
+    /// for Backlog and Up next. The runner's refusal puts it back and says
+    /// why.
+    pub(crate) fn set_task_status(
         &mut self,
         task: &ProjectTask,
-        state: State,
+        status: Status,
         cx: &mut Context<Self>,
     ) {
+        let (state, list) = (status.state(), status.list_after(task.list.as_deref()));
         // Picking the status it already has still goes to the runner while
         // it reads "Agent finished": that is how the user says it isn't.
-        if task.id.starts_with("pending:") || (task.state == state && !task.agent_finished()) {
+        let same = task.state == state && task.list == list;
+        if task.id.starts_with("pending:") || (same && !task.agent_finished()) {
             return;
         }
         let before = task.clone();
         let mut after = task.clone();
         after.state = state;
+        let mut params = json!({ "taskId": task.id, "state": state.wire(), "rev": task.rev });
+        if list != task.list {
+            params["list"] = json!(list);
+            after.list = list;
+        }
         // Any state they set settles "Agent finished", as on the runner.
         after.closing = None;
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
         self.replace_task_optimistic(after);
         cx.notify();
-        let going = call_action(
-            self.client.clone(),
-            "tasks.update",
-            json!({ "taskId": task.id, "state": state.wire(), "rev": task.rev }),
-        );
+        let going = call_action(self.client.clone(), "tasks.update", params);
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
@@ -1101,6 +1141,7 @@ impl Threadbear {
             self.tasks.custom_list_input = None;
             self.tasks.due_picker = None;
             self.tasks.link_input = None;
+            self.tasks.tags_editing = None;
             self.tasks.drawer_scroll.set_offset(Point::default());
         }
         cx.notify();
@@ -1122,6 +1163,7 @@ impl Threadbear {
             || self.tasks.custom_list_input.is_some()
             || self.tasks.due_picker.is_some()
             || self.tasks.link_input.is_some()
+            || self.tasks.tags_editing.is_some()
     }
 
     /// Applies an optimistic field patch to a task and sends `tasks.update`.
@@ -1161,6 +1203,9 @@ impl Threadbear {
                     Err(error) => {
                         if this.tasks.generation == expected_gen {
                             this.replace_task(before);
+                            // An open thread's receipts follow it back.
+                            this.tasks.generation += 1;
+                            this.notify_task_panes(cx);
                         } else {
                             this.load_project_tasks(cx);
                         }
@@ -1270,18 +1315,16 @@ impl Threadbear {
                     self.patch_project_task(&task, move |t| t.project_ids = Some(ids), fields, cx);
                 }
             }
-            TaskMenuAction::SetState {
+            TaskMenuAction::SetStatus {
                 project_id,
                 task_id,
-                state,
+                status,
             } => {
                 if let Some(task) = self.task_for(&project_id, &task_id) {
-                    if state == State::Dropped {
-                        self.drop_task(&task, cx);
-                    } else if state == State::Done {
-                        self.resolve_task(&task, None, cx);
-                    } else {
-                        self.set_task_state(&task, state, cx);
+                    match status {
+                        Status::Dropped => self.drop_task(&task, cx),
+                        Status::Done => self.resolve_task(&task, None, cx),
+                        _ => self.set_task_status(&task, status, cx),
                     }
                 }
             }
@@ -1391,6 +1434,8 @@ impl Threadbear {
                     );
                 }
             }
+            // The task panel's own.
+            action => self.run_task_panel_menu(action, window, cx),
         }
     }
 
@@ -1413,7 +1458,7 @@ impl Threadbear {
         let done_open = self.tasks.done_open.contains(project_id);
         grouped(&shown, |id| self.task_thread_live(id))
             .into_iter()
-            .filter(|(status, _)| !matches!(status, Status::Done | Status::Dropped) || done_open)
+            .filter(|(group, _)| *group != StatusGroup::Complete || done_open)
             .flat_map(|(_, rows)| rows.into_iter().map(|r| r.task.id.clone()))
             .collect()
     }
@@ -1472,15 +1517,17 @@ impl Threadbear {
         let done_open = self.tasks.done_open.contains(project_id);
         let groups: Vec<Value> = grouped(&tasks, |id| self.task_thread_live(id))
             .into_iter()
-            .map(|(status, rows)| {
-                let folded = matches!(status, Status::Done | Status::Dropped) && !done_open;
+            .map(|(group, rows)| {
+                let folded = group == StatusGroup::Complete && !done_open;
+                let needs_you = rows.iter().filter(|r| r.standing.needs_you);
                 json!({
-                    "heading": status.heading(),
+                    "heading": group.heading(),
                     "count": rows.len(),
                     "folded": folded,
                     "rows": if folded { vec![] } else {
                         rows.iter().map(|r| r.task.title.clone()).collect::<Vec<_>>()
                     },
+                    "needsYou": needs_you.map(|r| r.task.title.clone()).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -1682,13 +1729,13 @@ impl Threadbear {
 
         let groups = grouped(&shown_tasks, |id| self.task_thread_live(id));
         let done_open = self.tasks.done_open.contains(project_id);
-        let owned_groups: Vec<(Status, Vec<(ProjectTask, usize, Status)>)> = groups
+        let owned_groups: Vec<(StatusGroup, Vec<(ProjectTask, usize, Standing)>)> = groups
             .into_iter()
-            .map(|(s, rows)| {
+            .map(|(g, rows)| {
                 (
-                    s,
+                    g,
                     rows.into_iter()
-                        .map(|r| (r.task.clone(), r.depth, r.status))
+                        .map(|r| (r.task.clone(), r.depth, r.standing))
                         .collect(),
                 )
             })
@@ -1717,11 +1764,11 @@ impl Threadbear {
         match view_mode {
             TaskViewMode::List => {
                 section = section.child(self.render_task_table_header(compact, cx));
-                for (status, rows) in owned_groups {
-                    let folded = matches!(status, Status::Done | Status::Dropped) && !done_open;
+                for (group, rows) in owned_groups {
+                    let folded = group == StatusGroup::Complete && !done_open;
                     section = section.child(self.render_task_group_heading(
                         project_id,
-                        status,
+                        group,
                         rows.len(),
                         folded,
                         cx,
@@ -1729,9 +1776,9 @@ impl Threadbear {
                     if folded {
                         continue;
                     }
-                    for (task, depth, row_status) in rows {
+                    for (task, depth, standing) in rows {
                         section = section
-                            .child(self.render_task_row(&task, depth, row_status, compact, cx));
+                            .child(self.render_task_row(&task, depth, standing, compact, cx));
                     }
                 }
             }
@@ -2008,7 +2055,7 @@ impl Threadbear {
     fn render_task_board(
         &mut self,
         project_id: &str,
-        groups: Vec<(Status, Vec<(ProjectTask, usize, Status)>)>,
+        groups: Vec<(StatusGroup, Vec<(ProjectTask, usize, Standing)>)>,
         done_open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2019,37 +2066,27 @@ impl Threadbear {
         let border = style::card_border(cx);
         let selected_bg = style::sidebar_selected(cx);
 
-        let columns_order = if done_open {
-            vec![
-                Status::NeedsYou,
-                Status::Doing,
-                Status::Waiting,
-                Status::Todo,
-                Status::Done,
-            ]
-        } else {
-            vec![
-                Status::NeedsYou,
-                Status::Doing,
-                Status::Waiting,
-                Status::Todo,
-            ]
-        };
+        let cards: Vec<(ProjectTask, Standing)> = groups
+            .into_iter()
+            .flat_map(|(_, rows)| rows.into_iter().map(|(t, _, s)| (t, s)))
+            .collect();
+        let done_count = cards.iter().filter(|(_, s)| s.status.closed()).count();
+        // Every open status keeps its column, as a place to see it's empty;
+        // the closed ones come when they're asked for.
+        let columns_order = StatusGroup::ALL
+            .iter()
+            .flat_map(|g| g.across())
+            .filter(|s| !s.closed() || (done_open && cards.iter().any(|(_, c)| c.status == *s)));
 
-        let mut by_status: HashMap<Status, Vec<(ProjectTask, Status)>> = HashMap::new();
-        for (status, rows) in groups {
-            let entry = by_status.entry(status).or_default();
-            for (t, _, s) in rows {
-                entry.push((t, s));
-            }
-        }
-
-        let done_count = by_status.get(&Status::Done).map_or(0, Vec::len);
         let selected_id = self.tasks.selected.get(project_id).cloned();
 
         let mut board = h_flex().w_full().items_start().gap(px(10.)).pt(px(4.));
         for col_status in columns_order {
-            let cards = by_status.remove(&col_status).unwrap_or_default();
+            let cards: Vec<_> = cards
+                .iter()
+                .filter(|(_, s)| s.status == col_status)
+                .cloned()
+                .collect();
             let mut col = v_flex()
                 .flex_1()
                 .min_w(px(160.))
@@ -2075,7 +2112,7 @@ impl Threadbear {
                         .child(div().text_color(faint).child(cards.len().to_string())),
                 );
 
-            for (task, row_status) in cards {
+            for (task, standing) in cards {
                 let is_selected = selected_id.as_deref() == Some(task.id.as_str());
                 let pid = task.project_id.clone();
                 let tid = task.id.clone();
@@ -2114,26 +2151,32 @@ impl Threadbear {
                                     .text_size(px(style::size::SMALL))
                                     .text_color(faint)
                                     .child(format!("#{}", task.number))
-                                    .when_some(task.list.clone(), |el, list_name| {
-                                        let c = list_color(&list_name, cx);
-                                        el.child(
-                                            h_flex()
-                                                .gap(px(4.))
-                                                .items_center()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(style::chip_fill(cx))
-                                                .child(
-                                                    div()
-                                                        .size(px(5.))
-                                                        .rounded_full()
-                                                        .border(px(1.2))
-                                                        .border_color(c),
-                                                )
-                                                .child(list_name),
-                                        )
+                                    .when(standing.needs_you, |el| {
+                                        el.child(needs_you_badge(&task.id, cx))
                                     })
+                                    .when_some(
+                                        task.own_list().map(str::to_owned),
+                                        |el, list_name| {
+                                            let c = list_color(&list_name, cx);
+                                            el.child(
+                                                h_flex()
+                                                    .gap(px(4.))
+                                                    .items_center()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(style::chip_fill(cx))
+                                                    .child(
+                                                        div()
+                                                            .size(px(5.))
+                                                            .rounded_full()
+                                                            .border(px(1.2))
+                                                            .border_color(c),
+                                                    )
+                                                    .child(list_name),
+                                            )
+                                        },
+                                    )
                                     .when_some(task.priority, |el, p| {
                                         el.child(
                                             icons::symbol(p.symbol())
@@ -2155,7 +2198,7 @@ impl Threadbear {
                                         |el, o| el.child(o),
                                     ),
                             ),
-                        format!("Inspect #{} ({})", task.number, row_status.heading()),
+                        format!("Inspect #{} ({})", task.number, standing.status.heading()),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let next = if is_selected { None } else { Some(tid.clone()) };
@@ -2321,16 +2364,16 @@ impl Threadbear {
     fn render_task_group_heading(
         &self,
         project_id: &str,
-        status: Status,
+        group: StatusGroup,
         count: usize,
         folded: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let closed = matches!(status, Status::Done | Status::Dropped);
+        let closed = group == StatusGroup::Complete;
         let row = h_flex()
             .id(SharedString::from(format!(
                 "task-group-{project_id}-{}",
-                status.heading()
+                group.heading()
             )))
             .gap(px(6.))
             .items_center()
@@ -2338,12 +2381,11 @@ impl Threadbear {
             .pb(px(4.))
             .text_size(px(style::size::SMALL))
             .text_color(style::faint_text(cx))
-            .child(status_icon(status, cx))
             .child(
                 div()
                     .font_semibold()
                     .text_color(style::secondary_text(cx))
-                    .child(status.heading()),
+                    .child(group.heading()),
             )
             .child(count.to_string());
         if !closed {
@@ -2379,7 +2421,7 @@ impl Threadbear {
         &mut self,
         task: &ProjectTask,
         depth: usize,
-        status: Status,
+        standing: Standing,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2402,7 +2444,7 @@ impl Threadbear {
                 .id(SharedString::from(format!("task-tick-{}", task.id)))
                 .flex_none()
                 .cursor_pointer()
-                .child(status_or_filling(task, status, cx)),
+                .child(status_or_filling(task, standing.status, cx)),
             if pending {
                 "Adding it"
             } else if closed {
@@ -2417,7 +2459,7 @@ impl Threadbear {
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             if tick_task.state.closed() {
-                this.set_task_state(&tick_task, State::Todo, cx);
+                this.reopen_task(&tick_task, cx);
             } else {
                 this.resolve_task(&tick_task, None, cx);
             }
@@ -2451,7 +2493,7 @@ impl Threadbear {
         };
 
         let (list_cell, status_cell, run_cell, pri_cell, owner_cell) =
-            self.render_task_row_meta(task, status, compact, cx);
+            self.render_task_row_meta(task, standing.status, compact, cx);
 
         let mut row = h_flex()
             .id(SharedString::from(format!("task-row-{}", task.id)))
@@ -2483,6 +2525,9 @@ impl Threadbear {
                     .when(task.filling("title"), |s| s.text_color(faint).italic())
                     .child(task.title.clone()),
             )
+            .when(standing.needs_you, |s| {
+                s.child(needs_you_badge(&task.id, cx))
+            })
             .child(
                 div()
                     .flex_none()
@@ -2568,7 +2613,7 @@ impl Threadbear {
         let owner = task.owner.as_ref().map(|o| o.label().to_owned());
         let run_w = if compact { 82. } else { 92. };
 
-        let list_cell: AnyElement = match task.list.as_deref() {
+        let list_cell: AnyElement = match task.own_list() {
             Some(list_name) => {
                 let ring = list_color(list_name, cx);
                 h_flex()
@@ -2783,9 +2828,9 @@ pub(crate) fn agent_finished_mark(task: &ProjectTask, cx: &App) -> AnyElement {
 
 pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {
     match status {
-        Status::NeedsYou => style::needs_you(cx),
-        Status::Doing => style::status_progress(cx),
-        Status::Waiting | Status::Todo | Status::Dropped => style::faint_text(cx),
+        Status::Doing | Status::Waiting => style::status_progress(cx),
+        Status::UpNext | Status::Todo | Status::Backlog => style::secondary_text(cx),
+        Status::Dropped => style::faint_text(cx),
         Status::Done => style::added_text(cx),
     }
 }
@@ -2825,42 +2870,67 @@ pub(crate) fn filling_look(cx: &App) -> (Hsla, bool) {
 /// The status mark, or a small turning arc while the model fills it in.
 pub(crate) fn status_or_filling(task: &ProjectTask, status: Status, cx: &App) -> AnyElement {
     if task.auto_filling.is_empty() || task.state.closed() {
-        return status_icon(status, cx);
+        return status_turning(status, cx);
     }
-    crate::spinner::TurningArc::new(12., style::secondary_text(cx)).into_any_element()
+    turning_ring(style::secondary_text(cx), cx).into_any_element()
 }
 
-/// A task's status as a small mark: an empty ring to do, a half-filled one in
-/// progress, a faint ring waiting, a filled dot needing Mike, a filled ring
-/// with a tick closed.
-pub(crate) fn status_icon(status: Status, cx: &App) -> AnyElement {
-    let size = px(12.);
-    let ring = |color: Hsla| {
-        div()
-            .flex_none()
-            .size(size)
-            .rounded_full()
-            .border(px(1.5))
-            .border_color(color)
-    };
+/// A status mark's size, and the ring's with the room it keeps round itself.
+const MARK: f32 = 13.;
+const RING: f32 = 15.;
+
+/// Three quarters of a ring going round (still with Reduce motion), as big as
+/// the other marks.
+pub(crate) fn turning_ring(color: Hsla, cx: &App) -> Div {
+    let out = px((MARK - RING) / 2.);
+    div().flex_none().relative().size(px(MARK)).child(
+        div().absolute().left(out).top(out).child(
+            crate::spinner::TurningArc::new(RING, color)
+                .hosted()
+                .still(cx.reduce_motion()),
+        ),
+    )
+}
+
+/// The status mark where tasks are listed: In progress turns, whether or not
+/// an agent is on it just now.
+pub(crate) fn status_turning(status: Status, cx: &App) -> AnyElement {
     match status {
-        Status::NeedsYou => ring(style::needs_you(cx))
-            .bg(style::needs_you(cx))
-            .into_any_element(),
-        Status::Doing => {
-            let c = style::status_progress(cx);
-            ring(c)
-                .flex()
-                .items_center()
-                .justify_start()
-                .child(div().w(px(4.5)).h(px(9.)).ml(px(0.)).rounded_l_full().bg(c))
-                .into_any_element()
-        }
-        Status::Waiting => ring(style::faint_text(cx)).opacity(0.6).into_any_element(),
-        Status::Todo => ring(style::secondary_text(cx)).into_any_element(),
-        Status::Done | Status::Dropped => icons::symbol("checkmark.circle.fill")
-            .with_size(px(13.))
-            .text_color(status_color(status, cx))
-            .into_any_element(),
+        Status::Doing => turning_ring(status_color(status, cx), cx).into_any_element(),
+        _ => status_icon(status, cx),
     }
+}
+
+/// A task's status as a small still mark (icons.rs), for a menu or a line of
+/// what happened.
+pub(crate) fn status_icon(status: Status, cx: &App) -> AnyElement {
+    icons::symbol(status.symbol())
+        .with_size(px(MARK))
+        .text_color(status_color(status, cx))
+        .into_any_element()
+}
+
+/// Needs you: a yes or no beside the status, never instead of it.
+pub(crate) fn needs_you_badge(task_id: &str, cx: &App) -> AnyElement {
+    let fill = style::needs_you(cx);
+    crate::highlights::tipped_as(
+        h_flex()
+            .id(SharedString::from(format!("task-needs-you-{task_id}")))
+            .flex_none()
+            .gap(px(4.))
+            .items_center()
+            .px(px(6.))
+            .py(px(1.5))
+            .rounded(px(5.))
+            .bg(fill)
+            .text_color(style::text_on_fill(fill))
+            .text_size(px(style::size::SMALL))
+            .line_height(px(15.))
+            .font_semibold()
+            .child(icons::symbol("task.needsyou").with_size(px(11.)))
+            .child("Needs you"),
+        "This one is waiting on you",
+        Role::GenericContainer,
+    )
+    .into_any_element()
 }

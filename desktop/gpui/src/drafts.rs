@@ -275,6 +275,14 @@ impl Threadbear {
         }
     }
 
+    /// What the file has for a thread, under the id it goes on as: its box
+    /// was handed over (cloud_card.rs), or hasn't been made this run.
+    pub(crate) fn move_saved_draft(&mut self, from: &str, to: &str) {
+        if let Some(draft) = self.drafts.saved.remove(from) {
+            self.drafts.saved.entry(to.to_owned()).or_insert(draft);
+        }
+    }
+
     /// A box changed: written a moment later, once typing pauses.
     pub(crate) fn drafts_changed(&mut self, cx: &mut Context<Self>) {
         let task = cx.spawn(async move |this, cx| {

@@ -23,7 +23,7 @@ import { actAs, actionAuth, checkRunnerId, forbidden, hasAllowance, isSeq, runne
 import { closedId, MAX_RUNNER_UPLOAD_BYTES, ownThread } from './sync';
 import { isThreadId, type Caller } from './runnerAccess';
 import { newClaim, UPLOAD_CLAIM_MS } from './uploads';
-import { archiveRoom, archiveTotal, archiveUsageRow, attachIndexParts, bindingStaging, PURGE_SEGMENTS, purgeRetiredSegments, countArchive, DEFAULT_TEXT_LIMIT, dropStaging, expireIndexPart, INDEX_PART_MS, indexRoom, liveTickets, MAX_REPLACES, PUT_MAX_BYTES, PUT_MAX_PARTS, type Staging, stagingOf, writeStaging, nextCounter, numFor, numOf, discardTextUpload, dropTextFile, holesThrough, isResendOf, MAX_TEXT_LIMIT, MIN_TEXT_LIMIT, RUNNER_ARCHIVE_BYTES, TEXT_TICKET_MS, textCharge, textLimit, withHole } from './archiveFiles';
+import { archiveRoom, archiveTotal, archiveUsageRow, attachIndexParts, bindingStaging, PURGE_SEGMENTS, purgeRetiredSegments, countArchive, DEFAULT_TEXT_LIMIT, dropStaging, expireIndexPart, INDEX_PART_MS, indexRoom, leavingBytes, liveTickets, MAX_REPLACES, PUT_MAX_BYTES, PUT_MAX_PARTS, type Staging, stagingOf, writeStaging, nextCounter, numFor, numOf, discardTextUpload, dropTextFile, holesThrough, isResendOf, MAX_TEXT_LIMIT, MIN_TEXT_LIMIT, RUNNER_ARCHIVE_BYTES, TEXT_TICKET_MS, textCharge, textLimit, withHole } from './archiveFiles';
 import { ARCHIVE_FORMAT, MAX_PARTS } from '../runner/src/archive-format';
 import { PART_BYTES, readFront, SLOT_BYTES } from '../runner/src/archive-segment';
 
@@ -62,10 +62,12 @@ const later = (message: string) => new ConvexError({ kind: 'retryLater', message
 
 // `cap` is the limit `L` (API 151's name for it, which older runners read),
 // the default to one that may not upload (the owner's setting is the
-// owner's to tell); `textTotal` and `limit` (152) say the same for the 65%
+// owner's to tell); `textTotal` and `limit` (152) say the same for the backfill's
 // stop, only to one that may upload, as `total` is.
 // `bytes`/`files` are the runner's text; `indexBytes`/`indexFiles` its index.
-const usageOut = v.object({ bytes: v.number(), files: v.number(), indexBytes: v.optional(v.number()), indexFiles: v.optional(v.number()), total: v.optional(v.number()), textTotal: v.optional(v.number()), limit: v.optional(v.number()), cap: v.number(), allowance: v.number() });
+// `leaving` (textUsage only): what of `total` is on its way out, retired
+// segments and this runner's staged parts, which its next put drops.
+const usageOut = v.object({ bytes: v.number(), files: v.number(), indexBytes: v.optional(v.number()), indexFiles: v.optional(v.number()), total: v.optional(v.number()), textTotal: v.optional(v.number()), limit: v.optional(v.number()), leaving: v.optional(v.number()), cap: v.number(), allowance: v.number() });
 
 // Whether the runner pays from an allowance of its own (a runner key's, or
 // a runner the owner key acts for that has one), and whether it may.
@@ -210,6 +212,12 @@ async function unstage(ctx: MutationCtx, row: Doc<'archiveUploads'>, staging: St
   });
 }
 
+// A part with no room: its put can't be finished, so all it staged goes now, not in an hour.
+async function dropPut(ctx: MutationCtx, staging: Staging): Promise<void> {
+  await dropStaging(ctx, staging);
+  await writeStaging(ctx, staging.runnerId, await stagingOf(ctx, staging.runnerId), { ...staging, tickets: [], parts: [] });
+}
+
 // Whether the ticket's file fits: an index part by indexRoom (against its
 // staging record), text by archiveRoom. False: never.
 async function ticketRoom(ctx: MutationCtx, row: Doc<'archiveUploads'>, staging: Staging | null, charge: number, resend: () => Promise<boolean>): Promise<boolean | 'later'> {
@@ -266,7 +274,7 @@ export const claimTextUpload = internalMutation({
     const room = await ticketRoom(ctx, row, staged?.staging ?? null, textCharge(index ? (row.asked ?? 0) : 0), () => ticketResend(ctx, row));
     if (room !== true) {
       await ctx.db.patch('archiveUploads', row._id, { claim: undefined });
-      if (staged) await unstage(ctx, row, staged.staging);
+      if (staged) await dropPut(ctx, staged.staging);
       return room;
     }
     // Claimed: in flight now until the claim's own time is up.
@@ -299,7 +307,7 @@ export const finishTextUpload = internalMutation({
     const resend = !index && (await ticketResend(ctx, row));
     const room = await ticketRoom(ctx, row, staged?.staging ?? null, textCharge(bytes), async () => resend);
     if (room !== true) {
-      if (staged) await unstage(ctx, row, staged.staging);
+      if (staged) await dropPut(ctx, staged.staging);
       return room;
     }
     const now = Date.now();
@@ -967,7 +975,10 @@ export const textUsage = query({
   handler: async (ctx, { key, runnerId }) => {
     const caller = await runnerAuth(ctx, key, 'textUsage');
     await actAs(ctx, caller, runnerId);
-    return usageOf(ctx, runnerId, await chargedFor(ctx, caller, runnerId));
+    const usage = await usageOf(ctx, runnerId, await chargedFor(ctx, caller, runnerId));
+    if (usage.total === undefined) return usage;
+    const staged = (await stagingOf(ctx, runnerId))?.parts ?? [];
+    return { ...usage, leaving: (await leavingBytes(ctx)) + staged.reduce((n, p) => n + p.bytes, 0) };
   },
 });
 
@@ -985,14 +996,15 @@ export const allowTextUploads = mutation({
   },
 });
 
-const limitsOut = v.object({ text: v.number(), isDefault: v.boolean(), textTotal: v.number(), min: v.number(), max: v.number() });
+const limitsOut = v.object({ text: v.number(), isDefault: v.boolean(), textTotal: v.number(), indexTotal: v.optional(v.number()), min: v.number(), max: v.number() });
 
 async function limitsOf(ctx: QueryCtx | MutationCtx) {
   const row = await ctx.db.query('archiveSettings').first();
-  return { text: row?.textLimit ?? DEFAULT_TEXT_LIMIT, isDefault: !row, textTotal: (await archiveTotal(ctx)).textBytes, min: MIN_TEXT_LIMIT, max: MAX_TEXT_LIMIT };
+  const t = await archiveTotal(ctx);
+  return { text: row?.textLimit ?? DEFAULT_TEXT_LIMIT, isDefault: !row, textTotal: t.textBytes, indexTotal: t.bytes - t.textBytes, min: MIN_TEXT_LIMIT, max: MAX_TEXT_LIMIT };
 }
 
-/** The archive's limits (API 152), and how much text it holds: the owner's to see (`tb archive limits`). */
+/** The archive's limits (API 152), and how much text and index it holds: the owner's to see (`tb archive limits`). */
 export const textLimits = query({
   args: { key: v.string() },
   returns: limitsOut,

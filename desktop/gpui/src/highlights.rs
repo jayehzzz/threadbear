@@ -438,6 +438,17 @@ pub(crate) enum MenuAction {
         url: String,
         action: String,
     },
+    // A comment's menus on a PR (pr_view/entry.rs), by its `activity_key`.
+    PrEntry {
+        url: String,
+        key: String,
+        act: crate::pr_view::EntryAct,
+    },
+    // Activity's Sort and Filter menus (pr_view/heading.rs).
+    PrList {
+        url: String,
+        act: crate::pr_view::ListAct,
+    },
     // A PR tab's Auto-fix menu: the wand for this PR, and the default for
     // PRs a thread opens (the runner's `prAutoFix`).
     PrAutoFix {
@@ -587,6 +598,7 @@ impl SidePane {
         // Quitting mid-edit: what's typed is written before the app goes.
         pane._subs.push(cx.on_app_quit(|this, cx| {
             this.save_every_edit(cx);
+            this.close_replies(cx);
             async {}
         }));
         pane
@@ -1310,6 +1322,10 @@ impl SidePane {
             MenuAction::PrReview { url, action } => {
                 self.pr_menu_action(&url, &action, None, window, cx)
             }
+            MenuAction::PrEntry { url, key, act } => {
+                self.run_entry_act(&url, &key, act, window, cx)
+            }
+            MenuAction::PrList { url, act } => self.run_list_act(&url, act, cx),
             // Off picked while it's off asks nothing. On picked while it's on
             // still does: one the runner turned on by itself becomes one you
             // turned on, kept whatever the default is changed to.

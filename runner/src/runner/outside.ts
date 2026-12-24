@@ -93,13 +93,13 @@ export const outsidePart = {
     const first = msg.text.slice(0, msg.text.indexOf('\n') < 0 ? msg.text.length : msg.text.indexOf('\n')).trim().slice(0, 200);
     const what = first ? `A message (${first})` : 'A message';
     const then = msg.outside ? 'Its agent reads it with your next message.' : 'Send a message here to carry on.';
-    this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`);
+    this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`, msg.reply);
     // The runner's network carry-on: no turn runs for it (net-wait.ts).
     this.netWait(st, { kind: 'withheld', turnId: msg.turnId });
     if (msg.seq !== undefined) rec.withheldSeqs = [...new Set([...(rec.withheldSeqs ?? []), msg.seq])];
     if (msg.outside) {
       const held = (rec.heldMail ??= []);
-      held.push({ text: msg.text, at: this.isoNow() });
+      held.push({ text: msg.text, at: this.isoNow(), ...(rec.keepWait?.id === msg.turnId ? { wake: msg.turnId } : {}) });
       if (held.length > HELD_MAIL_MAX) held.splice(0, held.length - HELD_MAIL_MAX);
     }
     this.markDirty(st);
@@ -141,7 +141,8 @@ export const outsidePart = {
       st.rec.heldMail = [...turn.mail.filter((m) => !kept.some((k) => k.text === m.text && k.at === m.at)), ...kept].slice(-HELD_MAIL_MAX);
       turn.mail = turn.mailCarrier = undefined;
     }
-    this.holdForOwner(st, msg);
+    // Its row has the reply it's about, so the note doesn't.
+    this.holdForOwner(st, { ...msg, reply: undefined });
     turn.local = true;
     turn.messages = [];
     turn.precompact = undefined;

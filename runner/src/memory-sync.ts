@@ -8,7 +8,10 @@
 // The main Mac (the owner key) puts its files up (sync:putMemory), only while
 // it has at least one other runner switched on (21 Dec 2026). With none, it
 // puts nothing more up, and the backend keeps the copy it already had until
-// one is switched on again. Every other
+// one is switched on again. Claude's memory folders go up only until the
+// memory vault has taken them in: from then on the vault's notes are the
+// memory, and the folders' files go from the backend and the other runners
+// (22 Dec 2026; `foldersDone`). Every other
 // runner it has switched on (Settings > Runners, memory-access.ts; API 144)
 // keeps a copy of them (memory-cache/ in its data dir, from
 // sync:memorySince) and, each pass, makes every one of its Claude logins (and
@@ -120,6 +123,9 @@ type MemoryVaultSync = {
   // vault. Only that goes to other runners as gone, never one that's just
   // unreadable or deleted outside it for now.
   removed?: (vaultPrefixedPath: string) => boolean;
+  // The main Mac: whether the vault has taken Claude's memory folders in
+  // (MemoryVault.reconciled), so they needn't go to other runners themselves.
+  reconciled?: () => boolean;
   // The snapshot views sessions here were given (memory-vault-views/), which
   // hold whole copies of the vault's files: removing every one (true once
   // none is left), for a runner switched off.
@@ -212,6 +218,11 @@ type Manifest = {
   // of it again until one gets through; it outlasts the switch being turned
   // on, so a later off still finishes it. None: no removal asked for yet.
   removal?: Removal;
+  // Main Mac: the vault has taken Claude's memory folders in and goes to the
+  // other runners, so the folders' own files don't. Never unset: a record of
+  // the reconcile that can't be read for a while (a new runner token) must
+  // not send them all out again.
+  foldersDone?: true;
   // This data dir's vault has been the main Mac's: a runner on the main key
   // ran here with the vault syncing. Never unset. Its git history is
   // then the real one, or all that's left of it, so a later life as another
@@ -350,10 +361,11 @@ function memoryFiles(home: string, claudeDirs: string[]): Map<string, string[]> 
 }
 
 // The main Mac's files now: path -> text. ~/.claude's CLAUDE.md is the global
-// one (else the first login's that has one). Where two logins hold the same
+// one (else the first login's that has one). `folders`: Claude's memory
+// folders too. Where two logins hold the same
 // memory path in different folders (logins not linked to one memory), the
 // newer file wins.
-function scanLocal(home: string, claudeDirs: string[]): Map<string, string> {
+function scanLocal(home: string, claudeDirs: string[], folders: boolean): Map<string, string> {
   const dirs = claudeDirsOf(home, claudeDirs);
   const out = new Map<string, string>();
   for (const d of dirs) {
@@ -363,6 +375,7 @@ function scanLocal(home: string, claudeDirs: string[]): Map<string, string> {
       break;
     }
   }
+  if (!folders) return out;
   for (const [p, files] of memoryFiles(home, dirs)) {
     let best: { text: string; mtime: number } | undefined;
     for (const f of files) {
@@ -469,6 +482,7 @@ export class MemorySync {
       kept: obj(m?.kept),
       offered: obj(m?.offered),
       ...(m?.removal === 'unfinished' || m?.removal === 'done' ? { removal: m.removal } : {}),
+      ...(m?.foldersDone === true ? { foldersDone: true } : {}),
       ...(m?.wasMain === true ? { wasMain: true } : {}),
     };
   }
@@ -606,15 +620,20 @@ export class MemorySync {
   }
 
   private async putUp(): Promise<void> {
-    const local = scanLocal(this.deps.home, this.deps.claudeDirs());
+    const vaultActive = Boolean(this.deps.vault && this.backend?.vaultSync);
+    // First, as it's the scan that has the vault take the folders in.
+    const vaultFiles = vaultActive ? this.deps.vault!.scan() : new Map<string, string>();
+    if (vaultActive && !this.manifest.foldersDone && this.deps.vault!.reconciled?.()) {
+      this.manifest.foldersDone = true;
+      this.save();
+    }
+    // Left out of the scan, the folders' files already up go as gone below.
+    const local = scanLocal(this.deps.home, this.deps.claudeDirs(), !(vaultActive && this.manifest.foldersDone));
     // Never an edit to the file not yet approved: what the vault writes there.
     const global = this.deps.globalText?.();
     if (global !== undefined) local.set(GLOBAL_PATH, global);
-    const vaultActive = Boolean(this.deps.vault && this.backend?.vaultSync);
-    if (vaultActive) {
-      for (const [p, text] of this.deps.vault!.scan()) {
-        if (memoryPathOk(p)) local.set(p, text);
-      }
+    for (const [p, text] of vaultFiles) {
+      if (memoryPathOk(p)) local.set(p, text);
     }
     const changes: MemoryPut[] = [];
     for (const [p, raw] of local) {

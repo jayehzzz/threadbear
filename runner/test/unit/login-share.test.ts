@@ -464,6 +464,33 @@ test("that runner's answer only lists emails this sent, whatever it says", async
   assert.deepEqual(lists[0]![0], ['one@example.com'], 'work@example.com was never sent, so never listed');
 });
 
+// Codex's review, 23 Dec 2026.
+test('switched off, or its runner deleted, while its key is on the way: no login goes', async () => {
+  for (const off of ['off', 'deleted'] as const) {
+    const mac = mainMac();
+    const sent: number[] = [];
+    let key!: (k: string) => void;
+    const sharer = new LoginSharer({
+      file: path.join(mac.root, 'login-share.json'),
+      accounts: () => mac.accounts,
+      pools: () => [],
+      claudeMainJson: '',
+      blocked: () => undefined,
+      runner: () => ({ name: 'Cloud', online: true }),
+      sealKey: () => new Promise((r) => (key = r)),
+      share: async (_id, logins) => (sent.push(logins.length), { logins: [], removed: [] }),
+      clock: new FakeClock(),
+      log: quiet,
+    });
+    sharer.want('cloud-1');
+    const landed = sharer.landed('cloud-1');
+    const flipped = off === 'off' ? sharer.set('cloud-1', false) : Promise.resolve(sharer.forget('cloud-1'));
+    key(keys().publicKey);
+    await Promise.all([landed, flipped]);
+    assert.deepEqual(sent.filter(Boolean), [], off);
+  }
+});
+
 test('an offline runner gets nothing queued; the timer sends once the backend has heard from it', async () => {
   const mac = mainMac();
   let shares = 0;

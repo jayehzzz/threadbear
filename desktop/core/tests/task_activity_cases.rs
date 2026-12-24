@@ -30,10 +30,11 @@ fn tone(t: Tone) -> String {
         Tone::Status(s) => format!(
             "status:{}",
             match s {
-                Status::NeedsYou => "needsYou",
                 Status::Doing => "doing",
                 Status::Waiting => "waiting",
+                Status::UpNext => "upNext",
                 Status::Todo => "todo",
+                Status::Backlog => "backlog",
                 Status::Done => "done",
                 Status::Dropped => "dropped",
             }

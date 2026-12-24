@@ -182,7 +182,7 @@ impl SettingsSection {
             }
             Self::DefaultRunner => "runners default runner new threads start on machine this mac",
             Self::Runners => {
-                "runners machines order online offline remote sync cpu memory disk screen logins uptime build"
+                "runners machines order online offline remote sync cpu memory disk screen logins uptime build cloud fly delete cost"
             }
             Self::RunnerVersion => "runners runner version daemon background update",
             Self::DevicesAdd => {

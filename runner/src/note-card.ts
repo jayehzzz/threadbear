@@ -124,7 +124,7 @@ function view(kind: Kind, warning: boolean, headline: string, detail?: string, f
 /** The card a note's sentence shows as (note_view in the desktop). */
 export function noteCard(text: string): NoteCard {
   const t = text.trim();
-  const v = hibernate(t) ?? wake(t) ?? archive(t) ?? inbox(t) ?? login(t) ?? folder(t) ?? worktree(t) ?? patch(t) ?? review(t) ?? model(t) ?? session(t) ?? network(t) ?? outside(t) ?? saved(t) ?? other(t);
+  const v = hibernate(t) ?? wake(t) ?? archive(t) ?? inbox(t) ?? login(t) ?? folder(t) ?? worktree(t) ?? patch(t) ?? review(t) ?? model(t) ?? session(t) ?? network(t) ?? outside(t) ?? saved(t) ?? started(t) ?? other(t);
   const kind = (NOTE_CARD_KINDS as readonly string[]).includes(v.kind) ? (v.kind as NoteCardKind) : 'other';
   return { kind, ...(v.warning ? { warning: true as const } : {}), headline: v.headline, ...(v.detail !== undefined ? { detail: v.detail } : {}), ...(v.facts.length ? { facts: v.facts } : {}), ...(v.full !== undefined && v.full !== t ? { full: v.full } : {}) };
 }
@@ -467,6 +467,13 @@ function outside(t: string): View | undefined {
 
 function saved(t: string): View | undefined {
   return t.startsWith('Your stopped message') ? view('saved', false, 'Message saved', 'for your next send') : undefined;
+}
+
+// "Started a new thread from a follow-up: "<row>"." (threads.carryOn): which
+// follow-up leads the quieter words, so two on a phone can be told apart.
+function started(t: string): View | undefined {
+  const lead = 'Started a new thread from a follow-up: ';
+  return t.startsWith(lead) ? view('other', false, 'Started a new thread', quotedAfter(t, lead)) : undefined;
 }
 
 const WARNING_STARTS = ["Couldn't", "Didn't", 'Not ', "Can't", "Won't", 'Stopped this turn', "This thread's machine can't"];

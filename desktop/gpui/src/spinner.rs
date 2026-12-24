@@ -55,11 +55,25 @@ const WINDOW_GONE: Duration = Duration::from_secs(10);
 pub(crate) struct TurningArc {
     side: f32,
     color: Hsla,
-    layered: bool,
+    /// Who turns it: the window's layer, for an arc drawn there, or (None)
+    /// the view it's in, by drawing again.
+    layer: Option<Place>,
     /// How much of the ring it draws: three quarters, or less (`sweep`).
     sweep: f32,
-    /// Layered outside the Threads panel (`outside_threads`).
-    kept: bool,
+    /// Drawn once, not turning (Reduce motion).
+    still: bool,
+}
+
+/// Where an arc the window's layer turns was drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// The Threads panel's list, whose foot fades: gone when the panel isn't
+    /// in front.
+    Threads,
+    /// The app's own view (`outside_threads`).
+    App,
+    /// A view that says it hosts them (`hosting`): gone when it's not shown.
+    Hosted,
 }
 
 impl TurningArc {
@@ -68,9 +82,9 @@ impl TurningArc {
         Self {
             side,
             color,
-            layered: false,
+            layer: None,
             sweep: 0.75,
-            kept: false,
+            still: false,
         }
     }
 
@@ -85,8 +99,7 @@ impl TurningArc {
     /// in the app's own view): kept while the panel isn't in front, and not
     /// faded at the list's foot. The view calls `view_drawing` too.
     pub(crate) fn outside_threads(mut self) -> Self {
-        self.layered = true;
-        self.kept = true;
+        self.layer = Some(Place::App);
         self
     }
 
@@ -96,7 +109,19 @@ impl TurningArc {
     /// layer would turn under it, and only in a view that calls
     /// `view_drawing` as it draws.
     pub(crate) fn layered(mut self) -> Self {
-        self.layered = true;
+        self.layer = Some(Place::Threads);
+        self
+    }
+
+    /// Turned by the window's layer when the view it's in hosts arcs
+    /// (`hosting`), else by its view as any other: a mark many views draw.
+    pub(crate) fn hosted(mut self) -> Self {
+        self.layer = Some(Place::Hosted);
+        self
+    }
+
+    pub(crate) fn still(mut self, still: bool) -> Self {
+        self.still = still;
         self
     }
 }
@@ -105,19 +130,24 @@ impl RenderOnce for TurningArc {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         #[cfg(test)]
         RENDERS.with(|counts| counts[0].set(counts[0].get() + 1));
-        let (color, layered, sweep, kept) = (self.color, self.layered, self.sweep, self.kept);
+        let (color, layer, sweep, still) = (self.color, self.layer, self.sweep, self.still);
         canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
+                if still {
+                    paint_arc(bounds, color, sweep, 0., window);
+                    return;
+                }
                 let id = window.window_handle().window_id();
                 // Layered only where its view has said it's drawing this frame
                 // (`view_drawing`), so it clears them next time: not in the
                 // dock's drag ghost, which draws the sidebar under the dock's
                 // name and turns its arcs itself as it's drawn every frame.
-                if layered
-                    && LAYERED.with(|l| l.borrow().contains_key(&id))
-                    && drawing_now(id, window.current_view())
-                {
+                let layer = layer.filter(|_| {
+                    LAYERED.with(|l| l.borrow().contains_key(&id))
+                        && drawing_now(id, window.current_view())
+                });
+                if let Some(at) = layer {
                     // `opacity` scales the alpha: the row's own opacity, once.
                     let color = color.opacity(window.element_opacity());
                     place(
@@ -126,13 +156,13 @@ impl RenderOnce for TurningArc {
                         window.content_mask(),
                         color,
                         sweep,
-                        kept,
+                        at,
                         id,
                     );
                 } else {
                     // A window with no layer (a panel in one of its own)
                     // turns its arcs itself, redrawing their view.
-                    paint_arc(bounds, color, sweep, window);
+                    paint_arc(bounds, color, sweep, turned(), window);
                     next_frame(window, cx);
                 }
             },
@@ -142,9 +172,13 @@ impl RenderOnce for TurningArc {
     }
 }
 
-fn paint_arc(bounds: Bounds<Pixels>, color: Hsla, sweep: f32, window: &mut Window) {
+/// How far round every arc is now, as a fraction of a turn.
+fn turned() -> f32 {
     static START: OnceLock<Instant> = OnceLock::new();
-    let turned = (START.get_or_init(Instant::now).elapsed().as_secs_f32() / TURN_SECONDS).fract();
+    (START.get_or_init(Instant::now).elapsed().as_secs_f32() / TURN_SECONDS).fract()
+}
+
+fn paint_arc(bounds: Bounds<Pixels>, color: Hsla, sweep: f32, turned: f32, window: &mut Window) {
     // The ring as Swift's: 1.6 wide, 3 in from the sides, zoomed like an
     // icon's strokes.
     let width = style::zoomed(1.6);
@@ -198,6 +232,8 @@ thread_local! {
     /// The frame each view last said it was drawing in, by window (the
     /// same sidebar can be in a window of its own).
     static DRAWN: RefCell<HashMap<(WindowId, EntityId), u64>> = RefCell::new(HashMap::new());
+    /// The frame each view hosting arcs was last placed in (`view_shown`).
+    static SHOWN: RefCell<HashMap<(WindowId, EntityId), u64>> = RefCell::new(HashMap::new());
 }
 
 /// An arc as its view last drew it: where, clipped to what, in what colour
@@ -209,8 +245,7 @@ struct Placed {
     mask: ContentMask<Pixels>,
     color: Hsla,
     sweep: f32,
-    /// Outside the Threads panel (`outside_threads`).
-    kept: bool,
+    at: Place,
 }
 
 /// A view with layered arcs is drawing: it places the ones it still has as it
@@ -223,6 +258,25 @@ pub(crate) fn view_drawing(window: &Window) {
             arcs.retain(|a| a.view != view);
         }
     });
+}
+
+/// As `view_drawing`, for a view whose `hosted` arcs the layer turns, while
+/// `over` is false: with something of its own over them (a toast), the layer
+/// would paint them on top of it, so they turn themselves. Whoever places the
+/// view says it's there with `view_shown`, each frame.
+pub(crate) fn hosting(over: bool, window: &Window) {
+    view_drawing(window);
+    if over {
+        let key = (window.window_handle().window_id(), window.current_view());
+        DRAWN.with(|d| d.borrow_mut().remove(&key));
+    }
+}
+
+/// A view that hosts arcs is in the window this frame, drawn again or reused
+/// as it was: without this its arcs go, as it can't say it's been taken off.
+pub(crate) fn view_shown(view: EntityId, window: &Window) {
+    let id = window.window_handle().window_id();
+    SHOWN.with(|s| s.borrow_mut().insert((id, view), FRAMES.get()));
 }
 
 /// Whether `view` has said it's drawing in this window in this frame.
@@ -240,7 +294,7 @@ fn place(
     mask: ContentMask<Pixels>,
     color: Hsla,
     sweep: f32,
-    kept: bool,
+    at: Place,
     window: WindowId,
 ) {
     PLACED.with(|p| {
@@ -250,7 +304,7 @@ fn place(
             mask,
             color,
             sweep,
-            kept,
+            at,
         })
     });
 }
@@ -306,7 +360,7 @@ impl Render for ArcLayer {
                         if let Some(arcs) =
                             p.borrow_mut().get_mut(&window.window_handle().window_id())
                         {
-                            arcs.retain(|a| a.kept);
+                            arcs.retain(|a| a.at != Place::Threads);
                         }
                     });
                 }
@@ -339,6 +393,14 @@ fn paint_layer(draw: bool, window: &mut Window, cx: &mut App) {
     let arcs = PLACED.with(|p| {
         let mut p = p.borrow_mut();
         p.retain(|w, _| open.contains(w));
+        // A hosted arc's view went (another page, another tab in front).
+        if let Some(arcs) = p.get_mut(&id) {
+            SHOWN.with(|s| {
+                let mut s = s.borrow_mut();
+                s.retain(|(w, _), at| *w != id || *at == frame);
+                arcs.retain(|a| a.at != Place::Hosted || s.contains_key(&(id, a.view)));
+            });
+        }
         p.get(&id).cloned().unwrap_or_default()
     });
     // What's kept of views that drew no arcs, or not lately, goes.
@@ -353,17 +415,16 @@ fn paint_layer(draw: bool, window: &mut Window, cx: &mut App) {
             .retain(|key, drew| *drew == frame || placed.contains(key))
     });
     for arc in arcs.iter().filter(|_| draw) {
-        let shown = if arc.kept {
-            1.
-        } else {
-            foot_shown(
+        let shown = match arc.at {
+            Place::App | Place::Hosted => 1.,
+            Place::Threads => foot_shown(
                 f32::from(arc.mask.bounds.bottom()),
                 f32::from(arc.bounds.center().y),
-            )
+            ),
         };
         let color = arc.color.opacity(shown);
         window.with_content_mask(Some(arc.mask), |window| {
-            paint_arc(arc.bounds, color, arc.sweep, window)
+            paint_arc(arc.bounds, color, arc.sweep, turned(), window)
         });
     }
     FRAMES.set(frame + 1);
@@ -730,6 +791,101 @@ mod spinner_tests {
             .update(cx, |_, window, _| crate::frame_stats::report(window, false))
             .unwrap();
         assert_eq!(unrelated["loader"]["paints"].as_u64(), Some(0));
+    }
+
+    /// A view hosting an arc, as the main panel does its tasks' rings.
+    struct ArcHost {
+        over: bool,
+    }
+    impl Render for ArcHost {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            super::hosting(self.over, window);
+            div()
+                .size_full()
+                .child(TurningArc::new(12., hsla(0., 0., 1., 1.)).hosted())
+        }
+    }
+    /// The window's layer, without the dock `ArcLayer` looks at.
+    struct Layer;
+    impl Render for Layer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_kit::canvas(
+                |_, window, _| {
+                    let id = window.window_handle().window_id();
+                    super::LAYERED.with(|l| l.borrow_mut().insert(id, std::time::Instant::now()));
+                },
+                |_, _, window, cx| super::paint_layer(true, window, cx),
+            )
+            .size_full()
+        }
+    }
+    struct Page {
+        host: Entity<ArcHost>,
+        layer: Entity<Layer>,
+        shown: bool,
+    }
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let host = self.shown.then(|| {
+                super::view_shown(self.host.entity_id(), window);
+                self.host
+                    .clone()
+                    .cached(StyleRefinement::default().size(px(24.)))
+            });
+            div().children(host).child(self.layer.clone())
+        }
+    }
+    fn placed(id: WindowId) -> usize {
+        super::PLACED.with(|p| p.borrow().get(&id).map_or(0, Vec::len))
+    }
+
+    #[gpui_kit::test]
+    fn a_hosted_arc_turns_without_its_view_drawing_again(cx: &mut TestAppContext) {
+        TICKING.with(|ticks| ticks.borrow_mut().clear());
+        RENDERS.with(|counts| counts.iter().for_each(|count| count.set(0)));
+        let window = cx.open_window(size(px(100.), px(100.)), |_, cx| Page {
+            host: cx.new(|_| ArcHost { over: false }),
+            layer: cx.new(|_| Layer),
+            shown: true,
+        });
+        cx.run_until_parked();
+        let id = window.window_id();
+        // The window's first frame can come before its layer has drawn.
+        let host = window.read_with(cx, |page, _| page.host.clone()).unwrap();
+        host.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(placed(id), 1);
+        let (arcs, frames) = (renders()[0], super::FRAMES.get());
+        for _ in 0..4 {
+            cx.executor().advance_clock(FRAME * 2);
+            cx.run_until_parked();
+        }
+        assert!(super::FRAMES.get() >= frames + 4, "the layer turns it");
+        assert_eq!(renders()[0], arcs, "its view isn't drawn for that");
+
+        // Something of the view's own over it: the layer lets go of it.
+        host.update(cx, |host, cx| {
+            host.over = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(placed(id), 0);
+        host.update(cx, |host, cx| {
+            host.over = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(placed(id), 1);
+
+        // Another page in its place: its arc goes, though it can't say so.
+        window
+            .update(cx, |page, _, cx| {
+                page.shown = false;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(placed(id), 0);
     }
 
     #[gpui_kit::test]

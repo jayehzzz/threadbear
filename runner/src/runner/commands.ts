@@ -13,6 +13,7 @@ import type { QueuedSend } from '../store.ts';
 import { claudeOptions, claudeSettingsWithoutCommands } from '../claude-trust.ts';
 import { CODEX_CLEARED_NOTE, commandList, parseCommand, planCommand, type CommandPlan, type SlashCommand } from '../slash-commands.ts';
 import { isCouncilNotice } from '../council.ts';
+import { splitNotice } from './mail.ts';
 
 // A folder's command list (its skills, its .claude/commands) changes
 // rarely, and asking a CLI for it takes a second or two.
@@ -64,11 +65,13 @@ export const commandsPart = {
     // message, which would turn the command into words too. It needs a
     // message first.
     const name = msg.text.trim().split(/\s/)[0];
+    // One about a message to forget isn't: it waits behind the command.
+    const notice = splitNotice(typeof rec.agentNotice === 'string' ? rec.agentNotice : undefined).rest;
     if (plan.kind === 'cli' && rec.handoff) {
       plan = { kind: 'note', text: `This thread has just moved to ${this.modelLabel(rec)}, and the agent catches up on the conversation with your next message. Send one first, then ${name} again.` };
-    } else if (plan.kind === 'cli' && !rt.session && !this.leavesRemovedWorktree(rec) && typeof rec.agentNotice === 'string' && isCouncilNotice(rec.agentNotice)) {
+    } else if (plan.kind === 'cli' && !rt.session && !this.leavesRemovedWorktree(rec) && notice !== undefined && isCouncilNotice(notice)) {
       plan = { kind: 'note', text: `The agent hears the council's answer with your next message. Send one first, then ${name} again.` };
-    } else if (plan.kind === 'cli' && !rt.session && (this.leavesRemovedWorktree(rec) || typeof rec.agentNotice === 'string')) {
+    } else if (plan.kind === 'cli' && !rt.session && (this.leavesRemovedWorktree(rec) || notice !== undefined)) {
       plan = { kind: 'note', text: `This thread's worktree has gone, so it carries on in a fresh one and the agent hears about the move with your next message. Send one first, then ${name} again.` };
     } else if (plan.kind === 'cli' && !rt.session && this.missingFolderMove(rec)) {
       plan = { kind: 'note', text: `This thread's folder ${rec.cwd} isn't there, so it moves to the default folder with your next message. Send one first, then ${name} again.` };

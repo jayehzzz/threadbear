@@ -2,8 +2,8 @@
 // when the app loads: a command's (commandMachine.ts), a move's
 // (moveMachine.ts), a runner request's (requestMachine.ts), a thread
 // id's clear (clearMachine.ts), a virtual runner's box (boxMachine.ts) and
-// a login's cloud token for boxes (cloudTokenMachine.ts) and this
-// deployment's install with the push relay (relayInstallMachine.ts). Functions that
+// a login's cloud token for boxes (cloudTokenMachine.ts), the owner's cloud
+// runner (cloudHostMachine.ts) and this deployment's install with the push relay (relayInstallMachine.ts). Functions that
 // send `server` events, purge rows or read failed timers are built with this
 // catalog's internalMutation, which carries the brand those need and a db
 // that can't write a machine's state; the rest of the backend stays on
@@ -21,16 +21,17 @@ import { request as requestMachine } from './requestMachine';
 import { clear as clearMachine } from './clearMachine';
 import { box as boxMachine } from './boxMachine';
 import { cloudToken as cloudTokenMachine } from './cloudTokenMachine';
+import { cloudHost as cloudHostMachine } from './cloudHostMachine';
 import { relayInstall as relayInstallMachine } from './relayInstallMachine';
 import { boxTokenGrant as boxTokenGrantMachine } from './boxTokenGrantMachine';
 import { artifactAccessRequest as artifactAccessRequestMachine } from './artifactAccessRequestMachine';
 import { steppingFor } from './stepping';
 import { wakeIfAsleep, wakeLevelOf } from './boxHooks';
 import { queuedByBackend } from './commandSender';
-import { readGrant, requestsCompute } from './cloudControl';
+import { cloudPlace, requestsCompute } from './cloudControl';
 
 // A machine whose backfill's stepping stone is being deployed is left out (stepping.ts).
-export const machines: Machines<typeof appSchema> = defineMachines(appSchema, [...(steppingFor('commandState') ? [] : [commandMachine]), ...(steppingFor('moveState') ? [] : [moveMachine]), ...(steppingFor('requestState') ? [] : [requestMachine]), ...(steppingFor('clearState') ? [] : [clearMachine]), boxMachine, ...(steppingFor('tokenState') ? [] : [cloudTokenMachine]), relayInstallMachine, boxTokenGrantMachine, artifactAccessRequestMachine] as never, {
+export const machines: Machines<typeof appSchema> = defineMachines(appSchema, [...(steppingFor('commandState') ? [] : [commandMachine]), ...(steppingFor('moveState') ? [] : [moveMachine]), ...(steppingFor('requestState') ? [] : [requestMachine]), ...(steppingFor('clearState') ? [] : [clearMachine]), boxMachine, ...(steppingFor('tokenState') ? [] : [cloudTokenMachine]), relayInstallMachine, boxTokenGrantMachine, artifactAccessRequestMachine, cloudHostMachine] as never, {
   mutation,
   internalMutation,
   internalQuery,
@@ -45,6 +46,7 @@ export const request = requestMachine;
 export const clear = clearMachine;
 export const box = boxMachine;
 export const cloudToken = cloudTokenMachine;
+export const cloudHost = cloudHostMachine;
 export const relayInstall = relayInstallMachine;
 export const boxTokenGrant = boxTokenGrantMachine;
 export const artifactAccessRequest = artifactAccessRequestMachine;
@@ -63,8 +65,8 @@ export async function queued(ctx: MutationCtx, fields: Omit<WithoutSystemFields<
   const r = await command.create(ctx, { ...fields, state: 'pending', ...(wakeLevel ? { wakeLevel } : {}) } as never, { type: 'QUEUE' });
   if (r.status !== 'done') throw new ConvexError({ kind: 'conflict', message: `the command couldn't be queued: ${r.reasons.join(' ')}` });
   await wakeIfAsleep(ctx, fields.runnerId, fields.kind, fields.args, r.id as Id<'commands'>);
-  const grant = readGrant();
-  if (grant?.runnerId === fields.runnerId && requestsCompute(fields.kind, fields.args)) {
+  const grant = requestsCompute(fields.kind, fields.args) ? await cloudPlace(ctx) : null;
+  if (grant?.runnerId === fields.runnerId) {
     // Give a running machine a chance to take it without a Fly request.
     await ctx.scheduler.runAfter(500, internal.cloudRunner.dispatch, { commandId: r.id as Id<'commands'>, machineId: grant.machineId, keyId: grant.keyId, attempt: 0 });
   }

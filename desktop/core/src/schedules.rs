@@ -5,30 +5,12 @@
 use crate::composer::{effort_title, model_title};
 use crate::highlights::{schedule_relative, Schedule};
 pub use crate::home::HomeStat;
-use crate::inbox::{EventWatch, ThreadSummary};
 use crate::logins::{
     choice_for, implied_effort, picker_rows, resolved_model, Account, ModelChoice, PickerRow,
     PickerSection, RunnerLogins,
 };
 use crate::new_thread::{pool_logins, pool_providers, short_folder};
 use chrono::{DateTime, Datelike, TimeZone, Timelike};
-
-/// Watches follow the owning thread, including after a source edit changes
-/// the watch revision. Stopped watches only remain on that thread for Undo.
-pub fn list_event_watches<'a>(
-    threads: impl IntoIterator<Item = &'a ThreadSummary>,
-) -> Vec<(&'a ThreadSummary, &'a EventWatch)> {
-    let mut watches: Vec<_> = threads
-        .into_iter()
-        .filter_map(|thread| {
-            let watch = thread.event_watch.as_ref()?;
-            (!watch.stopped && !thread.is_remote() && !thread.is_archived())
-                .then_some((thread, watch))
-        })
-        .collect();
-    watches.sort_by_key(|(thread, watch)| (crate::inbox::parse_ms(&watch.until), &thread.id));
-    watches
-}
 
 /// The list's headings, folded like the inbox's (Mike asked 30 Oct, with 31
 /// schedules in one list): what's coming up, what's paused, and one-offs
@@ -666,39 +648,6 @@ mod tests {
 
     fn schedule(v: serde_json::Value) -> Schedule {
         serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn watching_lists_live_local_watches_in_deadline_order() {
-        let watch = |id: &str, until: &str, stopped: bool| -> ThreadSummary {
-            serde_json::from_value(json!({
-                "id": id, "eventWatch": {
-                    "id": "w", "title": "A reply", "until": until, "stopped": stopped,
-                    "sources": [{"kind":"email","label":"Build"}]
-                }
-            }))
-            .unwrap()
-        };
-        let mut remote = watch("remote", "2026-12-14T00:00:00Z", false);
-        remote.runner_id = Some("other".into());
-        let mut archived = watch("past", "2026-12-14T00:00:00Z", false);
-        archived.archived_at = Some("2026-12-13T00:00:00Z".into());
-        let threads = [
-            archived,
-            watch("tomorrow", "2026-12-17T00:00:00Z", false),
-            watch("cancelled", "2026-12-15T00:00:00Z", true),
-            ThreadSummary::default(),
-            remote,
-            watch("first", "2026-12-15T00:00:00Z", false),
-        ];
-        let watching = list_event_watches(&threads);
-        assert_eq!(
-            watching
-                .iter()
-                .map(|(t, _)| t.id.as_str())
-                .collect::<Vec<_>>(),
-            ["first", "tomorrow"]
-        );
     }
 
     #[test]

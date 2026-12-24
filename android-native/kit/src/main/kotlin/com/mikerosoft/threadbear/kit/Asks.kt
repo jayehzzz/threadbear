@@ -42,10 +42,11 @@ sealed interface CarryOnOffer {
     data object Started : CarryOnOffer
 
     companion object {
-        /** [carrying]: the rows on their way; [carried]: the rows started, with the thread each made if named. */
-        fun of(row: CarryOnRow, carrying: Set<CarryOnRow>, carried: Map<CarryOnRow, String?>): CarryOnOffer = when {
+        /** [carrying]: the rows on their way; [carried]: the rows started, with the thread each made if named; [noted]: the thread its note names (Turns.startedRows), started from any device. */
+        fun of(row: CarryOnRow, carrying: Set<CarryOnRow>, carried: Map<CarryOnRow, String?>, noted: String? = null): CarryOnOffer = when {
             row in carrying -> Starting
-            row in carried -> carried[row]?.let(::Open) ?: Started
+            row in carried -> (carried[row] ?: noted)?.let(::Open) ?: Started
+            noted != null -> Open(noted)
             else -> Start
         }
     }

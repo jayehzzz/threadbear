@@ -13,6 +13,7 @@ import { go, threadPath } from './route';
 import { ago } from './format';
 import { MenuChoice, Pop } from './menu';
 import { wakeLine, ARCHIVE_FIRST, ARCHIVE_STEP, archived, archiveShown, build, clampWidth, hibernating, isFiltering, neighbour, NO_FILTER, passes, placeChoices, placesOf, readFolded, readOrder, readWidth, shows, showsWorking, SIDEBAR_DEFAULT, wakesOf, type Filter, type InboxOrder, type SectionKey } from './sections';
+import { InboxTaskRows, useInboxTaskCount } from './inbox-tasks-view';
 import * as Icon from './icons';
 
 export type Row = NonNullable<ReturnType<typeof useQuery<typeof api.phone.threads>>>[number];
@@ -46,6 +47,7 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
   const [filter, setFilter] = useState<Filter>(NO_FILTER);
   const [archiveLimit, setArchiveLimit] = useState(ARCHIVE_FIRST);
   const nav = useRef<HTMLElement>(null);
+  const taskCount = useInboxTaskCount();
   useTick();
 
   const q = query.trim();
@@ -94,7 +96,8 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
 
   const count: Record<SectionKey, number> = {
     starred: starred.length,
-    inbox: inInbox.length,
+    // Its tasks too, except while narrowing, which finds threads.
+    inbox: inInbox.length + (narrowing ? 0 : taskCount),
     running: running.length,
     // Folded and not narrowing, the backend's count stands in for a list
     // that isn't loaded, plus the scheduled ones it doesn't count.
@@ -116,11 +119,12 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
     if (next) go(threadPath(next));
   };
 
-  const section = (key: SectionKey, title: string, icon: ReactNode, accessory?: ReactNode, after?: ReactNode) => (
+  const section = (key: SectionKey, title: string, icon: ReactNode, accessory?: ReactNode, after?: ReactNode, before?: ReactNode) => (
     <>
       <Heading icon={icon} title={title} count={count[key]} collapsed={!isOpen(key)} toggle={narrowing ? undefined : () => toggle(key)} accessory={accessory} />
       {isOpen(key) ? (
         <>
+          {before}
           {rows[key].length ? <Rows rows={rows[key]} selected={selected} focusList={() => nav.current?.focus({ preventScroll: true })} /> : null}
           {after}
         </>
@@ -152,7 +156,7 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
         <nav className="lists" ref={nav} tabIndex={-1}>
           {nothing ? <div className="list note">No threads match.</div> : null}
           {count.starred > 0 ? section('starred', 'Starred', <Icon.Star />) : null}
-          {count.inbox > 0 || !narrowing ? section('inbox', 'Inbox', <Icon.Inbox />, <OrderMenu order={order} pick={pickOrder} />, count.inbox === 0 ? <div className="list note">Nothing waiting.</div> : null) : null}
+          {count.inbox > 0 || !narrowing ? section('inbox', 'Inbox', <Icon.Inbox />, <OrderMenu order={order} pick={pickOrder} />, count.inbox === 0 ? <div className="list note">Nothing waiting.</div> : null, narrowing ? null : <InboxTaskRows />) : null}
           {count.running > 0 ? section('running', 'Running', <Icon.Bolt />) : null}
           {count.hibernating > 0 ? section('hibernating', 'Hibernating', <Icon.Moon />, undefined, !snoozed ? <div className="list note">Loading…</div> : null) : null}
           {count.archived > 0

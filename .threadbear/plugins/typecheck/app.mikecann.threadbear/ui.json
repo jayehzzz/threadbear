@@ -1,0 +1,12 @@
+{
+  "contributions": [
+    {
+      "id": "types",
+      "kind": "afterTurn",
+      "title": "Runner typecheck",
+      "note": "Check the runner's types after the agent's last changes",
+      "run": ["npx", "--no-install", "tsc", "--noEmit", "-p", "runner"],
+      "edited": ["runner/src/**/*.ts"]
+    }
+  ]
+}

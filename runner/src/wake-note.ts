@@ -30,7 +30,10 @@ function longNote(t: Pick<ThreadSummary, 'waitingOn' | 'wakeWhen' | 'awaitingRun
     if (left.every((w) => !w.until)) return `${left.map((w) => `"${w.title}"`).join(left.length === 2 ? ' and ' : ', ')} ${left.length === 1 ? 'finishes' : 'finish'}`;
     return left.map((w) => `"${w.title}" ${w.until ?? 'finishes'}`).join('; ');
   }
-  if (t.wakeWhen?.topic) return `you talk about ${t.wakeWhen.topic}`;
+  // Its agent's is what has to happen ("Priya has replied"), not a subject.
+  if (t.wakeWhen?.topic) return t.wakeWhen.agent ? t.wakeWhen.topic : `you talk about ${t.wakeWhen.topic}`;
+  // The user's own wait on a person. (Every client puts "Until" before it.)
+  if (t.wakeWhen?.person) return `you hear back, waiting for ${t.wakeWhen.person}`;
   if (t.snoozedUntilRelease) return 'the runner updates';
   if (t.snoozedUntilRestart) return 'the runner restarts';
   return undefined;

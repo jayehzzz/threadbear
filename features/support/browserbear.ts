@@ -28,10 +28,10 @@ export type Heard = { cmd: string; args: Record<string, unknown>; thread?: strin
 const PNG = (data: string) => `data:image/png;base64,${data}`;
 const CHROME_WINDOWS = {
   windows: [
-    { profile: { id: 'alex-1', name: 'Alex', email: 'alex@example.com' }, windowId: 101, focusedAt: 3, incognito: false, minimized: false,
-      tabs: [{ title: 'Inbox', url: 'https://mail.google.com/mail/u/0/', active: true, icon: "https://mail.google.com" }, { title: 'Home / X', url: 'https://x.com/home', active: false, icon: "https://x.com" }] },
-    { profile: { id: 'work-2', name: 'Work', email: 'alex@work.dev' }, windowId: 202, focusedAt: 2, incognito: false, minimized: false,
+    { profile: { id: 'work-2', name: 'Work', email: 'alex@work.dev' }, windowId: 202, focusedAt: 3, incognito: false, minimized: false,
       tabs: [{ title: 'Calendar', url: 'https://calendar.google.com/', active: false, icon: "https://calendar.google.com" }, { title: 'Studio', url: 'https://studio.youtube.com/', active: true, icon: "https://studio.youtube.com" }, { title: 'Notes', url: 'https://app.notion.com/', active: false, icon: "https://app.notion.com" }, { title: 'ChatGPT', url: 'https://chatgpt.com/', active: false, icon: "https://chatgpt.com" }] },
+    { profile: { id: 'alex-1', name: 'Alex', email: 'alex@example.com' }, windowId: 101, focusedAt: 2, incognito: false, minimized: false,
+      tabs: [{ title: 'Inbox', url: 'https://mail.google.com/mail/u/0/', active: true, icon: "https://mail.google.com" }, { title: 'Home / X', url: 'https://x.com/home', active: false, icon: "https://x.com" }] },
     { profile: { id: 'alex-1', name: 'Alex', email: 'alex@example.com' }, windowId: 103, focusedAt: 1, incognito: false, minimized: false,
       tabs: [{ title: 'Notes', url: 'https://notes.example.com/', active: true, icon: null }, { title: 'Calendar', url: 'https://calendar.google.com/', active: false, icon: "https://calendar.google.com" }] },
   ],

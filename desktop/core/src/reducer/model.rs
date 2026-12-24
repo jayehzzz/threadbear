@@ -1029,6 +1029,7 @@ impl TranscriptModel {
                 answers,
                 edit_of,
                 review,
+                reply,
             } => {
                 // Mike's reply answers the open card, so it goes, picked or not.
                 let project_wake = (origin.as_deref() == Some("schedule")
@@ -1051,6 +1052,7 @@ impl TranscriptModel {
                     ..UserMessage::default()
                 };
                 if message.is_from_runner() {
+                    message.reply = reply.clone();
                     message.review_note =
                         super::review_note::ReviewNote::parse(&message.text).map(Box::new);
                 }
@@ -1842,7 +1844,6 @@ impl TranscriptModel {
                         card.next = completion.next.clone();
                         card.next_pick = completion.next_pick.clone();
                         card.next_suggested = completion.next_suggested;
-                        card.next_notes = completion.next_notes.clone();
                         card.picked_next = self.next_picks.get(&seq).cloned().unwrap_or_default();
                         card.explain_next =
                             self.next_explains.get(&seq).cloned().unwrap_or_default();
@@ -1892,7 +1893,29 @@ impl TranscriptModel {
             EventPayload::SystemNote {
                 text,
                 started_thread,
+                reply,
             } => {
+                // Its agent hasn't been started on the message: the note
+                // carries it instead of a message of the runner's.
+                if let Some(reply) = reply {
+                    self.woke_note_since_turn = true;
+                    let mut held = reply.clone();
+                    held.held = true;
+                    let mut row = Row::new(
+                        &format!("n:{seq}"),
+                        seq,
+                        turn_id,
+                        RowContent::User(UserMessage {
+                            text: text.clone(),
+                            origin: Some("runner".to_owned()),
+                            reply: Some(held),
+                            ..UserMessage::default()
+                        }),
+                    );
+                    row.at = (!event.ts.is_empty()).then(|| event.ts.clone());
+                    self.append(row);
+                    return;
+                }
                 if text.starts_with("Woke up") {
                     self.woke_note_since_turn = true;
                 }
@@ -2441,7 +2464,19 @@ impl TranscriptModel {
     /// What a finished turn doesn't draw at all, in its line of work or out
     /// of it: something else on show says the same.
     fn is_unshown(&self, k: usize) -> bool {
-        self.is_error_echo(k) || self.limit_was_handled(k) || self.is_taken_back(k)
+        self.is_error_echo(k)
+            || self.limit_was_handled(k)
+            || self.is_taken_back(k)
+            || self.is_told_by_reply(k)
+    }
+
+    /// The "Woke up" note just before the message that woke it: the message
+    /// says it, and says it better.
+    fn is_told_by_reply(&self, k: usize) -> bool {
+        self.items[k].content.is_wake_note()
+            && self.items.get(k + 1).is_some_and(
+                |next| matches!(&next.content, RowContent::User(m) if m.reply.is_some()),
+            )
     }
 
     /// A message with no words left: a usage-limit banner taken back
@@ -2862,7 +2897,7 @@ impl TranscriptModel {
             return true;
         }
         match &item.content {
-            RowContent::User(message) => !message.is_from_runner(),
+            RowContent::User(message) => !message.is_from_runner() || message.reply.is_some(),
             RowContent::Error { .. }
             | RowContent::Footer(_)
             | RowContent::Asks(_)

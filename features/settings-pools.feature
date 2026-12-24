@@ -58,3 +58,15 @@ Feature: Settings › Pools
     When the app is quit and opened again
     And I open Settings on "pools"
     Then Settings lists the pools "Weekends, Claude, Work, Codex, Personal"
+
+  # Off to start with: a folder's pool is only where its threads start.
+  @settings.pools
+  Scenario: A pool can keep its folders' threads, and it's still on next time Settings opens
+    When I open Settings on "pools"
+    And I choose the "Work" pool in Settings
+    Then no pool keeps its folders' threads
+    When I switch on Keep their threads on this pool for "Work"
+    Then the "Work" pool keeps its folders' threads
+    When I close the Settings window
+    And I open Settings on "pools"
+    Then the "Work" pool keeps its folders' threads

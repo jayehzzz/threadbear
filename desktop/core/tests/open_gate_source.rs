@@ -116,6 +116,11 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
     // starts that binary the same way.
     ("gpui/src/svg_worker.rs", "let mut command = std::process::Command::new(exe);", 1),
     ("gpui/tests/svg_worker.rs", "let mut command = Command::new(env!(\"CARGO_BIN_EXE_threadbear-gpui\"));", 1),
+    // The malloc zone test forks a fixed program that does nothing, to see a
+    // forked child live, then starts itself again with malloc's nano zone off
+    // (THREADBEAR-4E). It's a test: the app never runs either.
+    ("web/tests/early_zone.rs", "let mut child = std::process::Command::new(\"/usr/bin/true\");", 1),
+    ("web/tests/early_zone.rs", "let swap = std::process::Command::new(own).env(\"MallocNanoZone\", \"0\").status()?;", 1),
     ("gpui/src/swift_import.rs", "let out = Command::new(\"/usr/bin/defaults\").args([\"export\", \"com.mikerosoft.threadbear\", \"-\"]).stderr(Stdio::null()).output().map_err(|e| format!(\"couldn't run defaults: {e}\"))?;", 1),
 ];
 

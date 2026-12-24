@@ -162,6 +162,9 @@ impl Threadbear {
         if self.live_pages.on {
             add(&mut out, "Live pages", C::ShowLivePages);
         }
+        if self.plugins_page.on {
+            add(&mut out, "Plugins", C::ShowPlugins);
+        }
         add(&mut out, "Settings", C::Settings);
         // Search and New thread in the Inbox's list.
         if self.mode == crate::shell::SidebarMode::Inbox && self.threads_showing(cx) {
@@ -221,13 +224,14 @@ impl Threadbear {
     pub(crate) fn hud_shortcuts(&self) -> Vec<(&'static str, String)> {
         use threadbear_core::shortcuts::ShortcutCommand as C;
         let has_thread = self.open_thread().is_some();
-        let mut items = Vec::with_capacity(6);
+        let mut items = Vec::with_capacity(7);
         let mut push = |label: &'static str, key: Option<String>| {
             if let Some(key) = key {
                 items.push((label, key));
             }
         };
         push("Next inbox", self.shortcut_display(C::NextInboxThread));
+        push("Needs you", self.shortcut_display(C::NextNeedingYou));
         if has_thread {
             push("Find", self.shortcut_display(C::FindInThread));
         }

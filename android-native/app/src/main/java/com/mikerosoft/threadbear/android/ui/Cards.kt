@@ -129,7 +129,7 @@ fun Pill(
 
 /** A link in a card: accent text with an arrow, no outline. */
 @Composable
-private fun TextLink(title: String, onClick: () -> Unit) {
+internal fun TextLink(title: String, onClick: () -> Unit) {
     val accent = LocalSignals.current.accent
     Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
@@ -363,15 +363,14 @@ fun AsksCard(
 
 /**
  * A finished turn that needs nothing: archive it, or tick follow-ups to
- * carry on, each with the agent's reason under it when it gave one. What
- * the runner found still open (loose ends) goes between, under "Still
- * open", or "Coming back" when it's only booked check-ins, as on the Mac
- * and the iPhone: plain lines, and a thread one opens that thread.
+ * carry on. What the runner found still open (loose ends) goes between,
+ * under "Still open", or "Coming back" when it's only booked check-ins, as
+ * on the Mac and the iPhone: plain lines, and a thread one opens that thread.
  */
 @Composable
 fun DoneCard(
     next: List<String>, ticked: Set<Int>, busy: Boolean, tick: (Int) -> Unit, send: () -> Unit, archive: () -> Unit,
-    nextPick: String? = null, nextSuggested: Int? = null, nextNote: (Int) -> String? = { null },
+    nextPick: String? = null, nextSuggested: Int? = null,
     looseEnds: List<PhoneLooseEnd> = emptyList(), openThread: (String) -> Unit = {},
     explained: Set<Int> = emptySet(), explain: (Int) -> Unit = {},
     carryOn: ((Int) -> Unit)? = null, carryOnOffer: (Int) -> CarryOnOffer = { CarryOnOffer.Start },
@@ -413,7 +412,8 @@ fun DoneCard(
             next.forEachIndexed { i, step ->
                 val on = i in ticked
                 val suggested = pickOne && nextSuggested == i
-                val offer = carryOn?.let { carryOnOffer(i) }
+                // One already started links to its thread even where this phone can't start one.
+                val offer = carryOnOffer(i).takeIf { carryOn != null || it is CarryOnOffer.Open }
                 // Not while it's being started in a new thread: it would go with the next message too.
                 val ticks = offer?.ticks != false
                 Row(
@@ -441,8 +441,6 @@ fun DoneCard(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(AskAnswer.linkWords(step), style = MaterialTheme.typography.bodyLarge)
-                        // Why the agent suggests it (API 163), muted like an ask option's note.
-                        nextNote(i)?.let { Text(AskAnswer.linkWords(it), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
                         if (suggested) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Line.StarFilled, null, Modifier.size(11.dp), tint = Color(0xFFDBB354))
@@ -456,6 +454,16 @@ fun DoneCard(
                                 Icon(Line.HelpCircle, null, Modifier.size(12.dp), tint = accent)
                                 Spacer(Modifier.width(4.dp))
                                 Text("Asking what this means", style = MaterialTheme.typography.labelSmall, color = accent)
+                            }
+                        }
+                        if (offer is CarryOnOffer.Open) {
+                            Row(
+                                Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the new thread") { openCarried(offer.threadId) }.padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Started in a new thread", style = MaterialTheme.typography.labelMedium, color = accent)
+                                Spacer(Modifier.width(3.dp))
+                                Icon(Line.ArrowUpRight, null, Modifier.size(12.dp), tint = accent)
                             }
                         }
                     }

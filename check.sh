@@ -1319,13 +1319,17 @@ fi
 # The iPhone app's logic and source checks (ios/ThreadbearKit), on the Mac.
 # The app itself is built by the step after this one ("iphone app build").
 # Convex's Swift library (convex-swift) ships for Apple silicon only, so
-# on an Intel Mac the kit can't build at all.
+# neither the kit nor the simulator app can link it on an Intel Mac.
+IPHONE_SKIP_REASON=""
+if [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
+  IPHONE_SKIP_REASON="Convex's Swift library is Apple silicon only"
+fi
 if [ "$RUNNER_ONLY" = 1 ]; then
   :
 elif ! in_part "iphone kit tests"; then
   :
-elif [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
-  printf 'skip  %-20s (%s)\n' "iphone kit tests" "Convex's Swift library is Apple silicon only"
+elif [ -n "$IPHONE_SKIP_REASON" ]; then
+  printf 'skip  %-20s (%s)\n' "iphone kit tests" "$IPHONE_SKIP_REASON"
 elif needed "$IOS_NEEDS"; then
   swift_test_step "iphone kit tests" "$ROOT/ios/ThreadbearKit" "${LIMITED[@]}" swift test --disable-keychain
 else
@@ -1362,6 +1366,8 @@ elif ! in_part "iphone app build"; then
   :
 elif ! needed "$IOS_APP_NEEDS"; then
   skip "iphone app build" "nothing the iPhone app builds from changed"
+elif [ -n "$IPHONE_SKIP_REASON" ]; then
+  printf 'skip  %-20s (%s)\n' "iphone app build" "$IPHONE_SKIP_REASON"
 elif [ -n "$NO_XCODE" ] || ! command -v xcodebuild >/dev/null 2>&1; then
   printf 'skip  %-20s (needs Xcode, which isn'"'"'t here)\n' "iphone app build"
 elif ! xcrun --sdk iphonesimulator --show-sdk-path >/dev/null 2>&1; then

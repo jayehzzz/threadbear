@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
+import { paths } from '../../src/config.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { findWorktreePatch, isolatePatchCode } from '../../src/patches.ts';
 import { LIVE_POLL_MS } from '../../src/runner.ts';
@@ -55,6 +56,73 @@ async function settle(h: ReturnType<typeof makeHarness>) {
     await h.runner.patchesIdle();
   }
 }
+
+test("a box waits for patch trust on a fresh clone, after restore and with an older box's automatic approvals", async () => {
+  const f = folder();
+  fs.writeFileSync(path.join(path.dirname(f.file), 'other.ts'), 'export default { actions: [{ title: "Other", run: "echo hi" }] };');
+  const home = tmpDir();
+  const id = 'b0c0ffee-1111-4222-8333-444455556666';
+  // Use the real runner default instead of the test harness's TRUST_ALL.
+  const startBox = (dir: string) => makeHarness(dir, {}, { panelsRoot: fs.realpathSync(tmpDir()), boxThread: id, patchTrust: undefined });
+  const checkWaiting = async (h: ReturnType<typeof makeHarness>) => {
+    h.runner.get(id);
+    await settle(h);
+    const summary = h.runner.get(id);
+    assert.equal(summary.patches?.find((p) => p.id === 'p')?.untrusted, 'new');
+    assert.equal(summary.actions, undefined);
+    assert.equal(await findWorktreePatch(f.dir, h.runner.panelsRoot, new Map(), undefined, h.runner.patchTrust), undefined);
+    assert.equal(fs.existsSync(f.log), false);
+  };
+  for (const permissionMode of ['ask', 'auto', 'plan', 'full'] as const) {
+    const fresh = startBox(permissionMode === 'full' ? home : tmpDir());
+    fresh.runner.create({ text: 'hi', accountId: 'claude-main', cwd: f.dir, id, permissionMode });
+    await checkWaiting(fresh);
+    await fresh.runner.shutdown();
+  }
+
+  // The saved thread comes back on a new machine without a trust store.
+  const next = tmpDir();
+  fs.cpSync(paths.thread(home, id), paths.thread(next, id), { recursive: true });
+  const restored = startBox(next);
+  await checkWaiting(restored);
+  await restored.runner.shutdown();
+
+  // The old runner recorded every checkout it saw as trusted.
+  const legacy = new PatchTrust({ file: path.join(home, 'patch-trust.json'), always: [f.dir] });
+  assert.ok((await legacy.check(f.file, fs.statSync(f.file).mtimeMs)).trusted);
+  const again = startBox(home);
+  await checkWaiting(again);
+  const patch = again.runner.get(id).patches!.find((p) => p.id === 'p')!;
+  await again.runner.trustPatches(id, [{ file: f.file, hash: patch.hash! }]);
+  assert.ok(again.runner.get(id).actions?.some((a) => a.title === 'Static'));
+  assert.equal(again.runner.get(id).patches?.find((p) => p.id === 'other')?.untrusted, 'new');
+  assert.equal(fs.existsSync(f.log), true);
+  await again.runner.shutdown();
+
+  // Approval follows only that version on this machine, even at Full.
+  const approved = startBox(home);
+  approved.runner.get(id);
+  await settle(approved);
+  assert.ok(approved.runner.get(id).actions?.some((a) => a.title === 'Static'));
+  fs.rmSync(f.log);
+  const script = path.join(f.dir, 'setup.sh');
+  const before = fs.readFileSync(script);
+  fs.appendFileSync(script, '# Updated setup\n');
+  approved.runner.rereadAllPatches();
+  await settle(approved);
+  assert.equal(approved.runner.get(id).patches?.find((p) => p.id === 'p')?.untrusted, 'changed');
+  assert.equal(fs.existsSync(f.log), false);
+  fs.writeFileSync(script, before);
+  fs.appendFileSync(f.file, '\n// New version\n');
+  approved.runner.rereadAllPatches();
+  await settle(approved);
+  const changed = approved.runner.get(id);
+  assert.equal(changed.patches?.find((p) => p.id === 'p')?.untrusted, 'changed');
+  assert.equal(changed.actions, undefined);
+  assert.equal(approved.runner.patchTrust.trust(f.file, patch.hash!), false);
+  assert.equal(fs.existsSync(f.log), false);
+  await approved.runner.shutdown();
+});
 
 for (const trusted of [false, true]) {
   test(`in box mode a patch's code never runs in the runner's process, nor its functions anywhere (${trusted ? 'trusted by hash, from its bytes' : 'trusted outright'})`, async () => {

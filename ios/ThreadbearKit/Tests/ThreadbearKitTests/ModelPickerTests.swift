@@ -191,11 +191,20 @@ import Testing
             model: "sonnet", modelInUse: "opus", effort: "medium", effortInUse: nil, isNew: false
         )
 
-        // Picking default model in same pool+provider sends { model: null }.
+        // Back to the model last in use after picking another: named, as null
+        // would run the login's own default.
         let opusRow = PickerModelRow(id: "opus", model: "claude-opus-5-5", title: "Opus 5.5", isDefault: true, isSelected: false, isOlder: false)
-        let samePoolDefault = ctx.changeForPickingModel(row: opusRow, column: "main", provider: "claude")
-        #expect(samePoolDefault == ThreadSettingsChange(model: .clear))
-        #expect(samePoolDefault?.json == .object(["model": .null]))
+        let back = ctx.changeForPickingModel(row: opusRow, column: "main", provider: "claude")
+        #expect(back == ThreadSettingsChange(model: .set("opus")))
+
+        // The same with no model of its own.
+        let onDefault = ModelPickerContext(
+            pools: pools, accounts: accounts, defaults: defaults,
+            accountId: "claude-main", provider: "claude", poolId: "main",
+            model: nil, modelInUse: "opus", effort: "medium", effortInUse: nil, isNew: false
+        )
+        let samePoolDefault = onDefault.changeForPickingModel(row: opusRow, column: "main", provider: "claude")
+        #expect(samePoolDefault == ThreadSettingsChange(model: .set("opus")))
 
         // Switching to another pool names the model explicitly even when starred.
         let movePool = ctx.changeForPickingModel(row: opusRow, column: "work", provider: "claude")

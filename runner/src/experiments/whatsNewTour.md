@@ -9,7 +9,7 @@ reminder: fd55f84f
 
 ## What it does
 
-Once your update is running, a small invitation offers a tour of the public changes your copy took. You can dismiss it and watch later in Updates. The copy that publishes releases only has replay.
+Once your update is running, a small invitation offers a tour of the public changes your copy took. If the pictures come out after you updated, a short background thread checks which ones your copy kept and the invitation follows. You can dismiss it and watch later in Updates. The copy that publishes releases only has replay.
 
 ## Lives in
 

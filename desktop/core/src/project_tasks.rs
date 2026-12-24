@@ -87,6 +87,9 @@ pub struct ProjectTask {
     pub links: Vec<TaskLink>,
     #[serde(default)]
     pub thread_ids: Vec<String>,
+    /// Threads the user took off it, so nothing links or shows them again.
+    #[serde(default)]
+    pub unlinked_thread_ids: Vec<String>,
     #[serde(default)]
     pub order: f64,
     #[serde(default)]
@@ -256,15 +259,17 @@ impl Owner {
     }
 }
 
-/// How a task shows: its stored state, raised by what its threads are doing.
-/// A question with nobody's answer, a task on Mike, or one whose thread is
-/// waiting on him, needs him.
+/// How far a task is, as it shows: its stored state, raised by a running
+/// thread, with the Backlog and Up next lists read as statuses
+/// (docs/protocol/task-workspace.md, "Status, and whether it needs you").
+/// In the order the lists show them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Status {
-    NeedsYou,
     Doing,
     Waiting,
+    UpNext,
     Todo,
+    Backlog,
     Done,
     Dropped,
 }
@@ -272,14 +277,139 @@ pub enum Status {
 impl Status {
     pub fn heading(self) -> &'static str {
         match self {
-            Self::NeedsYou => "Needs you",
             Self::Doing => "In progress",
             Self::Waiting => "Waiting",
+            Self::UpNext => "Up next",
             Self::Todo => "To do",
+            Self::Backlog => "Backlog",
             Self::Done => "Done",
             Self::Dropped => "Dropped",
         }
     }
+
+    /// As the `status` field of a saved view names it, but for `Todo`: a
+    /// view's `todo` is the whole group, so To do itself is `plainTodo`.
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Doing => "doing",
+            Self::Waiting => "waiting",
+            Self::UpNext => "upNext",
+            Self::Todo => "plainTodo",
+            Self::Backlog => "backlog",
+            Self::Done => "done",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Doing => "task.progress",
+            Self::Waiting => "task.waiting",
+            Self::UpNext => "task.upnext",
+            Self::Todo => "task.todo",
+            Self::Backlog => "task.backlog",
+            Self::Done => "task.done",
+            Self::Dropped => "task.dropped",
+        }
+    }
+
+    pub fn group(self) -> StatusGroup {
+        match self {
+            Self::Doing | Self::Waiting => StatusGroup::InProgress,
+            Self::UpNext | Self::Todo | Self::Backlog => StatusGroup::Todo,
+            Self::Done | Self::Dropped => StatusGroup::Complete,
+        }
+    }
+
+    pub fn closed(self) -> bool {
+        self.group() == StatusGroup::Complete
+    }
+
+    /// Its name for a row under its group's heading: none for the one the
+    /// heading already says.
+    pub fn row_label(self) -> Option<&'static str> {
+        (!matches!(self, Self::Doing | Self::Todo | Self::Done)).then(|| self.heading())
+    }
+
+    /// The stored state it's written as.
+    pub fn state(self) -> State {
+        match self {
+            Self::Doing => State::Doing,
+            Self::Waiting => State::Waiting,
+            Self::UpNext | Self::Todo | Self::Backlog => State::Todo,
+            Self::Done => State::Done,
+            Self::Dropped => State::Dropped,
+        }
+    }
+
+    /// The list a task in `list` is on once it has this status: Backlog and
+    /// Up next are lists on the wire, so they go with their status, and any
+    /// other list stays.
+    pub fn list_after(self, list: Option<&str>) -> Option<String> {
+        match self {
+            Self::UpNext | Self::Backlog => Some(self.heading().to_owned()),
+            Self::Done | Self::Dropped => list.map(str::to_owned),
+            Self::Doing | Self::Waiting | Self::Todo => list
+                .filter(|l| status_of_list(l).is_none())
+                .map(str::to_owned),
+        }
+    }
+}
+
+/// The three groups statuses come in, in the order the lists show them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StatusGroup {
+    InProgress,
+    Todo,
+    Complete,
+}
+
+impl StatusGroup {
+    /// As the lists show them: what's going on first.
+    pub const LISTED: [Self; 3] = [Self::InProgress, Self::Todo, Self::Complete];
+    /// As menus and columns have them: the way a task moves.
+    pub const ALL: [Self; 3] = [Self::Todo, Self::InProgress, Self::Complete];
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Todo => "To do",
+            Self::InProgress => "In progress",
+            Self::Complete => "Complete",
+        }
+    }
+
+    /// Its columns, left to right. The menus' order puts what's next on top;
+    /// across the page it's the last step before In progress.
+    pub fn across(self) -> Vec<Status> {
+        let mut statuses = self.statuses().to_vec();
+        if self == Self::Todo {
+            statuses.reverse();
+        }
+        statuses
+    }
+
+    pub fn statuses(self) -> &'static [Status] {
+        match self {
+            Self::Todo => &[Status::UpNext, Status::Todo, Status::Backlog],
+            Self::InProgress => &[Status::Doing, Status::Waiting],
+            Self::Complete => &[Status::Done, Status::Dropped],
+        }
+    }
+}
+
+/// The status a list's name stands for, for Backlog and Up next.
+pub fn status_of_list(list: &str) -> Option<Status> {
+    [Status::UpNext, Status::Backlog]
+        .into_iter()
+        .find(|s| s.heading().eq_ignore_ascii_case(list.trim()))
+}
+
+/// How a task stands: how far it is, and apart from that whether it's the
+/// user's turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub status: Status,
+    pub needs_you: bool,
 }
 
 /// What a linked thread is doing, as far as a task's status cares.
@@ -307,47 +437,41 @@ impl ProjectTask {
         })
     }
 
-    pub fn workspace_group(&self, status: Status) -> &'static str {
-        if status == Status::Todo {
-            match self.list.as_deref() {
-                Some("Backlog") => return "Backlog",
-                Some("Up next") => return "Up next",
-                _ => {}
-            }
-        }
-        status.heading()
+    /// The list it's in, when that's a list and not its status.
+    pub fn own_list(&self) -> Option<&str> {
+        self.list.as_deref().filter(|l| status_of_list(l).is_none())
     }
 
     pub fn is_question(&self) -> bool {
         self.kind == Kind::Question
     }
 
-    pub fn status(&self, thread: impl Fn(&str) -> Option<ThreadLive>) -> Status {
-        match self.state {
-            State::Done => return Status::Done,
-            State::Dropped => return Status::Dropped,
-            _ => {}
-        }
+    /// Its status and whether it needs the user, from what its threads are
+    /// doing. Every platform's copy runs shared/cases/task-status.json.
+    pub fn standing(&self, thread: impl Fn(&str) -> Option<ThreadLive>) -> Standing {
         let lives: Vec<ThreadLive> = self.thread_ids.iter().filter_map(|id| thread(id)).collect();
-        if lives.contains(&ThreadLive::NeedsYou) {
-            return Status::NeedsYou;
-        }
-        // A question or a task on Mike whose linked thread is running is being
-        // worked on, so it doesn't nag him as NeedsYou until the thread stops.
-        let on_mike = self.is_question() || matches!(self.owner, Some(Owner::You));
-        if on_mike && lives.contains(&ThreadLive::Running) {
-            return Status::Doing;
-        }
-        if on_mike {
-            return Status::NeedsYou;
-        }
-        if self.state == State::Doing || lives.contains(&ThreadLive::Running) {
-            return Status::Doing;
-        }
-        if self.state == State::Waiting {
-            return Status::Waiting;
-        }
-        Status::Todo
+        let running = lives.contains(&ThreadLive::Running);
+        let status = match self.state {
+            State::Done => Status::Done,
+            State::Dropped => Status::Dropped,
+            State::Doing => Status::Doing,
+            _ if running => Status::Doing,
+            State::Waiting => Status::Waiting,
+            State::Todo | State::Other => self
+                .list
+                .as_deref()
+                .and_then(status_of_list)
+                .unwrap_or(Status::Todo),
+        };
+        // A job somebody else left the user, not one they wrote themselves,
+        // started, or put off to the Backlog.
+        let left_for_you = matches!(self.owner, Some(Owner::You))
+            && self.by.as_deref().is_some_and(|by| by != "you")
+            && matches!(status, Status::UpNext | Status::Todo | Status::Waiting);
+        let needs_you = !status.closed()
+            && (lives.contains(&ThreadLive::NeedsYou)
+                || (!running && (self.is_question() || left_for_you)));
+        Standing { status, needs_you }
     }
 }
 
@@ -432,24 +556,24 @@ pub fn merge_loaded_tasks(
 pub struct Row<'a> {
     pub task: &'a ProjectTask,
     pub depth: usize,
-    pub status: Status,
+    pub standing: Standing,
 }
 
-/// The project page's list: a group per status, Needs you first, top-level
-/// tasks grouped by their own status with their subtasks nested under them
-/// whatever theirs, in `order`. Closed groups come last.
+/// The project page's list: the three status groups, top-level tasks under
+/// their own status's with their subtasks nested under them whatever theirs,
+/// in `order`.
 pub fn grouped<'a>(
     tasks: &'a [ProjectTask],
     thread: impl Fn(&str) -> Option<ThreadLive>,
-) -> Vec<(Status, Vec<Row<'a>>)> {
-    let statuses: HashMap<&str, Status> = tasks
+) -> Vec<(StatusGroup, Vec<Row<'a>>)> {
+    let standings: HashMap<&str, Standing> = tasks
         .iter()
-        .map(|t| (t.id.as_str(), t.status(&thread)))
+        .map(|t| (t.id.as_str(), t.standing(&thread)))
         .collect();
     let mut children: HashMap<&str, Vec<&ProjectTask>> = HashMap::new();
     let mut tops: Vec<&ProjectTask> = Vec::new();
     for t in tasks {
-        match t.parent_id.as_deref().filter(|p| statuses.contains_key(p)) {
+        match t.parent_id.as_deref().filter(|p| standings.contains_key(p)) {
             Some(p) => children.entry(p).or_default().push(t),
             None => tops.push(t),
         }
@@ -460,17 +584,21 @@ pub fn grouped<'a>(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.number.cmp(&b.number))
     };
-    tops.sort_by(by_order);
+    // Within a group by status, then their own order.
+    tops.sort_by(|a, b| {
+        let status = |t: &ProjectTask| standings[t.id.as_str()].status;
+        status(a).cmp(&status(b)).then_with(|| by_order(a, b))
+    });
     for list in children.values_mut() {
         list.sort_by(by_order);
     }
-    let mut groups: Vec<(Status, Vec<Row<'a>>)> = Vec::new();
+    let mut groups: Vec<(StatusGroup, Vec<Row<'a>>)> = Vec::new();
     for top in tops {
-        let status = statuses[top.id.as_str()];
-        let at = match groups.iter().position(|(s, _)| *s == status) {
+        let group = standings[top.id.as_str()].status.group();
+        let at = match groups.iter().position(|(g, _)| *g == group) {
             Some(at) => at,
             None => {
-                groups.push((status, Vec::new()));
+                groups.push((group, Vec::new()));
                 groups.len() - 1
             }
         };
@@ -485,7 +613,7 @@ pub fn grouped<'a>(
             rows.push(Row {
                 task: t,
                 depth,
-                status: statuses[t.id.as_str()],
+                standing: standings[t.id.as_str()],
             });
             if let Some(kids) = children.get(t.id.as_str()) {
                 for k in kids.iter().rev() {
@@ -494,7 +622,7 @@ pub fn grouped<'a>(
             }
         }
     }
-    groups.sort_by_key(|(s, _)| *s);
+    groups.sort_by_key(|(g, _)| *g);
     groups
 }
 
@@ -504,20 +632,21 @@ pub fn grouped<'a>(
 pub fn open_rows(
     tasks: &[ProjectTask],
     thread: impl Fn(&str) -> Option<ThreadLive>,
-) -> Vec<(&ProjectTask, Status)> {
+) -> Vec<(&ProjectTask, Standing)> {
     let open: HashMap<&str, &ProjectTask> = tasks
         .iter()
         .filter(|t| !t.state.closed())
         .map(|t| (t.id.as_str(), t))
         .collect();
-    let mut rows: Vec<(&ProjectTask, Status)> = tasks
+    let mut rows: Vec<(&ProjectTask, Standing)> = tasks
         .iter()
         .filter(|t| !t.state.closed())
         .filter(|t| t.parent_id.as_deref().is_none_or(|p| !open.contains_key(p)))
-        .map(|t| (t, t.status(&thread)))
+        .map(|t| (t, t.standing(&thread)))
         .collect();
     rows.sort_by(|(a, sa), (b, sb)| {
-        sa.cmp(sb)
+        (!sa.needs_you, sa.status)
+            .cmp(&(!sb.needs_you, sb.status))
             .then(
                 a.order
                     .partial_cmp(&b.order)
@@ -528,7 +657,8 @@ pub fn open_rows(
     rows
 }
 
-/// Distinct non-empty list names present on a project's tasks, in stable order.
+/// Distinct list names on a project's tasks, in stable order, without the two
+/// that are statuses (Backlog and Up next).
 pub fn lists_in(tasks: &[ProjectTask]) -> Vec<String> {
     let mut lists = Vec::new();
     for task in tasks {
@@ -536,7 +666,7 @@ pub fn lists_in(tasks: &[ProjectTask]) -> Vec<String> {
             .list
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && status_of_list(s).is_none())
         {
             if !lists
                 .iter()
@@ -655,9 +785,6 @@ mod tests {
         assert!(tasks[1].memberships().is_empty());
         assert_eq!(tasks[2].memberships(), ["p", "q"]);
         assert!(tasks[3].memberships().is_empty());
-        assert_eq!(tasks[1].workspace_group(Status::Todo), "Backlog");
-        assert_eq!(tasks[2].workspace_group(Status::Todo), "Up next");
-        assert_eq!(tasks[2].workspace_group(Status::Doing), "In progress");
         assert_eq!(tasks[2].tags, ["Design"]);
     }
 
@@ -675,67 +802,53 @@ mod tests {
     }
 
     #[test]
-    fn questions_owner_you_and_waiting_threads_need_you() {
-        let list = decode_list(&json!([
-            task("t_q", 1, "todo", json!({ "type": "question" })),
-            task("t_y", 2, "todo", json!({ "owner": { "kind": "you" } })),
-            task("t_t", 3, "todo", json!({ "threadIds": ["th_wait"] })),
-            task("t_r", 4, "todo", json!({ "threadIds": ["th_run"] })),
-            task("t_w", 5, "waiting", json!({})),
-            task("t_d", 6, "done", json!({ "type": "question" })),
-            task(
-                "t_qr",
-                7,
-                "todo",
-                json!({ "type": "question", "threadIds": ["th_run"] })
-            ),
-            task(
-                "t_qw",
-                8,
-                "todo",
-                json!({ "type": "question", "threadIds": ["th_wait"] })
-            ),
-            task(
-                "t_yr",
-                9,
-                "todo",
-                json!({ "owner": { "kind": "you" }, "threadIds": ["th_run"] })
-            ),
-            task(
-                "t_yw",
-                10,
-                "todo",
-                json!({ "owner": { "kind": "you" }, "threadIds": ["th_run", "th_wait"] })
-            ),
-            task(
-                "t_yi",
-                11,
-                "todo",
-                json!({ "owner": { "kind": "you" }, "threadIds": ["th_idle"] })
-            ),
-        ]));
-        let live = |id: &str| match id {
-            "th_wait" => Some(ThreadLive::NeedsYou),
-            "th_run" => Some(ThreadLive::Running),
-            "th_idle" => Some(ThreadLive::Idle),
-            _ => None,
-        };
-        let statuses: Vec<Status> = list.iter().map(|t| t.status(live)).collect();
+    fn standings_match_the_shared_cases() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../shared/cases/task-status.json"
+        );
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let cases = file["cases"].as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let task: ProjectTask = serde_json::from_value(case["task"].clone()).unwrap();
+            let got = task.standing(|id| match case["threads"][id].as_str() {
+                Some("running") => Some(ThreadLive::Running),
+                Some("needsYou") => Some(ThreadLive::NeedsYou),
+                Some("idle") => Some(ThreadLive::Idle),
+                _ => None,
+            });
+            let status = match got.status {
+                Status::Todo => "todo",
+                other => other.wire(),
+            };
+            assert_eq!(
+                json!({ "status": status, "needsYou": got.needs_you }),
+                case["expect"],
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn picking_a_status_takes_backlog_and_up_next_with_it() {
+        let after = |status: Status, list: Option<&str>| status.list_after(list);
+        assert_eq!(after(Status::Backlog, None).as_deref(), Some("Backlog"));
         assert_eq!(
-            statuses,
-            vec![
-                Status::NeedsYou,
-                Status::NeedsYou,
-                Status::NeedsYou,
-                Status::Doing,
-                Status::Waiting,
-                Status::Done,
-                Status::Doing,
-                Status::NeedsYou,
-                Status::Doing,
-                Status::NeedsYou,
-                Status::NeedsYou,
-            ]
+            after(Status::UpNext, Some("Ideas")).as_deref(),
+            Some("Up next")
+        );
+        assert_eq!(after(Status::Todo, Some("Backlog")), None);
+        assert_eq!(after(Status::Doing, Some("up next")), None);
+        assert_eq!(
+            after(Status::Waiting, Some("Ideas")).as_deref(),
+            Some("Ideas")
+        );
+        assert_eq!(
+            after(Status::Done, Some("Backlog")).as_deref(),
+            Some("Backlog")
         );
     }
 
@@ -750,16 +863,19 @@ mod tests {
             task("t_f", 6, "todo", json!({ "parentId": "t_gone" })),
         ]));
         let groups = grouped(&list, |_| None);
-        let shape: Vec<(Status, Vec<(u32, usize)>)> = groups
+        let shape: Vec<(StatusGroup, Vec<(u32, usize)>)> = groups
             .iter()
             .map(|(s, rows)| (*s, rows.iter().map(|r| (r.task.number, r.depth)).collect()))
             .collect();
         assert_eq!(
             shape,
             vec![
-                (Status::Doing, vec![(1, 0), (2, 1), (4, 2), (3, 1)]),
-                (Status::Todo, vec![(6, 0)]),
-                (Status::Done, vec![(5, 0)]),
+                (
+                    StatusGroup::InProgress,
+                    vec![(1, 0), (2, 1), (4, 2), (3, 1)]
+                ),
+                (StatusGroup::Todo, vec![(6, 0)]),
+                (StatusGroup::Complete, vec![(5, 0)]),
             ]
         );
     }
@@ -888,7 +1004,8 @@ mod tests {
         assert_eq!(list[0].work_kind, Some(WorkKind::Feature));
         assert_eq!(list[0].links.len(), 1);
         assert_eq!(list[0].links[0].label(), "Spec");
-        assert_eq!(lists_in(&list), vec!["Milestone 2", "Backlog"]);
+        // Backlog is a status now, so it isn't offered as a list.
+        assert_eq!(lists_in(&list), vec!["Milestone 2"]);
         assert_eq!(filtered(&list, Some("Milestone 2"), "").len(), 2);
         assert_eq!(filtered(&list, None, "crash").len(), 1);
         assert_eq!(filtered(&list, None, "#2").len(), 1);

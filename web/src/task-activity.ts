@@ -74,6 +74,8 @@ function phrase(part: string): Phrase {
     'Changed description': 'edited the description',
     'Changed order': 'reordered this',
     'Changed parent': 'moved this under another task',
+    // The librarian's, when told to in its box on the task.
+    'Asked by you': 'as you asked',
   };
   if (fixed[part]) return said(fixed[part]);
   if (part.startsWith('Changed ')) return said(`changed the ${part.slice('Changed '.length)}`);

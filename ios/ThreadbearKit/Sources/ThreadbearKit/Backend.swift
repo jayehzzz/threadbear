@@ -149,8 +149,9 @@ public protocol Backend: Sendable {
     /// The thread's messages from the phone its runner hasn't applied yet,
     /// oldest first, live (backend API 57).
     func waiting(_ threadId: String) -> AsyncThrowingStream<[WaitingSend], Error>
-    /// Takes back a waiting message (backend API 57). False once the runner
-    /// has taken it, too late to stop.
+    /// Takes back a waiting message (backend API 57) or a question for a
+    /// task's librarian (API 177). False once the runner has taken it, too
+    /// late to stop.
     func cancel(_ commandId: String) async throws -> Bool
     func connectionStates() -> AsyncStream<Bool>
 
@@ -173,6 +174,9 @@ public protocol Backend: Sendable {
     /// Asks the thread's runner for the slash commands it can run (backend
     /// API 62). The list comes back as the command's `commands`.
     func slashCommands(threadId: String) async throws -> String
+    /// Asks the thread's runner what these PRs are (backend API 175). They come
+    /// back as the command's `prs`. Nil when that runner can't say now.
+    func prStates(threadId: String, urls: [String]) async throws -> String?
     /// Stop (backend API 69): ends the thread's running turn, as Stop on
     /// the Mac does, through an `interrupt` command for its runner.
     func interrupt(threadId: String) async throws -> String
@@ -257,6 +261,12 @@ public protocol Backend: Sendable {
     /// backend API 155, `BackendCompatibility.taskEditAPIVersion`): the new rev,
     /// or nil when it changed meanwhile.
     func updateTask(runnerId: String, taskId: String, rev: Int, edits: [TaskEdit]) async throws -> Int?
+    /// Asks a task's librarian, or tells it what to change (`phone:askTask`,
+    /// backend API 177). The answer comes back as the command's `librarian`.
+    func askTask(runnerId: String, taskId: String, question: LibrarianTalk.Question) async throws -> String
+    /// Makes one of its buttons' changes, or an Undo's, as they came
+    /// (`phone:applyTaskChanges`). What undoes it comes back the same way.
+    func applyTaskChanges(runnerId: String, changes: JSONValue, undo: Bool) async throws -> String
     /// Pending visitor requests to view private hosted HTML pages (API 129), live.
     func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error>
     /// Answers a pending access request (API 129).
@@ -620,6 +630,11 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         try await command("phone:slashCommands", ["threadId": .string(threadId)])
     }
 
+    public func prStates(threadId: String, urls: [String]) async throws -> String? {
+        let data = try await transport.mutation("phone:prStates", args(["threadId": .string(threadId), "urls": .array(urls.map { .string($0) })]))
+        return try Self.decode(String?.self, data)
+    }
+
     public func interrupt(threadId: String) async throws -> String {
         try await command("phone:interrupt", ["threadId": .string(threadId)])
     }
@@ -795,6 +810,20 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
             "rev": .number(Double(rev)), "patch": .object(TaskEdits.getPatch(edits))]))
         struct Answer: Decodable { var rev: Int }
         return try Self.decode(Answer?.self, data)?.rev
+    }
+
+    public func askTask(runnerId: String, taskId: String, question: LibrarianTalk.Question) async throws -> String {
+        var extra: [String: JSONValue] = ["runnerId": .string(runnerId), "taskId": .string(taskId), "text": .string(question.text)]
+        if !question.turns.isEmpty {
+            extra["turns"] = .array(question.turns.map { .object(["asked": .string($0.asked), "said": .string($0.said)]) })
+        }
+        return try await command("phone:askTask", extra)
+    }
+
+    public func applyTaskChanges(runnerId: String, changes: JSONValue, undo: Bool) async throws -> String {
+        var extra: [String: JSONValue] = ["runnerId": .string(runnerId), "changes": changes]
+        if undo { extra["undo"] = .bool(true) }
+        return try await command("phone:applyTaskChanges", extra)
     }
 
     public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {

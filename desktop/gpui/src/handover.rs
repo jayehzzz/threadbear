@@ -439,6 +439,7 @@ impl Threadbear {
         }
         self.client.stop_holding();
         self.save_drafts(cx);
+        self.side.update(cx, |side, cx| side.close_replies(cx));
         if snapshot_taken {
             self.settings.saved.update_restore = None;
         }

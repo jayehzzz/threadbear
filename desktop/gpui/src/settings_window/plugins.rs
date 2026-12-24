@@ -34,6 +34,23 @@ pub(crate) struct PluginsDraft {
     seen_rev: u64,
 }
 
+/// Opens a plugin's own page, in the main window.
+fn show_on_plugins_page(id: String, cx: &mut App) {
+    let Some(app) = cx
+        .try_global::<super::SettingsApp>()
+        .and_then(|a| a.0.upgrade())
+    else {
+        return;
+    };
+    let main = app.read(cx).main_window;
+    cx.activate(true);
+    main.update(cx, |_, window, cx| {
+        window.activate_window();
+        app.update(cx, |app, cx| app.show_plugin(id, cx));
+    })
+    .ok();
+}
+
 impl SettingsWindow {
     fn plugins_connected(&self, cx: &App) -> bool {
         self.app.upgrade().is_some_and(|a| a.read(cx).connected())
@@ -378,6 +395,21 @@ impl SettingsWindow {
                 .px(px(6.))
                 .child(Spinner::new().color(secondary).with_size(px(14.)))
                 .into_any_element()
+        } else if plugin.valid && plugin.on_page && plugin.trust_state.needs_trust() {
+            // This row can't show what it does in threads, so it's not the
+            // place to say yes to it (Codex's review, 23 Dec 2026).
+            let page_id = id.clone();
+            PushButton::new(
+                SharedString::from(format!("plugin-review-{id}")),
+                "Review…",
+                format!(
+                    "See what {} can do, in Plugins on the left bar",
+                    plugin.name
+                ),
+            )
+            .render(cx, move |_, _, cx| {
+                show_on_plugins_page(page_id.clone(), cx);
+            })
         } else if plugin.valid && plugin.trust_state.needs_trust() {
             let trust_id = id.clone();
             let trust_digest = plugin.digest.clone();

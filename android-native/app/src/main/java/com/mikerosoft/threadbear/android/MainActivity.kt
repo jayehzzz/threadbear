@@ -23,10 +23,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.mikerosoft.threadbear.android.ui.InboxScreen
+import com.mikerosoft.threadbear.android.ui.NewTaskScreen
 import com.mikerosoft.threadbear.android.ui.NewThreadScreen
 import com.mikerosoft.threadbear.android.ui.NotesStartOpen
 import com.mikerosoft.threadbear.android.ui.RunnerOrderScreen
 import com.mikerosoft.threadbear.android.ui.SettingsScreen
+import com.mikerosoft.threadbear.android.ui.TasksScreen
 import com.mikerosoft.threadbear.android.ui.LocalPageForward
 import com.mikerosoft.threadbear.android.ui.rememberPageForward
 import com.mikerosoft.threadbear.android.ui.PairScreen
@@ -129,7 +131,17 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
                     open = { id -> nav.fromTop(entry) { openThread(id) } },
                     newThread = { nav.fromTop(entry) { navigate("new") { launchSingleTop = true } } },
                     settings = { nav.fromTop(entry) { navigate("settings") { launchSingleTop = true } } },
+                    openTasks = { nav.fromTop(entry) { navigate("tasks") { launchSingleTop = true } } },
                 )
+            }
+            composable("tasks") { entry ->
+                TasksScreen(
+                    back = { nav.fromTop(entry) { popBackStack() } },
+                    newTask = { id -> nav.fromTop(entry) { navigate("tasks/new?runner=${android.net.Uri.encode(id)}") { launchSingleTop = true } } },
+                )
+            }
+            composable("tasks/new?runner={runner}") { entry ->
+                NewTaskScreen(entry.arguments?.getString("runner"), close = { nav.fromTop(entry) { popBackStack() } })
             }
             composable("new") { entry ->
                 // The thread opens by itself through shell.justStarted (above), once the runner's made it.

@@ -35,11 +35,14 @@ public enum LinkCheck {
 
     /// Whether `text` has a character that hides or reorders what's around it.
     public static func hidesText(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate: true
-            default: false
-            }
+        text.unicodeScalars.contains(where: hides)
+    }
+
+    /// One character `hidesText` looks for.
+    static func hides(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator, .surrogate: true
+        default: false
         }
     }
 

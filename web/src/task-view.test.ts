@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { counts, lines, quietKey, readView, rows, sections, SHOW_DEFAULT, VIEW_DEFAULT, when, type Line, type Show } from './task-view.ts';
-import { statusOf, type ProjectTask, type Status } from './project-tasks.ts';
+import { shownOf, type ProjectTask, type Shown, type ThreadLive } from './project-tasks.ts';
 
 const NOW = Date.parse('2026-12-17T12:00:00Z');
 const H = 3_600_000;
@@ -13,7 +13,7 @@ const task = (over: Partial<ProjectTask> = {}): ProjectTask => {
   n += 1;
   return { id: `k${n}`, number: n, projectId: 'p1', type: 'task', title: `Task ${n}`, state: 'todo', threadIds: [], order: n, rev: 1, by: 'you', createdAt: iso(n * H), updatedAt: iso(n * H), ...over };
 };
-const pairs = (tasks: ProjectTask[]): [ProjectTask, Status][] => tasks.map((t) => [t, statusOf(t, () => undefined)]);
+const pairs = (tasks: ProjectTask[], live: Record<string, ThreadLive> = {}): [ProjectTask, Shown][] => tasks.map((t) => [t, shownOf(t, (id) => live[id])]);
 const titles = (ls: Line[]) => ls.map((l) => l.task.title);
 const view = (tasks: ProjectTask[], show: Show = SHOW_DEFAULT, sort: Parameters<typeof lines>[3] = 'added') => lines(pairs(tasks), pairs(tasks), show, sort);
 
@@ -67,12 +67,16 @@ test('priority and due sorts put the unset ones last', () => {
   assert.equal(when(task({ createdAt: iso(15 * 86_400_000) }), 'added', NOW), '2w');
 });
 
-test('grouping by status follows the Mac headings and drops empty ones', () => {
+test('grouping by status has a heading per group, its statuses in order, and drops empty ones', () => {
   const backlog = task({ title: 'backlog', list: 'Backlog' });
   const doing = task({ title: 'doing', state: 'doing' });
   const question = task({ title: 'question', type: 'question' });
-  const s = sections(view([backlog, doing, question]), 'status', []);
-  assert.deepEqual(s.map((x) => [x.title, titles(x.lines)]), [['Needs you', ['question']], ['In progress', ['doing']], ['Backlog', ['backlog']]]);
+  const waiting = task({ title: 'waiting', state: 'waiting', createdAt: iso(0) });
+  const older = task({ title: 'older', createdAt: iso(90 * H) });
+  const next = task({ title: 'next', list: 'Up next', createdAt: iso(99 * H) });
+  const s = sections(view([backlog, older, doing, question, waiting, next]), 'status', []);
+  assert.deepEqual(s.map((x) => [x.title, titles(x.lines)]), [['In progress', ['doing', 'waiting']], ['To do', ['next', 'question', 'older', 'backlog']]]);
+  assert.equal(s[1].lines[1].needsYou, true);
 });
 
 test('grouping by project shows a task in two projects under both, and No project last', () => {
@@ -95,6 +99,17 @@ test('unfolding a task shows its subtasks, with untouched agent ones sunk into o
   assert.deepEqual(shape([]), ['parent@0 shut']);
   assert.deepEqual(shape([parent.id]), ['parent@0 open', 'live@1', 'finished@1', 'quiet 1@1']);
   assert.deepEqual(shape([parent.id, quietKey(parent.id)]), ['parent@0 open', 'live@1', 'finished@1', 'quiet 1@1', 'stale@1 dim']);
+});
+
+test('a quiet subtask is any agent one still to do or waiting, unless it needs you', () => {
+  const parent = task({ title: 'parent' });
+  const old = { parentId: parent.id, by: 'agent' as const, updatedAt: iso(20 * 86_400_000) };
+  const kids = [task({ ...old, list: 'Backlog' }), task({ ...old, list: 'Up next' }), task({ ...old, state: 'waiting' }), task({ ...old, state: 'doing' }), task({ ...old, title: 'asks', threadIds: ['th'] })];
+  const all = pairs([parent, ...kids], { th: 'needsYou' });
+  const ls = lines(all, all, SHOW_DEFAULT, 'added');
+  assert.deepEqual(titles(ls), ['parent', 'asks'], 'one whose thread waits on you keeps its own row');
+  const quiet = rows(ls.slice(0, 1), all, new Set([parent.id]), SHOW_DEFAULT, NOW).find((r) => r.kind === 'quiet');
+  assert.equal(quiet?.count, 3);
 });
 
 test('counts open, needing you and added this week', () => {

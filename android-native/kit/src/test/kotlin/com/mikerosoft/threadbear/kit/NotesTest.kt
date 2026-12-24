@@ -39,6 +39,12 @@ class NotesTest {
         assertNull(notObject.noteCard)
     }
 
+    @Test fun aStartedFollowUpsNoteNamesItsThread() {
+        val note = """{"seq":8,"role":"note","text":"Started a new thread from a follow-up: \"Run it\".","at":"2026-12-22T01:02:00.000Z""""
+        assertEquals("th_new", row("$note,\"startedThreadId\":\"th_new\"}").startedThreadId)
+        assertNull(row("$note}").startedThreadId, "from a runner or backend before API 167")
+    }
+
     @Test fun aLiftedHoldIsItsOwnKind() {
         val lifted = row("""{"seq":8,"role":"note","text":"You've written here, so its agent is back.","at":"2026-12-18T01:02:00.000Z","noteCard":{"kind":"outside","headline":"Hold lifted"}}""")
         assertEquals(NoteKind.LIFTED, NoteView.of(lifted).kind)

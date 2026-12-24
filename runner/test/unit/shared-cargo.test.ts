@@ -308,3 +308,79 @@ test('a --perf build uses a source copy of its own and builds straight into perf
   assert.equal(spawnSync(path.join(perfTarget, 'debug', 'app'), { encoding: 'utf8' }).stdout.trim(), 'changed');
   assert.equal(fs.existsSync(path.join(h.base, 'shared-1')), false, 'ordinary slots untouched');
 });
+
+// 23 Dec: Tinker Desk's two shared targets had reached 282 GB, most of it
+// object files and incremental folders from builds long gone.
+const HOUR = 3600;
+function leftovers(target: string) {
+  const deps = path.join(target, 'debug', 'deps');
+  const inc = path.join(target, 'debug', 'incremental');
+  const put = (file: string, hoursAgo: number) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, 'x');
+    const when = new Date(Date.now() - hoursAgo * HOUR * 1000);
+    fs.utimesSync(file, when, when);
+  };
+  const app = 'threadbear_gpui-02fb877aafdd62d1';
+  const obj = (crate: string, unit: string, build: string, hoursAgo: number) => put(path.join(deps, `${crate}.${unit}.${build}.rcgu.o`), hoursAgo);
+  obj(app, 'aaa', 'first', 50);
+  obj(app, 'bbb', 'first', 50);
+  obj(app, 'aaa', 'second', 40);
+  // The newest build's unchanged unit is a link to the first's, with its time.
+  fs.linkSync(path.join(deps, `${app}.bbb.first.rcgu.o`), path.join(deps, `${app}.bbb.newest.rcgu.o`));
+  obj(app, 'aaa', 'newest', 30);
+  // Another crate, built once, long ago; and one built twice in the last hours.
+  obj('threadbear_core-af6dd15086198112', 'aaa', 'only', 900);
+  obj('threadbear_web-03450d1c4c567e24', 'web.123-cgu.0', 'before', 2);
+  obj('threadbear_web-03450d1c4c567e24', 'web.123-cgu.0', 'after', 1);
+  // A library built without incremental: its units are numbered, and all in use.
+  obj('png-cf1caa771da86834', 'png.1bb80493ff27550b-cgu', '0', 900);
+  obj('png-cf1caa771da86834', 'png.1bb80493ff27550b-cgu', '1', 901);
+  // A test program that names the older set: the newer build stopped before it linked.
+  const tests = 'work_group_tests-8d504bc3603423c2';
+  obj(tests, 'aaa', 'linked', 60);
+  obj(tests, 'aaa', 'older', 70);
+  obj(tests, 'aaa', 'stopped', 20);
+  put(path.join(deps, tests), 60);
+  fs.writeFileSync(path.join(deps, tests), `code\0${deps}/${tests}.aaa.linked.rcgu.o\0${'x'.repeat(9 * 1024 * 1024)}\0/${tests}.aaa.elsewhere.rcgu.o\0/${tests}.txt\0`);
+  for (const other of [app, `${app}.d`, `lib${app}.rlib`, `lib${app}.rmeta`]) put(path.join(deps, other), 900);
+  for (const [name, hoursAgo] of [['threadbear_gpui-00zc8v1h9q40f', 200], ['threadbear_gpui-30mrtmnm7ygmg', 100]] as const) {
+    put(path.join(inc, name, 's-one', 'dep-graph.bin'), hoursAgo);
+    const when = new Date(Date.now() - hoursAgo * HOUR * 1000);
+    fs.utimesSync(path.join(inc, name), when, when);
+  }
+  return { deps, inc, objects: () => fs.readdirSync(deps).filter((n) => n.endsWith('.o')).map((n) => n.split('.').at(-3)).sort() };
+}
+
+test('after a build, what old builds left in the shared target goes, and nothing a build or a running program needs', (t) => {
+  const h = host(t);
+  h.checkout('aaa', 'one', 60);
+  const target = path.join(h.base, 'shared-1', 'target');
+  const l = leftovers(target);
+  const r = h.cargo('aaa');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /Cleared 4 object files and 1 incremental folders/);
+  assert.deepEqual(l.objects(), ['0', '1', 'after', 'before', 'linked', 'newest', 'newest', 'only', 'stopped']);
+  assert.equal(fs.readFileSync(path.join(l.deps, 'threadbear_gpui-02fb877aafdd62d1.bbb.newest.rcgu.o'), 'utf8'), 'x');
+  assert.deepEqual(fs.readdirSync(l.deps).filter((n) => !n.endsWith('.o')).length, 5, "cargo's own files stay");
+  assert.deepEqual(fs.readdirSync(l.inc), ['threadbear_gpui-30mrtmnm7ygmg']);
+  assert.equal(h.built('aaa'), 'one');
+});
+
+test("the shared target isn't gone through again for 12 hours, nor after a failed build", (t) => {
+  const h = host(t);
+  h.checkout('aaa', 'one', 60);
+  const target = path.join(h.base, 'shared-1', 'target');
+  assert.equal(h.cargo('aaa').status, 0);
+  const l = leftovers(target);
+  assert.equal(h.cargo('aaa').status, 0);
+  assert.equal(l.objects().length, 13);
+  const old = new Date(Date.now() - 13 * HOUR * 1000);
+  fs.utimesSync(path.join(target, '.tidied'), old, old);
+  const failed = h.cargo('aaa', ['build'], { FAKE_EXIT: '7' });
+  assert.equal(failed.status, 7);
+  assert.doesNotMatch(failed.stderr, /Cleared/);
+  assert.equal(l.objects().length, 13);
+  assert.equal(h.cargo('aaa').status, 0);
+  assert.equal(l.objects().length, 9);
+});

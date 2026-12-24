@@ -10,6 +10,40 @@ projectId except for unfiled. `tags?: string[]` are labels. Both allow up to
 12 entries, tags up to 40 characters. Backlog and Up next are todo tasks
 in lists named Backlog and Up next. Saving or commenting never starts work.
 
+## Status, and whether it needs you
+
+Every open task shows two separate things: a status (how far the work is)
+and a yes or no, Needs you (whether it's the user's turn). Neither hides the
+other, and neither is stored: both are worked out from the task and what its
+linked threads are doing, the same way everywhere
+(shared/cases/task-status.json).
+
+The statuses are a fixed set in three groups, in this order:
+
+| group | statuses |
+|---|---|
+| To do | `upNext` Up next, `todo` To do, `backlog` Backlog |
+| In progress | `doing` In progress, `waiting` Waiting |
+| Complete | `done` Done, `dropped` Dropped |
+
+- `done` and `dropped` are the stored `state`.
+- `doing`: the state is doing, or a linked thread is running.
+- `waiting`: the state is waiting.
+- A `todo` state is `backlog` or `upNext` when its `list` is named that
+  (case and spaces round it ignored), else `todo`.
+
+Needs you is on for an open task when a linked thread is waiting on the
+user. Otherwise it's off while a linked thread runs, and else on for a
+question, and for a task owned by the user that somebody else added (`by`
+isn't `you`) whose status is `upNext`, `todo` or `waiting`: a job an agent
+left them. A to-do the user wrote themselves only says who it's on, and one
+put in the Backlog doesn't ask.
+
+Picking a status writes `state` and, as Backlog and Up next are lists on the
+wire, `list` with it: Backlog and Up next set `todo` and that list; To do,
+In progress and Waiting set the state and clear the list when it's one of
+those two (any other list stays); Done and Dropped leave the list alone.
+
 - `tasks.list` also returns `workspace: true` when enabled. With no project
   filter it returns each row once. `tasks.updated` continues to replace one
   storage group, keyed by the original projectId.
@@ -68,6 +102,21 @@ todo tasks with a condition in their title. A model must confirm that the
 condition holds. Plans and work already completed do not qualify. A chat
 suggestion and its Tasks entry refer to one match. Opening an existing
 thread or preparing a new draft does not send a message.
+
+## Which threads are linked
+
+`threadIds` are the threads working on a task: its status, Needs you and the
+panel's card all follow them. An agent's update_tasks links its thread only
+when it sets the task `doing`, `waiting` or `done`, or adds a subtask (a piece
+of what it's on, which "Closing an agent's subtask" judges by its threads).
+Adding a top-level to do, commenting, editing a field or dropping it leaves the thread unlinked; the
+history entry's `threadId` still says where it came from, and the thread's
+reply still shows what it changed. A thread the user picks or starts, and one
+the librarian matches, is linked whatever the state. Until 23 Dec 2026 every
+edit linked, so a thread that noted an errand for the user put its own
+unrelated question on that errand; the runner's start unlinks the top-level to
+dos that nothing has changed since an agent added them. With the workspace off
+there is no history, so adding still links.
 
 ## Who adds what
 
@@ -305,8 +354,8 @@ moving its icon or label.
 The phones and the website don't read every task for this: from backend API
 164 the runner counts each badge for them (runner/src/task-badge.ts
 `taskBadges`) over its open tasks, from the synced `userPrefs.taskViews`,
-each task's status the list shows (worked out from its threads, as the
-Mac's), on this machine's local date, and sends
+each task's status and Needs you as the list shows them (worked out from
+its threads, as the Mac's), on this machine's local date, and sends
 `taskBadges: [{ color: "red" | "amber" | "blue", count, view }]` on its
 heartbeat, `view` the view's name (up to 40 characters), in red, amber, blue
 order, only the colours with a count above 0. It is sent as `[]` when the
@@ -325,6 +374,13 @@ so they match the list; the tooltip or accessibility value names each
 count's view ("2 in Overdue, 5 in Needs you"). With no `taskBadges` (an
 older runner or backend) they show the old single badge.
 
+On the website a right-click on the Tasks button picks the view each colour
+counts (web/src/tasks-button.tsx), once the synced list and `taskBadges` have
+come; it saves the whole list as the page's own edits do. A colour moved
+there hides its pill until the runner's count is of the new view. Android's
+Tasks button (kit `TasksButton`) is in the Inbox's bar and opens its own
+Tasks page; it shows only when a runner has Tasks on.
+
 That old badge, `taskBadge: { count, tone: "amber" | "red" }` (API 148),
 stays on the heartbeat as it was for older apps: open tasks overdue, due
 today or urgent, each once, red when any is overdue and amber otherwise,
@@ -342,7 +398,8 @@ from 164.
 
 With the experiment enabled, agents can pass a task id to list_tasks for
 recent activity, choose project "unfiled", and use projectIds and tags on
-add or edit and comment on edit in update_tasks. Edits link the current thread.
+add or edit and comment on edit in update_tasks. An edit links the current
+thread only when it takes the work up or adds a subtask (Which threads are linked).
 update_tasks' `due` asks agents to set it when the user gives a deadline
 ("by Friday"), so the desktop Tasks badge counts it once it's due.
 
@@ -359,6 +416,85 @@ Its automatic closures have the librarian as author and include the reason
 as a comment. A task removed from its original project is never judged
 against that project's later history.
 
+## Asking the librarian about a task
+
+**Ask librarian** in a task's panel, beside Mark complete on the Mac, opens a
+small box under the bar. It answers questions about the open task ("isn't
+this a duplicate?") and changes it when told to ("move this back until the
+video is out"), without a thread. It can change tasks and nothing else.
+
+- `tasks.askWarm {}` answers `{}`: the box has opened, so the model's
+  process can start while the question is typed.
+- `tasks.ask { taskId, text, turns? }`: `text` is 1 to 1,000 characters;
+  `turns` is the conversation so far, `{ asked, said }[]`, of which the last 6
+  are read. Answers `{ say?, undo?, offers?, reason? }`.
+  - `say`: the answer, plain text, other tasks in it as
+    `[#31 Title](task:t_…)` with the title's brackets escaped.
+  - `undo`: a clear change to this task has been made; these changes put it
+    back.
+  - `offers`: up to 3 buttons, `{ label, done, changes }`, for anything to
+    decide first: merging, dropping, or changing another task. `done` is what
+    to say once `changes` has been applied.
+  - `reason`: there's no answer, and why, in words to show.
+- `tasks.apply { changes, undo?: true }` makes a button's changes, or an
+  Undo's, and answers `{ tasks, undo }`. All are made or none.
+
+A change is `{ taskId, set, was, comment? }`. `was` is what each field in
+`set` held when it was offered, and a change is refused with "changed
+meanwhile" when one of them no longer does. Other edits to the task in
+between don't matter. Nothing is kept between calls, so buttons still work
+after a runner handover. The three answer -32601 while the Tasks experiment
+is off.
+
+Merging gives the kept task the other's details, tags, projects, links,
+threads and open subtasks, and its due date, priority and kind where it has
+none. The other is dropped with a comment saying where it went.
+
+Changes made this way are the librarian's in Activity, ending "Asked by
+you"; an Undo is yours. Questions and answers aren't kept in Activity or
+anywhere else. A task in a project with a private folder isn't asked about,
+and other private tasks aren't shown to the model or named.
+
+The box closes with its ✕, Esc or its button again, and by itself after a
+minute with nothing happening in it. It stays while an answer is coming,
+words are half typed, a button waits to be pressed, the pointer is over it
+or the app isn't in front (`closes_itself` in
+desktop/core/src/task_librarian.rs).
+
+### Asking from the phone and the website
+
+The iPhone's open task and the website's task panel have the same button and
+box, with the same words, buttons and Undo. The runner still does it, so
+from backend API 177 they ask it through Convex:
+
+- `phone:askTask({ token, runnerId, taskId, text, turns? })` queues an
+  `askTask` command for that runner, for no thread, and returns its
+  `commandId`. The limits are `tasks.ask`'s, but `turns` over 6 is refused
+  rather than cut. `phone:command`'s `result` is the `tasks.ask` reply as it
+  is. A change it made reaches the apps as any task change does.
+- `phone:applyTaskChanges({ token, runnerId, changes, undo? })` queues the
+  same kind of command for a button's `changes` or an `undo`, as they came
+  (at most 60, and 128 KB as JSON). `result` is `{ undo }`. Refused by the
+  runner ("changed since"), it's `failed`, with `note` in plain words.
+- Anything malformed is refused with `badArgs`, an unknown runner (or a box)
+  with `notFound`, and a runner that hasn't said it answers these with
+  `badArgs`. A runner says so with `askTask: true` on its heartbeat (only
+  with `taskWorkspace`, never a box), which `phone:runners` returns.
+- The box asks only a runner with the flag that's online (as the website's
+  views in words, below); otherwise it says the Mac needs updating, or
+  needs to be online, and sends nothing. One the runner hasn't started after
+  45 seconds is taken back with `phone:cancel` and the box says the Mac
+  isn't answering and nothing was changed. If the cancel answers false the
+  runner has started it, so the box waits on: 2 and a half minutes in all.
+  The runner never starts one over 60 seconds old.
+- They run in a line of their own, so one waiting on the model holds up no
+  message or new thread from the phone.
+
+Until its answer has been read, the question sits in that command's row, and
+the answer in its `result` until old commands are cleared. The box itself
+keeps nothing: closed, what was said in it is gone. It closes by itself as the
+Mac's does (the pointer over it counts only on the website).
+
 ## Follow-up suggestions
 
 An optional idea goes in the Done card's existing `next` list. It has no
@@ -374,7 +510,8 @@ fit), the whole row as `details`, the thread's project or none as
 projectIds, and `threadId`, which only marks the created activity, so the
 thread stays unassigned there too. The row then says "Saved as #N" while
 the card is open.
-For an existing task agents link to it and record outcomes in its history.
+For an existing task agents record outcomes in its history, and link to it by
+taking it up.
 New subtasks are for milestones and research under a task the user has.
 Keep routine steps and current Needs you requests in the thread.
 
@@ -399,17 +536,43 @@ type TaskView = {
   group?: 'none' | 'status' | 'project' | 'priority';
   layout?: 'list' | 'columns' | 'calendar';  // the Mac's; unset is the app's own
   badge?: 'red' | 'amber' | 'blue';  // the Tasks badge this view counts for
+  inbox?: true;           // its open tasks show in the Inbox
+  icon?: string;          // the Mac's: a Lucide icon's name ("coffee"); unset is automatic
 };
 type Filter =
   | { all: (Clause | AnyGroup)[] }     // "and": every entry holds; up to 12
   | { any: (Clause | AllGroup)[] };    // "or": one entry is enough; up to 12
-type Clause = { field: Field; op: 'is' | 'isNot'; values: string[] };  // 1 to 20 values, each up to 200
+type Clause =
+  | { field: Field; op: 'is' | 'isNot'; values: string[] }   // 1 to 20 values, each up to 200
+  | { field: 'due'; op: DateOp; values: [string] }           // one day, "YYYY-MM-DD"
+  | { field: 'due'; op: 'between'; values: [string, string] };  // first and last day
+type DateOp = 'on' | 'before' | 'after' | 'onOrBefore' | 'onOrAfter';
 type AnyGroup = { any: Clause[] };     // holds when one of its 2 to 6 clauses does
 type AllGroup = { all: Clause[] };     // holds when all of its 2 to 6 clauses do
 ```
 
+`icon` is picked by hand in the desktop's left bar (Change icon). Unset, not
+a string or a name the app has no drawing of, the view shows its automatic
+icon: a starter's own, or its first clause's field's. A copy takes it along,
+changing the view in words leaves it, and the website and iPhone, which draw
+no icon for a view, keep it as it came.
+
 A clause with `is` holds when the task matches any of its values, one with
 `isNot` when it matches none. Text values compare without case.
+
+The date ops (22 Dec 2026) compare the task's due day, on this machine's
+clock as for `due`'s values, with days that stay put: `on` that day,
+`before` and `after` it (the day itself doesn't hold), `onOrBefore` and
+`onOrAfter` (it does), and `between` from the first day to the last, both
+included. `between` is written earliest first and read in either order, and
+its two days may be the same. A task with no due date, or one that can't be
+read, holds for none of them. Only `due` takes them, with exactly one value
+(`between` exactly two), each a real day written `YYYY-MM-DD` and nothing
+else; anything off (another field, a time, "today", 31 February, a value too
+many) makes the clause one the reader doesn't know: kept as it is and
+ignored. That is also what a reader from before them does with the op, so an
+older app shows more tasks rather than hiding some, which a day as a value
+of `is` would do.
 
 The filter joins its entries one way, and a group joins its clauses the
 other way. With `all` (and), a group joins with "or": "due today or
@@ -437,7 +600,9 @@ with a value list offers Is and Is not (`tag` and `project`, which a task
 can have several of, say Contains and Does not contain); fields a task can
 leave unset offer Is empty and Is not empty too, which are `is [none]` and
 `isNot [none]` (`due` and `threads` write Is not empty as `is [any]`, and
-read both). There is no op for them on the wire. A clause with `none`
+read both). There is no wire op for those two. `due` also offers the date
+ops, between the two pairs: Is, Is not; Is on, Is before, Is after, Is on or
+before, Is on or after, Is between; Is empty, Is not empty. A clause with `none`
 beside other values (`priority is [high, none]`) is read as it always was
 and shown as its values. `status`, `addedBy`, `added` and `changed` are
 never empty, so they offer Is and Is not only, and `threads` offers only
@@ -445,7 +610,7 @@ the two empty ones.
 
 | field | values | matches |
 |---|---|---|
-| `status` | `todo`, `doing`, `needsYou`, `waiting`, `done`, `dropped` | the status the list shows, worked out from its threads |
+| `status` | `todo`, `plainTodo`, `backlog`, `upNext`, `doing`, `waiting`, `done`, `dropped`, `needsYou` | the status the list shows ("Status, and whether it needs you", above). `todo` is the whole To do group, as it was before Backlog and Up next were statuses; `plainTodo` is To do itself. `needsYou` isn't a status: it matches a task that needs the user, whatever its status |
 | `list` | a list's name (`Backlog`, `Up next`, `Ideas`, or the user's own), `none` | the task's list |
 | `priority` | `urgent`, `high`, `medium`, `low`, `none` | |
 | `due` | `overdue`, `today`, `tomorrow`, `thisWeek`, `next7Days`, `thisMonth`, `any`, `none` | the due day on this machine's clock: `overdue` is before today, `thisWeek` Monday to Sunday of this week, `next7Days` today and the six days after, `any` has a date, `none` has none |
@@ -457,6 +622,21 @@ the two empty ones.
 | `threads` | `any`, `none` | whether a thread is linked |
 | `title` | text | the title contains it |
 | `added`, `changed` | `today`, `last7Days`, `last30Days` | when it was added, or last changed |
+
+Needs you is written as a `status` value because that's how it was before it
+was split from the status: a field of its own would be ignored by an app
+from before, which would then show every task. The apps show a `status`
+clause of just `[needsYou]` as its own condition, Needs you, Yes (`is`) or
+No (`isNot`), and offer it beside Status, never in Status's menu. A clause
+mixing it with statuses matches either, as it always did, and its menu shows
+Needs you only so it can be unticked.
+
+Status's menu lists the statuses under their groups. A group's own line
+ticks or unticks all of it, and shows a dash when some are ticked. The whole
+To do group is written `todo` (some of it as `upNext`, `plainTodo` and
+`backlog`), and a chip names a whole group once: "To do (all)", "In progress
+(all)", "Complete". An app from before these values matches nothing by
+`plainTodo`, `backlog` and `upNext`.
 
 A clause whose field or op a reader doesn't know is kept as it is when the
 view is saved and ignored when matching; an unknown value matches nothing.
@@ -470,7 +650,10 @@ view never comes up empty by a switch: done and dropped tasks show in a view
 whose `status` clause with `is` names `done` or `dropped`, and tasks an agent
 or the librarian added show in one whose `addedBy` clause with `is` names
 them, a clause in a group as well. A view's `sort`, `group` and `layout` are used while it is open, and
-changing one from the page's top saves it on that view; All tasks and the
+changing one from the page's top saves it on that view; `group: 'status'` is
+a heading per group (In progress, To do, Complete), a row naming its status
+when it isn't the one its group is named after, and the columns are one per
+status under their group's heading (To do, In progress, Complete); All tasks and the
 project rows keep the app's own (`layout` unset is the app's too). A
 `layout` the Mac doesn't know is kept on save and read as unset; the phones
 and the website ignore the field.
@@ -499,8 +682,24 @@ filter keeps the empty op until a value is ticked (closing the menu with
 none ticked leaves the chip as it was), as a clause needs a value. ＋ then a field puts a dashed chip for
 it on the line with its values open and nothing ticked; its op can be
 changed first, and it is saved (added to the filter) when a value is ticked
-or an empty op picked, and goes when its menu closes with neither. Between
-the line's entries is the joiner word, "and" or "or"; with two or more
+or an empty op picked, and goes when its menu closes with neither.
+
+A date op's value is a day picked from a month calendar, opened where the
+values menu would be: quick picks beside it (each with its date, as the day
+is kept, not the words) for one day, and for `between` two clicks, the first
+day then the last, in either order. The pick saves and closes it. The chip
+shows the days as "25 Dec", each with its year when that isn't this one, and
+`between` as "25 Dec – 3 Jan 2027" (one day when both are the same). Moving
+between two one-day ops keeps the day and saves at once, and so does
+`between` to a one-day op, which keeps the first day. Any other move to or
+from a date op (Is, Is not or an empty op to a date op, a date op to Is or
+Is not, a day to `between`) holds the new op on the chip with its picker
+open, as from an empty op: the saved filter doesn't change until a value
+or day is picked (both, for `between`), and closing first leaves the chip as
+it was. A day going to `between` is shown as the first of the two. The
+calendar has the chip's Or… (And…) at its foot, as the values menu does.
+
+Between the line's entries is the joiner word, "and" or "or"; with two or more
 saved entries the first is a menu (And, Or) switching how the whole line
 joins, and the rest follow it. A line of fewer than two saved entries is
 "and" (an "or" view cut down to one is written and read as `all`). A
@@ -527,6 +726,23 @@ other views' counts stay grey numbers. Deleting a view that holds a badge
 asks first: `Delete "<name>"?`, "The <colour> Tasks badge counts this view.
 Delete it and that badge goes until you give another view its colour.",
 Cancel or Delete.
+
+### Tasks in the Inbox
+
+A view with `inbox: true` puts its open tasks in the Inbox, over the threads,
+in the desktop app, the iPhone app and the website (Android keeps the field and
+doesn't show them yet). Any number of views can have it, and it's left out
+rather than `false`. Only the desktop app sets it; the other two follow the
+synced list. A task that several of them show is listed once, and one that's
+the most pressing open task of a thread in the Inbox isn't listed, as that
+thread's row stands for it, unless an agent says it finished it there. The most
+pressing come first: urgent, overdue or due today, then high, then due within
+three days, then medium, then the rest, and within each the sooner due, the
+higher priority and the lower number. A copy of a view has none. The three
+copies of these rules (`desktop/core/src/inbox_tasks.rs`, the kit's
+`InboxTasks.swift`, `web/src/inbox-tasks.ts`) run `shared/cases/inbox-tasks.json`.
+The phone and the website show the tasks of the runner their Tasks page opens
+on, and read none until a view is on.
 
 Until the user changes them the views are the starters, made once the first
 task list has arrived: Needs you (`status is needsYou`, `badge: 'blue'`),
@@ -614,14 +830,18 @@ filled, runner/src/task-autofill.ts) to read the sentence, given the
 projects, the tags and list names in use and a few task titles for each tag.
 Every clause is checked against the table: one with an unknown field or op is
 dropped, values not allowed for its field are dropped, a project value must
-be a live project's id, and a clause left with no values is dropped; a group
+be a live project's id, a date op is kept only as the table above has it (its
+two days put in order), and a clause left with no values is dropped; a group
 is kept to 6 clauses that hold up, and one left with a single clause becomes
 it; a group joining the same way as the filter is spread into it when that
 keeps it to 12 entries (else it stays a group, which matches the same). "Or"
 between conditions on different fields makes an `any` group; "or" between
 values of one field stays one clause; the rest is joined by "and". A
 sentence that is mostly "or" ("tagged weekday, or urgent and on Up next")
-makes an `any` filter with `all` groups. `name`
+makes an `any` filter with `all` groups. The model is told today's date, so
+"due before Christmas" and "due in January" become date ops; a stretch that
+moves with today and that no `due` value names ("in the next two weeks") is
+left in `unused`, as a fixed day would go stale. `name`
 is a few words for the left bar. `unused` are the parts of the sentence no
 clause covers, in the user's words, for the app to show ("Couldn't use:
 …"). `view` is left out, with `reason` in plain words, when no model can

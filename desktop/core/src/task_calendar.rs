@@ -110,7 +110,7 @@ pub fn local_due(due: Option<&str>) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project_tasks::{ProjectTask, Status};
+    use crate::project_tasks::ProjectTask;
     use chrono::FixedOffset;
     use serde_json::json;
 
@@ -175,7 +175,7 @@ mod tests {
             .iter()
             .map(|t| Line {
                 task: t,
-                status: Status::Todo,
+                standing: t.standing(|_| None),
                 subtasks: None,
             })
             .collect();

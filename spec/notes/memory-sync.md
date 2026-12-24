@@ -21,7 +21,7 @@ line numbers are `runner/src/memory-sync.ts` unless a file is named.
 ### Transitions
 
 Main Mac (owner key), every 60 s (`MEMORY_TICK_MS`, :34; timer :391-399, first 1 s after attach :373-378):
-1. `putUp` scan: `scanLocal` (logins' CLAUDE.md and `projects/*/memory/*.md`), `globalText` while the vault writes CLAUDE.md, verified vault files (:448-457).
+1. `putUp` scan: `scanLocal` (logins' CLAUDE.md and, until the vault has reconciled them (`foldersDone`, 22 Dec 2026), `projects/*/memory/*.md`), `globalText` while the vault writes CLAUDE.md, verified vault files (:448-457).
 2. `changes`: each local file whose scrubbed hash differs from `files[p]`; each `files` key not scanned now is `gone`, except vault paths not removed through the vault (`removedThroughVault`, memory-vault.ts:1245-1250) and namespaces not scanned (:458-470).
 3. Batches of <=50 files / 1 MB (:298-314); each: `await put` -> `live()` -> update `files` -> `save()` (:471-479). Any throw ends the pass in tick's catch (:433-437), and `takeOffers` is skipped.
 4. `takeOffers`: unless `memory-offers/` > 20 MB, read 20 oldest, write each, then `takeMemoryOffers` (:485-506).

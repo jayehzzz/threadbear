@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { cutToken, ftsTokens, Tokens, MAX_ENTRY, MAX_REPACKS, MAX_TOKEN_BYTES, partsReader, readFront, segmentTokens, SegmentReader, SegmentError, SLOT_BYTES, utf8, type ReadRange } from '../../src/archive-segment.ts';
+import { cutToken, ftsTokens, Tokens, MAX_ENTRY, MAX_REPACKS, MAX_TOKEN_BYTES, partsReader, readFront, segmentTokens, SegmentReader, SegmentError, SegmentTooBig, SKIP_BYTES, SLOT_BYTES, utf8, type ReadRange, PostingsWalk } from '../../src/archive-segment.ts';
 import { SegmentWriter } from '../../src/archive-segment-build.ts';
 import { FTS5_SQLITE } from '../../src/archive-tokens.ts';
 
@@ -252,6 +252,35 @@ test('a dictionary that overflows its slots repacks at most 4 times with new see
   assert.ok(build(docs).stats.packings <= MAX_REPACKS + 1);
 });
 
+test('a small period makes a small segment: as many slots as its words need, no repacking, every word found by one read of two slots; one of 1,024 slots, as they were, reads the same', async () => {
+  const r = rng(5);
+  // Short words, and ones whose entry is as long as any may be.
+  const kinds = { short: (i: number) => `w${i}${Math.floor(r() * 1e9).toString(36)}`, long: (i: number) => `${'\u65e5'.repeat(36)}${String(i).padStart(9, '0')}` };
+  for (const [kind, word] of Object.entries(kinds))
+    for (const n of [1, 2, 13, 14, 45, 46, 90, 91, 400, 3000]) {
+      const words = Array.from({ length: n }, (_, i) => word(i));
+      const docs = [{ num: 1, seq: 4, piece: 0, ts: 120_000, text: words.join(' ') }];
+      for (const buildSeq of [1, 2, 3, 4, 5]) assert.equal(build(docs, { buildSeq }).stats.packings, 1, `${kind} ${n}`);
+      const now = build(docs);
+      const old = build(docs, { slots: 1024 });
+      const { slots, dictFill, terms } = now.stats;
+      assert.ok(dictFill <= 0.61 && terms / slots <= 45, `${kind} ${n}: ${slots} slots ${dictFill} full`);
+      assert.ok(slots <= Math.ceil(n / 8), `${kind} ${n}: ${slots} slots`);
+      for (const b of [now, old]) {
+        const { read, reads } = reader(b.bytes, 8 << 20);
+        const seg = SegmentReader.fromHeader(readFront(b.bytes), read);
+        for (const w of words) {
+          const before = reads();
+          const p = (await seg.lookup(w))!;
+          assert.deepEqual([p.df, ...p.hi, ...p.lo, ...p.ts], [1, 1, 4 * 256, 2], w);
+          assert.ok(reads() - before <= 2, 'one of the dictionary, one of its postings if not in it');
+        }
+        assert.equal(await seg.lookup('absent'), undefined);
+      }
+    }
+  assert.equal(build([{ num: 1, seq: 0, piece: 0, ts: 0, text: 'hello world' }]).bytes.length, 3 * SLOT_BYTES, 'the smallest there is');
+});
+
 test('times before 1970 are minute 0; a document with no words takes no place', async () => {
   const { bytes } = build([
     { num: 3, seq: 0, piece: 0, ts: -5, text: 'early' },
@@ -314,6 +343,25 @@ test("a corrupt term count or a front header that isn't an object of the right f
     const seg = await SegmentReader.open(reader(bad, 1 << 20).read);
     await assert.rejects(seg.lookup('rare'), SegmentError, String(df));
   }
+  // One whose postings are elsewhere: the entry itself is refused, so a search that never reads them still knows.
+  const big = build(Array.from({ length: 600 }, (_, i) => ({ num: 1, seq: i, piece: 0, ts: 0, text: i < 100 ? 'rare' : 'other' })));
+  const put = big.bytes.findIndex((_, i) => i >= big.header.dictStart && big.bytes[i] === 4 && term.every((b, k) => big.bytes[i + 1 + k] === b)) + 5;
+  assert.equal(big.bytes[put], 100, 'its df, one byte');
+  const few = Uint8Array.from(big.bytes);
+  // Then its size, doubled, in two bytes: none at all, but still two.
+  few[put + 1] = 0x80;
+  few[put + 2] = 0;
+  const seg = await SegmentReader.open(reader(few, 1 << 20).read);
+  await assert.rejects(seg.entry('rare'), /shorter than their count/);
+  // A read that comes back short is an error too.
+  const whole = await SegmentReader.open(reader(big.bytes, 1 << 20).read);
+  const entry = (await whole.entry('rare'))!;
+  const cut = SegmentReader.fromHeader(big.header, async (a, b) => big.bytes.subarray(a, b - 1));
+  await assert.rejects(cut.postings(entry), /ends early/);
+  await assert.rejects(cut.walk(entry), /ends early/);
+  // From its parts, one touched or two.
+  const parts = partsReader(async (_, from, to) => new Uint8Array(to - from - 1), 100);
+  for (const [from, to] of [[0, 50], [0, 100], [50, 150]] as const) await assert.rejects(parts(from, to), /a segment part ends early/);
   // The front's JSON: null, not an object, or a field of the wrong kind.
   const front = (json: string) => {
     const out = Uint8Array.from(bytes);
@@ -349,4 +397,95 @@ test("a reader opened from a stored header (Convex's segment row) reads what one
     assert.throws(() => SegmentReader.fromHeader(bad, r.read), SegmentError);
   }
   assert.throws(() => readFront(bytes.subarray(0, SLOT_BYTES - 1)), SegmentError);
+});
+
+// ---- S6a: the size cap checked as postings go in (Neon 2, Opus 3)
+
+// One thread of `docs` documents, each the one word: about four bytes of postings each.
+function zebras(w: SegmentWriter, docs: number): void {
+  w.thread(1);
+  for (let i = 0; i < docs; i++) w.add(i + 1, 0, 1_700_000_000_000, 'zebra');
+}
+
+test('S6a: a period whose postings alone are past the cap stops as they pass it, holding one arena block, not at the end after a full pack', () => {
+  const w = new SegmentWriter({ runnerId: 'r', rules: 1, t0: 0, t1: null, builtRev: 0, buildSeq: 1, maxBytes: 20_000 });
+  assert.throws(() => zebras(w, 20_000), (e: unknown) => e instanceof SegmentTooBig && /postings alone are past 20000 bytes/.test(e.message));
+  assert.equal(w.bytes, 4 * 1024 * 1024, 'one block');
+});
+
+test('S6a: a period that fits is never refused: a segment of N bytes is written with the cap at N, and only the end refuses it at N - 1', () => {
+  const size = (maxBytes?: number) => {
+    const w = new SegmentWriter({ runnerId: 'r', rules: 1, t0: 0, t1: null, builtRev: 0, buildSeq: 1, ...(maxBytes !== undefined ? { maxBytes } : {}) });
+    zebras(w, 20_000);
+    let n = 0;
+    return w.finish((b) => (n += b.length)).stats.bytes;
+  };
+  const n = size();
+  // Under the arena's own block (4 MiB): a cap on the arena, not on what's stored, would refuse it.
+  assert.ok(n < 4 * 1024 * 1024, String(n));
+  assert.equal(size(n), n);
+  assert.throws(() => size(n - 1), (e: unknown) => e instanceof SegmentTooBig && /the segment would be \d+ bytes, past/.test(e.message));
+});
+
+test('postings a group at a time: the same as all at once, and any that are wrong refused before one is used', async () => {
+  // A group: the thread's number past the last one's, how many, a minute; each: 2 x seq past the last, minutes past it, tf, norm.
+  const group = (num: number, seqs: number[]) => [num, seqs.length, 7, ...seqs.flatMap((s) => [2 * s, 0, 1, 9])];
+  const list = (bytes: number[], df: number) => {
+    const w = new PostingsWalk(Uint8Array.from(bytes), df);
+    const out: string[] = [];
+    do out.push(`${w.num}:${w.lo[w.i]! / 256}`);
+    while (w.step());
+    return out;
+  };
+  // A thread in two groups, then another whose seqs start again.
+  const good = [...group(3, [5, 1]), ...group(0, [9]), ...group(2, [4])];
+  assert.deepEqual(list(good, 4), ['3:5', '3:6', '3:9', '5:4']);
+  const wrong: [number[], number, RegExp][] = [
+    [[], 0, /shorter/],
+    [good, 0, /shorter/],
+    [[], -1, /shorter/],
+    [[...group(3, [5, 0])], 2, /out of order/],
+    [[...group(3, [5, 1]), ...group(0, [6])], 3, /out of order/],
+    [good, 3, /out of bounds/],
+    [good, 5, /not as many|shorter/],
+    [good.slice(0, -1), 4, /ends early/],
+  ];
+  const { header, bytes } = build([{ num: 1, seq: 1, piece: 0, ts: 0, text: 'x' }]);
+  const seg = SegmentReader.fromHeader({ ...header, docs: 9 }, reader(bytes, 1 << 20).read);
+  for (const [b, df, why] of wrong) {
+    assert.throws(() => list(b, df), why);
+    const e = { df, bytes: b.length, inline: Uint8Array.from(b) };
+    await assert.rejects(seg.walk(e), why);
+    await assert.rejects(seg.postings(e), why);
+  }
+  assert.equal((await seg.walk({ df: 4, bytes: good.length, inline: Uint8Array.from(good) })).num, 3, 'on the first');
+});
+
+test('postings a group at a time, over the edges of a group and of the skip table', async () => {
+  for (const n of [1, 127, 128, 129, 255, 256, 257, 1300]) {
+    // Pieces of one event over the edge, and another thread after it.
+    const docs = [...Array.from({ length: n }, (_, i) => ({ num: 4, seq: 1 + Math.floor(i / 5), piece: i % 5, ts: (i + 1) * 60_000, text: 'word' })), { num: 9, seq: 0, piece: 0, ts: 60_000, text: 'word other' }];
+    const { bytes, header } = build(docs);
+    const seg = SegmentReader.fromHeader(header, reader(bytes, 1 << 20).read);
+    const w = await seg.walk((await seg.entry('word'))!);
+    const got: string[] = [];
+    do got.push(`${w.num}:${w.lo[w.i]!} ${w.ts[w.i]!}`);
+    while (w.step());
+    assert.deepEqual(got, docs.map((d) => `${d.num}:${d.seq * 256 + d.piece} ${d.ts / 60_000}`), String(n));
+  }
+  // Exactly as big as postings are with no skip table: read as having none.
+  const group = (num: number, count: number, minute: number[]) => [num, count, ...minute, ...Array.from({ length: count }, () => [2, 0, 1, 9]).flat()];
+  const bytes = [...Array.from({ length: 8 }, () => group(1, 127, [7])).flat(), ...group(1, 1, [0x80, 1])];
+  assert.equal(bytes.length, SKIP_BYTES);
+  const w = new PostingsWalk(Uint8Array.from(bytes), 8 * 127 + 1);
+  let count = 1;
+  while (w.step()) count++;
+  assert.deepEqual([count, w.num], [8 * 127 + 1, 9]);
+});
+
+test("an inline entry is a copy: it doesn't keep the window it was read in", async () => {
+  const { bytes, header } = build([{ num: 1, seq: 1, piece: 0, ts: 0, text: 'word' }]);
+  const seg = SegmentReader.fromHeader(header, reader(bytes, 1 << 20).read);
+  const { inline } = (await seg.entry('word'))!;
+  assert.equal(inline!.buffer.byteLength, inline!.length);
 });

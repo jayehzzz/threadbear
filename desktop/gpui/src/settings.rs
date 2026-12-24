@@ -48,6 +48,9 @@ pub struct Saved {
     /// order. None is the default (Starred, then Inbox,
     /// Running, Hibernating and Archived).
     pub section_order: Option<Vec<String>>,
+    /// `sectionsShown`: which of the Threads list's sections are in it
+    /// (`section_menu.rs`). None is all of them.
+    pub sections_shown: Option<threadbear_core::section_choices::SectionChoices>,
     /// `collapsedScheduleSections`: the Scheduled list's headings folded
     /// away, by `ScheduleSection`'s raw value. None means nothing saved yet
     /// (Done starts folded, as `storedCollapsedScheduleSections` makes it).
@@ -419,6 +422,9 @@ mod tests {
         s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
         s.saved.task_views = Some(vec![]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
+        let mut choices = threadbear_core::section_choices::SectionChoices::default();
+        choices.set_shown("running", false);
+        s.saved.sections_shown = Some(choices.clone());
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
             y: 20.,
@@ -446,6 +452,7 @@ mod tests {
             read.saved.collapsed_sections,
             Some(vec!["inbox".to_string()])
         );
+        assert_eq!(read.saved.sections_shown, Some(choices));
         assert_eq!(
             read.saved.window_frame,
             Some(WindowFrame {

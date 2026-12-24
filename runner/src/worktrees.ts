@@ -19,12 +19,13 @@ import { plainShell } from './system-tools.ts';
 import type { WorktreePatch } from './patches.ts';
 import { inBackground } from './background.ts';
 import { mainCheckoutOf as linkedMainCheckout } from './patch-trust.ts';
+import { dotDirOf } from './worktree-json.ts';
 import { untrustedGit, verifyGitObjects } from './safe-git.ts';
 import { isHeldUnvouched, recordLandedMain } from './main-vouch.ts';
 import { carryAcross, formatChanges, crossings, mergeAcross, remakeOwn, touchesFormatted, TreeFormatter, type FormatCommit } from './format-replay.ts';
 import { fingerprintFromFiles, folderEntries } from './patch-repos.ts';
 import { EXPOSURE_SLACK_MS, exposure } from './patch-exposure.ts';
-import { LAND_TIMES_FILE, isCarried, isPidAlive, joinQueue, leaveQueue, newQueueEntryId, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
+import { LAND_TIMES_FILE, failedBefore, isCarried, isPidAlive, joinQueue, leaveQueue, newQueueEntryId, queueDir, readEntry, readRunning, ridesFree, setRunning, typicalCheckSeconds, waiting, waitingLine, writeEntry, type QueueEntry } from './land-queue.ts';
 import {
   CHECK_MAX_MS,
   CHECK_WALL_MAX_MS,
@@ -257,7 +258,7 @@ export function makeWorktree(opts: MakeWorktreeOptions): Promise<MadeWorktree> {
   const made = making.then(async (): Promise<MadeWorktree> => {
     const m = await makeWorktreeNow(opts);
     if (!m.ok) return m;
-    const primary = path.dirname(path.dirname(m.patchFile));
+    const primary = dotDirOf(m.patchFile);
     const dirs = await worktreePatchDirs(m.worktree.path, m.cwd, primary, m.worktree.base);
     const asGitDirs: { dir: string; asGit?: AsGit }[] = [];
     let primaryAsGit: AsGit | undefined;
@@ -560,7 +561,8 @@ async function makeWorktreeNow(opts: MakeWorktreeOptions): Promise<MadeWorktree>
   }
   const base = await gitOut(mainCheckout, ['rev-parse', '--verify', `refs/heads/${MAIN}`]);
   if (!base) return { ok: false, reason: `couldn't read ${MAIN} in ${mainCheckout}` };
-  const patchFile = path.relative(top, realpath(opts.patch.file));
+  // With `/` on Windows too: the record is one that can move to another machine.
+  const patchFile = path.relative(top, realpath(opts.patch.file)).split(path.sep).join('/');
   const done = (where: string): MadeWorktree => ({
     ok: true,
     worktree: { repo, mainCheckout, path: where, branch, base, ...(keep ? { keep } : {}), patchFile },
@@ -747,6 +749,10 @@ export type LandOptions = {
   // goes first in any group check, outside the halving's limit (setAside
   // has the one way it's left out).
   despiteRed?: boolean;
+  // `tb land --again`: check a commit whose own check already failed
+  // (failedBefore, land-queue.ts), as the failure wasn't the branch's. It
+  // skips the quick tests before the queue too (quickGuardsProblem).
+  again?: boolean;
   // `tb land --allow-format <id>`: the format commands this landing adds to
   // .git-blame-ignore-revs, or config files they run with that it changes,
   // which later landings run on this Mac, were shown and are meant
@@ -1089,12 +1095,13 @@ async function landPinned(
   if (opts.sayWhenStopped) for (const s of pinSignals) process.once(s, onPinSignal);
   let release: (() => Promise<void>) | undefined;
   const wait = { waitedSeconds: 0, lockGapSeconds: 0 };
+  const waitingSince = Date.now();
   try {
     release = await lockLanding(
       wait,
       path.join(common, 'threadbear-land.lock'),
       out,
-      () => waitingLine(common, timesFile, undefined) + longWait(asked),
+      () => waitingLine(common, timesFile, { waitingSince }) + longWait(asked),
       () => false,
       pinStop.signal,
     );
@@ -1521,7 +1528,12 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
       err(`Couldn't read the repo's patches for its check: ${(e as Error).message}`);
       return 1;
     }
-    const problem = await findUnusedExportsProblem(t, ready, check);
+    // Asking for a check host, or for none, is a second look elsewhere.
+    const lookAgain = opts.again || opts.full || (opts.checkHost ?? process.env.THREADBEAR_CHECK_HOST) !== undefined;
+    const failed = lookAgain ? undefined : failedBefore(timesFile, ready, check);
+    const problem = (failed && (await stillAsAsked(t, ready)) ? failed : undefined) ??
+      (await findUnusedExportsProblem(t, ready, check)) ??
+      (opts.again ? undefined : await quickGuardsProblem(t, ready, timesFile, check));
     if (problem) {
       // A stopped tb may have left this very commit for another holder.
       // Don't let it rejoin a later batch after we refused it here.
@@ -1628,6 +1640,9 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
       const now = entry && readEntry(common, entry.id);
       return now?.result ? now : undefined;
     };
+    // A branch with a merge on it isn't rebased, so it's left to its turn.
+    const clash = ready.hasMerge ? undefined : watchForClash(t, common, ready, entry);
+    let clashed: string[] | undefined;
     let release: (() => Promise<void>) | undefined;
     const waitStop = new AbortController();
     let stoppedBySignal: { signal: NodeJS.Signals; inCheck: boolean; exitCode: number } | undefined;
@@ -1662,6 +1677,7 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
     if (opts.sayWhenStopped) for (const s of signals) process.once(s, stopped);
     const wait = { waitedSeconds: 0, lockGapSeconds: 0 };
     let waitTimedOut = false;
+    const waitingSince = Date.now();
     try {
       // Landed with its group meanwhile: it stops waiting too. The lock had
       // nothing left for it to do (its own worktree is moved below), and on
@@ -1671,8 +1687,8 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
         wait,
         path.join(common, 'threadbear-land.lock'),
         out,
-        () => waitingLine(common, timesFile, entry) + longWait(asked),
-        () => !!refused() || !!landedMeanwhile(),
+        () => waitingLine(common, timesFile, entry ?? { waitingSince }) + longWait(asked),
+        () => !!refused() || !!landedMeanwhile() || !!(clashed ??= clash?.()),
         waitStop.signal,
         () => { waitTimedOut = true; },
       );
@@ -1733,7 +1749,9 @@ export async function land(t: LandTarget, opts: LandOptions = {}): Promise<numbe
         opts.onLocked?.();
         return await landedByAnother(t, landed, out);
       }
-      err(refused()?.text ?? `${t.branch} was left out of its group's check, so nothing landed. Run tb land again.`);
+      err(refused()?.text ??
+        (clashed && rebaseClash(t, clashed, `This was noticed while it waited in the line, as ${MAIN} had moved. Nothing was changed:`)) ??
+        `${t.branch} was left out of its group's check, so nothing landed. Run tb land again.`);
       return 1;
     }
     try {
@@ -2383,14 +2401,16 @@ export function parseCheckTimes(text: string): CheckTimes {
 // Never in a landing's way: anything that goes wrong here is only a line
 // missing from a log. Not following a link and not waiting on a fifo, as
 // opening one would hold the landing lock for good.
-function logCheckTimes(file: string, entry: Record<string, unknown>): void {
+// `cut` false for a line written without the landing lock: cutting the log
+// back rewrites it, and could lose a line the lock's holder adds meanwhile.
+function logCheckTimes(file: string, entry: Record<string, unknown>, cut = true): void {
   try {
     const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o644);
     try {
       if (!fs.fstatSync(fd).isFile()) return;
       fs.writeSync(fd, `${JSON.stringify(entry)}\n`);
-      if (fs.fstatSync(fd).size <= LAND_TIMES_MAX_BYTES) return;
+      if (!cut || fs.fstatSync(fd).size <= LAND_TIMES_MAX_BYTES) return;
     } finally {
       fs.closeSync(fd);
     }
@@ -2400,6 +2420,88 @@ function logCheckTimes(file: string, entry: Record<string, unknown>): void {
   } catch {
     // See above.
   }
+}
+
+function rebaseClash(t: LandTarget, files: string[], how: string, hint = ''): string {
+  return [
+    `Rebasing ${t.branch} on ${MAIN} ran into conflicts in:`,
+    ...files.map((f) => `  ${f}`),
+    `${how} ${t.branch} is as it was and ${MAIN} wasn't touched.${hint || ` Run git rebase ${MAIN} in ${t.path}, sort out those files and finish the rebase.`} Then run tb land again.`,
+  ].join('\n');
+}
+
+// A branch's commit as its own file has it, so asking every few seconds
+// starts no git. Undefined when git has packed it away, until it next moves.
+function branchInFile(common: string, branch: string): string | undefined {
+  try {
+    const id = fs.readFileSync(path.join(common, 'refs', 'heads', branch), 'utf8').trim();
+    return /^[0-9a-f]{40,64}$/.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// The files that stop what `ready` asked to land from going onto `main`,
+// only when prepare, run now, is sure to stop at them too. Undefined when it
+// goes on, and whenever anything here can't tell: leaving the line for
+// nothing costs far more than a clash its turn finds. Touches no worktree.
+export async function clashesWith(t: LandTarget, common: string, ready: { base: string; commit: string }, main: string): Promise<string[] | undefined> {
+  // Nearly always the only merge: all of it at once, which goes on (1 is a
+  // conflict, anything else says nothing).
+  if ((await git(t.path, ['merge-tree', '--write-tree', main, ready.commit])).code !== 1) return undefined;
+  // merge-tree goes by the .gitattributes in this worktree, a rebase by those
+  // of main and then of each commit it has made; and only a rebase heeds
+  // diff.algorithm, which can part two edits the default runs together.
+  const attributes = await git(t.path, ['rev-list', '--max-count=1', `${main}...${ready.commit}`, '--', '*.gitattributes']);
+  if (!attributes.ok || attributes.stdout) return undefined;
+  if ((await git(t.path, ['config', '--get', 'diff.algorithm'])).code !== 1) return undefined;
+  // A format commit only one of them has is crossed or made again at its turn.
+  if ((await crossings(t.path, ready.commit, main)).length || (await crossings(t.path, main, ready.commit)).length) return undefined;
+  // Commit by commit, as a rebase: one that's on main already drops out.
+  let files: string[] = [];
+  await replay(t.path, ready.base, ready.commit, main, (f) => { files = f; });
+  // Not once the branch has moved on, or landed for an earlier tb.
+  if (!files.length || (await gitOut(t.path, ['rev-parse', 'HEAD'])) !== ready.commit || (await landedFor(t.path, common, ready.commit, main))) return undefined;
+  return files;
+}
+
+// Told of a clash only at its turn, one landing waited 90, 50 and 50 minutes
+// on 22 Dec 2026 for commits long on main. So while one waits, this is asked
+// every few seconds: it looks at main when that has moved, one look at a
+// time, and once the branch clashes takes it out of the line and returns the
+// files. Never once a check of it has begun, nor when an earlier tb of it was
+// still in the line as it joined: that check decides, and main may be moving
+// to it.
+export function watchForClash(t: LandTarget, common: string, ready: { base: string; commit: string }, entry: QueueEntry | undefined, look = clashesWith): () => string[] | undefined {
+  // Asked once, now: its own could be tidied away (waiting) as it lands.
+  if (waiting(common, Date.now(), { dropSuperseded: false }).some((e) => e.branch === t.branch && e.id !== entry?.id)) return () => undefined;
+  let looked = ready.base;
+  let looking = false;
+  let found: { main: string; files: string[] } | undefined;
+  const unchecked = (): boolean => {
+    if (!entry) return true; // never in anyone's group
+    const now = readEntry(common, entry.id);
+    return !!now && now.inCheckAt === undefined && !now.result && !now.refused && !readRunning(common)?.entries?.includes(now.id);
+  };
+  return () => {
+    const main = branchInFile(common, MAIN);
+    if (!main || looking || (main === looked && found?.main !== main)) return undefined;
+    if (!unchecked() || branchInFile(common, t.branch) !== ready.commit) return undefined;
+    if (found?.main === main) {
+      if (entry) leaveQueue(common, entry.id);
+      return found.files;
+    }
+    looked = main;
+    looking = true;
+    // Believed when a second look says so too: a git that failed once under
+    // load can hide what makes the branch go on (a format commit, say).
+    const again = (): Promise<string[] | undefined> => look(t, common, ready, main);
+    void again()
+      .then((files) => files && again())
+      .then((files) => { found = files && { main, files }; }, () => {})
+      .finally(() => { looking = false; });
+    return undefined;
+  };
 }
 
 // Steps 1 and 2: the worktree's on its branch and clean, the branch is on
@@ -2507,11 +2609,7 @@ async function prepare(
       if (Array.isArray(remade)) return fail(...remade);
       if (remade !== 'done') {
         if (conflicted) {
-          return fail(
-            `Rebasing ${t.branch} on ${MAIN} ran into conflicts in:`,
-            ...conflicted.split('\n').map((f) => `  ${f}`),
-            `The rebase was undone, so ${t.branch} is as it was and ${MAIN} wasn't touched.${crossHint || ` Run git rebase ${MAIN} in ${t.path}, sort out those files and finish the rebase.`} Then run tb land again.`,
-          );
+          return fail(rebaseClash(t, conflicted.split('\n'), 'The rebase was undone, so', crossHint));
         }
         return fail(`git rebase ${MAIN} failed in ${t.path}, so nothing landed: ${firstLine(rebase.stderr || rebase.stdout)}`);
       }
@@ -2678,6 +2776,110 @@ async function findUnusedExportsProblem(t: LandTarget, ready: { base: string; co
   return `Unused exports check failed before the full check${result.stopped ? ' (timed out)' : ''}. Nothing landed.\n${result.text.trim()}`;
 }
 
+// The few quick tests that break landings most (runner/test/quick-guards.txt
+// says which and why), run here before the branch joins the line. They're in
+// the full check too, so this only ever says sooner what it would have said:
+// a file has to fail twice, on the commit and the main it was asked about,
+// and anything else that goes wrong (packages missing or changed, a time
+// limit, a run that names no file) is left to the full check.
+const QUICK_GUARDS = 'test/quick-guards.txt';
+async function quickGuardsProblem(t: LandTarget, ready: { base: string; commit: string }, timesFile: string, check?: string): Promise<string | undefined> {
+  if (process.platform === 'win32' || (check !== './check.sh --quick' && check !== './check.sh')) return;
+  const runner = path.join(t.path, 'runner');
+  let files: string[];
+  try {
+    files = fs.readFileSync(path.join(runner, QUICK_GUARDS), 'utf8').split('\n').map((l) => l.trim())
+      .filter((l) => /^test\/unit\/[A-Za-z0-9._-]+\.test\.ts$/.test(l) && fs.existsSync(path.join(runner, l)));
+  } catch {
+    return;
+  }
+  if (!files.length || ![t.path, runner].every(packagesInstalled)) return;
+  const gitDir = await gitOut(t.path, ['rev-parse', '--absolute-git-dir']);
+  if (!gitDir) return;
+  const started = Date.now();
+  // One name, as the worktree's landing lock is held: a tb killed partway
+  // leaves one small file, which the next run writes over.
+  const list = path.join(gitDir, 'threadbear-quick-guards-failed');
+  const real = fs.realpathSync(runner);
+  const run = async (which: string[], concurrency: number): Promise<{ failed: string[]; text: string }> => {
+    fs.rmSync(list, { force: true });
+    const r = await runCheck(which.at(-1)!, runner, [
+      // runCheck sets these itself, for a check that goes to a host.
+      '/usr/bin/env', '-u', 'THREADBEAR_CHECK_BUSY_EXIT', '-u', 'THREADBEAR_CHECK_OFFLINE_EXIT', '-u', 'THREADBEAR_CHECK_FIRST',
+      // A test's own limit is past the run's, so a slow machine stops the run
+      // (left to the full check) and never reads as a failed test.
+      process.execPath, '--import=./test/helpers/clean-env.ts', '--test', `--test-concurrency=${concurrency}`, '--test-timeout=300000', '--test-force-exit',
+      '--test-reporter=spec', '--test-reporter-destination=stdout',
+      '--test-reporter=./test/helpers/failed-files-reporter.mjs', `--test-reporter-destination=${list}`,
+      ...which.slice(0, -1),
+    ], quickGuardsEnv(), 90_000, 180_000);
+    if (r.ok || r.stopped || /ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(r.text) || !fs.existsSync(list)) return { failed: [], text: r.text };
+    const named = new Set(fs.readFileSync(list, 'utf8').split('\n').map((f) => path.relative(real, f.trim()).split(path.sep).join('/')));
+    return { failed: which.filter((f) => named.has(f)), text: r.text };
+  };
+  try {
+    const first = await run(files, 6);
+    if (!first.failed.length) return;
+    const again = await run(first.failed, 1);
+    if (!again.failed.length) return;
+    // main moved on, or the worktree did: this says nothing about what would
+    // land now, and the full check rebases first.
+    if (!(await stillAsAsked(t, ready))) return;
+    // `tookSeconds`, and no `ok`: nothing that reads this log for checks may
+    // take it for one (checkup.ts counts every line with `seconds`).
+    logCheckTimes(timesFile, { at: new Date().toISOString(), branch: t.branch, commit: ready.commit, quickGuards: again.failed, tookSeconds: Math.round((Date.now() - started) / 1000) }, false);
+    return [
+      `Quick tests failed before the full check, twice: ${again.failed.join(', ')}. ${t.branch} didn't join the landing queue and nothing landed. The last lines:`,
+      '',
+      ...again.text.trimEnd().split('\n').slice(-CHECK_TAIL_LINES),
+      '',
+      `To run them again: cd runner && node --import=./test/helpers/clean-env.ts --test ${again.failed.join(' ')}`,
+      'Fix it, commit, and run tb land again. (tb land --again goes straight to the full check.)',
+    ].join('\n');
+  } finally {
+    fs.rmSync(list, { force: true });
+  }
+}
+
+// Whether main and the worktree are still as `prepare` left them.
+async function stillAsAsked(t: LandTarget, ready: { base: string; commit: string }): Promise<boolean> {
+  return (await gitOut(t.path, ['rev-parse', '--verify', `refs/heads/${MAIN}`])) === ready.base &&
+    (await gitOut(t.path, ['rev-parse', 'HEAD'])) === ready.commit &&
+    (await gitOut(t.path, ['status', '--porcelain', '--untracked-files=all'])) === '';
+}
+
+// Whether `dir`'s node_modules is what its package-lock.json asks for, by the
+// copy of it npm leaves there. The full check installs them first; the quick
+// tests don't, and a worktree's are often the main checkout's, linked.
+function packagesInstalled(dir: string): boolean {
+  try {
+    type Packages = Record<string, { version?: string; optional?: boolean }>;
+    const read = (f: string) => (JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { packages: Packages }).packages;
+    const asked = read('package-lock.json');
+    const installed = read('node_modules/.package-lock.json');
+    return Object.entries(installed).every(([k, p]) => asked[k] && asked[k].version === p.version) &&
+      Object.entries(asked).every(([k, p]) => !k || installed[k] || p.optional);
+  } catch {
+    return false;
+  }
+}
+
+// The environment check.sh gives the tests: nothing that names the live
+// runner, this thread or how a check was asked for, and nothing that has a
+// test write its files afresh (UPDATE_*).
+function quickGuardsEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: undefined };
+  for (const k of Object.keys(process.env)) if (/^(THREADBEAR|THREADBARE|UPDATE)_/.test(k)) env[k] = undefined;
+  return {
+    ...env,
+    PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`,
+    THREADBEAR_NODE: process.execPath,
+    THREADBEAR_JOB_PRIORITY: 'normal',
+    THREADBEAR_CLI_UPDATES: 'off',
+    THREADBEAR_SYNC: 'off',
+  };
+}
+
 // Why what `from...to` changes can't land now (opts.hold), or undefined.
 // NUL-separated: git quotes a name with other letters in it otherwise
 // ("desktop/caf\303\251.rs"), which no path filter matches.
@@ -2719,8 +2921,8 @@ async function groupHeld(
 // rebase would, without touching any working tree: a three-way merge of
 // each one's change (git merge-tree), then a commit with its author and
 // message. A change that's already there is dropped, as rebase drops it.
-// Undefined on a conflict or if git can't say.
-async function replay(cwd: string, from: string, to: string, onto: string): Promise<string | undefined> {
+// Undefined on a conflict, whose files `clash` hears, or if git can't say.
+async function replay(cwd: string, from: string, to: string, onto: string, clash?: (files: string[]) => void): Promise<string | undefined> {
   // As rebase picks them: `from` is on `onto`, so `onto...to`'s right side
   // is from..to, less any whose change is already on `onto` (a cherry-pick
   // of it, say), as rebase leaves those out.
@@ -2734,7 +2936,7 @@ async function replay(cwd: string, from: string, to: string, onto: string): Prom
     if (line[0] === '=' && (await gitOut(cwd, ['rev-parse', `${c}^{tree}`])) !== (await gitOut(cwd, ['rev-parse', `${c}^^{tree}`]))) continue;
     list.push(c);
   }
-  return pick(cwd, list, onto);
+  return pick(cwd, list, onto, clash);
 }
 
 // replay(), except that a branch crossing a format commit on the way (one
@@ -2759,11 +2961,15 @@ async function replayFormatted(cwd: string, from: string, to: string, onto: stri
 
 // Commits `list`, oldest first, made again on `onto` without touching any
 // worktree, as rebase would; undefined if one doesn't go on cleanly.
-async function pick(cwd: string, list: string[], onto: string): Promise<string | undefined> {
+async function pick(cwd: string, list: string[], onto: string, clash?: (files: string[]) => void): Promise<string | undefined> {
   let tip = onto;
   for (const c of list) {
-    const merged = await git(cwd, ['merge-tree', '--write-tree', `--merge-base=${c}^`, tip, c]);
-    if (!merged.ok) return undefined;
+    const merged = await git(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${c}^`, tip, c]);
+    if (!merged.ok) {
+      // 1 is a conflict: the tree, a file a line, then a blank line.
+      if (merged.code === 1) clash?.(merged.stdout.split('\n\n')[0].split('\n').slice(1).filter(Boolean));
+      return undefined;
+    }
     const tree = merged.stdout.split('\n')[0].trim();
     // A commit made empty is kept, as rebase keeps it; one that only
     // becomes empty here is dropped, as rebase drops it.
@@ -3424,9 +3630,13 @@ async function landLocked(
       // proof for that commit (update.ts, landChecked), and a check of files
       // edited meanwhile proves nothing about it (Codex, 13 Nov). The same
       // questions are asked again below, where they stop the landing.
-      const intact = r.ok &&
+      const unchanged =
         (await gitOut(t.path, ['rev-parse', 'HEAD'])) === checked &&
         (await gitOut(t.path, ['status', '--porcelain', '--untracked-files=all'])) === '';
+      const intact = r.ok && unchanged;
+      // Failed on this very commit, and not for the check host's own trouble:
+      // what failedBefore (land-queue.ts) needs to turn it away next time.
+      const failedClean = !r.ok && !r.stopped && unchanged && !HOST_TROUBLE.test(r.text);
       logCheckTimes(times.file, {
         at: new Date().toISOString(),
         branch: t.branch,
@@ -3447,6 +3657,8 @@ async function landLocked(
         // After what the check printed, so nothing it prints can be these.
         check,
         ...(intact ? { intact: true } : {}),
+        // With the main it was on: the steps go by what changes from there.
+        ...(failedClean ? { failedClean: true, base: main } : {}),
       });
       if (!r.ok && r.stopped) {
         runState = moveLandRun(runState, { kind: 'check_timed_out' }, runLimits());
@@ -3866,8 +4078,7 @@ async function landLocked(
 // pushAfterLanding). On 17 Nov main here was 36 commits ahead of GitHub's
 // and GitHub's 9 hours stale: GitHub's main had three commits of its own,
 // so scripts/sync-main.sh needed the landing lock, and with landings queued
-// all afternoon it waited over an hour and never got it (lockf isn't a fair
-// queue). The landing's own holder has the lock already, so it does it:
+// all afternoon it waited over an hour and never got it. The landing's own holder has the lock already, so it does it:
 //
 // - GitHub's main is behind this one: push.
 // - GitHub's has moved too: merge it in (a merge, never a rebase, so main
@@ -4083,6 +4294,11 @@ export const CHECK_HOSTS_UNAVAILABLE = 69;
 // from laptop sleep), rather than falling back to run the full suite on this
 // Mac. EX_NOHOST.
 export const CHECK_HOSTS_OFFLINE = 68;
+
+// What a check prints when a step failed for the host's sake, not the
+// change's: over the check's time limit or a step's (limit-step.mjs), out of
+// disk or low on it (scripts/check-remote.sh), or without cargo (check.sh).
+const HOST_TROUBLE = /^This check has been going for \d+ minutes, .*so it was stopped\.|limit-step: error: |ran out of disk during|GiB free when this failed|^\s*No cargo on this check host/m;
 
 // Guard wrapper for Unix checks run in their own detached process group:
 //   - Keeps the guard process (PID == PGID) alive after the check command
